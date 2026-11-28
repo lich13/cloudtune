@@ -295,27 +295,6 @@ class CloudTuneAppRuntime(
     private var attachedUiCount = 0
     private var isUiForegroundVisible = true
 
-    init {
-        uiPrefs?.let { prefs ->
-            committedSettings = committedSettings.copy(
-                appearanceMode = AppearanceMode.fromWire(prefs.getString(KEY_APPEARANCE_MODE, null)),
-                dynamicColorEnabled = prefs.getBoolean(KEY_DYNAMIC_COLOR, false)
-            )
-        }
-        syncDraftsFromCommitted()
-        transferEngine.setOnActivityChange { snapshot, hasActive ->
-            scope.launch {
-                handleTransferActivityChange(snapshot, hasActive)
-            }
-        }
-        if (enableLiveLoops) {
-            bindSkipBridge()
-            if (appCtx != null) {
-                connectMediaController(appCtx)
-            }
-        }
-    }
-
     internal fun bindSkipBridge() {
         if (!enableLiveLoops) return
         PlaybackSessionBridge.onSkipNext = { playAdjacent(1) }
@@ -492,6 +471,27 @@ class CloudTuneAppRuntime(
     val hasUncommittedThreadDrafts: Boolean by derivedStateOf {
         downloadThreadsDraft.trim() != committedSettings.downloadThreads.toString() ||
             cacheThreadsDraft.trim() != committedSettings.cacheThreads.toString()
+    }
+
+    init {
+        uiPrefs?.let { prefs ->
+            committedSettings = committedSettings.copy(
+                appearanceMode = AppearanceMode.fromWire(prefs.getString(KEY_APPEARANCE_MODE, null)),
+                dynamicColorEnabled = prefs.getBoolean(KEY_DYNAMIC_COLOR, false)
+            )
+        }
+        syncDraftsFromCommitted()
+        transferEngine.setOnActivityChange { snapshot, hasActive ->
+            scope.launch {
+                handleTransferActivityChange(snapshot, hasActive)
+            }
+        }
+        if (enableLiveLoops) {
+            bindSkipBridge()
+            if (appCtx != null) {
+                connectMediaController(appCtx)
+            }
+        }
     }
 
     private fun syncQueueAvailabilityToBridge() {

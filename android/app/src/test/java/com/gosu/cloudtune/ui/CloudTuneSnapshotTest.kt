@@ -1,6 +1,7 @@
 package com.gosu.cloudtune.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.ProviderInfo
 import android.content.res.Configuration
 import android.database.Cursor
@@ -423,6 +424,14 @@ class CloudTuneSnapshotTest {
 
             val treeUri = DocumentsContract.buildTreeDocumentUri(MockSafDocumentsProvider.AUTHORITY, "root")
             val treeUriStr = treeUri.toString()
+            Shadows.shadowOf(activity.application).grantPermissions(Manifest.permission.MANAGE_DOCUMENTS)
+            activity.grantUriPermission(
+                activity.packageName,
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+            )
             assertEquals("exports", SafExporter.persistTreePermission(activity, treeUri))
 
             val part0 = File(tempRoot, "0000.part")

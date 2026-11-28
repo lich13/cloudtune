@@ -2304,12 +2304,12 @@ class Cloud189ProtocolAndProxyTest {
                 formBody: List<Pair<String, String>>?
             ): CloudHttpResponse {
                 return when {
-                    url.contains("paras=anon1") -> CloudHttpResponse(
+                    url.contains("anon1") -> CloudHttpResponse(
                         statusCode = 200,
                         headers = emptyMap(),
                         body = """{"res_code":0,"accessToken":"at_anon1","refreshToken":"rt_anon1","sessionKey":"sk_anon1","sessionSecret":"ss_anon1"}""".toByteArray()
                     )
-                    url.contains("paras=anon2") -> CloudHttpResponse(
+                    url.contains("anon2") -> CloudHttpResponse(
                         statusCode = 200,
                         headers = emptyMap(),
                         body = """{"res_code":0,"accessToken":"at_anon2","refreshToken":"rt_anon2","sessionKey":"sk_anon2","sessionSecret":"ss_anon2"}""".toByteArray()

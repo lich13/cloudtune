@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
 import android.provider.DocumentsContract
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -351,8 +352,7 @@ object SafExporter {
             resolver.query(
                 docUri,
                 arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
-                null,
-                null,
+                Bundle.EMPTY,
                 null
             )?.use { cursor ->
                 if (cursor.moveToFirst() && !cursor.isNull(0)) {
@@ -421,8 +421,7 @@ object SafExporter {
             resolver.query(
                 rootDocUri,
                 arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_MIME_TYPE),
-                null,
-                null,
+                Bundle.EMPTY,
                 null
             )?.use { cursor ->
                 if (!cursor.moveToFirst()) {
@@ -492,7 +491,7 @@ object SafExporter {
     ): ChildDocEntry? {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val cursor = try {
-            resolver.query(childrenUri, CHILD_PROJECTION, null, null, null)
+            resolver.query(childrenUri, CHILD_PROJECTION, Bundle.EMPTY, null)
         } catch (e: Exception) {
             throw CloudTuneException("无法访问导出目录：${e.message ?: "权限不可用"}")
         } ?: throw CloudTuneException("导出目录授权已失效，请重新选择下载文件夹。")

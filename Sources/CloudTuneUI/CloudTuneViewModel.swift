@@ -8,6 +8,37 @@ package enum BrowserScope: Sendable {
     case video
 }
 
+package enum LibraryViewMode: String, CaseIterable, Identifiable, Sendable {
+    case list
+    case albums
+
+    package var id: String { rawValue }
+    package var title: String { self == .list ? "列表" : "专辑" }
+}
+
+package enum InspectorTab: String, CaseIterable, Identifiable, Sendable {
+    case queue
+    case lyrics
+
+    package var id: String { rawValue }
+    package var title: String { self == .lyrics ? "歌词" : "待播" }
+}
+
+package struct AlbumGroup: Identifiable, Equatable, Sendable {
+    package let id: String
+    package let title: String
+    package let subtitle: String
+    package let tracks: [TrackSummary]
+    package var leadTrack: TrackSummary { tracks[0] }
+
+    package init(id: String, title: String, subtitle: String, tracks: [TrackSummary]) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.tracks = tracks
+    }
+}
+
 package struct BrowserPaneState: Equatable, Sendable {
     package var breadcrumbs: [BreadcrumbItem]
     package var payload: FolderBrowsePayload?
@@ -32,12 +63,23 @@ package struct PendingExternalVideoChoice: Equatable, Identifiable, Sendable {
 @MainActor
 @Observable
 package final class PlaybackTimeline {
-    package var currentTime: Double = 0
+    package var currentTime: Double = 0 {
+        didSet {
+            let crossed = currentTime >= PlaybackQueueResolver.restartThresholdSeconds
+            if isPastRestartThreshold != crossed {
+                isPastRestartThreshold = crossed
+                onRestartThresholdCrossed?()
+            }
+        }
+    }
     package var duration: Double = 0
+    package private(set) var isPastRestartThreshold: Bool = false
+    @ObservationIgnored fileprivate var onRestartThresholdCrossed: (@MainActor () -> Void)?
 
     package init(currentTime: Double = 0, duration: Double = 0) {
         self.currentTime = currentTime
         self.duration = duration
+        self.isPastRestartThreshold = currentTime >= PlaybackQueueResolver.restartThresholdSeconds
     }
 
     package func reset() {
@@ -60,6 +102,20 @@ private final class WriteThroughEventRelay: @unchecked Sendable {
     }
 }
 
+private final class EarlyMetadataEventRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable (String, String, ParsedAudioMetadata) async -> Void)?
+
+    func bind(_ next: @escaping @Sendable (String, String, ParsedAudioMetadata) async -> Void) {
+        lock.withLock { handler = next }
+    }
+
+    func forward(accountHash: String, trackId: String, parsed: ParsedAudioMetadata) async {
+        let target = lock.withLock { handler }
+        await target?(accountHash, trackId, parsed)
+    }
+}
+
 private enum DraftSyncScope {
     case none
     case cacheLimitOnly
@@ -70,8 +126,14 @@ private enum DraftSyncScope {
 @MainActor
 @Observable
 public final class CloudTuneViewModel {
+    package typealias LibraryViewMode = CloudTuneUI.LibraryViewMode
+    package typealias InspectorTab = CloudTuneUI.InspectorTab
+    package typealias AlbumGroup = CloudTuneUI.AlbumGroup
+
     private static let appearanceDefaultsKey = "com.gosu.cloudtune.appearanceMode"
     private static let volumeDefaultsKey = "com.gosu.cloudtune.playerVolume"
+    private static let maxLyricsSidecarBytes = 512 * 1024
+    private static let maxCoverSidecarBytes = 8 * 1024 * 1024
 
     package var appearancePreference: AppearanceMode = .system {
         didSet {
@@ -93,6 +155,7 @@ public final class CloudTuneViewModel {
     }
     package var statusKind: StatusKind = .info
     package var credentialIssue: CredentialIssue?
+    package private(set) var canRetryStoredSessionRestore: Bool = false
 
     package func setStatus(_ message: String?, kind: StatusKind = .info) {
         if let message {
@@ -126,14 +189,22 @@ public final class CloudTuneViewModel {
     // Decoupled Cloud & Video browsers + library
     package var cloudBrowser = BrowserPaneState()
     package var videoBrowser = BrowserPaneState()
+    package var libraryViewMode: LibraryViewMode = .list
+    package var inspectorTab: InspectorTab = .queue
     package var tracks: [TrackSummary] = [] {
         didSet {
             rebuildTrackLookups()
+            let idsChanged = tracks.count != oldValue.count
+                || zip(tracks, oldValue).contains(where: { $0.id != $1.id })
             if shuffle {
-                shuffleOrderIds = PlaybackQueueResolver.buildShuffleOrder(
-                    tracks: tracks,
-                    anchorTrackId: currentTrackId
-                )
+                if idsChanged || shuffleOrderIds.count != tracks.count {
+                    shuffleOrderIds = PlaybackQueueResolver.buildShuffleOrder(
+                        tracks: tracks,
+                        anchorTrackId: currentTrackId
+                    )
+                } else {
+                    rebuildOrderedQueueCache()
+                }
             } else {
                 rebuildOrderedQueueCache()
             }
@@ -154,6 +225,27 @@ public final class CloudTuneViewModel {
     @ObservationIgnored private var upNextTrackIdSet: Set<String> = []
     @ObservationIgnored private var lastNormalizedSearchQuery: String = ""
 
+    package var visibleAlbumGroups: [AlbumGroup] {
+        guard !visibleTracks.isEmpty else { return [] }
+        var orderedAlbumKeys: [String] = []
+        var grouped: [String: [TrackSummary]] = [:]
+        for track in visibleTracks {
+            let key = track.displayAlbum
+            if grouped[key] == nil {
+                orderedAlbumKeys.append(key)
+                grouped[key] = [track]
+            } else {
+                grouped[key]?.append(track)
+            }
+        }
+        return orderedAlbumKeys.compactMap { key in
+            guard let items = grouped[key], !items.isEmpty else { return nil }
+            let artistLabel = items.lazy.compactMap(\.displayArtist).first
+            let subtitle = artistLabel ?? "\(items.count) 首曲目"
+            return AlbumGroup(id: key, title: key, subtitle: subtitle, tracks: items)
+        }
+    }
+
     // Isolated high-frequency playback clock
     package let timeline = PlaybackTimeline()
     package var currentTime: Double {
@@ -165,7 +257,7 @@ public final class CloudTuneViewModel {
         set { timeline.duration = newValue }
     }
 
-    // Playback & unified queue state
+    // Playback, lyrics, palette & unified queue state
     package var activeTrack: TrackSummary? {
         didSet { syncRemoteCommandAvailability() }
     }
@@ -173,6 +265,10 @@ public final class CloudTuneViewModel {
         didSet { syncRemoteCommandAvailability() }
     }
     package var nowPlayingMetadata: NowPlayingMetadata?
+    package var lyricsDocument: LyricsDocument = .empty
+    package var isLoadingLyrics: Bool = false
+    package var artworkPalette: ArtworkPalette = .emeraldStudioDefault
+    package private(set) var recentlyPlayedTracks: [TrackSummary] = []
     package var isPlaying: Bool = false
     package var loadingTrackId: String?
     package var shuffle: Bool = true {
@@ -191,6 +287,7 @@ public final class CloudTuneViewModel {
     package var loopMode: LoopMode = .all {
         didSet { syncRemoteCommandAvailability() }
     }
+    private var savedUnmutedVolume: Double = 0.85
     package var volume: Double = 0.85 {
         didSet {
             let clamped = min(1.0, max(0.0, volume.isFinite ? volume : 0.85))
@@ -198,11 +295,17 @@ public final class CloudTuneViewModel {
                 volume = clamped
                 return
             }
+            if clamped > 0.005 {
+                savedUnmutedVolume = clamped
+            }
             _player?.volume = Float(clamped)
             if persistPreferencesToDefaults {
                 userDefaults.set(clamped, forKey: Self.volumeDefaultsKey)
             }
         }
+    }
+    package var isMuted: Bool {
+        volume <= 0.005
     }
     package var upNextQueue: [TrackSummary] = [] {
         didSet {
@@ -219,6 +322,10 @@ public final class CloudTuneViewModel {
     // Presentation state (shared across live app & offscreen snapshot scenes)
     package var isShowingNowPlaying: Bool = false
     package var isShowingSettingsSheet: Bool = false
+    package var isShowingAlbumStage: Bool = false
+    package var isShowingMiniPlayer: Bool = false
+    package var isMiniPlayerPinnedOnTop: Bool = true
+    package var isShowingFullScreenPlayer: Bool = false
 
     // Video sheet / external handoff state
     package var activeVideoURL: URL? {
@@ -249,6 +356,7 @@ public final class CloudTuneViewModel {
     package private(set) var hasActivePlayerObservers: Bool = false
 
     private let keychainBackend: KeychainBackend
+    private let upstreamFetcher: UpstreamStreamFetcher
     private let userDefaults: UserDefaults
     private let persistPreferencesToDefaults: Bool
     private let enableLiveObservers: Bool
@@ -274,10 +382,18 @@ public final class CloudTuneViewModel {
     @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
     @ObservationIgnored private var activeSeekToken: UInt64 = 0
     @ObservationIgnored private var isSeekingPlayback: Bool = false
+    private var activeBootstrapTask: Task<Void, Never>?
+    private var activeBootstrapGen: Int = -1
+    private var bootstrapTaskToken: UInt64 = 0
+    private var bootstrappingAccountKeyHint: String?
+    private var hasRegisteredCredentialCallback: Bool = false
     private var qrPollTask: Task<Void, Never>?
     private var transferRefreshTask: Task<Void, Never>?
     private var retrySleepTask: Task<Void, Error>?
     private var prefetchTask: Task<Void, Never>?
+    private var sidecarLoadTask: Task<Void, Never>?
+    private var libraryPersistTask: Task<Void, Never>?
+    private var hasLoadedExternalLyricsForCurrentTrack: Bool = false
     private var activeAudioSourceToken: String?
     private var activeVideoSourceToken: String?
     private var prefetchedTrackId: String?
@@ -304,7 +420,7 @@ public final class CloudTuneViewModel {
     package init(
         cloudClient: Cloud189Client = Cloud189Client(),
         accountStore: AccountScopedStore? = nil,
-        keychainBackend: KeychainBackend = SystemKeychainBackend(),
+        keychainBackend: KeychainBackend? = nil,
         semaphore: GlobalTransferSemaphore = GlobalTransferSemaphore(maxPermits: 8),
         upstreamFetcher: UpstreamStreamFetcher = URLSessionUpstreamStreamFetcher(),
         userDefaults: UserDefaults = .standard,
@@ -313,8 +429,13 @@ public final class CloudTuneViewModel {
         self.cloudClient = cloudClient
         let resolvedStore = AccountScopedStore.resolveOrFallback(accountStore)
         self.accountStore = resolvedStore.store
-        self.keychainBackend = keychainBackend
+        #if os(macOS)
+        self.keychainBackend = keychainBackend ?? MacFileCredentialBackend()
+        #else
+        self.keychainBackend = keychainBackend ?? SystemKeychainBackend()
+        #endif
         self.semaphore = semaphore
+        self.upstreamFetcher = upstreamFetcher
         self.userDefaults = userDefaults
         self.enableLiveObservers = enableLiveObservers
         self.persistPreferencesToDefaults = enableLiveObservers
@@ -336,6 +457,7 @@ public final class CloudTuneViewModel {
         self.transferEngine = engine
 
         let writeThroughRelay = WriteThroughEventRelay()
+        let earlyMetadataRelay = EarlyMetadataEventRelay()
         var startupWarning = resolvedStore.warning
         if enableLiveObservers {
             do {
@@ -350,6 +472,9 @@ public final class CloudTuneViewModel {
                     },
                     urlRefresher: { [cloudClient] trackId in
                         try await cloudClient.resolveDownloadURL(fileId: trackId)
+                    },
+                    onEarlyMetadata: { accountHash, trackId, parsed in
+                        await earlyMetadataRelay.forward(accountHash: accountHash, trackId: trackId, parsed: parsed)
                     }
                 )
             } catch {
@@ -365,10 +490,17 @@ public final class CloudTuneViewModel {
         }
         syncDraftsFromCommitted()
 
+        timeline.onRestartThresholdCrossed = { [weak self] in
+            self?.syncRemoteCommandAvailability()
+        }
         writeThroughRelay.bind { [weak self] accountHash, trackId, localURL in
             await self?.handleWriteThroughCompleted(accountHash: accountHash, trackId: trackId, localFileURL: localURL)
         }
+        earlyMetadataRelay.bind { [weak self] accountHash, trackId, parsed in
+            await self?.handleEarlyStreamMetadata(accountHash: accountHash, trackId: trackId, parsed: parsed)
+        }
         Task { [weak self] in
+            await self?.ensureCredentialRefreshCallbackRegistered()
             await engine.setOnActivityChange { [weak self] snapshot, hasActive in
                 Task { @MainActor [weak self] in
                     await self?.handleTransferActivityChange(snapshot: snapshot, hasActive: hasActive)
@@ -377,6 +509,32 @@ public final class CloudTuneViewModel {
         }
         if enableLiveObservers {
             setupPlayerAndRemoteCommands()
+        }
+    }
+
+    private func ensureCredentialRefreshCallbackRegistered() async {
+        guard !hasRegisteredCredentialCallback else { return }
+        hasRegisteredCredentialCallback = true
+        await cloudClient.setOnCredentialRefreshed { [weak self, weak cloudClient] refreshedCred, refreshedEpoch in
+            guard let cloudClient, await cloudClient.currentSessionEpoch == refreshedEpoch else { return }
+            await MainActor.run {
+                guard let self else { return }
+                if self.isAuthenticated, let activeKey = self.activeAccountKey {
+                    let updated = refreshedCred.withAccountKey(activeKey)
+                    if self.credentialMachine.cachedCredential != updated {
+                        _ = self.saveCredentialReportingIssue(updated)
+                    }
+                } else if self.activeBootstrapTask != nil, self.activeBootstrapGen == self.authGeneration {
+                    let updated = if let hint = self.bootstrappingAccountKeyHint {
+                        refreshedCred.withAccountKey(hint)
+                    } else {
+                        refreshedCred
+                    }
+                    if self.credentialMachine.cachedCredential != updated {
+                        _ = self.saveCredentialReportingIssue(updated)
+                    }
+                }
+            }
         }
     }
 
@@ -442,11 +600,15 @@ public final class CloudTuneViewModel {
             vm.shuffleOrderIds = fixture.libraryTracks.map(\.id)
             vm.loopMode = fixture.nowPlaying.loopMode
             vm.upNextQueue = Array(fixture.libraryTracks.filter { $0.id != fixture.nowPlaying.trackId }.prefix(2))
+            vm.recentlyPlayedTracks = Array(fixture.libraryTracks.suffix(2))
             vm.nowPlayingMetadata = NowPlayingMetadata(
                 title: fixture.nowPlaying.title,
                 artist: fixture.nowPlaying.artist,
-                album: fixture.nowPlaying.album
+                album: fixture.nowPlaying.album,
+                artworkData: nil,
+                qualityBadge: fixture.nowPlaying.qualityBadge
             )
+            vm.lyricsDocument = fixture.nowPlaying.lyricsLrc.map(LyricsParser.parse) ?? .empty
             vm.isPlaying = (scene == .errorBanner) ? false : fixture.nowPlaying.isPlaying
             vm.currentTime = fixture.nowPlaying.currentTimeSeconds
             vm.duration = fixture.nowPlaying.durationSeconds
@@ -522,7 +684,11 @@ public final class CloudTuneViewModel {
             visibleTracks = tracks
         } else {
             visibleTracks = tracks.filter {
-                $0.name.lowercased().contains(trimmed) || $0.folderPath.lowercased().contains(trimmed)
+                $0.name.lowercased().contains(trimmed)
+                    || $0.folderPath.lowercased().contains(trimmed)
+                    || ($0.title?.lowercased().contains(trimmed) == true)
+                    || ($0.artist?.lowercased().contains(trimmed) == true)
+                    || ($0.album?.lowercased().contains(trimmed) == true)
             }
         }
     }
@@ -583,6 +749,7 @@ public final class CloudTuneViewModel {
     package var canSkipPrevious: Bool {
         _ = tracks.count
         _ = shuffleOrderIds.count
+        let effectiveTime = timeline.isPastRestartThreshold ? PlaybackQueueResolver.restartThresholdSeconds : 0
         return PlaybackQueueResolver.canSkipPrevious(
             currentTrack: currentTrack,
             libraryTracks: tracks,
@@ -590,7 +757,8 @@ public final class CloudTuneViewModel {
             shuffleOrderIds: shuffleOrderIds,
             loopMode: loopMode,
             orderedTracks: orderedLibraryTracksCache,
-            orderedIndexById: orderedIndexByIdCache
+            orderedIndexById: orderedIndexByIdCache,
+            currentTimeSeconds: effectiveTime
         )
     }
 
@@ -883,7 +1051,7 @@ public final class CloudTuneViewModel {
             try credentialMachine.save(credential, backend: keychainBackend)
             return nil
         } catch {
-            let warning = "钥匙串保存凭据失败：\(error.localizedDescription)"
+            let warning = "登录凭据保存失败：\(error.localizedDescription)"
             setStatus(warning, kind: .error)
             return warning
         }
@@ -891,9 +1059,46 @@ public final class CloudTuneViewModel {
 
     // MARK: - Bootstrap & Auth
 
+    package func retrySessionRestore() async {
+        await bootstrap(userInitiatedKeychainRetry: true)
+    }
+
     public func bootstrap(userInitiatedKeychainRetry: Bool = false) async {
         guard !isAuthenticated else { return }
+        await ensureCredentialRefreshCallbackRegistered()
+        guard !isAuthenticated else { return }
+
+        if let existing = activeBootstrapTask, activeBootstrapGen == authGeneration {
+            await existing.value
+            if !userInitiatedKeychainRetry || isAuthenticated {
+                return
+            }
+        }
+        guard !isAuthenticated else { return }
+
         let expectedAuthGen = authGeneration
+        bootstrapTaskToken &+= 1
+        let myToken = bootstrapTaskToken
+        activeBootstrapGen = expectedAuthGen
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performBootstrap(
+                expectedAuthGen: expectedAuthGen,
+                token: myToken,
+                userInitiatedKeychainRetry: userInitiatedKeychainRetry
+            )
+        }
+        activeBootstrapTask = task
+        await task.value
+    }
+
+    private func performBootstrap(
+        expectedAuthGen: Int,
+        token: UInt64,
+        userInitiatedKeychainRetry: Bool
+    ) async {
+        guard authGeneration == expectedAuthGen, !isAuthenticated else { return }
         isBootstrapping = true
         let assignedBusy = "同步本地配置..."
         busyLabel = assignedBusy
@@ -905,6 +1110,11 @@ public final class CloudTuneViewModel {
             }
             if authGeneration == expectedAuthGen {
                 isBootstrapping = false
+            }
+            if bootstrapTaskToken == token {
+                activeBootstrapTask = nil
+                activeBootstrapGen = -1
+                bootstrappingAccountKeyHint = nil
             }
         }
 
@@ -922,26 +1132,40 @@ public final class CloudTuneViewModel {
         }
         credentialIssue = issue
         if let issue {
+            canRetryStoredSessionRestore = true
             setStatus(issue.userMessage, kind: .error)
             return
         }
         guard let storedCred else {
+            canRetryStoredSessionRestore = false
             isAuthenticated = false
             return
         }
+        bootstrappingAccountKeyHint = storedCred.accountKey ?? storedCred.accountName
 
         do {
-            let (sessionPayload, clientEpoch) = try await cloudClient.restoreSessionWithEpoch(storedCred)
+            let res = try await cloudClient.restoreSessionProgressive(
+                storedCred,
+                onIntermediateCredentialPersisted: { [weak self] interCred in
+                    await MainActor.run {
+                        guard let self, self.authGeneration == expectedAuthGen, !self.isAuthenticated else { return }
+                        _ = self.saveCredentialReportingIssue(interCred)
+                    }
+                }
+            )
             guard authGeneration == expectedAuthGen, !isAuthenticated else {
-                await cloudClient.clearSession(ifEpoch: clientEpoch)
+                await cloudClient.clearSession(ifEpoch: res.epoch)
                 return
             }
+            canRetryStoredSessionRestore = false
+            isBootstrapping = false
             let identity = Cloud189Protocol.resolveAccountIdentity(
-                activeSession: sessionPayload.activeSession,
-                persistedCredential: sessionPayload.persistedCredential ?? storedCred,
+                activeSession: res.payload.activeSession,
+                persistedCredential: res.payload.persistedCredential ?? storedCred,
                 priorAccountKey: storedCred.accountKey
             )
-            if let refreshedCred = sessionPayload.persistedCredential {
+            if let refreshedCred = res.payload.persistedCredential,
+               res.tierUsed != 1 || refreshedCred.accountKey != identity.storageKey {
                 saveCredentialReportingIssue(refreshedCred.withAccountKey(identity.storageKey))
             }
             await activateAuthenticatedAccount(
@@ -949,12 +1173,27 @@ public final class CloudTuneViewModel {
                 displayName: identity.displayName
             )
             guard isAuthenticated, activeAccountKey == identity.storageKey else { return }
-            await browseTo(scope: .cloud, folderId: nil, nextBreadcrumbs: [.root], showBusy: false)
+            if let rootListing = res.initialRootBrowse {
+                let rootPane = BrowserPaneState(breadcrumbs: [.root], payload: rootListing)
+                if cloudBrowserGeneration == cloudBrowserIdleGeneration {
+                    cloudBrowser = rootPane
+                }
+                if videoBrowser.payload == nil && videoBrowserGeneration == videoBrowserIdleGeneration {
+                    videoBrowser = rootPane
+                }
+            } else {
+                await browseTo(scope: .cloud, folderId: nil, nextBreadcrumbs: [.root], showBusy: false)
+            }
         } catch is CancellationError {
             return
         } catch {
             guard authGeneration == expectedAuthGen else { return }
             isAuthenticated = false
+            if let ctErr = error as? CloudTuneError, ctErr == .sessionExpired {
+                canRetryStoredSessionRestore = false
+            } else {
+                canRetryStoredSessionRestore = true
+            }
             setStatus(error.localizedDescription, kind: .error)
         }
     }
@@ -1074,6 +1313,10 @@ public final class CloudTuneViewModel {
     package func completeEmbeddedWebLogin(callbackURL: URL, cookies: [HTTPCookie]) async {
         authGeneration += 1
         let loginAuthGen = authGeneration
+        activeBootstrapTask?.cancel()
+        activeBootstrapTask = nil
+        activeBootstrapGen = -1
+        bootstrappingAccountKeyHint = nil
         isBootstrapping = false
         let assignedBusy = "正在验证天翼登录会话..."
         busyLabel = assignedBusy
@@ -1087,6 +1330,8 @@ public final class CloudTuneViewModel {
         qrPollTask?.cancel()
         qrPollTask = nil
         do {
+            await ensureCredentialRefreshCallbackRegistered()
+            guard authGeneration == loginAuthGen else { return }
             await cloudClient.invalidateInFlightAuth()
             guard authGeneration == loginAuthGen else { return }
             await cloudClient.importWebCookies(cookies)
@@ -1104,6 +1349,7 @@ public final class CloudTuneViewModel {
             if let persisted = parsed.persistedCredential {
                 credentialWarning = saveCredentialReportingIssue(persisted.withAccountKey(identity.storageKey))
             }
+            canRetryStoredSessionRestore = false
             isShowingWebLoginSheet = false
             qrPollTask?.cancel()
             qrContent = nil
@@ -1134,6 +1380,7 @@ public final class CloudTuneViewModel {
     }
 
     package func activateAuthenticatedAccount(storageKey: String, displayName: String) async {
+        await ensureCredentialRefreshCallbackRegistered()
         if enableLiveObservers {
             setupPlayerAndRemoteCommands()
         }
@@ -1143,9 +1390,14 @@ public final class CloudTuneViewModel {
         self.accountStorageKey = storageKey
         self.accountName = displayName
         self.credentialIssue = nil
+        self.canRetryStoredSessionRestore = false
         self.lastAppliedSettingsSeq = 0
         self.retrySleepTask?.cancel()
         self.retrySleepTask = nil
+        self.sidecarLoadTask?.cancel()
+        self.sidecarLoadTask = nil
+        self.libraryPersistTask?.cancel()
+        self.libraryPersistTask = nil
         self.playbackGeneration += 1
         self.externalVideoGeneration += 1
         self.cloudBrowserGeneration += 1
@@ -1207,6 +1459,10 @@ public final class CloudTuneViewModel {
 
     package func logout() async {
         authGeneration += 1
+        activeBootstrapTask?.cancel()
+        activeBootstrapTask = nil
+        activeBootstrapGen = -1
+        bootstrappingAccountKeyHint = nil
         isBootstrapping = false
         qrPollTask?.cancel()
         qrPollTask = nil
@@ -1214,6 +1470,11 @@ public final class CloudTuneViewModel {
         transferRefreshTask = nil
         retrySleepTask?.cancel()
         retrySleepTask = nil
+        sidecarLoadTask?.cancel()
+        sidecarLoadTask = nil
+        libraryPersistTask?.cancel()
+        libraryPersistTask = nil
+        hasLoadedExternalLyricsForCurrentTrack = false
         playbackGeneration += 1
         externalVideoGeneration += 1
         cloudBrowserGeneration += 1
@@ -1245,7 +1506,6 @@ public final class CloudTuneViewModel {
             await transferEngine.cancelAll(forAccountId: accountId)
         }
         await cloudClient.clearSession()
-        credentialMachine.clear(backend: keychainBackend)
 
         cacheStore = nil
         cacheUsageBytes = 0
@@ -1254,9 +1514,13 @@ public final class CloudTuneViewModel {
         tracks = []
         upNextQueue = []
         shuffleOrderIds = []
+        recentlyPlayedTracks = []
         activeTrack = nil
         currentTrackId = nil
         nowPlayingMetadata = nil
+        lyricsDocument = .empty
+        isLoadingLyrics = false
+        artworkPalette = .emeraldStudioDefault
         isPlaying = false
         loadingTrackId = nil
         activeSeekToken &+= 1
@@ -1269,20 +1533,37 @@ public final class CloudTuneViewModel {
         isShowingNowPlaying = false
         isShowingSettingsSheet = false
         isShowingWebLoginSheet = false
+        isShowingAlbumStage = false
+        isShowingMiniPlayer = false
+        isShowingFullScreenPlayer = false
+        canRetryStoredSessionRestore = false
         activeModule = .music
         transferSnapshot = TransferSnapshotPayload()
         committedSettings = AccountSettings(appearanceMode: appearancePreference)
         syncDraftsFromCommitted()
+
+        do {
+            try credentialMachine.clearVerified(backend: keychainBackend)
+        } catch {
+            setStatus("清理本地登录凭据失败：\(error.localizedDescription)", kind: .error)
+            return
+        }
         setStatus("已退出登录并清理当前会话", kind: .info)
     }
 
     package func shutdownForTermination() {
+        activeBootstrapTask?.cancel()
+        activeBootstrapTask = nil
         qrPollTask?.cancel()
         qrPollTask = nil
         transferRefreshTask?.cancel()
         transferRefreshTask = nil
         retrySleepTask?.cancel()
         retrySleepTask = nil
+        sidecarLoadTask?.cancel()
+        sidecarLoadTask = nil
+        libraryPersistTask?.cancel()
+        libraryPersistTask = nil
         cancelPrefetchTask()
         currentPlayerItem = nil
         teardownPlayerAndRemoteCommands()
@@ -1448,14 +1729,17 @@ public final class CloudTuneViewModel {
         do {
             let scanned = try await cloudClient.scanMusicLibrary(folderId: folder.id, folderName: folder.name)
             guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == accountId else { return }
-            tracks = scanned
+            libraryPersistTask?.cancel()
+            libraryPersistTask = nil
+            let merged = TrackSummary.mergingCachedMetadata(fresh: scanned, cached: tracks)
+            tracks = merged
             do {
-                try await accountStore.saveLibrary(scanned, for: accountId)
+                try await accountStore.saveLibrary(merged, for: accountId)
                 guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == accountId else { return }
-                setStatus("已载入 \(scanned.count) 首音乐", kind: .info)
+                setStatus("已载入 \(merged.count) 首音乐", kind: .info)
             } catch {
                 guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == accountId else { return }
-                setStatus("已载入 \(scanned.count) 首音乐（索引落盘失败：\(error.localizedDescription)）", kind: .error)
+                setStatus("已载入 \(merged.count) 首音乐（索引落盘失败：\(error.localizedDescription)）", kind: .error)
             }
         } catch is CancellationError {
             return
@@ -1520,6 +1804,34 @@ public final class CloudTuneViewModel {
         volume = nextVolume
     }
 
+    package func toggleMute() {
+        if isMuted {
+            volume = max(0.15, savedUnmutedVolume)
+        } else {
+            savedUnmutedVolume = volume
+            volume = 0
+        }
+    }
+
+    package func playTrackFromCloudFolder(_ track: TrackSummary, folderAudioFiles: [TrackSummary]) async {
+        if let idx = folderAudioFiles.firstIndex(where: { $0.id == track.id }) {
+            cancelPrefetchTask()
+            prefetchedTrackId = nil
+            var seen: Set<String> = [track.id]
+            var trailing: [TrackSummary] = []
+            for candidate in folderAudioFiles[(idx + 1)...] {
+                if seen.insert(candidate.id).inserted {
+                    trailing.append(candidate)
+                    if trailing.count >= 50 {
+                        break
+                    }
+                }
+            }
+            upNextQueue = trailing
+        }
+        await playTrack(track)
+    }
+
     package func playTrack(
         _ track: TrackSummary,
         modeOverride: PlaybackMode? = nil,
@@ -1548,6 +1860,30 @@ public final class CloudTuneViewModel {
         }
         if !isRecoveryRetry {
             recoveryAttempts = 0
+            sidecarLoadTask?.cancel()
+            sidecarLoadTask = nil
+            hasLoadedExternalLyricsForCurrentTrack = false
+            recentlyPlayedTracks = [track] + recentlyPlayedTracks.filter { $0.id != track.id }
+            if recentlyPlayedTracks.count > 20 {
+                recentlyPlayedTracks.removeLast(recentlyPlayedTracks.count - 20)
+            }
+            lyricsDocument = .empty
+            isLoadingLyrics = (track.lyricsFileId?.trimmedNilIfEmpty != nil)
+            nowPlayingMetadata = NowPlayingMetadata(
+                title: track.displayTitle,
+                artist: track.displayArtist,
+                album: track.displayAlbum,
+                qualityBadge: track.qualityBadge,
+                durationSeconds: track.durationSeconds
+            )
+            artworkPalette = .emeraldStudioDefault
+            startSidecarLoadIfNeeded(
+                for: track,
+                generation: gen,
+                expectedAuthGen: authGeneration,
+                expectedAccount: accountId,
+                capturedStore: capturedStore
+            )
         }
         defer {
             if gen == playbackGeneration { loadingTrackId = nil }
@@ -1555,9 +1891,16 @@ public final class CloudTuneViewModel {
 
         let effectiveMode = modeOverride ?? committedSettings.playbackMode
         let accountHash = Cloud189Protocol.accountBucketHash(for: accountId)
+        var protectedIds: Set<String> = [track.id]
+        if let lrcId = track.lyricsFileId?.trimmedNilIfEmpty {
+            protectedIds.insert("lrc-\(lrcId)")
+        }
+        if let covId = track.coverFileId?.trimmedNilIfEmpty {
+            protectedIds.insert("cov-\(covId)")
+        }
 
         do {
-            await capturedStore.setProtectedTrackIDs([track.id])
+            await capturedStore.setProtectedTrackIDs(protectedIds)
             if let cachedURL = await capturedStore.existingCachedFile(trackId: track.id) {
                 if wasPrefetchingTarget {
                     cancelPrefetchTask()
@@ -1818,20 +2161,28 @@ public final class CloudTuneViewModel {
             setStatus(isLoopback ? "边播边缓存《\(track.name)》" : "正在播放《\(track.name)》", kind: .info)
         }
 
-        let fallbackAlbum = track.folderPath.isEmpty ? (committedSettings.musicFolder?.name ?? "天翼云盘") : track.folderPath
-        let meta = await AudioMetadataReader.readMetadata(from: localFileURL, fallbackTitle: track.name, fallbackAlbum: fallbackAlbum)
+        let fallbackAlbum = track.folderPath.isEmpty
+            ? (committedSettings.musicFolder?.name ?? "天翼云盘")
+            : track.displayAlbum
+        let rich = await AudioMetadataReader.readRichMetadata(
+            from: localFileURL,
+            fallbackTitle: track.displayTitle,
+            fallbackAlbum: fallbackAlbum,
+            maxArtworkPixelSize: 1600
+        )
         guard generation == playbackGeneration,
               isAuthenticated,
               activeAccountKey == expectedAccount else {
             return
         }
-        nowPlayingMetadata = meta
+        backfillTrackMetadata(trackId: track.id, parsed: rich.parsed, expectedAccount: expectedAccount)
+        let mergedMeta = applyRichMetadataToCurrentTrack(rich: rich, track: track)
         syncRemoteCommandAvailability()
         let rawPlayerSeconds = _player?.currentTime().seconds ?? currentTime
         let liveElapsed = (rawPlayerSeconds.isFinite && rawPlayerSeconds >= 0) ? rawPlayerSeconds : max(0, resumeTime)
         let rate: Double? = (hasActivePlayerObservers && _player?.timeControlStatus == .waitingToPlayAtSpecifiedRate) ? 0.0 : nil
         nowPlayingCoordinator.updateNowPlaying(
-            metadata: meta,
+            metadata: mergedMeta,
             isPlaying: isPlaying,
             elapsedSeconds: liveElapsed,
             durationSeconds: duration,
@@ -1848,9 +2199,9 @@ public final class CloudTuneViewModel {
         }
         let capturedStore = cacheStore
         let gen = playbackGeneration
-        let capturedTrack = (currentTrackId == trackId) ? currentTrack : nil
+        let capturedTrack = (currentTrackId == trackId) ? currentTrack : tracksById[trackId]
         let fallbackAlbum = capturedTrack.map {
-            $0.folderPath.isEmpty ? (committedSettings.musicFolder?.name ?? "天翼云盘") : $0.folderPath
+            $0.folderPath.isEmpty ? (committedSettings.musicFolder?.name ?? "天翼云盘") : $0.displayAlbum
         }
 
         if let capturedStore {
@@ -1863,29 +2214,27 @@ public final class CloudTuneViewModel {
             cacheUsageBytes = latestUsage
         }
 
-        guard isAuthenticated,
-              activeAccountKey == expectedAccount,
-              cacheStore === capturedStore,
-              gen == playbackGeneration,
-              currentTrackId == trackId,
-              let track = capturedTrack ?? currentTrack else {
-            return
-        }
-        let resolvedFallbackAlbum = fallbackAlbum
-            ?? (track.folderPath.isEmpty ? (committedSettings.musicFolder?.name ?? "天翼云盘") : track.folderPath)
-        let enriched = await AudioMetadataReader.readMetadata(
+        let resolvedFallbackTitle = capturedTrack?.displayTitle ?? ""
+        let resolvedFallbackAlbum = fallbackAlbum ?? (committedSettings.musicFolder?.name ?? "天翼云盘")
+        let rich = await AudioMetadataReader.readRichMetadata(
             from: localFileURL,
-            fallbackTitle: track.name,
-            fallbackAlbum: resolvedFallbackAlbum
+            fallbackTitle: resolvedFallbackTitle,
+            fallbackAlbum: resolvedFallbackAlbum,
+            maxArtworkPixelSize: 1600
         )
         guard isAuthenticated,
               activeAccountKey == expectedAccount,
-              cacheStore === capturedStore,
-              gen == playbackGeneration,
-              currentTrackId == trackId else {
+              cacheStore === capturedStore else {
             return
         }
-        nowPlayingMetadata = enriched
+        backfillTrackMetadata(trackId: trackId, parsed: rich.parsed, expectedAccount: expectedAccount)
+
+        guard gen == playbackGeneration,
+              currentTrackId == trackId,
+              let track = currentTrack ?? capturedTrack else {
+            return
+        }
+        let enriched = applyRichMetadataToCurrentTrack(rich: rich, track: track)
         nowPlayingCoordinator.updateNowPlaying(
             metadata: enriched,
             isPlaying: isPlaying,
@@ -1893,6 +2242,427 @@ public final class CloudTuneViewModel {
             durationSeconds: duration,
             forceUpdate: true
         )
+    }
+
+    package func handleEarlyStreamMetadata(
+        accountHash: String,
+        trackId: String,
+        parsed: ParsedAudioMetadata
+    ) async {
+        guard isAuthenticated,
+              let expectedAccount = activeAccountKey,
+              Cloud189Protocol.accountBucketHash(for: expectedAccount) == accountHash else {
+            return
+        }
+        backfillTrackMetadata(trackId: trackId, parsed: parsed, expectedAccount: expectedAccount)
+
+        guard currentTrackId == trackId else { return }
+        let track = currentTrack
+        let fallbackTitle = nowPlayingMetadata?.title.trimmedNilIfEmpty ?? track?.displayTitle ?? ""
+        let fallbackAlbum = nowPlayingMetadata?.album?.trimmedNilIfEmpty ?? track?.displayAlbum
+        var merged = nowPlayingMetadata ?? NowPlayingMetadata(
+            title: fallbackTitle,
+            artist: track?.displayArtist,
+            album: fallbackAlbum,
+            qualityBadge: track?.qualityBadge
+        )
+        if let t = parsed.title?.trimmedNilIfEmpty {
+            merged.title = t
+        }
+        if let a = parsed.artist?.trimmedNilIfEmpty {
+            merged.artist = a
+        }
+        if let al = parsed.album?.trimmedNilIfEmpty {
+            merged.album = al
+        }
+        if let art = parsed.artworkData, !art.isEmpty {
+            merged.artworkData = art
+            artworkPalette = ArtworkPaletteExtractor.extract(from: art)
+        }
+        if let qb = parsed.qualityBadge?.trimmedNilIfEmpty {
+            merged.qualityBadge = qb
+        }
+        if let emb = parsed.embeddedLyrics?.trimmedNilIfEmpty {
+            merged.embeddedLyrics = emb
+            if !hasLoadedExternalLyricsForCurrentTrack {
+                let doc = LyricsParser.parse(emb)
+                if !doc.lines.isEmpty {
+                    lyricsDocument = doc
+                }
+            }
+        }
+        if let d = parsed.durationSeconds, d.isFinite, d > 0 {
+            merged.durationSeconds = d
+            if duration <= 0 {
+                duration = d
+            }
+        }
+        if nowPlayingMetadata != merged {
+            nowPlayingMetadata = merged
+        }
+        let rate: Double? = (hasActivePlayerObservers && _player?.timeControlStatus == .waitingToPlayAtSpecifiedRate) ? 0.0 : nil
+        nowPlayingCoordinator.updateNowPlaying(
+            metadata: merged,
+            isPlaying: isPlaying,
+            elapsedSeconds: currentTime,
+            durationSeconds: duration,
+            playbackRate: rate,
+            forceUpdate: true
+        )
+    }
+
+    private func applyRichMetadataToCurrentTrack(
+        rich: (nowPlaying: NowPlayingMetadata, parsed: ParsedAudioMetadata),
+        track: TrackSummary
+    ) -> NowPlayingMetadata {
+        let prior = nowPlayingMetadata
+        let resolvedTitle = rich.parsed.title?.trimmedNilIfEmpty
+            ?? prior?.title.trimmedNilIfEmpty
+            ?? rich.nowPlaying.title
+        let resolvedArtist = rich.parsed.artist?.trimmedNilIfEmpty
+            ?? prior?.artist?.trimmedNilIfEmpty
+            ?? track.displayArtist
+        let resolvedAlbum = rich.parsed.album?.trimmedNilIfEmpty
+            ?? prior?.album?.trimmedNilIfEmpty
+            ?? rich.nowPlaying.album
+        let resolvedArtwork = rich.parsed.artworkData ?? prior?.artworkData
+        let resolvedQuality = rich.parsed.qualityBadge?.trimmedNilIfEmpty
+            ?? prior?.qualityBadge?.trimmedNilIfEmpty
+            ?? track.qualityBadge
+        let resolvedEmbeddedLyrics = rich.parsed.embeddedLyrics?.trimmedNilIfEmpty
+            ?? prior?.embeddedLyrics?.trimmedNilIfEmpty
+        let resolvedDuration = rich.parsed.durationSeconds ?? prior?.durationSeconds ?? track.durationSeconds
+
+        let merged = NowPlayingMetadata(
+            title: resolvedTitle,
+            artist: resolvedArtist,
+            album: resolvedAlbum,
+            artworkData: resolvedArtwork,
+            qualityBadge: resolvedQuality,
+            embeddedLyrics: resolvedEmbeddedLyrics,
+            durationSeconds: resolvedDuration
+        )
+        nowPlayingMetadata = merged
+
+        if let art = rich.parsed.artworkData, !art.isEmpty {
+            artworkPalette = ArtworkPaletteExtractor.extract(from: art)
+        } else if let existingArt = resolvedArtwork, !existingArt.isEmpty, artworkPalette == .emeraldStudioDefault {
+            artworkPalette = ArtworkPaletteExtractor.extract(from: existingArt)
+        }
+
+        if !hasLoadedExternalLyricsForCurrentTrack, let emb = resolvedEmbeddedLyrics {
+            let doc = LyricsParser.parse(emb)
+            if !doc.lines.isEmpty {
+                lyricsDocument = doc
+            }
+        }
+
+        if let d = rich.parsed.durationSeconds, d.isFinite, d > 0, duration <= 0 {
+            duration = d
+        }
+        return merged
+    }
+
+    private func backfillTrackMetadata(
+        trackId: String,
+        parsed: ParsedAudioMetadata,
+        expectedAccount: String
+    ) {
+        let parsedTitle = parsed.title?.trimmedNilIfEmpty
+        let parsedArtist = parsed.artist?.trimmedNilIfEmpty
+        let parsedAlbum = parsed.album?.trimmedNilIfEmpty
+        let parsedDuration = (parsed.durationSeconds?.isFinite == true && (parsed.durationSeconds ?? 0) > 0)
+            ? parsed.durationSeconds
+            : nil
+        let parsedQuality = parsed.qualityBadge?.trimmedNilIfEmpty
+
+        guard parsedTitle != nil
+            || parsedArtist != nil
+            || parsedAlbum != nil
+            || parsedDuration != nil
+            || parsedQuality != nil else {
+            return
+        }
+
+        if activeTrack?.id == trackId, var active = activeTrack {
+            if let parsedTitle { active.title = parsedTitle }
+            if let parsedArtist { active.artist = parsedArtist }
+            if let parsedAlbum { active.album = parsedAlbum }
+            if let parsedDuration { active.durationSeconds = parsedDuration }
+            if let parsedQuality { active.qualityBadge = parsedQuality }
+            if active != activeTrack {
+                activeTrack = active
+            }
+        }
+
+        if let idx = trackIndexById[trackId], idx < tracks.count, tracks[idx].id == trackId {
+            var item = tracks[idx]
+            if let parsedTitle { item.title = parsedTitle }
+            if let parsedArtist { item.artist = parsedArtist }
+            if let parsedAlbum { item.album = parsedAlbum }
+            if let parsedDuration { item.durationSeconds = parsedDuration }
+            if let parsedQuality { item.qualityBadge = parsedQuality }
+            if item != tracks[idx] {
+                tracks[idx] = item
+                scheduleThrottledLibrarySave(expectedAccount: expectedAccount, expectedAuthGen: authGeneration)
+            }
+        }
+    }
+
+    private func scheduleThrottledLibrarySave(expectedAccount: String, expectedAuthGen: Int) {
+        libraryPersistTask?.cancel()
+        libraryPersistTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(500))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.authGeneration == expectedAuthGen,
+                  self.isAuthenticated,
+                  self.activeAccountKey == expectedAccount else {
+                return
+            }
+            try? await self.accountStore.saveLibrary(self.tracks, for: expectedAccount)
+        }
+    }
+
+    private func startSidecarLoadIfNeeded(
+        for track: TrackSummary,
+        generation: Int,
+        expectedAuthGen: Int,
+        expectedAccount: String,
+        capturedStore: CacheStore
+    ) {
+        let lyricsFileId = track.lyricsFileId?.trimmedNilIfEmpty
+        let coverFileId = track.coverFileId?.trimmedNilIfEmpty
+        guard lyricsFileId != nil || coverFileId != nil else {
+            isLoadingLyrics = false
+            return
+        }
+        let cacheLimitBytes = committedSettings.cacheLimitBytes
+
+        sidecarLoadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            async let lrcDone: Void = { @MainActor in
+                guard let lyricsFileId else { return }
+                await self.loadSidecarLyrics(
+                    lyricsFileId: lyricsFileId,
+                    trackId: track.id,
+                    generation: generation,
+                    expectedAuthGen: expectedAuthGen,
+                    expectedAccount: expectedAccount,
+                    capturedStore: capturedStore,
+                    cacheLimitBytes: cacheLimitBytes
+                )
+            }()
+            async let covDone: Void = { @MainActor in
+                guard let coverFileId else { return }
+                await self.loadSidecarCover(
+                    coverFileId: coverFileId,
+                    trackId: track.id,
+                    generation: generation,
+                    expectedAuthGen: expectedAuthGen,
+                    expectedAccount: expectedAccount,
+                    capturedStore: capturedStore,
+                    cacheLimitBytes: cacheLimitBytes
+                )
+            }()
+            _ = await (lrcDone, covDone)
+        }
+    }
+
+    private func loadSidecarLyrics(
+        lyricsFileId: String,
+        trackId: String,
+        generation: Int,
+        expectedAuthGen: Int,
+        expectedAccount: String,
+        capturedStore: CacheStore,
+        cacheLimitBytes: UInt64
+    ) async {
+        defer {
+            if self.playbackGeneration == generation,
+               self.authGeneration == expectedAuthGen,
+               self.currentTrackId == trackId {
+                self.isLoadingLyrics = false
+            }
+        }
+        let cacheKey = "lrc-\(lyricsFileId)"
+        let lrcData: Data
+        if let cachedURL = await capturedStore.existingCachedFile(trackId: cacheKey),
+           let diskData = try? Data(contentsOf: cachedURL),
+           !diskData.isEmpty {
+            lrcData = diskData
+        } else {
+            guard !Task.isCancelled,
+                  self.playbackGeneration == generation,
+                  self.authGeneration == expectedAuthGen,
+                  self.isAuthenticated,
+                  self.activeAccountKey == expectedAccount,
+                  self.cacheStore === capturedStore else {
+                return
+            }
+            do {
+                let remoteURL = try await self.cloudClient.resolveDownloadURL(fileId: lyricsFileId)
+                guard !Task.isCancelled,
+                      self.playbackGeneration == generation,
+                      self.authGeneration == expectedAuthGen,
+                      self.isAuthenticated,
+                      self.activeAccountKey == expectedAccount,
+                      self.cacheStore === capturedStore else {
+                    return
+                }
+                let downloaded = try await self.fetchBoundedSidecarData(
+                    url: remoteURL,
+                    maxBytes: Self.maxLyricsSidecarBytes
+                )
+                guard !downloaded.isEmpty else { return }
+                let destURL = await capturedStore.cacheFileURL(trackId: cacheKey, originalFileName: "lyrics.lrc")
+                if let _ = try? downloaded.write(to: destURL, options: .atomic) {
+                    if let usage = try? await capturedStore.recordCompletedFile(
+                        trackId: cacheKey,
+                        fileURL: destURL,
+                        sizeBytes: UInt64(downloaded.count),
+                        limitBytes: cacheLimitBytes
+                    ),
+                    self.isAuthenticated,
+                    self.activeAccountKey == expectedAccount,
+                    self.cacheStore === capturedStore {
+                        self.cacheUsageBytes = usage
+                    }
+                }
+                lrcData = downloaded
+            } catch {
+                return
+            }
+        }
+
+        guard !Task.isCancelled,
+              self.playbackGeneration == generation,
+              self.authGeneration == expectedAuthGen,
+              self.isAuthenticated,
+              self.activeAccountKey == expectedAccount,
+              self.currentTrackId == trackId else {
+            return
+        }
+        let parsedDoc = LyricsParser.parse(data: lrcData)
+        if !parsedDoc.lines.isEmpty {
+            self.hasLoadedExternalLyricsForCurrentTrack = true
+            self.lyricsDocument = parsedDoc
+        }
+    }
+
+    private func loadSidecarCover(
+        coverFileId: String,
+        trackId: String,
+        generation: Int,
+        expectedAuthGen: Int,
+        expectedAccount: String,
+        capturedStore: CacheStore,
+        cacheLimitBytes: UInt64
+    ) async {
+        let cacheKey = "cov-\(coverFileId)"
+        let coverData: Data
+        if let cachedURL = await capturedStore.existingCachedFile(trackId: cacheKey),
+           let diskData = try? Data(contentsOf: cachedURL),
+           !diskData.isEmpty {
+            coverData = diskData
+        } else {
+            guard !Task.isCancelled,
+                  self.playbackGeneration == generation,
+                  self.authGeneration == expectedAuthGen,
+                  self.isAuthenticated,
+                  self.activeAccountKey == expectedAccount,
+                  self.cacheStore === capturedStore else {
+                return
+            }
+            do {
+                let remoteURL = try await self.cloudClient.resolveDownloadURL(fileId: coverFileId)
+                guard !Task.isCancelled,
+                      self.playbackGeneration == generation,
+                      self.authGeneration == expectedAuthGen,
+                      self.isAuthenticated,
+                      self.activeAccountKey == expectedAccount,
+                      self.cacheStore === capturedStore else {
+                    return
+                }
+                let rawImage = try await self.fetchBoundedSidecarData(
+                    url: remoteURL,
+                    maxBytes: Self.maxCoverSidecarBytes
+                )
+                guard !rawImage.isEmpty else { return }
+                let compacted = AudioMetadataReader.compactArtworkData(rawImage, maxPixelSize: 1600)
+                let destURL = await capturedStore.cacheFileURL(trackId: cacheKey, originalFileName: "cover.img")
+                if let _ = try? compacted.write(to: destURL, options: .atomic) {
+                    if let usage = try? await capturedStore.recordCompletedFile(
+                        trackId: cacheKey,
+                        fileURL: destURL,
+                        sizeBytes: UInt64(compacted.count),
+                        limitBytes: cacheLimitBytes
+                    ),
+                    self.isAuthenticated,
+                    self.activeAccountKey == expectedAccount,
+                    self.cacheStore === capturedStore {
+                        self.cacheUsageBytes = usage
+                    }
+                }
+                coverData = compacted
+            } catch {
+                return
+            }
+        }
+
+        guard !Task.isCancelled,
+              self.playbackGeneration == generation,
+              self.authGeneration == expectedAuthGen,
+              self.isAuthenticated,
+              self.activeAccountKey == expectedAccount,
+              self.currentTrackId == trackId else {
+            return
+        }
+        if self.nowPlayingMetadata?.artworkData == nil {
+            var updated = self.nowPlayingMetadata ?? NowPlayingMetadata(
+                title: self.currentTrack?.displayTitle ?? "",
+                artist: self.currentTrack?.displayArtist,
+                album: self.currentTrack?.displayAlbum,
+                qualityBadge: self.currentTrack?.qualityBadge
+            )
+            updated.artworkData = coverData
+            self.nowPlayingMetadata = updated
+            self.artworkPalette = ArtworkPaletteExtractor.extract(from: coverData)
+            let rate: Double? = (self.hasActivePlayerObservers && self._player?.timeControlStatus == .waitingToPlayAtSpecifiedRate) ? 0.0 : nil
+            self.nowPlayingCoordinator.updateNowPlaying(
+                metadata: updated,
+                isPlaying: self.isPlaying,
+                elapsedSeconds: self.currentTime,
+                durationSeconds: self.duration,
+                playbackRate: rate,
+                forceUpdate: true
+            )
+        }
+    }
+
+    private nonisolated func fetchBoundedSidecarData(url: URL, maxBytes: Int) async throws -> Data {
+        let response = try await upstreamFetcher.openStream(url: url, rangeHeader: nil)
+        guard (200..<300).contains(response.statusCode) else {
+            throw CloudTuneError.httpStatus(response.statusCode, "读取旁路媒体资源失败")
+        }
+        if let lenHeader = response.headers.first(where: { $0.key.lowercased() == "content-length" })?.value,
+           let declaredLen = Int(lenHeader.trimmingCharacters(in: .whitespacesAndNewlines)),
+           declaredLen > maxBytes {
+            throw CloudTuneError.invalidRequest("旁路媒体文件超过大小上限")
+        }
+        var collected = Data()
+        for try await chunk in response.chunks {
+            try Task.checkCancellation()
+            if collected.count + chunk.count > maxBytes {
+                throw CloudTuneError.invalidRequest("旁路媒体文件超过大小上限")
+            }
+            collected.append(chunk)
+        }
+        return collected
     }
 
     package func handlePlaybackPreparationFailure(
@@ -2066,6 +2836,13 @@ public final class CloudTuneViewModel {
     }
 
     package func playAdjacent(direction: Int, autoAdvanceAtEnd: Bool = false) async {
+        if direction < 0
+            && !autoAdvanceAtEnd
+            && currentTrack != nil
+            && timeline.currentTime >= PlaybackQueueResolver.restartThresholdSeconds {
+            await seekPlayback(to: 0)
+            return
+        }
         let step: QueueStepResult
         if direction >= 0 {
             step = PlaybackQueueResolver.resolveNext(
@@ -2119,7 +2896,9 @@ public final class CloudTuneViewModel {
             }
         }
         timeline.currentTime = clamped
-        await player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600))
+        if _player?.currentItem != nil {
+            await player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600))
+        }
         guard expectedGen == playbackGeneration,
               isAuthenticated,
               activeAccountKey == expectedAccount else {
@@ -2141,6 +2920,9 @@ public final class CloudTuneViewModel {
         guard isAuthenticated, let expectedAccount = activeAccountKey else { return }
         retrySleepTask?.cancel()
         retrySleepTask = nil
+        sidecarLoadTask?.cancel()
+        sidecarLoadTask = nil
+        isLoadingLyrics = false
         cancelPrefetchTask()
         prefetchedTrackId = nil
         playbackGeneration += 1
@@ -2559,7 +3341,7 @@ public final class CloudTuneViewModel {
         hasActivePlayerObservers = true
 
         timeObserverToken = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
+            forInterval: CMTime(seconds: 0.15, preferredTimescale: 600),
             queue: .main
         ) { [weak self] cmTime in
             MainActor.assumeIsolated {
@@ -2568,7 +3350,7 @@ public final class CloudTuneViewModel {
                 if !self.isSeekingPlayback,
                    secs.isFinite,
                    secs >= 0,
-                   abs(secs - self.timeline.currentTime) >= 0.05 {
+                   abs(secs - self.timeline.currentTime) >= 0.04 {
                     self.timeline.currentTime = secs
                 }
                 if let itemDur = self._player?.currentItem?.duration.seconds,
@@ -2814,7 +3596,16 @@ public final class CloudTuneViewModel {
                 self.prefetchingTrackId = nil
             }
         }
-        await capturedStore.setProtectedTrackIDs([activeId, next.id])
+        var protectedIds: Set<String> = [activeId, next.id]
+        if let cur = self.currentTrack {
+            if let lrcId = cur.lyricsFileId?.trimmedNilIfEmpty {
+                protectedIds.insert("lrc-\(lrcId)")
+            }
+            if let covId = cur.coverFileId?.trimmedNilIfEmpty {
+                protectedIds.insert("cov-\(covId)")
+            }
+        }
+        await capturedStore.setProtectedTrackIDs(protectedIds)
         if await capturedStore.existingCachedFile(trackId: next.id) != nil {
             guard !Task.isCancelled,
                   self.authGeneration == expectedAuthGen,

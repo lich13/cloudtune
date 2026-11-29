@@ -175,6 +175,288 @@ package struct SubtleStatusBanner: View {
     }
 }
 
+package struct CloudTuneBrandMarkView: View {
+    package let size: CGFloat
+    package let cornerRadius: CGFloat
+
+    package init(size: CGFloat = 40, cornerRadius: CGFloat? = nil) {
+        self.size = size
+        self.cornerRadius = cornerRadius ?? (size * 0.24)
+    }
+
+    private static let unitEmblemPath: Path = buildUnitCloudDoubleNoteEmblem()
+
+    package var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        Canvas { context, canvasSize in
+            let side = min(canvasSize.width, canvasSize.height)
+            let center = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+            let rect = CGRect(origin: .zero, size: canvasSize)
+
+            // 1. Deep pine-emerald studio multi-stop gradient base (#0D2620 -> #184539 -> #2A6F5B)
+            context.fill(
+                Path(rect),
+                with: .linearGradient(
+                    Gradient(stops: [
+                        .init(color: Color(red: 0x0D / 255.0, green: 0x26 / 255.0, blue: 0x20 / 255.0), location: 0.0),
+                        .init(color: Color(red: 0x18 / 255.0, green: 0x45 / 255.0, blue: 0x39 / 255.0), location: 0.52),
+                        .init(color: Color(red: 0x2A / 255.0, green: 0x6F / 255.0, blue: 0x5B / 255.0), location: 1.0)
+                    ]),
+                    startPoint: CGPoint(x: rect.maxX, y: rect.maxY),
+                    endPoint: CGPoint(x: rect.minX, y: rect.minY)
+                )
+            )
+
+            // Subtle top-left cool-emerald radial highlight
+            context.fill(
+                Path(rect),
+                with: .radialGradient(
+                    Gradient(colors: [
+                        Color(red: 0x58 / 255.0, green: 0xA8 / 255.0, blue: 0x8F / 255.0).opacity(0.30),
+                        Color.clear
+                    ]),
+                    center: CGPoint(x: side * 0.24, y: side * 0.20),
+                    startRadius: 0,
+                    endRadius: side * 0.68
+                )
+            )
+
+            // 2. Two semi-transparent concentric vinyl acoustic fine rings
+            let outerRadius = side * 0.395
+            let innerRadius = side * 0.315
+            let outerRing = Path(ellipseIn: CGRect(
+                x: center.x - outerRadius,
+                y: center.y - outerRadius,
+                width: outerRadius * 2,
+                height: outerRadius * 2
+            ))
+            let innerRing = Path(ellipseIn: CGRect(
+                x: center.x - innerRadius,
+                y: center.y - innerRadius,
+                width: innerRadius * 2,
+                height: innerRadius * 2
+            ))
+            let ringWidth = max(0.85, side * 0.020)
+            context.stroke(
+                outerRing,
+                with: .color(Color(red: 0x9E / 255.0, green: 0xE3 / 255.0, blue: 0xCA / 255.0).opacity(0.24)),
+                lineWidth: ringWidth
+            )
+            context.stroke(
+                innerRing,
+                with: .color(Color(red: 0x9E / 255.0, green: 0xE3 / 255.0, blue: 0xCA / 255.0).opacity(0.14)),
+                lineWidth: max(0.75, ringWidth * 0.82)
+            )
+
+            // 3. Centered pearl warm-white (#FAF7F0) Cloud × Beamed Double Eighth-Note vector emblem
+            let emblemTransform = CGAffineTransform(
+                translationX: center.x - side * 0.5,
+                y: center.y - side * 0.5
+            ).scaledBy(x: side, y: side)
+            let emblem = Self.unitEmblemPath.applying(emblemTransform)
+
+            var shadowed = context
+            shadowed.addFilter(
+                .shadow(
+                    color: Color(red: 0x04 / 255.0, green: 0x13 / 255.0, blue: 0x0F / 255.0).opacity(0.38),
+                    radius: max(1.5, side * 0.045),
+                    x: 0,
+                    y: max(0.8, side * 0.022)
+                )
+            )
+            shadowed.fill(
+                emblem,
+                with: .linearGradient(
+                    Gradient(colors: [
+                        Color(red: 0xFA / 255.0, green: 0xF7 / 255.0, blue: 0xF0 / 255.0),
+                        Color(red: 0xEB / 255.0, green: 0xF2 / 255.0, blue: 0xEE / 255.0)
+                    ]),
+                    startPoint: CGPoint(x: center.x - side * 0.22, y: center.y - side * 0.24),
+                    endPoint: CGPoint(x: center.x + side * 0.22, y: center.y + side * 0.24)
+                )
+            )
+        }
+        .frame(width: size, height: size)
+        .clipShape(shape)
+        .overlay(
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [
+                        Color(red: 0xA6 / 255.0, green: 0xE8 / 255.0, blue: 0xD0 / 255.0).opacity(0.36),
+                        Color.white.opacity(0.08)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: max(0.75, size * 0.022)
+            )
+        )
+        .accessibilityHidden(true)
+    }
+
+    private static func buildUnitCloudDoubleNoteEmblem() -> Path {
+        let artScale = 1.18
+        let transform = CGAffineTransform(scaleX: 1.0 / 1024.0, y: 1.0 / 1024.0)
+            .translatedBy(x: 512.0, y: 512.0)
+            .scaledBy(x: artScale, y: artScale)
+            .translatedBy(x: -504.0, y: -506.0)
+
+        let cgPath = CGMutablePath()
+        func mapPt(_ x: Double, _ y: Double) -> CGPoint {
+            CGPoint(x: x, y: y).applying(transform)
+        }
+        func moveTo(_ x: Double, _ y: Double) {
+            cgPath.move(to: mapPt(x, y))
+        }
+        func lineTo(_ x: Double, _ y: Double) {
+            cgPath.addLine(to: mapPt(x, y))
+        }
+        func cubicTo(_ c1x: Double, _ c1y: Double, _ c2x: Double, _ c2y: Double, _ x: Double, _ y: Double) {
+            cgPath.addCurve(to: mapPt(x, y), control1: mapPt(c1x, c1y), control2: mapPt(c2x, c2y))
+        }
+        func appendEllipticalArc(
+            cx: Double,
+            cy: Double,
+            rx: Double,
+            ry: Double,
+            phi: Double = 0.0,
+            startAngle: Double,
+            sweepAngle: Double
+        ) {
+            let segments = max(1, Int(ceil(abs(sweepAngle) / (.pi / 2.0))))
+            let step = sweepAngle / Double(segments)
+            let k = (4.0 / 3.0) * tan(step / 4.0)
+            let cp = cos(phi), sp = sin(phi)
+            func pt(_ t: Double) -> (Double, Double) {
+                let ct = cos(t), st = sin(t)
+                return (cx + rx * cp * ct - ry * sp * st, cy + rx * sp * ct + ry * cp * st)
+            }
+            func deriv(_ t: Double) -> (Double, Double) {
+                let ct = cos(t), st = sin(t)
+                return (-rx * cp * st - ry * sp * ct, -rx * sp * st + ry * cp * ct)
+            }
+            for i in 0..<segments {
+                let a = startAngle + Double(i) * step
+                let b = a + step
+                let p0 = pt(a), d0 = deriv(a)
+                let p1 = pt(b), d1 = deriv(b)
+                cubicTo(p0.0 + k * d0.0, p0.1 + k * d0.1, p1.0 - k * d1.0, p1.1 - k * d1.1, p1.0, p1.1)
+            }
+        }
+        func appendRoundedCorner(
+            from prev: (Double, Double),
+            corner: (Double, Double),
+            toward next: (Double, Double),
+            radius: Double
+        ) {
+            let v1x = prev.0 - corner.0, v1y = prev.1 - corner.1
+            let v2x = next.0 - corner.0, v2y = next.1 - corner.1
+            let len1 = hypot(v1x, v1y), len2 = hypot(v2x, v2y)
+            let u1x = v1x / len1, u1y = v1y / len1
+            let u2x = v2x / len2, u2y = v2y / len2
+            let dotVal = max(-1.0, min(1.0, u1x * u2x + u1y * u2y))
+            let halfAngle = acos(dotVal) * 0.5
+            let tanDist = radius / tan(halfAngle)
+            let t1x = corner.0 + tanDist * u1x, t1y = corner.1 + tanDist * u1y
+            let t2x = corner.0 + tanDist * u2x, t2y = corner.1 + tanDist * u2y
+            let bx = u1x + u2x, by = u1y + u2y
+            let blen = hypot(bx, by)
+            let centerDist = radius / sin(halfAngle)
+            let cx = corner.0 + centerDist * (bx / blen)
+            let cy = corner.1 + centerDist * (by / blen)
+            let a1 = atan2(t1y - cy, t1x - cx)
+            let a2 = atan2(t2y - cy, t2x - cx)
+            let sweep = atan2(sin(a2 - a1), cos(a2 - a1))
+            lineTo(t1x, t1y)
+            appendEllipticalArc(cx: cx, cy: cy, rx: radius, ry: radius, startAngle: a1, sweepAngle: sweep)
+        }
+
+        let c1 = (x: 350.0, y: 522.0, r: 64.0)
+        let c2 = (x: 436.0, y: 476.0, r: 86.0)
+        let stem1L = 518.0, stem1R = 564.0
+        let stem2L = 676.0, stem2R = 722.0
+        let floorY = 586.0
+        let floorFilletR = 20.0
+
+        let dx12 = c2.x - c1.x, dy12 = c2.y - c1.y
+        let d12 = hypot(dx12, dy12)
+        let a12 = (c1.r * c1.r - c2.r * c2.r + d12 * d12) / (2.0 * d12)
+        let h12 = sqrt(c1.r * c1.r - a12 * a12)
+        let p0x = c1.x + (a12 / d12) * dx12, p0y = c1.y + (a12 / d12) * dy12
+        let interX = p0x + h12 * (dy12 / d12)
+        let interY = p0y - h12 * (dx12 / d12)
+
+        var c1End = atan2(interY - c1.y, interX - c1.x)
+        if c1End < .pi / 2.0 { c1End += 2.0 * .pi }
+        let c1Sweep = c1End - (.pi / 2.0)
+
+        let shoulderR = 24.0
+        let sfx = stem1L - shoulderR
+        let sfDy = sqrt((c2.r + shoulderR) * (c2.r + shoulderR) - (sfx - c2.x) * (sfx - c2.x))
+        let sfy = c2.y - sfDy
+
+        var c2Start = atan2(interY - c2.y, interX - c2.x)
+        if c2Start < 0 { c2Start += 2.0 * .pi }
+        var c2End = atan2(sfy - c2.y, sfx - c2.x)
+        if c2End < c2Start { c2End += 2.0 * .pi }
+        let c2Sweep = c2End - c2Start
+        let sfStart = atan2(c2.y - sfy, c2.x - sfx)
+
+        moveTo(stem1L - floorFilletR, floorY)
+        lineTo(c1.x, floorY)
+        appendEllipticalArc(cx: c1.x, cy: c1.y, rx: c1.r, ry: c1.r, startAngle: .pi / 2.0, sweepAngle: c1Sweep)
+        appendEllipticalArc(cx: c2.x, cy: c2.y, rx: c2.r, ry: c2.r, startAngle: c2Start, sweepAngle: c2Sweep)
+        appendEllipticalArc(cx: sfx, cy: sfy, rx: shoulderR, ry: shoulderR, startAngle: sfStart, sweepAngle: -sfStart)
+
+        let beamTopL = (stem1L, 322.0)
+        let beamTopR = (stem2R, 286.0)
+        let beamSlope = (beamTopR.1 - beamTopL.1) / (beamTopR.0 - beamTopL.0)
+        let beamThickness = 58.0
+        let beamInnerL = (stem1R, beamTopL.1 + beamSlope * (stem1R - beamTopL.0) + beamThickness)
+        let beamInnerR = (stem2L, beamTopL.1 + beamSlope * (stem2L - beamTopL.0) + beamThickness)
+
+        appendRoundedCorner(from: (stem1L, sfy), corner: beamTopL, toward: beamTopR, radius: 22.0)
+        appendRoundedCorner(from: beamTopL, corner: beamTopR, toward: (stem2R, 636.0), radius: 22.0)
+
+        let rx = 60.0, ry = 43.0, phi = -20.0 * .pi / 180.0
+        let cp = cos(phi), sp = sin(phi)
+        let ax = rx * cp, bx = -ry * sp
+        let ay = rx * sp, by = ry * cp
+        let tRight = atan2(bx, ax)
+        let xMaxRel = hypot(ax, bx)
+        let yAtRightRel = ay * cos(tRight) + by * sin(tRight)
+        let stemW = stem2R - stem2L
+        let deltaT = acos((xMaxRel - stemW) / xMaxRel)
+        let tInner = tRight + (2.0 * .pi - deltaT)
+
+        let cy2 = 646.0
+        let cx2 = stem2R - xMaxRel
+        lineTo(stem2R, cy2 + yAtRightRel)
+        appendEllipticalArc(cx: cx2, cy: cy2, rx: rx, ry: ry, phi: phi, startAngle: tRight, sweepAngle: tInner - tRight)
+
+        let head2InnerY = cy2 + ay * cos(tInner) + by * sin(tInner)
+        appendRoundedCorner(from: (stem2L, head2InnerY), corner: beamInnerR, toward: beamInnerL, radius: 14.0)
+        appendRoundedCorner(from: beamInnerR, corner: beamInnerL, toward: (stem1R, 672.0), radius: 14.0)
+
+        let cy1 = 682.0
+        let cx1 = stem1R - xMaxRel
+        lineTo(stem1R, cy1 + yAtRightRel)
+        appendEllipticalArc(cx: cx1, cy: cy1, rx: rx, ry: ry, phi: phi, startAngle: tRight, sweepAngle: tInner - tRight)
+
+        lineTo(stem1L, floorY + floorFilletR)
+        appendEllipticalArc(
+            cx: stem1L - floorFilletR,
+            cy: floorY + floorFilletR,
+            rx: floorFilletR,
+            ry: floorFilletR,
+            startAngle: 0.0,
+            sweepAngle: -.pi / 2.0
+        )
+        cgPath.closeSubpath()
+        return Path(cgPath)
+    }
+}
+
 package struct ArtworkView: View {
     package let artworkData: Data?
     package let seedText: String
@@ -250,6 +532,198 @@ package struct ArtworkView: View {
     }
 }
 
+package struct ElevatedArtworkView: View {
+    package let artworkData: Data?
+    package let seedText: String
+    package let size: CGFloat
+    package let cornerRadius: CGFloat
+    package let isPlaying: Bool
+    package let artworkPalette: ArtworkPalette
+    package let palette: CloudTunePalette
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    package init(
+        artworkData: Data?,
+        seedText: String,
+        size: CGFloat,
+        cornerRadius: CGFloat = 16,
+        isPlaying: Bool,
+        artworkPalette: ArtworkPalette = .emeraldStudioDefault,
+        palette: CloudTunePalette
+    ) {
+        self.artworkData = artworkData
+        self.seedText = seedText
+        self.size = size
+        self.cornerRadius = cornerRadius
+        self.isPlaying = isPlaying
+        self.artworkPalette = artworkPalette
+        self.palette = palette
+    }
+
+    package var body: some View {
+        let effectiveScale: CGFloat = (reduceMotion || isPlaying) ? 1.0 : 0.88
+        let glowColor = Color(
+            red: artworkPalette.primary.r,
+            green: artworkPalette.primary.g,
+            blue: artworkPalette.primary.b
+        )
+        ArtworkView(
+            artworkData: artworkData,
+            seedText: seedText,
+            size: size,
+            cornerRadius: cornerRadius,
+            palette: palette
+        )
+        .shadow(
+            color: glowColor.opacity(isPlaying ? (palette.isDark ? 0.56 : 0.34) : (palette.isDark ? 0.28 : 0.16)),
+            radius: isPlaying ? max(10, size * 0.12) : max(6, size * 0.055),
+            x: 0,
+            y: isPlaying ? max(6, size * 0.055) : max(3, size * 0.025)
+        )
+        .shadow(
+            color: Color.black.opacity(palette.isDark ? 0.34 : 0.12),
+            radius: isPlaying ? 10 : 5,
+            x: 0,
+            y: isPlaying ? 5 : 2
+        )
+        .scaleEffect(effectiveScale)
+        .frame(width: size, height: size)
+        .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.78), value: isPlaying)
+    }
+}
+
+package struct FluidArtworkBackdropView: View {
+    package let artworkData: Data?
+    package let artworkPalette: ArtworkPalette
+    package let palette: CloudTunePalette
+    package let forceDarkTheater: Bool
+
+    package init(
+        artworkData: Data? = nil,
+        artworkPalette: ArtworkPalette = .emeraldStudioDefault,
+        palette: CloudTunePalette,
+        forceDarkTheater: Bool = false
+    ) {
+        self.artworkData = artworkData
+        self.artworkPalette = artworkPalette
+        self.palette = palette
+        self.forceDarkTheater = forceDarkTheater
+    }
+
+    package var body: some View {
+        let useDarkStage = palette.isDark || forceDarkTheater
+        let primaryColor = Color(
+            red: artworkPalette.primary.r,
+            green: artworkPalette.primary.g,
+            blue: artworkPalette.primary.b
+        )
+        let secondaryColor = Color(
+            red: artworkPalette.secondary.r,
+            green: artworkPalette.secondary.g,
+            blue: artworkPalette.secondary.b
+        )
+        let accentColor = Color(
+            red: artworkPalette.accent.r,
+            green: artworkPalette.accent.g,
+            blue: artworkPalette.accent.b
+        )
+
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let h = max(1, geo.size.height)
+            let maxSpan = max(w, h)
+
+            ZStack {
+                if useDarkStage {
+                    Color(red: 0x09 / 255.0, green: 0x0E / 255.0, blue: 0x0D / 255.0)
+
+                    LinearGradient(
+                        colors: [
+                            primaryColor.opacity(0.66),
+                            secondaryColor.opacity(0.72),
+                            Color(red: 0x08 / 255.0, green: 0x0C / 255.0, blue: 0x0B / 255.0)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+
+                    if let artworkData, let decoded = decodePlatformImage(artworkData) {
+                        decoded
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: w * 1.18, height: h * 1.18)
+                            .blur(radius: 64)
+                            .opacity(0.24)
+                    }
+
+                    RadialGradient(
+                        colors: [primaryColor.opacity(0.42), Color.clear],
+                        center: .topLeading,
+                        startRadius: 0,
+                        endRadius: maxSpan * 0.78
+                    )
+                    RadialGradient(
+                        colors: [accentColor.opacity(0.16), Color.clear],
+                        center: .bottomTrailing,
+                        startRadius: 0,
+                        endRadius: maxSpan * 0.72
+                    )
+
+                    // Contrast vignette scrim guaranteeing average luminance < 0.25 even on pure white artwork
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.black.opacity(0.42), location: 0.0),
+                            .init(color: Color.black.opacity(0.50), location: 0.55),
+                            .init(color: Color.black.opacity(0.68), location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                } else {
+                    Color(red: 0xF6 / 255.0, green: 0xF8 / 255.0, blue: 0xFA / 255.0)
+
+                    if let artworkData, let decoded = decodePlatformImage(artworkData) {
+                        decoded
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: w * 1.18, height: h * 1.18)
+                            .blur(radius: 68)
+                            .opacity(0.13)
+                    }
+
+                    RadialGradient(
+                        colors: [primaryColor.opacity(0.15), Color.clear],
+                        center: .topLeading,
+                        startRadius: 0,
+                        endRadius: maxSpan * 0.80
+                    )
+                    RadialGradient(
+                        colors: [accentColor.opacity(0.14), Color.clear],
+                        center: .bottomTrailing,
+                        startRadius: 0,
+                        endRadius: maxSpan * 0.74
+                    )
+
+                    // Airy frosted veil guaranteeing crisp dark ink legibility & mean luminance > 0.62
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(0.54),
+                            Color(red: 0xF7 / 255.0, green: 0xF8 / 255.0, blue: 0xFA / 255.0).opacity(0.76)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+            }
+            .frame(width: w, height: h)
+            .clipped()
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 package struct LosslessBadge: View {
     package let track: TrackSummary
     package let palette: CloudTunePalette
@@ -275,6 +749,54 @@ package struct LosslessBadge: View {
     }
 }
 
+package struct QualitySpecBadge: View {
+    package let qualityBadge: String?
+    package let track: TrackSummary?
+    package let palette: CloudTunePalette
+
+    package init(
+        qualityBadge: String? = nil,
+        track: TrackSummary? = nil,
+        palette: CloudTunePalette
+    ) {
+        self.qualityBadge = qualityBadge
+        self.track = track
+        self.palette = palette
+    }
+
+    private var resolvedLabel: String? {
+        if let badge = qualityBadge?.trimmedNilIfEmpty {
+            return badge
+        }
+        if let track, track.isLosslessAudio {
+            let ext = track.fileExtensionUpper
+            if !ext.isEmpty {
+                return ext
+            }
+        }
+        return nil
+    }
+
+    package var body: some View {
+        if let label = resolvedLabel {
+            Text(label)
+                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(palette.accent)
+                .lineLimit(1)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(
+                    Capsule()
+                        .fill(palette.accentSoft)
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(palette.accent.opacity(palette.isDark ? 0.28 : 0.20), lineWidth: 0.75)
+                )
+        }
+    }
+}
+
 package struct InteractiveScrubSlider: View {
     package let value: Double
     package let total: Double
@@ -284,6 +806,7 @@ package struct InteractiveScrubSlider: View {
     package let onSeek: (Double) -> Void
 
     @State private var dragFraction: Double?
+    @State private var isHovered: Bool = false
     @GestureState private var isGestureActive: Bool = false
 
     #if os(iOS)
@@ -321,8 +844,14 @@ package struct InteractiveScrubSlider: View {
         GeometryReader { geo in
             let width = max(1, geo.size.width)
             let isDragging = dragFraction != nil
-            let barHeight: CGFloat = isDragging ? 6 : 4
-            let thumbSize: CGFloat = isDragging ? 13 : 10
+            let isExpanded = isDragging || isHovered
+            let barHeight: CGFloat = isExpanded ? 6.5 : 4.0
+            let thumbSize: CGFloat = isDragging ? 13.0 : (isHovered ? 11.5 : 9.0)
+            #if os(macOS)
+            let thumbOpacity: Double = isExpanded ? 1.0 : 0.0
+            #else
+            let thumbOpacity: Double = 1.0
+            #endif
             let fillWidth = width * CGFloat(activeFraction)
 
             ZStack(alignment: .leading) {
@@ -337,9 +866,11 @@ package struct InteractiveScrubSlider: View {
                         .fill(palette.accent)
                         .frame(width: thumbSize, height: thumbSize)
                         .overlay(Circle().strokeBorder(palette.surfacePrimary, lineWidth: 1.5))
+                        .opacity(thumbOpacity)
                         .offset(x: min(max(0, fillWidth - thumbSize / 2), max(0, width - thumbSize)))
                 }
             }
+            .animation(.easeOut(duration: 0.14), value: isExpanded)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .gesture(
@@ -374,6 +905,11 @@ package struct InteractiveScrubSlider: View {
         }
         .frame(height: touchHeight)
         .contentShape(Rectangle())
+        #if os(macOS)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        #endif
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("播放进度")
         .accessibilityValue("\(CloudTuneFormatters.formatClock(activeFraction * max(0, total))) / \(CloudTuneFormatters.formatClock(total))")
@@ -408,6 +944,7 @@ package struct NowPlayingScrubberView: View {
     @State private var scrubPreviewSeconds: Double?
     @State private var inFlightSeekToken: UInt64 = 0
     @State private var isSeekInFlight: Bool = false
+    @State private var showRemainingTime: Bool = true
 
     package init(
         timeline: PlaybackTimeline,
@@ -423,6 +960,14 @@ package struct NowPlayingScrubberView: View {
 
     private var displayedSeconds: Double {
         scrubPreviewSeconds ?? timeline.currentTime
+    }
+
+    private var trailingDurationLabel: String {
+        if showRemainingTime && timeline.duration > 0 {
+            let remaining = max(0, timeline.duration - displayedSeconds)
+            return "-\(CloudTuneFormatters.formatClock(remaining))"
+        }
+        return CloudTuneFormatters.formatClock(timeline.duration)
     }
 
     private func handlePreviewChange(_ preview: Double?) {
@@ -454,6 +999,7 @@ package struct NowPlayingScrubberView: View {
                 Text(CloudTuneFormatters.formatClock(displayedSeconds))
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .foregroundStyle(palette.inkTertiary)
+                    .lineLimit(1)
                     .frame(width: 40, alignment: .trailing)
 
                 InteractiveScrubSlider(
@@ -465,10 +1011,17 @@ package struct NowPlayingScrubberView: View {
                     onSeek: commitSeek
                 )
 
-                Text(CloudTuneFormatters.formatClock(timeline.duration))
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(palette.inkTertiary)
-                    .frame(width: 40, alignment: .leading)
+                Button {
+                    showRemainingTime.toggle()
+                } label: {
+                    Text(trailingDurationLabel)
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .foregroundStyle(palette.inkTertiary)
+                        .lineLimit(1)
+                        .frame(width: 46, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 4))
             }
 
         case let .iosStacked(fontSize):
@@ -483,12 +1036,186 @@ package struct NowPlayingScrubberView: View {
                 )
                 HStack {
                     Text(CloudTuneFormatters.formatClock(displayedSeconds))
+                        .lineLimit(1)
                     Spacer()
-                    Text(CloudTuneFormatters.formatClock(timeline.duration))
+                    Button {
+                        showRemainingTime.toggle()
+                    } label: {
+                        Text(trailingDurationLabel)
+                            .lineLimit(1)
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 4))
                 }
                 .font(.system(size: fontSize).monospacedDigit())
                 .foregroundStyle(palette.inkTertiary)
             }
+        }
+    }
+}
+
+/// Isolated leaf lyrics view observing ONLY `PlaybackTimeline` (`currentTime`) so 0.15s ticks
+/// only update active line highlighting and scroll position without invalidating parent surfaces.
+package struct SyncedLyricsView: View {
+    package let timeline: PlaybackTimeline
+    package let document: LyricsDocument
+    package let isLoading: Bool
+    package let palette: CloudTunePalette
+    package let isImmersiveLightOnDark: Bool
+    package let fontScale: CGFloat
+    package let onSeek: @MainActor (Double) async -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    package init(
+        timeline: PlaybackTimeline,
+        document: LyricsDocument,
+        isLoading: Bool = false,
+        palette: CloudTunePalette,
+        isImmersiveLightOnDark: Bool = false,
+        fontScale: CGFloat = 1.0,
+        onSeek: @escaping @MainActor (Double) async -> Void
+    ) {
+        self.timeline = timeline
+        self.document = document
+        self.isLoading = isLoading
+        self.palette = palette
+        self.isImmersiveLightOnDark = isImmersiveLightOnDark
+        self.fontScale = max(0.75, min(1.8, fontScale))
+        self.onSeek = onSeek
+    }
+
+    private var activeLineInk: Color {
+        isImmersiveLightOnDark
+            ? Color(red: 0xFA / 255.0, green: 0xF7 / 255.0, blue: 0xF0 / 255.0)
+            : palette.inkPrimary
+    }
+
+    private var mutedInk: Color {
+        isImmersiveLightOnDark
+            ? Color.white.opacity(0.62)
+            : palette.inkTertiary
+    }
+
+    private var rowHoverColor: Color {
+        isImmersiveLightOnDark
+            ? Color.white.opacity(0.08)
+            : palette.rowHoverSurface
+    }
+
+    package var body: some View {
+        if isLoading && document.lines.isEmpty {
+            VStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在加载歌词…")
+                    .font(.system(size: 13.5 * fontScale, weight: .medium))
+                    .foregroundStyle(mutedInk)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(24)
+        } else if document.lines.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "quote.bubble")
+                    .font(.system(size: 24 * fontScale, weight: .light))
+                    .foregroundStyle(mutedInk)
+                Text("暂无歌词")
+                    .font(.system(size: 14 * fontScale, weight: .semibold))
+                    .foregroundStyle(activeLineInk.opacity(0.78))
+                Text("支持内嵌歌词标签与同目录 .lrc 字幕")
+                    .font(.system(size: 12 * fontScale))
+                    .foregroundStyle(mutedInk)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(24)
+        } else {
+            let activeIdx = document.activeLineIndex(at: timeline.currentTime)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(alignment: .leading, spacing: 6 * fontScale) {
+                        ForEach(Array(document.lines.enumerated()), id: \.element.id) { idx, line in
+                            lyricsRow(line: line, index: idx, activeIndex: activeIdx)
+                                .id(idx)
+                        }
+                    }
+                    .padding(.vertical, 28)
+                    .padding(.horizontal, 12)
+                }
+                .onAppear {
+                    if document.isSynchronized, let activeIdx {
+                        proxy.scrollTo(activeIdx, anchor: .center)
+                    }
+                }
+                .onChange(of: activeIdx) { _, nextIdx in
+                    guard document.isSynchronized, let nextIdx else { return }
+                    if reduceMotion {
+                        proxy.scrollTo(nextIdx, anchor: .center)
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.32)) {
+                            proxy.scrollTo(nextIdx, anchor: .center)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func lyricsRow(line: LyricsLine, index: Int, activeIndex: Int?) -> some View {
+        let isSynced = document.isSynchronized
+        let isActive = isSynced && (activeIndex == index)
+        let lineOpacity: Double = {
+            guard isSynced else { return 0.88 }
+            if isActive { return 1.0 }
+            guard let activeIndex else { return index == 0 ? 0.68 : 0.44 }
+            let dist = abs(index - activeIndex)
+            switch dist {
+            case 1: return 0.58
+            case 2: return 0.40
+            default: return 0.26
+            }
+        }()
+        let primarySize: CGFloat = (isActive ? 19.5 : 15.5) * fontScale
+        let secondarySize: CGFloat = (isActive ? 13.5 : 12.0) * fontScale
+
+        let content = VStack(alignment: .leading, spacing: 4) {
+            Text(line.primaryText)
+                .font(.system(size: primarySize, weight: isActive ? .bold : .semibold))
+                .foregroundStyle(activeLineInk)
+                .fixedSize(horizontal: false, vertical: true)
+            if let secondary = line.secondaryText?.trimmedNilIfEmpty {
+                Text(secondary)
+                    .font(.system(size: secondarySize, weight: isActive ? .medium : .regular))
+                    .foregroundStyle(activeLineInk.opacity(isActive ? 0.84 : 0.72))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .opacity(lineOpacity)
+        .padding(.horizontal, 10)
+        .padding(.vertical, isActive ? 9 : 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            if isActive {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(isImmersiveLightOnDark ? Color.white.opacity(0.09) : palette.accentSoft)
+            }
+        }
+        .contentShape(Rectangle())
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: isActive)
+
+        if let ts = line.startTimeSeconds {
+            Button {
+                Task { @MainActor in
+                    await onSeek(ts)
+                }
+            } label: {
+                content
+            }
+            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: rowHoverColor, cornerRadius: 11, pressScale: 0.992))
+        } else {
+            content
         }
     }
 }

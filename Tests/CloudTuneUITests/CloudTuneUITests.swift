@@ -737,7 +737,7 @@ struct CloudTuneUITests {
         )
         #expect(vm.isAuthenticated == true)
         #expect(vm.statusMessage?.contains("天翼官方网页登录成功") == true)
-        #expect(vm.statusMessage?.contains("钥匙串保存凭据失败") == true)
+        #expect(vm.statusMessage?.contains("登录凭据保存失败") == true)
         keychain.setSaveError(nil)
 
         // Issue 3: Out-of-order folder navigation must keep newer folder, and post-logout completion must never mutate state
@@ -887,7 +887,7 @@ struct CloudTuneUITests {
             localFileURL: cachedFileForProbe
         )
         #expect(vm.cacheUsageBytes >= UInt64(videoFixtureBytes.count))
-        #expect(vm.nowPlayingMetadata?.title == "SongA.flac")
+        #expect(vm.nowPlayingMetadata?.title == "SongA")
 
         await vm.playTrack(songB)
         #expect(vm.currentTrackId == "wt-song-b")
@@ -896,7 +896,7 @@ struct CloudTuneUITests {
             trackId: songA.id,
             localFileURL: cachedFileForProbe
         )
-        #expect(vm.nowPlayingMetadata?.title == "SongB.flac")
+        #expect(vm.nowPlayingMetadata?.title == "SongB")
 
         // Issue 12 & 13: togglePlayback() when currentTrack == nil consumes upNextQueue first; playFromUpcomingQueue removes manual item
         vm.activeTrack = nil

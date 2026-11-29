@@ -359,8 +359,8 @@ package struct TrackSummary: Codable, Equatable, Identifiable, Hashable, Sendabl
             merged.album = item.album?.trimmedNilIfEmpty ?? old.album?.trimmedNilIfEmpty
             merged.durationSeconds = item.durationSeconds ?? old.durationSeconds
             merged.qualityBadge = item.qualityBadge?.trimmedNilIfEmpty ?? old.qualityBadge?.trimmedNilIfEmpty
-            merged.coverFileId = item.coverFileId?.trimmedNilIfEmpty ?? old.coverFileId?.trimmedNilIfEmpty
-            merged.lyricsFileId = item.lyricsFileId?.trimmedNilIfEmpty ?? old.lyricsFileId?.trimmedNilIfEmpty
+            merged.coverFileId = item.coverFileId?.trimmedNilIfEmpty
+            merged.lyricsFileId = item.lyricsFileId?.trimmedNilIfEmpty
             return merged
         }
     }

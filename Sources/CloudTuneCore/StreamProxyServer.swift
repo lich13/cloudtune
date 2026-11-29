@@ -1147,6 +1147,7 @@ package actor StreamProxyServer {
             var streamCompletedCleanly = false
             resumeAttempt = 0
             var windowBytes: UInt64 = 0
+            var lastEmittedMetadata: ParsedAudioMetadata?
             var windowStart = ContinuousClock.now
 
             func evaluateEarlyMetadataIfReady(forceFinal: Bool, currentSource: StreamSourceRegistration) async {
@@ -1171,10 +1172,12 @@ package actor StreamProxyServer {
                 if !didEmitInitialEarlyMetadata {
                     if hasUseful {
                         didEmitInitialEarlyMetadata = true
+                        lastEmittedMetadata = parsed
                         if stillAuthorized {
                             await onEarlyMetadata(currentSource.accountHash, currentSource.trackId, parsed)
                         }
-                        if hasArtwork || hitCap || forceFinal {
+                        let isRichlyComplete = hasArtwork && parsed.title != nil && parsed.qualityBadge != nil
+                        if isRichlyComplete || hitCap || forceFinal {
                             earlyMetadataBuffer = nil
                         } else {
                             nextEarlyMetadataThreshold = min(Self.earlyMetadataMaxPrefixBytes, earlyBuf.count + Self.earlyMetadataStepBytes)
@@ -1185,12 +1188,22 @@ package actor StreamProxyServer {
                         nextEarlyMetadataThreshold = min(Self.earlyMetadataMaxPrefixBytes, earlyBuf.count + Self.earlyMetadataStepBytes)
                     }
                 } else {
-                    if hasArtwork {
+                    let prev = lastEmittedMetadata
+                    let hasNewlyDiscoveredFields = (hasArtwork && prev?.artworkData == nil)
+                        || (parsed.title != nil && parsed.title != prev?.title)
+                        || (parsed.artist != nil && parsed.artist != prev?.artist)
+                        || (parsed.album != nil && parsed.album != prev?.album)
+                        || (parsed.embeddedLyrics != nil && parsed.embeddedLyrics != prev?.embeddedLyrics)
+                        || (parsed.qualityBadge != nil && parsed.qualityBadge != prev?.qualityBadge)
+                        || (parsed.durationSeconds != nil && prev?.durationSeconds == nil)
+                    if hasNewlyDiscoveredFields {
+                        lastEmittedMetadata = parsed
                         if stillAuthorized {
                             await onEarlyMetadata(currentSource.accountHash, currentSource.trackId, parsed)
                         }
-                        earlyMetadataBuffer = nil
-                    } else if hitCap || forceFinal {
+                    }
+                    let isRichlyComplete = hasArtwork && parsed.title != nil && parsed.qualityBadge != nil
+                    if isRichlyComplete || hitCap || forceFinal {
                         earlyMetadataBuffer = nil
                     } else {
                         nextEarlyMetadataThreshold = min(Self.earlyMetadataMaxPrefixBytes, earlyBuf.count + Self.earlyMetadataStepBytes)

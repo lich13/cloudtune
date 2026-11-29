@@ -616,6 +616,8 @@ class LocalStreamServer(
                             null
                         }
                         var didEmitInitialEarlyMetadata = false
+                        var lastEmittedMeta: ExtractedAudioMetadata? = null
+                        var lastEmittedHadArtwork = false
                         var nextEarlyMetadataThreshold = EARLY_METADATA_INITIAL_THRESHOLD_BYTES
 
                         fun evaluateEarlyMetadataIfReady(forceFinal: Boolean) {
@@ -629,14 +631,20 @@ class LocalStreamServer(
                             val parsed = AudioMetadataHelper.parsePrefixForStreaming(earlyBuf.toByteArray(), source.fileName)
                             val stillAuthorized = !session.revoked.get() &&
                                 isSourceStillRegistered(source.token, source.accountHash)
+                            val meta = parsed.metadata
+                            val isRichlyComplete = parsed.hasArtwork &&
+                                meta.title.isNotBlank() &&
+                                meta.qualityBadge != null
 
                             if (!didEmitInitialEarlyMetadata) {
                                 if (parsed.hasExtractedMetadata) {
                                     didEmitInitialEarlyMetadata = true
+                                    lastEmittedMeta = meta
+                                    lastEmittedHadArtwork = parsed.hasArtwork
                                     if (stillAuthorized) {
-                                        cb.invoke(source.accountHash, source.trackId, parsed.metadata)
+                                        cb.invoke(source.accountHash, source.trackId, meta)
                                     }
-                                    if (parsed.hasArtwork || hitCap || forceFinal) {
+                                    if (isRichlyComplete || hitCap || forceFinal) {
                                         earlyMetadataBuffer = null
                                     } else {
                                         nextEarlyMetadataThreshold = minOf(
@@ -653,12 +661,22 @@ class LocalStreamServer(
                                     )
                                 }
                             } else {
-                                if (parsed.hasArtwork) {
+                                val prev = lastEmittedMeta
+                                val hasNewlyDiscoveredFields = (parsed.hasArtwork && !lastEmittedHadArtwork) ||
+                                    (meta.title.isNotBlank() && meta.title != prev?.title) ||
+                                    (!meta.artist.isNullOrBlank() && meta.artist != prev?.artist) ||
+                                    (meta.album.isNotBlank() && meta.album != prev?.album) ||
+                                    (!meta.embeddedLyrics.isNullOrBlank() && meta.embeddedLyrics != prev?.embeddedLyrics) ||
+                                    (!meta.qualityBadge.isNullOrBlank() && meta.qualityBadge != prev?.qualityBadge) ||
+                                    (meta.durationSeconds != null && prev?.durationSeconds == null)
+                                if (hasNewlyDiscoveredFields) {
+                                    lastEmittedMeta = meta
+                                    lastEmittedHadArtwork = parsed.hasArtwork
                                     if (stillAuthorized) {
-                                        cb.invoke(source.accountHash, source.trackId, parsed.metadata)
+                                        cb.invoke(source.accountHash, source.trackId, meta)
                                     }
-                                    earlyMetadataBuffer = null
-                                } else if (hitCap || forceFinal) {
+                                }
+                                if (isRichlyComplete || hitCap || forceFinal) {
                                     earlyMetadataBuffer = null
                                 } else {
                                     nextEarlyMetadataThreshold = minOf(

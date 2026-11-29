@@ -197,10 +197,8 @@ data class TrackSummary(
                         durationSeconds = item.durationSeconds ?: old.durationSeconds,
                         qualityBadge = item.qualityBadge?.trim()?.takeIf { it.isNotEmpty() }
                             ?: old.qualityBadge?.trim()?.takeIf { it.isNotEmpty() },
-                        coverFileId = item.coverFileId?.trim()?.takeIf { it.isNotEmpty() }
-                            ?: old.coverFileId?.trim()?.takeIf { it.isNotEmpty() },
+                        coverFileId = item.coverFileId?.trim()?.takeIf { it.isNotEmpty() },
                         lyricsFileId = item.lyricsFileId?.trim()?.takeIf { it.isNotEmpty() }
-                            ?: old.lyricsFileId?.trim()?.takeIf { it.isNotEmpty() }
                     )
                 }
             }

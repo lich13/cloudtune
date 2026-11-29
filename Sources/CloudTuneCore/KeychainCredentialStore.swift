@@ -226,6 +226,18 @@ package struct SystemKeychainBackend: KeychainBackend {
         ]
         _ = SecItemDelete(query as CFDictionary)
     }
+
+    package func deleteCredentialVerified() throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw CloudTuneError.storageError("无法从钥匙串删除登录凭据 (OSStatus \(status))")
+        }
+    }
 }
 
 package struct MacFileCredentialBackend: KeychainBackend, Sendable {

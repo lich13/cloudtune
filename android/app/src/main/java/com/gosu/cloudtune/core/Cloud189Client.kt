@@ -12,6 +12,7 @@ import java.util.Locale
 import java.util.UUID
 import kotlin.math.roundToLong
 import kotlin.random.Random
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -243,7 +244,7 @@ data class ProgressiveRestoreResult(
 class Cloud189Client(
     private val transport: CloudHttpTransport = HttpUrlConnectionTransport(),
     private val sleepMillis: suspend (Long) -> Unit = { delay(it) },
-    @Volatile var onCredentialRefreshed: ((PersistedRefreshCredential, Int) -> Unit)? = null
+    @Volatile var onCredentialRefreshed: (suspend (PersistedRefreshCredential, Int) -> Unit)? = null
 ) {
     private data class PendingQrLogin(
         val lt: String,
@@ -391,7 +392,7 @@ class Cloud189Client(
                     appId = appId
                 )
 
-                val committedEpoch = synchronized(sessionLock) {
+                val committedAuthCycle = synchronized(sessionLock) {
                     if (sessionEpoch != startEpoch) {
                         throw CloudTuneException("登录会话已变更，请重试")
                     }
@@ -399,7 +400,7 @@ class Cloud189Client(
                     authCycleId += 1L
                     activeSession = active
                     persistedCredential = normalizedCred
-                    sessionEpoch
+                    authCycleId
                 }
 
                 val folders = mutableListOf<RemoteFolder>()
@@ -414,43 +415,77 @@ class Cloud189Client(
                     videoFiles = videoFiles,
                     otherFiles = otherFiles
                 )
-                if (firstPageItems >= 1000) {
+                val rootBrowse: FolderBrowsePayload? = if (firstPageItems >= 1000) {
+                    var pageFetchFailed = false
                     var pageNum = 2
                     while (pageNum <= 200) {
-                        val nextJson = signedGetJson(
-                            path = "/listFiles.action",
-                            query = listFilesQuery(Cloud189Constants.ROOT_FOLDER_ID, pageNum)
-                        )
-                        val nextAo = nextJson.optJSONObject("fileListAO")
-                            ?: throw CloudTuneException("云盘目录响应缺少 fileListAO 字段")
-                        if (!nextAo.has("count") && !nextAo.has("folderList") && !nextAo.has("fileList")) {
-                            throw CloudTuneException("云盘目录 fileListAO 结构无效")
+                        try {
+                            val nextJson = signedGetJson(
+                                path = "/listFiles.action",
+                                query = listFilesQuery(Cloud189Constants.ROOT_FOLDER_ID, pageNum)
+                            )
+                            val nextAo = nextJson.optJSONObject("fileListAO")
+                                ?: throw CloudTuneException("云盘目录响应缺少 fileListAO 字段")
+                            if (!nextAo.has("count") && !nextAo.has("folderList") && !nextAo.has("fileList")) {
+                                throw CloudTuneException("云盘目录 fileListAO 结构无效")
+                            }
+                            val added = appendFileListPage(
+                                ao = nextAo,
+                                resolvedFolderPath = Cloud189Constants.ROOT_FOLDER_NAME,
+                                folders = folders,
+                                audioFiles = audioFiles,
+                                videoFiles = videoFiles,
+                                otherFiles = otherFiles
+                            )
+                            if (added < 1000) break
+                            pageNum += 1
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (e: Exception) {
+                            val invalidated = synchronized(sessionLock) {
+                                authCycleId != committedAuthCycle || activeSession == null
+                            }
+                            if (invalidated || (e as? CloudTuneException)?.isSessionExpired == true) {
+                                throw e
+                            }
+                            pageFetchFailed = true
+                            break
                         }
-                        val added = appendFileListPage(
-                            ao = nextAo,
-                            resolvedFolderPath = Cloud189Constants.ROOT_FOLDER_NAME,
+                    }
+                    if (pageFetchFailed) {
+                        null
+                    } else {
+                        finalizeFolderBrowsePayload(
+                            targetId = Cloud189Constants.ROOT_FOLDER_ID,
+                            resolvedFolderName = Cloud189Constants.ROOT_FOLDER_NAME,
+                            isRoot = true,
                             folders = folders,
                             audioFiles = audioFiles,
                             videoFiles = videoFiles,
                             otherFiles = otherFiles
                         )
-                        if (added < 1000) break
-                        pageNum += 1
                     }
+                } else {
+                    finalizeFolderBrowsePayload(
+                        targetId = Cloud189Constants.ROOT_FOLDER_ID,
+                        resolvedFolderName = Cloud189Constants.ROOT_FOLDER_NAME,
+                        isRoot = true,
+                        folders = folders,
+                        audioFiles = audioFiles,
+                        videoFiles = videoFiles,
+                        otherFiles = otherFiles
+                    )
                 }
-                val rootBrowse = finalizeFolderBrowsePayload(
-                    targetId = Cloud189Constants.ROOT_FOLDER_ID,
-                    resolvedFolderName = Cloud189Constants.ROOT_FOLDER_NAME,
-                    isRoot = true,
-                    folders = folders,
-                    audioFiles = audioFiles,
-                    videoFiles = videoFiles,
-                    otherFiles = otherFiles
-                )
-                val parsed = Cloud189Protocol.ParsedSessionPayload(active, normalizedCred)
+                val (currentActive, currentCred, currentEpoch) = synchronized(sessionLock) {
+                    if (authCycleId != committedAuthCycle || activeSession == null) {
+                        throw CloudTuneException("登录会话已变更，请重试")
+                    }
+                    Triple(activeSession!!, persistedCredential ?: normalizedCred, sessionEpoch)
+                }
+                val parsed = Cloud189Protocol.ParsedSessionPayload(currentActive, currentCred)
                 return@withLock ProgressiveRestoreResult(
                     payload = parsed,
-                    epoch = committedEpoch,
+                    epoch = currentEpoch,
                     initialRootBrowse = rootBrowse,
                     tierUsed = 1
                 )

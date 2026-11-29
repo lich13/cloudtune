@@ -357,7 +357,7 @@ package actor Cloud189Client {
                 }
                 sessionEpoch &+= 1
                 authCycleId &+= 1
-                let committedEpoch = sessionEpoch
+                let committedAuthCycle = authCycleId
                 self.activeSession = active
                 self.persistedCredential = normalizedCred
 
@@ -373,45 +373,73 @@ package actor Cloud189Client {
                     videoFiles: &videoFiles,
                     otherFiles: &otherFiles
                 )
-                if firstPageItems >= 1000 {
-                    var pageNum = 2
-                    while pageNum <= 200 {
-                        let nextJSON = try await signedGetJSON(
-                            path: "/listFiles.action",
-                            query: Self.listFilesQuery(folderId: Cloud189Constants.rootFolderId, pageNum: pageNum)
-                        )
-                        guard let nextBlock = nextJSON["fileListAO"] as? [String: Any],
-                              nextBlock["count"] != nil || nextBlock["folderList"] != nil || nextBlock["fileList"] != nil else {
-                            throw CloudTuneError.protocolError("云盘目录响应缺少 fileListAO 字段")
+                var rootBrowse: FolderBrowsePayload?
+                if firstPageItems < 1000 {
+                    rootBrowse = Self.finalizeFolderBrowsePayload(
+                        targetId: Cloud189Constants.rootFolderId,
+                        resolvedFolderName: Cloud189Constants.rootFolderName,
+                        isRoot: true,
+                        folders: folders,
+                        audioFiles: audioFiles,
+                        videoFiles: videoFiles,
+                        otherFiles: otherFiles
+                    )
+                } else {
+                    do {
+                        var pageNum = 2
+                        while pageNum <= 200 {
+                            let nextJSON = try await signedGetJSON(
+                                path: "/listFiles.action",
+                                query: Self.listFilesQuery(folderId: Cloud189Constants.rootFolderId, pageNum: pageNum)
+                            )
+                            guard let nextBlock = nextJSON["fileListAO"] as? [String: Any],
+                                  nextBlock["count"] != nil || nextBlock["folderList"] != nil || nextBlock["fileList"] != nil else {
+                                throw CloudTuneError.protocolError("云盘目录响应缺少 fileListAO 字段")
+                            }
+                            let added = Self.appendFileListPage(
+                                block: nextBlock,
+                                resolvedFolderPath: Cloud189Constants.rootFolderName,
+                                folders: &folders,
+                                audioFiles: &audioFiles,
+                                videoFiles: &videoFiles,
+                                otherFiles: &otherFiles
+                            )
+                            if added < 1000 { break }
+                            pageNum += 1
                         }
-                        let added = Self.appendFileListPage(
-                            block: nextBlock,
-                            resolvedFolderPath: Cloud189Constants.rootFolderName,
-                            folders: &folders,
-                            audioFiles: &audioFiles,
-                            videoFiles: &videoFiles,
-                            otherFiles: &otherFiles
+                        rootBrowse = Self.finalizeFolderBrowsePayload(
+                            targetId: Cloud189Constants.rootFolderId,
+                            resolvedFolderName: Cloud189Constants.rootFolderName,
+                            isRoot: true,
+                            folders: folders,
+                            audioFiles: audioFiles,
+                            videoFiles: videoFiles,
+                            otherFiles: otherFiles
                         )
-                        if added < 1000 { break }
-                        pageNum += 1
+                    } catch {
+                        if Task.isCancelled || authCycleId != committedAuthCycle {
+                            throw CancellationError()
+                        }
+                        if let ctErr = error as? CloudTuneError, case .sessionExpired = ctErr {
+                            throw error
+                        }
+                        if self.activeSession == nil {
+                            throw error
+                        }
+                        // Page 1 already authenticated the session; defer full directory fetch/retry to browser layer.
+                        rootBrowse = nil
                     }
                 }
-                let rootBrowse = Self.finalizeFolderBrowsePayload(
-                    targetId: Cloud189Constants.rootFolderId,
-                    resolvedFolderName: Cloud189Constants.rootFolderName,
-                    isRoot: true,
-                    folders: folders,
-                    audioFiles: audioFiles,
-                    videoFiles: videoFiles,
-                    otherFiles: otherFiles
-                )
+                guard authCycleId == committedAuthCycle, let currentActive = self.activeSession else {
+                    throw CancellationError()
+                }
                 let parsed = Cloud189Protocol.ParsedSessionPayload(
-                    activeSession: active,
-                    persistedCredential: normalizedCred
+                    activeSession: currentActive,
+                    persistedCredential: self.persistedCredential ?? normalizedCred
                 )
                 return ProgressiveRestoreResult(
                     payload: parsed,
-                    epoch: committedEpoch,
+                    epoch: self.sessionEpoch,
                     initialRootBrowse: rootBrowse,
                     tierUsed: 1
                 )

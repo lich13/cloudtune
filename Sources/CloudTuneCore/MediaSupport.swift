@@ -1217,7 +1217,13 @@ package enum AudioMetadataReader {
         } else if soundVersion == 2 && 64 <= entryEnd - bodyStart {
             let srBits = readU64BE(bytes, at: bodyStart + 32)
             let srDouble = Double(bitPattern: srBits)
-            if srDouble.isFinite && srDouble > 0 { sampleRate = Int(srDouble.rounded()) }
+            if srDouble.isFinite,
+               srDouble >= 1.0,
+               srDouble <= Double(Int32.max),
+               let exactRate = Int(exactly: srDouble.rounded()),
+               exactRate > 0 {
+                sampleRate = exactRate
+            }
             channels = Int(readU32BE(bytes, at: bodyStart + 40))
             subBoxesStart += 36
         }

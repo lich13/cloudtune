@@ -491,8 +491,34 @@ package enum Cloud189Protocol {
 
     package static func isInvalidSessionKeyResponse(statusCode: Int, body: String) -> Bool {
         _ = statusCode
-        return body.range(of: "InvalidSessionKey", options: .caseInsensitive) != nil
-            || body.range(of: "userSessionBO is null", options: .caseInsensitive) != nil
+        let cleaned = normalizeBody(body)
+        guard !cleaned.isEmpty else { return false }
+        if cleaned.hasPrefix("{"),
+           let data = cleaned.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if json["fileListAO"] is [String: Any] || json["fileDownloadUrl"] != nil {
+                return false
+            }
+            let errorFields: [String?] = [
+                stringValue(json["errorCode"]),
+                stringValue(json["code"]),
+                stringValue(json["res_message"]),
+                stringValue(json["errorMsg"]),
+                stringValue(json["msg"]),
+                stringValue(json["message"]),
+                stringValue(json["error"])
+            ]
+            for field in errorFields {
+                guard let field else { continue }
+                if field.range(of: "InvalidSessionKey", options: .caseInsensitive) != nil
+                    || field.range(of: "userSessionBO is null", options: .caseInsensitive) != nil {
+                    return true
+                }
+            }
+            return false
+        }
+        return cleaned.range(of: "InvalidSessionKey", options: .caseInsensitive) != nil
+            || cleaned.range(of: "userSessionBO is null", options: .caseInsensitive) != nil
     }
 
     package static func isInvalidOpenTokenError(_ bodyOrMessage: String) -> Bool {

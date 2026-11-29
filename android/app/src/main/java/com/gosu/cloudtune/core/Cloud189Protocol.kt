@@ -428,8 +428,33 @@ object Cloud189Protocol {
     fun isInvalidSessionKeyResponse(statusCode: Int, body: String): Boolean {
         @Suppress("UNUSED_PARAMETER")
         val unused = statusCode
-        return body.contains("InvalidSessionKey", ignoreCase = true) ||
-            body.contains("userSessionBO is null", ignoreCase = true)
+        val cleaned = normalizeBody(body)
+        if (cleaned.isEmpty()) return false
+        if (cleaned.startsWith("{")) {
+            val json = runCatching { JSONObject(cleaned) }.getOrNull()
+            if (json != null) {
+                if (json.optJSONObject("fileListAO") != null || json.has("fileDownloadUrl")) {
+                    return false
+                }
+                val errorFields = listOf(
+                    optNonBlank(json, "errorCode"),
+                    optNonBlank(json, "code"),
+                    optNonBlank(json, "res_message"),
+                    optNonBlank(json, "errorMsg"),
+                    optNonBlank(json, "msg"),
+                    optNonBlank(json, "message"),
+                    optNonBlank(json, "error")
+                )
+                return errorFields.any { field ->
+                    field != null && (
+                        field.contains("InvalidSessionKey", ignoreCase = true) ||
+                            field.contains("userSessionBO is null", ignoreCase = true)
+                        )
+                }
+            }
+        }
+        return cleaned.contains("InvalidSessionKey", ignoreCase = true) ||
+            cleaned.contains("userSessionBO is null", ignoreCase = true)
     }
 
     fun isInvalidOpenTokenError(bodyOrMessage: String): Boolean {

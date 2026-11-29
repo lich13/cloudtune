@@ -400,6 +400,7 @@ public final class CloudTuneViewModel {
     private var prefetchingTrackId: String?
     private var authGeneration: Int = 0
     private var playbackGeneration: Int = 0
+    private var sidecarGeneration: Int = 0
     private var externalVideoGeneration: Int = 0
     private var cloudBrowserGeneration: Int = 0
     private var videoBrowserGeneration: Int = 0
@@ -1399,6 +1400,7 @@ public final class CloudTuneViewModel {
         self.libraryPersistTask?.cancel()
         self.libraryPersistTask = nil
         self.playbackGeneration += 1
+        self.sidecarGeneration += 1
         self.externalVideoGeneration += 1
         self.cloudBrowserGeneration += 1
         self.videoBrowserGeneration += 1
@@ -1476,6 +1478,7 @@ public final class CloudTuneViewModel {
         libraryPersistTask = nil
         hasLoadedExternalLyricsForCurrentTrack = false
         playbackGeneration += 1
+        sidecarGeneration += 1
         externalVideoGeneration += 1
         cloudBrowserGeneration += 1
         videoBrowserGeneration += 1
@@ -1819,12 +1822,10 @@ public final class CloudTuneViewModel {
             prefetchedTrackId = nil
             var seen: Set<String> = [track.id]
             var trailing: [TrackSummary] = []
+            trailing.reserveCapacity(max(0, folderAudioFiles.count - idx - 1))
             for candidate in folderAudioFiles[(idx + 1)...] {
                 if seen.insert(candidate.id).inserted {
                     trailing.append(candidate)
-                    if trailing.count >= 50 {
-                        break
-                    }
                 }
             }
             upNextQueue = trailing
@@ -1862,6 +1863,8 @@ public final class CloudTuneViewModel {
             recoveryAttempts = 0
             sidecarLoadTask?.cancel()
             sidecarLoadTask = nil
+            sidecarGeneration += 1
+            let sidecarGen = sidecarGeneration
             hasLoadedExternalLyricsForCurrentTrack = false
             recentlyPlayedTracks = [track] + recentlyPlayedTracks.filter { $0.id != track.id }
             if recentlyPlayedTracks.count > 20 {
@@ -1879,7 +1882,18 @@ public final class CloudTuneViewModel {
             artworkPalette = .emeraldStudioDefault
             startSidecarLoadIfNeeded(
                 for: track,
-                generation: gen,
+                sidecarGen: sidecarGen,
+                expectedAuthGen: authGeneration,
+                expectedAccount: accountId,
+                capturedStore: capturedStore
+            )
+        } else if sidecarLoadTask == nil,
+                  (!hasLoadedExternalLyricsForCurrentTrack && track.lyricsFileId?.trimmedNilIfEmpty != nil)
+                    || (nowPlayingMetadata?.artworkData == nil && track.coverFileId?.trimmedNilIfEmpty != nil) {
+            isLoadingLyrics = (!hasLoadedExternalLyricsForCurrentTrack && track.lyricsFileId?.trimmedNilIfEmpty != nil)
+            startSidecarLoadIfNeeded(
+                for: track,
+                sidecarGen: sidecarGeneration,
                 expectedAuthGen: authGeneration,
                 expectedAccount: accountId,
                 capturedStore: capturedStore
@@ -2430,7 +2444,7 @@ public final class CloudTuneViewModel {
 
     private func startSidecarLoadIfNeeded(
         for track: TrackSummary,
-        generation: Int,
+        sidecarGen: Int,
         expectedAuthGen: Int,
         expectedAccount: String,
         capturedStore: CacheStore
@@ -2445,12 +2459,17 @@ public final class CloudTuneViewModel {
 
         sidecarLoadTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.sidecarGeneration == sidecarGen {
+                    self.sidecarLoadTask = nil
+                }
+            }
             async let lrcDone: Void = { @MainActor in
-                guard let lyricsFileId else { return }
+                guard let lyricsFileId, !self.hasLoadedExternalLyricsForCurrentTrack else { return }
                 await self.loadSidecarLyrics(
                     lyricsFileId: lyricsFileId,
                     trackId: track.id,
-                    generation: generation,
+                    sidecarGen: sidecarGen,
                     expectedAuthGen: expectedAuthGen,
                     expectedAccount: expectedAccount,
                     capturedStore: capturedStore,
@@ -2462,7 +2481,7 @@ public final class CloudTuneViewModel {
                 await self.loadSidecarCover(
                     coverFileId: coverFileId,
                     trackId: track.id,
-                    generation: generation,
+                    sidecarGen: sidecarGen,
                     expectedAuthGen: expectedAuthGen,
                     expectedAccount: expectedAccount,
                     capturedStore: capturedStore,
@@ -2476,14 +2495,14 @@ public final class CloudTuneViewModel {
     private func loadSidecarLyrics(
         lyricsFileId: String,
         trackId: String,
-        generation: Int,
+        sidecarGen: Int,
         expectedAuthGen: Int,
         expectedAccount: String,
         capturedStore: CacheStore,
         cacheLimitBytes: UInt64
     ) async {
         defer {
-            if self.playbackGeneration == generation,
+            if self.sidecarGeneration == sidecarGen,
                self.authGeneration == expectedAuthGen,
                self.currentTrackId == trackId {
                 self.isLoadingLyrics = false
@@ -2497,7 +2516,7 @@ public final class CloudTuneViewModel {
             lrcData = diskData
         } else {
             guard !Task.isCancelled,
-                  self.playbackGeneration == generation,
+                  self.sidecarGeneration == sidecarGen,
                   self.authGeneration == expectedAuthGen,
                   self.isAuthenticated,
                   self.activeAccountKey == expectedAccount,
@@ -2507,7 +2526,7 @@ public final class CloudTuneViewModel {
             do {
                 let remoteURL = try await self.cloudClient.resolveDownloadURL(fileId: lyricsFileId)
                 guard !Task.isCancelled,
-                      self.playbackGeneration == generation,
+                      self.sidecarGeneration == sidecarGen,
                       self.authGeneration == expectedAuthGen,
                       self.isAuthenticated,
                       self.activeAccountKey == expectedAccount,
@@ -2540,7 +2559,7 @@ public final class CloudTuneViewModel {
         }
 
         guard !Task.isCancelled,
-              self.playbackGeneration == generation,
+              self.sidecarGeneration == sidecarGen,
               self.authGeneration == expectedAuthGen,
               self.isAuthenticated,
               self.activeAccountKey == expectedAccount,
@@ -2557,7 +2576,7 @@ public final class CloudTuneViewModel {
     private func loadSidecarCover(
         coverFileId: String,
         trackId: String,
-        generation: Int,
+        sidecarGen: Int,
         expectedAuthGen: Int,
         expectedAccount: String,
         capturedStore: CacheStore,
@@ -2571,7 +2590,7 @@ public final class CloudTuneViewModel {
             coverData = diskData
         } else {
             guard !Task.isCancelled,
-                  self.playbackGeneration == generation,
+                  self.sidecarGeneration == sidecarGen,
                   self.authGeneration == expectedAuthGen,
                   self.isAuthenticated,
                   self.activeAccountKey == expectedAccount,
@@ -2581,7 +2600,7 @@ public final class CloudTuneViewModel {
             do {
                 let remoteURL = try await self.cloudClient.resolveDownloadURL(fileId: coverFileId)
                 guard !Task.isCancelled,
-                      self.playbackGeneration == generation,
+                      self.sidecarGeneration == sidecarGen,
                       self.authGeneration == expectedAuthGen,
                       self.isAuthenticated,
                       self.activeAccountKey == expectedAccount,
@@ -2615,7 +2634,7 @@ public final class CloudTuneViewModel {
         }
 
         guard !Task.isCancelled,
-              self.playbackGeneration == generation,
+              self.sidecarGeneration == sidecarGen,
               self.authGeneration == expectedAuthGen,
               self.isAuthenticated,
               self.activeAccountKey == expectedAccount,

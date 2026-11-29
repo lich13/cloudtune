@@ -419,9 +419,14 @@ class AuthAndRecoveryTest {
         assertEquals(272.5, merged[0].durationSeconds!!, 0.001)
         assertEquals("FLAC 24bit/96kHz", merged[0].qualityBadge)
         assertEquals("new-cover", merged[0].coverFileId)
-        assertEquals("old-lrc", merged[0].lyricsFileId)
+        assertNull(merged[0].lyricsFileId)
         assertNull(merged[1].title)
         assertNull(merged[1].artist)
+
+        val benignListBody = """{"res_code":0,"fileListAO":{"count":1,"fileList":[{"id":1,"name":"InvalidSessionKey.txt","size":12}]}}"""
+        assertFalse(Cloud189Protocol.isInvalidSessionKeyResponse(200, benignListBody))
+        val realInvalidSessionBody = """{"errorCode":"InvalidSessionKey","errorMsg":"Invalid Session Key"}"""
+        assertTrue(Cloud189Protocol.isInvalidSessionKeyResponse(400, realInvalidSessionBody))
 
         val tempRoot = Files.createTempDirectory("cloudtune-lib-v13").toFile()
         try {

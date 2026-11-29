@@ -308,6 +308,9 @@ class CloudTuneAppRuntime(
     private val sidecarOpener = HttpUrlConnectionStreamOpener()
     private val hasAndroidContext: Boolean = appCtx != null
     private val settingsMutexes = ConcurrentHashMap<String, Mutex>()
+    private val librarySaveMutexes = ConcurrentHashMap<String, Mutex>()
+    private val credentialSaveMutex = Mutex()
+    @Volatile private var libraryMutationSeq: Long = 0L
     private val bootstrapLock = Any()
     private var bootstrapDeferred: Deferred<Unit>? = null
     internal var cookieCleanupDeferred: Deferred<Unit>? = null
@@ -562,7 +565,7 @@ class CloudTuneAppRuntime(
             )
         }
         syncDraftsFromCommitted()
-        cloudClient.onCredentialRefreshed = { refreshedCred, _ ->
+        cloudClient.onCredentialRefreshed = { refreshedCred, clientEpoch ->
             val capturedEpoch = authEpoch
             val keyToKeep = activeAccountKey ?: refreshedCred.accountKey
             val toPersist = if (!keyToKeep.isNullOrBlank()) {
@@ -570,10 +573,14 @@ class CloudTuneAppRuntime(
             } else {
                 refreshedCred
             }
-            scope.launch {
-                runCatching {
+            runCatching {
+                credentialSaveMutex.withLock {
                     withContext(ioDispatcher) {
-                        if (authEpoch == capturedEpoch && cloudClient.persistedCredential != null) {
+                        if (
+                            authEpoch == capturedEpoch &&
+                            cloudClient.sessionEpoch == clientEpoch &&
+                            cloudClient.persistedCredential != null
+                        ) {
                             credentialStore?.saveCredential(toPersist)
                         }
                     }
@@ -830,9 +837,11 @@ class CloudTuneAppRuntime(
                             interCred
                         }
                         runCatching {
-                            withContext(ioDispatcher) {
-                                if (authEpoch == expectedAuthEpoch) {
-                                    credentialStore?.saveCredential(toSave)
+                            credentialSaveMutex.withLock {
+                                withContext(ioDispatcher) {
+                                    if (authEpoch == expectedAuthEpoch) {
+                                        credentialStore?.saveCredential(toSave)
+                                    }
                                 }
                             }
                         }
@@ -855,9 +864,11 @@ class CloudTuneAppRuntime(
                 }
                 restored.persistedCredential?.let { cred ->
                     runCatching {
-                        withContext(ioDispatcher) {
-                            if (authEpoch == expectedAuthEpoch) {
-                                credentialStore?.saveCredential(cred.withAccountKey(identity.storageKey))
+                        credentialSaveMutex.withLock {
+                            withContext(ioDispatcher) {
+                                if (authEpoch == expectedAuthEpoch) {
+                                    credentialStore?.saveCredential(cred.withAccountKey(identity.storageKey))
+                                }
                             }
                         }
                     }.onFailure { err ->
@@ -1030,9 +1041,11 @@ class CloudTuneAppRuntime(
                             }
                             persisted?.let { cred ->
                                 runCatching {
-                                    withContext(ioDispatcher) {
-                                        if (authEpoch == qrAuthEpoch) {
-                                            credentialStore?.saveCredential(cred.withAccountKey(identity.storageKey))
+                                    credentialSaveMutex.withLock {
+                                        withContext(ioDispatcher) {
+                                            if (authEpoch == qrAuthEpoch) {
+                                                credentialStore?.saveCredential(cred.withAccountKey(identity.storageKey))
+                                            }
                                         }
                                     }
                                 }.onFailure { err ->
@@ -1124,9 +1137,11 @@ class CloudTuneAppRuntime(
                 var credentialWarning: String? = null
                 parsed.persistedCredential?.let { cred ->
                     runCatching {
-                        withContext(ioDispatcher) {
-                            if (authEpoch == loginEpoch) {
-                                credentialStore?.saveCredential(cred.withAccountKey(identity.storageKey))
+                        credentialSaveMutex.withLock {
+                            withContext(ioDispatcher) {
+                                if (authEpoch == loginEpoch) {
+                                    credentialStore?.saveCredential(cred.withAccountKey(identity.storageKey))
+                                }
                             }
                         }
                     }.onFailure { err ->
@@ -1221,6 +1236,7 @@ class CloudTuneAppRuntime(
         mirrorThemePrefs(themeMode, dynamicColorEnabled)
         syncDraftsFromCommitted()
         tracks = loaded.tracks
+        libraryMutationSeq += 1L
         shuffleOrderIds = PlaybackQueueResolver.buildShuffleOrder(loaded.tracks, currentTrackId)
         transferSnapshot = loaded.snapshot
         syncQueueAvailabilityToBridge()
@@ -1237,9 +1253,11 @@ class CloudTuneAppRuntime(
 
     fun logout() {
         val previousAccountKey = activeAccountKey
+        var immediateClearError: String? = null
+        val cleanupEpoch: Int
         synchronized(bootstrapLock) {
             authEpoch += 1
-            val cleanupEpoch = authEpoch
+            cleanupEpoch = authEpoch
             isAuthenticated = false
             isBootstrapping = false
             bootstrapDeferred?.cancel()
@@ -1256,10 +1274,18 @@ class CloudTuneAppRuntime(
                 }
                 if (authEpoch != cleanupEpoch || isAuthenticated) return@async
                 runCatching {
-                    withContext(ioDispatcher) {
-                        if (authEpoch == cleanupEpoch && !isAuthenticated) {
-                            credentialStore?.clearCredential()
+                    credentialSaveMutex.withLock {
+                        withContext(ioDispatcher) {
+                            if (authEpoch == cleanupEpoch && !isAuthenticated) {
+                                credentialStore?.clearCredential()
+                            }
                         }
+                    }
+                }.onFailure { err ->
+                    val msg = "清理本地登录凭据失败：${err.message ?: "存储异常"}"
+                    immediateClearError = msg
+                    if (authEpoch == cleanupEpoch && !isAuthenticated) {
+                        setStatus(msg, StatusKind.ERROR)
                     }
                 }
                 if (hasAndroidContext && authEpoch == cleanupEpoch && !isAuthenticated) {
@@ -1315,6 +1341,7 @@ class CloudTuneAppRuntime(
         cloudBrowser = BrowserPaneState()
         videoBrowser = BrowserPaneState()
         tracks = emptyList()
+        libraryMutationSeq += 1L
         libraryViewMode = LibraryViewMode.LIST
         upNextQueue = emptyList()
         shuffleOrderIds = emptyList()
@@ -1344,7 +1371,11 @@ class CloudTuneAppRuntime(
         )
         syncDraftsFromCommitted()
         syncQueueAvailabilityToBridge()
-        setStatus("已退出登录并清理当前会话", StatusKind.INFO)
+        if (immediateClearError == null) {
+            setStatus("已退出登录并清理当前会话", StatusKind.INFO)
+        } else if (authEpoch == cleanupEpoch && !isAuthenticated) {
+            setStatus(immediateClearError, StatusKind.ERROR)
+        }
     }
 
     private suspend fun clearWebViewCookiesAndFlush() {
@@ -1498,6 +1529,9 @@ class CloudTuneAppRuntime(
         }
     }
 
+    private fun libraryMutexFor(accountKey: String): Mutex =
+        librarySaveMutexes.computeIfAbsent(accountKey) { Mutex() }
+
     fun scanMusicLibrary() {
         if (!isAuthenticated) {
             setStatus("请先在云盘目录中设为音乐库", StatusKind.INFO)
@@ -1523,13 +1557,21 @@ class CloudTuneAppRuntime(
                 if (!isAuthenticated || authEpoch != expectedEpoch || activeAccountKey != acct) return@launch
                 val mergedTracks = TrackSummary.mergeCachedMetadata(scanned, tracks)
                 tracks = mergedTracks
+                libraryMutationSeq += 1L
+                val mutationSeq = libraryMutationSeq
                 if (shuffle) {
                     shuffleOrderIds = PlaybackQueueResolver.buildShuffleOrder(mergedTracks, currentTrackId)
                 }
                 syncQueueAvailabilityToBridge()
+                val libMutex = libraryMutexFor(acct)
                 val persistedOk = runCatching {
-                    withContext(ioDispatcher) {
-                        accountStore.saveLibrary(acct, mergedTracks)
+                    libMutex.withLock {
+                        val snapshotToSave = if (libraryMutationSeq == mutationSeq) mergedTracks else tracks
+                        withContext(ioDispatcher) {
+                            if (isAuthenticated && authEpoch == expectedEpoch && activeAccountKey == acct) {
+                                accountStore.saveLibrary(acct, snapshotToSave)
+                            }
+                        }
                     }
                 }.isSuccess
                 if (isAuthenticated && authEpoch == expectedEpoch && activeAccountKey == acct) {
@@ -1668,6 +1710,8 @@ class CloudTuneAppRuntime(
             lyricsDocument = LyricsDocument.empty
             isLoadingLyrics = track.lyricsFileId != null
             duration = track.durationSeconds?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        } else if (!hasSidecarLyricsForCurrentTrack && track.lyricsFileId != null) {
+            isLoadingLyrics = true
         }
         val candidateCacheDest = cm.cacheFile(track.id, track.name)
         val coalesceInFlightPrefetch = !forceStreamProxy && (
@@ -2103,12 +2147,29 @@ class CloudTuneAppRuntime(
         if (updatedInLib == existingInLib) return
         val updatedList = tracks.map { if (it.id == trackId) updatedInLib else it }
         tracks = updatedList
+        libraryMutationSeq += 1L
+        val mutationSeq = libraryMutationSeq
         val capturedEpoch = authEpoch
+        val libMutex = libraryMutexFor(expectedAccount)
         scope.launch {
             runCatching {
-                withContext(ioDispatcher) {
-                    if (isAuthenticated && authEpoch == capturedEpoch && activeAccountKey == expectedAccount) {
-                        accountStore.saveLibrary(expectedAccount, updatedList)
+                libMutex.withLock {
+                    if (
+                        isAuthenticated &&
+                        authEpoch == capturedEpoch &&
+                        activeAccountKey == expectedAccount &&
+                        libraryMutationSeq == mutationSeq
+                    ) {
+                        withContext(ioDispatcher) {
+                            if (
+                                isAuthenticated &&
+                                authEpoch == capturedEpoch &&
+                                activeAccountKey == expectedAccount &&
+                                libraryMutationSeq == mutationSeq
+                            ) {
+                                accountStore.saveLibrary(expectedAccount, updatedList)
+                            }
+                        }
                     }
                 }
             }
@@ -2127,7 +2188,7 @@ class CloudTuneAppRuntime(
         val capturedEpoch = authEpoch
         return scope.launch {
             try {
-                if (lyricsId != null) {
+                if (lyricsId != null && !hasSidecarLyricsForCurrentTrack) {
                     val safeId = Cloud189Protocol.sanitizeFileName(lyricsId)
                     val lrcBytes = runCatching {
                         fetchSidecarBytesCached(
@@ -2164,6 +2225,7 @@ class CloudTuneAppRuntime(
                 if (
                     coverId != null &&
                     !hasEmbeddedArtworkForCurrentTrack &&
+                    nowPlayingArtwork == null &&
                     playbackGeneration == expectedGen &&
                     currentTrackId == track.id
                 ) {

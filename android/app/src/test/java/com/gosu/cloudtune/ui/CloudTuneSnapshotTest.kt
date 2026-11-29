@@ -951,4 +951,242 @@ class CloudTuneSnapshotTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    private fun renderAndAssertLyricsAndAlbumsVariants(
+        formFactor: String,
+        widthPx: Int,
+        heightPx: Int
+    ) {
+        val fixture = locateFixture()
+        val writeSnapshots = System.getenv("CLOUDTUNE_RENDER_SNAPSHOTS") == "1"
+        val outBase = File("build/outputs/snapshots/$formFactor")
+
+        data class VariantSpec(
+            val fileStem: String,
+            val scene: SnapshotScene,
+            val configure: (CloudTuneAppRuntime) -> Unit
+        )
+
+        val variants = listOf(
+            VariantSpec(
+                fileStem = "03b-music-albums",
+                scene = SnapshotScene.MUSIC,
+                configure = { rt ->
+                    rt.libraryViewMode = LibraryViewMode.ALBUMS
+                    assertEquals(3, rt.visibleAlbumGroups.size)
+                }
+            ),
+            VariantSpec(
+                fileStem = "09b-now-playing-lyrics",
+                scene = SnapshotScene.NOW_PLAYING,
+                configure = { rt ->
+                    rt.nowPlayingPaneTab = NowPlayingPaneTab.LYRICS
+                    assertEquals("24-bit / 96 kHz · FLAC", rt.nowPlayingQualityBadge)
+                    assertTrue(rt.lyricsDocument.isSynchronized)
+                    assertEquals(10, rt.lyricsDocument.lines.size)
+                    assertEquals(4, rt.lyricsDocument.activeLineIndex(rt.currentTime))
+                }
+            )
+        )
+
+        for ((themeFolder, themeMode, expectDark) in listOf(
+            Triple("light", AppearanceMode.LIGHT, false),
+            Triple("dark", AppearanceMode.DARK, true)
+        )) {
+            val targetDir = if (writeSnapshots) File(outBase, themeFolder).apply { mkdirs() } else null
+            for (variant in variants) {
+                val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+                try {
+                    val activity = controller.get()
+                    activity.enableEdgeToEdge()
+                    val rt = CloudTuneAppRuntime.fixture(variant.scene, fixture, appearanceMode = themeMode)
+                    variant.configure(rt)
+                    val vm = CloudTuneViewModel(runtime = rt)
+                    activity.setContent {
+                        CloudTuneRootApp(viewModel = vm)
+                    }
+
+                    val decor = activity.window.decorView
+                    repeat(3) {
+                        Shadows.shadowOf(Looper.getMainLooper()).idle()
+                        decor.measure(
+                            View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                        )
+                        decor.layout(0, 0, widthPx, heightPx)
+                    }
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+                    val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+                    decor.draw(Canvas(bitmap))
+
+                    if (targetDir != null) {
+                        val outFile = File(targetDir, "${variant.fileStem}.png")
+                        FileOutputStream(outFile).use { out ->
+                            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        }
+                        assertTrue("PNG file must exist and be non-trivial", outFile.length() > 4096L)
+                    }
+
+                    val pixels = IntArray(widthPx * heightPx)
+                    bitmap.getPixels(pixels, 0, widthPx, 0, 0, widthPx, heightPx)
+                    var count = 0
+                    var sum = 0.0
+                    var sumSq = 0.0
+                    var edges = 0
+                    for (y in 0 until heightPx step 2) {
+                        val row = y * widthPx
+                        var prev: Double? = null
+                        for (x in 0 until widthPx step 2) {
+                            val c = pixels[row + x]
+                            val r = ((c shr 16) and 0xFF) / 255.0
+                            val g = ((c shr 8) and 0xFF) / 255.0
+                            val b = (c and 0xFF) / 255.0
+                            val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                            count += 1
+                            sum += lum
+                            sumSq += lum * lum
+                            if (prev != null && abs(lum - prev) >= 0.20) edges += 1
+                            prev = lum
+                        }
+                    }
+                    bitmap.recycle()
+
+                    val mean = sum / count
+                    val stdDev = sqrt((sumSq / count - mean * mean).coerceAtLeast(0.0))
+                    assertTrue("$formFactor $themeFolder ${variant.fileStem} stdDev=$stdDev too flat", stdDev > 0.03)
+                    assertTrue("$formFactor $themeFolder ${variant.fileStem} edges=$edges too low", edges > 250)
+                    if (expectDark) {
+                        assertTrue("$formFactor dark ${variant.fileStem} mean=$mean too bright", mean < 0.35)
+                    } else {
+                        assertTrue("$formFactor light ${variant.fileStem} mean=$mean too dark", mean > 0.55)
+                    }
+                } finally {
+                    controller.pause().stop().destroy()
+                }
+            }
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-xxhdpi")
+    fun verifyPhoneSyncedLyricsAndAlbumGridLightAndDarkRender() {
+        renderAndAssertLyricsAndAlbumsVariants(formFactor = "phone", widthPx = 1080, heightPx = 2400)
+    }
+
+    @Test
+    @Config(qualifiers = "w1024dp-h768dp-mdpi")
+    fun verifyTabletSyncedLyricsAndAlbumGridLightAndDarkRender() {
+        renderAndAssertLyricsAndAlbumsVariants(formFactor = "tablet", widthPx = 1024, heightPx = 768)
+    }
+
+    @Test
+    fun verifyProgressiveBootstrapSkipPreviousRestartAndCloudFolderQueue(): Unit = kotlinx.coroutines.runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-v13-runtime").toFile()
+        try {
+            val listFilesCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val simulate429 = java.util.concurrent.atomic.AtomicBoolean(true)
+            val transport = object : com.gosu.cloudtune.core.CloudHttpTransport {
+                override suspend fun send(
+                    url: String,
+                    method: String,
+                    headers: Map<String, String>,
+                    formBody: List<Pair<String, String>>?
+                ): com.gosu.cloudtune.core.CloudHttpResponse {
+                    return when {
+                        url.contains("listFiles.action") -> {
+                            listFilesCount.incrementAndGet()
+                            if (simulate429.get()) {
+                                com.gosu.cloudtune.core.CloudHttpResponse(429, mapOf("retry-after" to "15"), ByteArray(0))
+                            } else {
+                                val b = """{"res_code":0,"fileListAO":{"count":2,"folderList":[],"fileList":[{"id":"c-a1","name":"01. Prelude.flac","size":1024},{"id":"c-a2","name":"02. Fugue.flac","size":2048}]}}"""
+                                com.gosu.cloudtune.core.CloudHttpResponse(200, emptyMap(), b.toByteArray(Charsets.UTF_8))
+                            }
+                        }
+                        url.contains("getFileDownloadUrl.action") -> {
+                            val b = """{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/audio.flac"}"""
+                            com.gosu.cloudtune.core.CloudHttpResponse(200, emptyMap(), b.toByteArray(Charsets.UTF_8))
+                        }
+                        else -> com.gosu.cloudtune.core.CloudHttpResponse(200, emptyMap(), "{}".toByteArray(Charsets.UTF_8))
+                    }
+                }
+                override fun importCookieHeader(domainUrl: String, cookieHeader: String?) {}
+                override fun clearCookies() {}
+            }
+
+            var storedCred = com.gosu.cloudtune.core.PersistedRefreshCredential.createOrNull(
+                refreshToken = "rt_v13",
+                accountName = "v13@example.invalid",
+                accessToken = "at_v13",
+                sessionKey = "sk_tier1",
+                sessionSecret = "ss_tier1"
+            )
+            val memCredStore = object : com.gosu.cloudtune.data.CredentialStore {
+                override fun loadCredential() = storedCred
+                override fun saveCredential(credential: com.gosu.cloudtune.core.PersistedRefreshCredential) { storedCred = credential }
+                override fun clearCredential() { storedCred = null }
+            }
+
+            val runtime = CloudTuneAppRuntime(
+                appContext = null,
+                cloudClient = com.gosu.cloudtune.core.Cloud189Client(transport),
+                accountStore = com.gosu.cloudtune.data.AccountStore(tempRoot),
+                credentialStore = memCredStore,
+                limiter = com.gosu.cloudtune.core.GlobalTransferLimiter(4),
+                enableLiveLoops = true,
+                dispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+                ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined
+            )
+            try {
+                // 1) Transient HTTP 429 on cold-start sets canRetryStoredSessionRestore = true
+                runtime.bootstrap().await()
+                assertFalse(runtime.isAuthenticated)
+                assertTrue(runtime.canRetryStoredSessionRestore)
+                assertEquals(1, listFilesCount.get())
+
+                // 2) retrySessionRestore() recovers via Tier 1 and reuses initialRootBrowse without duplicate listFiles
+                simulate429.set(false)
+                runtime.retrySessionRestore().await()
+                assertTrue(runtime.isAuthenticated)
+                assertFalse(runtime.canRetryStoredSessionRestore)
+                assertEquals("Tier 1 restore must reuse initialRootBrowse with zero extra listFiles calls", 2, listFilesCount.get())
+                assertEquals(2, runtime.cloudBrowser.payload?.audioFiles?.size)
+                assertEquals(2, runtime.videoBrowser.payload?.audioFiles?.size)
+
+                // 3) playTrackFromCloudFolder queues remaining folder tracks automatically
+                runtime.updatePlaybackMode(com.gosu.cloudtune.core.PlaybackMode.STREAM_CACHE)
+                val folderAudios = runtime.cloudBrowser.payload!!.audioFiles
+                runtime.playTrackFromCloudFolder(folderAudios[0], folderAudios)
+                assertEquals("c-a1", runtime.currentTrackId)
+                assertEquals(listOf("c-a2"), runtime.upNextQueue.map { it.id })
+
+                // 4) Skip-previous >= 3.5s restart threshold syncs bridge and seeks to 0:00 instead of changing track
+                runtime.clearUpNextQueue()
+                runtime.tracks = folderAudios
+                runtime.shuffle = false
+                runtime.loopMode = com.gosu.cloudtune.core.LoopMode.OFF
+                runtime.playTrack(folderAudios[0])
+                assertEquals("c-a1", runtime.currentTrackId)
+                assertFalse(runtime.canSkipPrevious)
+                assertFalse(com.gosu.cloudtune.media.PlaybackSessionBridge.canSkipPrevious)
+
+                runtime.duration = 180.0
+                runtime.seekTo(5.0)
+                assertTrue(runtime.canSkipPrevious)
+                assertTrue(com.gosu.cloudtune.media.PlaybackSessionBridge.canSkipPrevious)
+
+                runtime.playAdjacent(-1)
+                assertEquals("c-a1", runtime.currentTrackId)
+                assertEquals(0.0, runtime.currentTime, 0.001)
+                assertFalse(runtime.canSkipPrevious)
+                assertFalse(com.gosu.cloudtune.media.PlaybackSessionBridge.canSkipPrevious)
+            } finally {
+                runtime.logout()
+                runtime.cookieCleanupDeferred?.await()
+                runtime.streamServer?.close()
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

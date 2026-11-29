@@ -7,6 +7,8 @@ import com.gosu.cloudtune.core.ModuleTab
 import com.gosu.cloudtune.core.RepresentativeFixture
 import com.gosu.cloudtune.core.SnapshotScene
 import com.gosu.cloudtune.data.AccountStore
+import com.gosu.cloudtune.media.LyricsDocument
+import com.gosu.cloudtune.media.LyricsParser
 import com.gosu.cloudtune.media.QrCodeHelper
 import java.io.File
 import java.util.UUID
@@ -70,6 +72,8 @@ fun CloudTuneAppRuntime.Companion.fixture(
             rt.nowPlayingTitle = fixture.nowPlayingTitle
             rt.nowPlayingArtist = fixture.nowPlayingArtist
             rt.nowPlayingAlbum = fixture.nowPlayingAlbum
+            rt.nowPlayingQualityBadge = fixture.qualityBadge
+            rt.lyricsDocument = fixture.lyricsLrc?.let { LyricsParser.parse(it) } ?: LyricsDocument.empty
             rt.isPlaying = scene != SnapshotScene.ERROR_BANNER && fixture.isPlaying
             rt.currentTime = fixture.currentTimeSeconds
             rt.duration = fixture.durationSeconds

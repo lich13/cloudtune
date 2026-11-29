@@ -50,8 +50,26 @@ public struct IOSRootView: View {
                 iosLoginStage(palette: palette)
             } else if horizontalSizeClass == .regular {
                 ipadSplitLayout(palette: palette)
+                    .fullScreenCover(isPresented: $viewModel.isShowingNowPlaying) {
+                        IOSFullPlayerView(
+                            viewModel: viewModel,
+                            palette: palette,
+                            onHaptic: { hapticCounter += 1 }
+                        )
+                        .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
+                    }
             } else {
                 iphoneAdaptiveLayout(palette: palette)
+                    .sheet(isPresented: $viewModel.isShowingNowPlaying) {
+                        IOSFullPlayerView(
+                            viewModel: viewModel,
+                            palette: palette,
+                            onHaptic: { hapticCounter += 1 }
+                        )
+                        .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
+                        .presentationDetents([.large])
+                        .presentationDragIndicator(.visible)
+                    }
             }
         }
         .tint(palette.accent)
@@ -59,15 +77,6 @@ public struct IOSRootView: View {
         .sensoryFeedback(.selection, trigger: hapticCounter)
         .sheet(isPresented: $viewModel.isShowingWebLoginSheet) {
             TianyiWebLoginSheet(viewModel: viewModel)
-        }
-        .sheet(isPresented: $viewModel.isShowingNowPlaying) {
-            IOSFullPlayerView(
-                viewModel: viewModel,
-                palette: palette,
-                onHaptic: { hapticCounter += 1 }
-            )
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $isShowingFolderPicker, onDismiss: {
             pendingExportTrack = nil
@@ -176,13 +185,7 @@ public struct IOSRootView: View {
         ScrollView {
             VStack(spacing: 20) {
                 VStack(spacing: 8) {
-                    ArtworkView(
-                        artworkData: nil,
-                        seedText: "CloudTune",
-                        size: 60,
-                        cornerRadius: 16,
-                        palette: palette
-                    )
+                    CloudTuneBrandMarkView(size: 62, cornerRadius: 16)
                     Text("CloudTune")
                         .font(.system(size: 26, weight: .bold))
                         .foregroundStyle(palette.inkPrimary)
@@ -242,11 +245,21 @@ public struct IOSRootView: View {
                             }
                         }
 
-                        if viewModel.credentialIssue != nil {
+                        if viewModel.canRetryStoredSessionRestore {
+                            SecondaryActionButton(
+                                "重试恢复登录",
+                                systemImage: "arrow.clockwise",
+                                palette: palette,
+                                isDisabled: viewModel.isBootstrapping || viewModel.busyLabel != nil
+                            ) {
+                                Task { await viewModel.retrySessionRestore() }
+                            }
+                        } else if viewModel.credentialIssue != nil {
                             SecondaryActionButton(
                                 "重试读取钥匙串",
                                 systemImage: "key.fill",
-                                palette: palette
+                                palette: palette,
+                                isDisabled: viewModel.isBootstrapping || viewModel.busyLabel != nil
                             ) {
                                 Task { await viewModel.bootstrap(userInitiatedKeychainRetry: true) }
                             }
@@ -575,11 +588,11 @@ public struct IOSRootView: View {
             VStack(spacing: 0) {
                 ipadMusicSearchBar(palette: palette)
                 Divider().overlay(palette.separator)
-                iosMusicTrackList(palette: palette)
+                iosMusicPrimarySurface(palette: palette)
             }
             .background(palette.canvasBackground)
         } else {
-            iosMusicTrackList(palette: palette)
+            iosMusicPrimarySurface(palette: palette)
                 .searchable(
                     text: $viewModel.searchQuery,
                     placement: .navigationBarDrawer(displayMode: .always),
@@ -589,44 +602,102 @@ public struct IOSRootView: View {
     }
 
     @ViewBuilder
-    private func ipadMusicSearchBar(palette: CloudTunePalette) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(palette.inkTertiary)
+    private func iosMusicPrimarySurface(palette: CloudTunePalette) -> some View {
+        switch viewModel.libraryViewMode {
+        case .list:
+            iosMusicTrackList(palette: palette)
+        case .albums:
+            iosMusicAlbumGrid(palette: palette)
+        }
+    }
 
-            TextField("搜索曲目或目录", text: $viewModel.searchQuery)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .font(.system(size: 14))
-                .foregroundStyle(palette.inkPrimary)
-                .focused($isIPadSearchFocused)
-                .submitLabel(.search)
-
-            if !viewModel.searchQuery.isEmpty {
+    @ViewBuilder
+    private func iosLibraryModePicker(palette: CloudTunePalette) -> some View {
+        HStack(spacing: 2) {
+            ForEach(LibraryViewMode.allCases) { mode in
+                let isSelected = viewModel.libraryViewMode == mode
+                let iconName = mode == .list ? "list.bullet" : "square.grid.2x2"
                 Button {
-                    viewModel.searchQuery = ""
+                    guard viewModel.libraryViewMode != mode else { return }
+                    hapticCounter += 1
+                    viewModel.libraryViewMode = mode
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundStyle(palette.inkTertiary)
-                        .padding(4)
-                        .contentShape(Rectangle())
+                    HStack(spacing: 4) {
+                        Image(systemName: iconName)
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(mode.title)
+                            .font(.system(size: 12.5, weight: .bold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(isSelected ? palette.primaryForeground : palette.inkSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background {
+                        if isSelected {
+                            Capsule()
+                                .fill(palette.primaryGradient)
+                        }
+                    }
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 6))
-                .accessibilityLabel("清除搜索词")
+                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 14))
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(3)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(palette.inputSurface)
+            Capsule()
+                .fill(palette.surfaceSecondary)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(palette.cardBorder, lineWidth: 0.8)
+            Capsule()
+                .strokeBorder(palette.cardBorder, lineWidth: 1)
         )
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    @ViewBuilder
+    private func ipadMusicSearchBar(palette: CloudTunePalette) -> some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(palette.inkTertiary)
+
+                TextField("搜索曲目或目录", text: $viewModel.searchQuery)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.system(size: 14))
+                    .foregroundStyle(palette.inkPrimary)
+                    .focused($isIPadSearchFocused)
+                    .submitLabel(.search)
+
+                if !viewModel.searchQuery.isEmpty {
+                    Button {
+                        viewModel.searchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(palette.inkTertiary)
+                            .padding(4)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 6))
+                    .accessibilityLabel("清除搜索词")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(palette.inputSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(palette.cardBorder, lineWidth: 0.8)
+            )
+
+            iosLibraryModePicker(palette: palette)
+        }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(palette.surfacePrimary)
@@ -642,12 +713,17 @@ public struct IOSRootView: View {
     }
 
     @ViewBuilder
-    private func iosMusicTrackList(palette: CloudTunePalette) -> some View {
-        List {
-            iosStatusRow(palette: palette)
+    private func iosMusicControlToolbar(palette: CloudTunePalette, includeModePicker: Bool) -> some View {
+        let loopTitle: String = switch viewModel.loopMode {
+        case .off: "不循环"
+        case .all: "列表循环"
+        case .one: "单曲循环"
+        }
 
-            Section {
+        if includeModePicker {
+            ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
+                    iosLibraryModePicker(palette: palette)
                     ToggleChipButton(
                         "随机播放",
                         systemImage: "shuffle",
@@ -656,11 +732,6 @@ public struct IOSRootView: View {
                     ) {
                         hapticCounter += 1
                         viewModel.toggleShuffle()
-                    }
-                    let loopTitle: String = switch viewModel.loopMode {
-                    case .off: "不循环"
-                    case .all: "列表循环"
-                    case .one: "单曲循环"
                     }
                     ToggleChipButton(
                         loopTitle,
@@ -671,14 +742,81 @@ public struct IOSRootView: View {
                         hapticCounter += 1
                         viewModel.cycleLoopMode()
                     }
-                    Spacer()
+                    Spacer(minLength: 6)
                     SecondaryActionButton("扫描", systemImage: "arrow.clockwise", palette: palette) {
                         Task { await viewModel.scanMusicLibrary() }
                     }
                 }
-                .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        iosLibraryModePicker(palette: palette)
+                        Spacer(minLength: 6)
+                        SecondaryActionButton("扫描", systemImage: "arrow.clockwise", palette: palette) {
+                            Task { await viewModel.scanMusicLibrary() }
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        ToggleChipButton(
+                            "随机播放",
+                            systemImage: "shuffle",
+                            isActive: viewModel.shuffle,
+                            palette: palette
+                        ) {
+                            hapticCounter += 1
+                            viewModel.toggleShuffle()
+                        }
+                        ToggleChipButton(
+                            loopTitle,
+                            systemImage: viewModel.loopMode == .one ? "repeat.1" : "repeat",
+                            isActive: viewModel.loopMode != .off,
+                            palette: palette
+                        ) {
+                            hapticCounter += 1
+                            viewModel.cycleLoopMode()
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+        } else {
+            HStack(spacing: 8) {
+                ToggleChipButton(
+                    "随机播放",
+                    systemImage: "shuffle",
+                    isActive: viewModel.shuffle,
+                    palette: palette
+                ) {
+                    hapticCounter += 1
+                    viewModel.toggleShuffle()
+                }
+                ToggleChipButton(
+                    loopTitle,
+                    systemImage: viewModel.loopMode == .one ? "repeat.1" : "repeat",
+                    isActive: viewModel.loopMode != .off,
+                    palette: palette
+                ) {
+                    hapticCounter += 1
+                    viewModel.cycleLoopMode()
+                }
+                Spacer()
+                SecondaryActionButton("扫描", systemImage: "arrow.clockwise", palette: palette) {
+                    Task { await viewModel.scanMusicLibrary() }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func iosMusicTrackList(palette: CloudTunePalette) -> some View {
+        List {
+            iosStatusRow(palette: palette)
+
+            Section {
+                iosMusicControlToolbar(palette: palette, includeModePicker: horizontalSizeClass != .regular)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
             }
 
             Section {
@@ -713,30 +851,199 @@ public struct IOSRootView: View {
     }
 
     @ViewBuilder
-    private func iosTrackListRow(track: TrackSummary, palette: CloudTunePalette) -> some View {
-        let isCurrent = track.id == viewModel.currentTrackId
+    private func iosMusicAlbumGrid(palette: CloudTunePalette) -> some View {
+        let albums = viewModel.visibleAlbumGroups
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if let status = viewModel.settingsValidationError ?? viewModel.busyLabel ?? viewModel.statusMessage,
+                   !status.isEmpty {
+                    let isErr = viewModel.settingsValidationError != nil
+                        || (viewModel.busyLabel == nil && viewModel.statusKind == .error)
+                    SubtleStatusBanner(
+                        message: status,
+                        isError: isErr,
+                        busyLabel: viewModel.busyLabel,
+                        palette: palette,
+                        onDismiss: { viewModel.statusMessage = nil }
+                    )
+                }
+
+                iosMusicControlToolbar(palette: palette, includeModePicker: horizontalSizeClass != .regular)
+
+                Text("\(viewModel.committedSettings.musicFolder?.name ?? "未设目录") · \(albums.count) 张专辑 · \(viewModel.visibleTracks.count) 首")
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(palette.inkTertiary)
+                    .padding(.horizontal, 2)
+
+                if albums.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("暂无匹配专辑")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(palette.inkPrimary)
+                        Text("前往「云盘」标签页进入音乐目录并点击「设为音乐库」即可自动扫描。")
+                            .font(.system(size: 13))
+                            .foregroundStyle(palette.inkSecondary)
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.surfacePrimary))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
+                } else {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 152), spacing: 14)],
+                        spacing: 16
+                    ) {
+                        ForEach(albums) { album in
+                            iosAlbumGridCard(album: album, palette: palette)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 20)
+        }
+        .background(palette.canvasBackground)
+        .refreshable {
+            await viewModel.scanMusicLibrary(showBusy: false)
+        }
+    }
+
+    @ViewBuilder
+    private func iosAlbumGridCard(album: AlbumGroup, palette: CloudTunePalette) -> some View {
+        let isCurrentAlbum = viewModel.currentTrackId.map { currentId in
+            album.tracks.contains(where: { $0.id == currentId })
+        } ?? false
+
         Button {
             hapticCounter += 1
+            Task {
+                await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                Color.clear
+                    .aspectRatio(1, contentMode: .fit)
+                    .overlay {
+                        GeometryReader { geo in
+                            let side = max(64, min(geo.size.width, geo.size.height))
+                            ZStack(alignment: .bottomTrailing) {
+                                ArtworkView(
+                                    artworkData: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkData : nil,
+                                    seedText: album.title,
+                                    size: side,
+                                    cornerRadius: 14,
+                                    palette: palette
+                                )
+                                Image(systemName: isCurrentAlbum && viewModel.isPlaying ? "speaker.wave.2.fill" : "play.fill")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                    .foregroundStyle(palette.primaryForeground)
+                                    .frame(width: 28, height: 28)
+                                    .background(Circle().fill(palette.accent))
+                                    .shadow(color: Color.black.opacity(palette.isDark ? 0.35 : 0.14), radius: 5, x: 0, y: 2)
+                                    .padding(8)
+                            }
+                            .frame(width: geo.size.width, height: geo.size.height)
+                        }
+                    }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(album.title)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(isCurrentAlbum ? palette.accent : palette.inkPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    HStack(spacing: 6) {
+                        Text(album.subtitle)
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(palette.inkSecondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        QualitySpecBadge(
+                            qualityBadge: album.leadTrack.qualityBadge,
+                            track: album.leadTrack,
+                            palette: palette
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(isCurrentAlbum ? palette.rowActiveSurface : palette.surfacePrimary)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(isCurrentAlbum ? palette.rowActiveBorder : palette.cardBorder, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 16, pressScale: 0.985))
+        .contextMenu {
+            Button {
+                Task {
+                    await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks)
+                }
+            } label: {
+                Label("按序播放整张专辑", systemImage: "play.fill")
+            }
+            Button {
+                for item in album.tracks {
+                    viewModel.appendToQueue(item)
+                }
+            } label: {
+                Label("全部加入待播队列", systemImage: "text.append")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func iosTrackListRow(
+        track: TrackSummary,
+        palette: CloudTunePalette,
+        onPlay: (() -> Void)? = nil
+    ) -> some View {
+        let isCurrent = track.id == viewModel.currentTrackId
+        let subtitleSegments = [
+            track.displayArtist,
+            track.folderPath.trimmedNilIfEmpty,
+            CloudTuneFormatters.formatBytes(track.sizeBytes)
+        ].compactMap { $0 }
+        let triggerPlay: () -> Void = onPlay ?? {
             Task { await viewModel.playTrack(track) }
+        }
+
+        Button {
+            hapticCounter += 1
+            triggerPlay()
         } label: {
             HStack(spacing: 12) {
                 ArtworkView(
                     artworkData: isCurrent ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                    seedText: track.name,
+                    seedText: track.displayTitle,
                     size: 40,
                     cornerRadius: 8,
                     palette: palette
                 )
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(track.name)
+                        Text(track.displayTitle)
                             .font(.system(size: 14, weight: isCurrent ? .bold : .semibold))
                             .foregroundStyle(isCurrent ? palette.accent : palette.inkPrimary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        LosslessBadge(track: track, palette: palette)
+                        QualitySpecBadge(
+                            qualityBadge: (isCurrent ? viewModel.nowPlayingMetadata?.qualityBadge : nil) ?? track.qualityBadge,
+                            track: track,
+                            palette: palette
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
                     }
-                    Text("\(track.folderPath) · \(CloudTuneFormatters.formatBytes(track.sizeBytes))")
+                    Text(subtitleSegments.joined(separator: " · "))
                         .font(.system(size: 12).monospacedDigit())
                         .foregroundStyle(palette.inkTertiary)
                         .lineLimit(1)
@@ -774,7 +1081,7 @@ public struct IOSRootView: View {
         }
         .contextMenu {
             Button {
-                Task { await viewModel.playTrack(track) }
+                triggerPlay()
             } label: {
                 Label("立即播放", systemImage: "play.fill")
             }
@@ -972,7 +1279,11 @@ public struct IOSRootView: View {
             if !audios.isEmpty {
                 Section {
                     ForEach(audios) { track in
-                        iosTrackListRow(track: track, palette: palette)
+                        iosTrackListRow(track: track, palette: palette) {
+                            Task {
+                                await viewModel.playTrackFromCloudFolder(track, folderAudioFiles: audios)
+                            }
+                        }
                     }
                 } header: {
                     Text("目录音频 (\(audios.count))")
@@ -1379,7 +1690,7 @@ package struct IOSMiniPlayerBarView: View {
 
     package var body: some View {
         let track = viewModel.currentTrack
-        let title = viewModel.nowPlayingMetadata?.title ?? track?.name ?? "点击选择或随机播放"
+        let title = viewModel.nowPlayingMetadata?.title.trimmedNilIfEmpty ?? track?.displayTitle ?? "点击选择或随机播放"
 
         HStack(spacing: 10) {
             Button {
@@ -1631,20 +1942,33 @@ package struct IPadNowPlayingInspectorView: View {
 
     package var body: some View {
         let track = viewModel.currentTrack
-        let title = viewModel.nowPlayingMetadata?.title ?? track?.name ?? "未选择曲目"
+        let title = viewModel.nowPlayingMetadata?.title.trimmedNilIfEmpty ?? track?.displayTitle ?? "未选择曲目"
         let subtitle = [
             viewModel.nowPlayingMetadata?.artist,
-            viewModel.nowPlayingMetadata?.album ?? track?.folderPath
+            viewModel.nowPlayingMetadata?.album ?? track?.displayAlbum
         ]
-        .compactMap { $0?.isEmpty == false ? $0 : nil }
+        .compactMap { $0?.trimmedNilIfEmpty }
         .joined(separator: " · ")
 
-        VStack(spacing: 14) {
-            HStack {
+        VStack(spacing: 12) {
+            HStack(spacing: 6) {
                 Text("正在播放")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(palette.inkPrimary)
                 Spacer()
+                Button {
+                    onHaptic()
+                    viewModel.isShowingNowPlaying = true
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(palette.inkSecondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 8))
+                .accessibilityLabel("全屏播放页")
+
                 AirPlayRoutePicker(tint: UIColor(palette.inkSecondary))
                     .frame(width: 28, height: 28)
             }
@@ -1653,32 +1977,32 @@ package struct IPadNowPlayingInspectorView: View {
                 onHaptic()
                 viewModel.isShowingNowPlaying = true
             } label: {
-                VStack(spacing: 14) {
-                    ArtworkView(
+                VStack(spacing: 12) {
+                    ElevatedArtworkView(
                         artworkData: viewModel.nowPlayingMetadata?.artworkData,
                         seedText: title,
-                        size: 168,
+                        size: 152,
                         cornerRadius: 18,
+                        isPlaying: viewModel.isPlaying,
+                        artworkPalette: viewModel.artworkPalette,
                         palette: palette
                     )
-                    .scaleEffect(viewModel.isPlaying ? 1.0 : 0.94)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.78), value: viewModel.isPlaying)
 
                     VStack(spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(title)
-                                .font(.system(size: 15, weight: .bold))
-                                .foregroundStyle(palette.inkPrimary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            if let track {
-                                LosslessBadge(track: track, palette: palette)
-                            }
-                        }
+                        Text(title)
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(palette.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                         Text(subtitle.isEmpty ? "选择左侧曲目开始播放" : subtitle)
                             .font(.system(size: 12))
                             .foregroundStyle(palette.inkSecondary)
                             .lineLimit(1)
+                        QualitySpecBadge(
+                            qualityBadge: viewModel.nowPlayingMetadata?.qualityBadge ?? track?.qualityBadge,
+                            track: track,
+                            palette: palette
+                        )
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -1762,65 +2086,124 @@ package struct IPadNowPlayingInspectorView: View {
 
             Divider().overlay(palette.separator)
 
-            HStack {
-                Text("待播队列 (\(viewModel.upcomingTracks.count))")
-                    .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(palette.inkSecondary)
-                Spacer()
-                if !viewModel.upNextQueue.isEmpty {
-                    Button {
-                        viewModel.clearUpNextQueue()
-                    } label: {
-                        Text("清空插播")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(palette.accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
+            HStack(spacing: 8) {
+                HStack(spacing: 2) {
+                    ForEach(InspectorTab.allCases) { tab in
+                        let isSelected = viewModel.inspectorTab == tab
+                        let icon = tab == .lyrics ? "quote.bubble" : "list.bullet"
+                        Button {
+                            guard viewModel.inspectorTab != tab else { return }
+                            onHaptic()
+                            viewModel.inspectorTab = tab
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: icon)
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(tab.title)
+                                    .font(.system(size: 12, weight: .bold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(isSelected ? palette.primaryForeground : palette.inkSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5.5)
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(palette.primaryGradient)
+                                }
+                            }
                             .contentShape(Rectangle())
+                        }
+                        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 13))
                     }
-                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 6))
+                }
+                .padding(3)
+                .background(Capsule().fill(palette.surfaceSecondary))
+                .overlay(Capsule().strokeBorder(palette.cardBorder, lineWidth: 1))
+                .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 4)
+
+                if viewModel.inspectorTab == .queue {
+                    if !viewModel.upNextQueue.isEmpty {
+                        Button {
+                            viewModel.clearUpNextQueue()
+                        } label: {
+                            Text("清空插播")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 6))
+                    } else {
+                        Text("\(viewModel.upcomingTracks.count) 首")
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(palette.inkTertiary)
+                            .lineLimit(1)
+                    }
                 }
             }
 
-            ScrollView {
-                VStack(spacing: 6) {
-                    ForEach(viewModel.upcomingTracks) { item in
-                        let isManual = viewModel.isManualUpNext(trackId: item.id)
-                        Button {
-                            Task { await viewModel.playFromUpcomingQueue(item) }
-                        } label: {
-                            HStack(spacing: 8) {
-                                ArtworkView(
-                                    artworkData: nil,
-                                    seedText: item.name,
-                                    size: 30,
-                                    cornerRadius: 6,
-                                    palette: palette
-                                )
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.name)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(palette.inkPrimary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Text(isManual ? "插播 · \(item.folderPath)" : item.folderPath)
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(isManual ? palette.accent : palette.inkTertiary)
-                                        .lineLimit(1)
+            if viewModel.inspectorTab == .lyrics {
+                SyncedLyricsView(
+                    timeline: viewModel.timeline,
+                    document: viewModel.lyricsDocument,
+                    isLoading: viewModel.isLoadingLyrics,
+                    palette: palette,
+                    isImmersiveLightOnDark: false,
+                    fontScale: 0.92
+                ) { sec in
+                    await viewModel.seekPlayback(to: sec)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(palette.surfaceSecondary.opacity(palette.isDark ? 0.55 : 0.65))
+                )
+            } else {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(viewModel.upcomingTracks) { item in
+                            let isManual = viewModel.isManualUpNext(trackId: item.id)
+                            Button {
+                                Task { await viewModel.playFromUpcomingQueue(item) }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    ArtworkView(
+                                        artworkData: nil,
+                                        seedText: item.displayTitle,
+                                        size: 30,
+                                        cornerRadius: 6,
+                                        palette: palette
+                                    )
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.displayTitle)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .foregroundStyle(palette.inkPrimary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Text(isManual ? "插播 · \(item.folderPath)" : item.folderPath)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(isManual ? palette.accent : palette.inkTertiary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 4)
                                 }
-                                Spacer(minLength: 4)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(palette.surfaceSecondary)
+                                )
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(palette.surfaceSecondary)
-                            )
-                            .contentShape(Rectangle())
+                            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 8, pressScale: 0.992))
                         }
-                        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 8, pressScale: 0.992))
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .padding(16)
@@ -1836,233 +2219,599 @@ package struct IOSFullPlayerView: View {
 
     package var body: some View {
         let track = viewModel.currentTrack
-        let title = viewModel.nowPlayingMetadata?.title ?? track?.name ?? "未选择曲目"
+        let title = viewModel.nowPlayingMetadata?.title.trimmedNilIfEmpty ?? track?.displayTitle ?? "未选择曲目"
         let artistLine = [
             viewModel.nowPlayingMetadata?.artist,
-            viewModel.nowPlayingMetadata?.album ?? track?.folderPath
+            viewModel.nowPlayingMetadata?.album ?? track?.displayAlbum
         ]
-        .compactMap { $0?.isEmpty == false ? $0 : nil }
+        .compactMap { $0?.trimmedNilIfEmpty }
         .joined(separator: " · ")
 
-        ScrollView {
-            VStack(spacing: 20) {
-                HStack {
-                    Button {
-                        viewModel.isShowingNowPlaying = false
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(palette.inkSecondary)
-                            .frame(width: 40, height: 40)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 20))
+        ZStack {
+            FluidArtworkBackdropView(
+                artworkData: viewModel.nowPlayingMetadata?.artworkData,
+                artworkPalette: viewModel.artworkPalette,
+                palette: palette,
+                forceDarkTheater: false
+            )
+            .ignoresSafeArea()
 
-                    Spacer()
-                    Text("正在播放")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(palette.inkSecondary)
-                    Spacer()
-
-                    AirPlayRoutePicker(tint: UIColor(palette.inkPrimary))
-                        .frame(width: 36, height: 36)
+            GeometryReader { geo in
+                if geo.size.width >= 760 {
+                    wideSplitStage(size: geo.size, track: track, title: title, artistLine: artistLine)
+                } else {
+                    compactPortraitStage(size: geo.size, track: track, title: title, artistLine: artistLine)
                 }
+            }
+        }
+    }
 
-                ArtworkView(
-                    artworkData: viewModel.nowPlayingMetadata?.artworkData,
-                    seedText: title,
-                    size: 236,
-                    cornerRadius: 24,
-                    palette: palette
-                )
-                .scaleEffect(viewModel.isPlaying ? 1.0 : 0.91)
-                .animation(.spring(response: 0.36, dampingFraction: 0.78), value: viewModel.isPlaying)
+    @ViewBuilder
+    private func wideSplitStage(
+        size: CGSize,
+        track: TrackSummary?,
+        title: String,
+        artistLine: String
+    ) -> some View {
+        let leftColumnWidth = min(420, max(320, size.width * 0.39))
+        let artworkSize = min(276, max(196, min(leftColumnWidth - 44, size.height * 0.34)))
 
-                VStack(spacing: 6) {
-                    HStack(spacing: 8) {
+        VStack(spacing: 16) {
+            playerTopBar
+                .padding(.horizontal, 28)
+                .padding(.top, 16)
+
+            HStack(alignment: .center, spacing: 36) {
+                VStack(spacing: 18) {
+                    Spacer(minLength: 0)
+
+                    ElevatedArtworkView(
+                        artworkData: viewModel.nowPlayingMetadata?.artworkData,
+                        seedText: title,
+                        size: artworkSize,
+                        cornerRadius: 24,
+                        isPlaying: viewModel.isPlaying,
+                        artworkPalette: viewModel.artworkPalette,
+                        palette: palette
+                    )
+
+                    VStack(spacing: 6) {
                         Text(title)
-                            .font(.system(size: 19, weight: .bold))
+                            .font(.system(size: 20, weight: .bold))
                             .foregroundStyle(palette.inkPrimary)
                             .multilineTextAlignment(.center)
                             .lineLimit(2)
-                        if let track {
-                            LosslessBadge(track: track, palette: palette)
-                        }
-                    }
-                    Text(artistLine.isEmpty ? "CloudTune" : artistLine)
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(palette.inkSecondary)
-                        .lineLimit(1)
-                }
-
-                NowPlayingScrubberView(
-                    timeline: viewModel.timeline,
-                    palette: palette,
-                    layout: .iosStacked(fontSize: 12)
-                ) { sec in
-                    await viewModel.seekPlayback(to: sec)
-                }
-
-                HStack(spacing: 22) {
-                    Button {
-                        onHaptic()
-                        viewModel.toggleShuffle()
-                    } label: {
-                        Image(systemName: "shuffle")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(viewModel.shuffle ? palette.accent : palette.inkTertiary)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 22))
-
-                    Button {
-                        onHaptic()
-                        Task { await viewModel.playAdjacent(direction: -1) }
-                    } label: {
-                        Image(systemName: "backward.fill")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(palette.inkPrimary)
-                            .frame(width: 48, height: 48)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 24))
-                    .disabled(!viewModel.canSkipPrevious)
-
-                    Button {
-                        onHaptic()
-                        Task { await viewModel.togglePlayback() }
-                    } label: {
-                        Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundStyle(palette.primaryForeground)
-                            .frame(width: 62, height: 62)
-                            .background(Circle().fill(palette.accent))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 31))
-
-                    Button {
-                        onHaptic()
-                        Task { await viewModel.playAdjacent(direction: 1) }
-                    } label: {
-                        Image(systemName: "forward.fill")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(palette.inkPrimary)
-                            .frame(width: 48, height: 48)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 24))
-                    .disabled(!viewModel.canSkipNext)
-
-                    Button {
-                        onHaptic()
-                        viewModel.cycleLoopMode()
-                    } label: {
-                        Image(systemName: viewModel.loopMode == .one ? "repeat.1" : "repeat")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(viewModel.loopMode != .off ? palette.accent : palette.inkTertiary)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 22))
-                }
-
-                HStack(spacing: 10) {
-                    Image(systemName: "speaker.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.inkTertiary)
-                    Slider(
-                        value: Binding(
-                            get: { viewModel.volume },
-                            set: { viewModel.setVolume($0) }
-                        ),
-                        in: 0.0...1.0
-                    )
-                    .tint(palette.accent)
-                    Image(systemName: "speaker.wave.3.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.inkTertiary)
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("待播队列 (\(viewModel.upcomingTracks.count))")
-                            .font(.system(size: 14, weight: .bold).monospacedDigit())
-                            .foregroundStyle(palette.inkPrimary)
-                        Spacer()
-                        if !viewModel.upNextQueue.isEmpty {
-                            Button {
-                                viewModel.clearUpNextQueue()
-                            } label: {
-                                Text("清空插播")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(palette.accent)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 4)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 6))
-                        }
-                    }
-
-                    ForEach(viewModel.upcomingTracks.prefix(8)) { item in
-                        let isManual = viewModel.isManualUpNext(trackId: item.id)
-                        HStack(spacing: 10) {
-                            Button {
-                                Task { await viewModel.playFromUpcomingQueue(item) }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    ArtworkView(
-                                        artworkData: nil,
-                                        seedText: item.name,
-                                        size: 34,
-                                        cornerRadius: 7,
-                                        palette: palette
-                                    )
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.name)
-                                            .font(.system(size: 13, weight: .medium))
-                                            .foregroundStyle(palette.inkPrimary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                        Text(isManual ? "插播 · \(item.folderPath)" : item.folderPath)
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(isManual ? palette.accent : palette.inkTertiary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer(minLength: 4)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 8, pressScale: 0.992))
-
-                            if isManual {
-                                Button {
-                                    viewModel.removeFromQueue(trackId: item.id)
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(palette.inkTertiary)
-                                        .frame(width: 32, height: 32)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 16))
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(palette.surfaceSecondary)
+                        Text(artistLine.isEmpty ? "CloudTune" : artistLine)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(palette.inkSecondary)
+                            .lineLimit(1)
+                        QualitySpecBadge(
+                            qualityBadge: viewModel.nowPlayingMetadata?.qualityBadge ?? track?.qualityBadge,
+                            track: track,
+                            palette: palette
                         )
                     }
+
+                    NowPlayingScrubberView(
+                        timeline: viewModel.timeline,
+                        palette: palette,
+                        layout: .iosStacked(fontSize: 12)
+                    ) { sec in
+                        await viewModel.seekPlayback(to: sec)
+                    }
+
+                    transportControls(playButtonSize: 62, skipIconSize: 22, playIconSize: 24, spacing: 22)
+
+                    volumeControlRow
+
+                    Spacer(minLength: 0)
                 }
+                .frame(width: leftColumnWidth)
+                .frame(maxHeight: .infinity)
+
+                VStack(spacing: 12) {
+                    HStack(spacing: 10) {
+                        modeCapsuleBar(
+                            queueTitle: "待播队列",
+                            lyricsTitle: "同步歌词",
+                            lyricsFirst: true
+                        )
+
+                        Spacer(minLength: 8)
+
+                        if viewModel.inspectorTab == .queue {
+                            if !viewModel.upNextQueue.isEmpty {
+                                Button {
+                                    viewModel.clearUpNextQueue()
+                                } label: {
+                                    Text("清空插播")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(palette.accent)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 8))
+                            } else {
+                                Text("\(viewModel.upcomingTracks.count) 首")
+                                    .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(palette.inkSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+
+                    Group {
+                        if viewModel.inspectorTab == .lyrics {
+                            SyncedLyricsView(
+                                timeline: viewModel.timeline,
+                                document: viewModel.lyricsDocument,
+                                isLoading: viewModel.isLoadingLyrics,
+                                palette: palette,
+                                isImmersiveLightOnDark: false,
+                                fontScale: 1.06
+                            ) { sec in
+                                await viewModel.seekPlayback(to: sec)
+                            }
+                        } else {
+                            ScrollView(.vertical, showsIndicators: false) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    upcomingQueueRows(limit: 24)
+                                }
+                                .padding(14)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .fill(palette.surfacePrimary.opacity(palette.isDark ? 0.40 : 0.62))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .strokeBorder(palette.cardBorder, lineWidth: 1)
+                    )
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .padding(22)
-            .frame(maxWidth: 640)
-            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 32)
+            .padding(.bottom, 24)
         }
-        .background(palette.surfacePrimary.ignoresSafeArea())
+        .frame(width: size.width, height: size.height)
+    }
+
+    @ViewBuilder
+    private func compactPortraitStage(
+        size: CGSize,
+        track: TrackSummary?,
+        title: String,
+        artistLine: String
+    ) -> some View {
+        let artworkSize = min(228, max(172, min(size.width - 124, size.height * 0.28)))
+
+        VStack(spacing: 0) {
+            playerTopBar
+                .padding(.horizontal, 20)
+                .padding(.top, 14)
+                .padding(.bottom, 8)
+
+            if viewModel.inspectorTab == .lyrics {
+                VStack(spacing: 12) {
+                    Button {
+                        onHaptic()
+                        viewModel.inspectorTab = .queue
+                    } label: {
+                        HStack(spacing: 12) {
+                            ElevatedArtworkView(
+                                artworkData: viewModel.nowPlayingMetadata?.artworkData,
+                                seedText: title,
+                                size: 48,
+                                cornerRadius: 11,
+                                isPlaying: viewModel.isPlaying,
+                                artworkPalette: viewModel.artworkPalette,
+                                palette: palette
+                            )
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(title)
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(palette.inkPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text(artistLine.isEmpty ? "CloudTune" : artistLine)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(palette.inkSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 6)
+                            QualitySpecBadge(
+                                qualityBadge: viewModel.nowPlayingMetadata?.qualityBadge ?? track?.qualityBadge,
+                                track: track,
+                                palette: palette
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(palette.surfacePrimary.opacity(palette.isDark ? 0.44 : 0.68))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(palette.cardBorder, lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 14, pressScale: 0.992))
+
+                    SyncedLyricsView(
+                        timeline: viewModel.timeline,
+                        document: viewModel.lyricsDocument,
+                        isLoading: viewModel.isLoadingLyrics,
+                        palette: palette,
+                        isImmersiveLightOnDark: false,
+                        fontScale: 1.0
+                    ) { sec in
+                        await viewModel.seekPlayback(to: sec)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .fill(palette.surfacePrimary.opacity(palette.isDark ? 0.34 : 0.56))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(palette.cardBorder, lineWidth: 1)
+                    )
+
+                    NowPlayingScrubberView(
+                        timeline: viewModel.timeline,
+                        palette: palette,
+                        layout: .iosStacked(fontSize: 11.5)
+                    ) { sec in
+                        await viewModel.seekPlayback(to: sec)
+                    }
+
+                    transportControls(playButtonSize: 50, skipIconSize: 19, playIconSize: 20, spacing: 18)
+                }
+                .padding(.horizontal, 20)
+                .frame(maxWidth: 600, maxHeight: .infinity)
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 18) {
+                        ElevatedArtworkView(
+                            artworkData: viewModel.nowPlayingMetadata?.artworkData,
+                            seedText: title,
+                            size: artworkSize,
+                            cornerRadius: 22,
+                            isPlaying: viewModel.isPlaying,
+                            artworkPalette: viewModel.artworkPalette,
+                            palette: palette
+                        )
+                        .padding(.top, 4)
+
+                        VStack(spacing: 6) {
+                            Text(title)
+                                .font(.system(size: 18.5, weight: .bold))
+                                .foregroundStyle(palette.inkPrimary)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                            Text(artistLine.isEmpty ? "CloudTune" : artistLine)
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(palette.inkSecondary)
+                                .lineLimit(1)
+                            QualitySpecBadge(
+                                qualityBadge: viewModel.nowPlayingMetadata?.qualityBadge ?? track?.qualityBadge,
+                                track: track,
+                                palette: palette
+                            )
+                        }
+
+                        NowPlayingScrubberView(
+                            timeline: viewModel.timeline,
+                            palette: palette,
+                            layout: .iosStacked(fontSize: 12)
+                        ) { sec in
+                            await viewModel.seekPlayback(to: sec)
+                        }
+
+                        transportControls(playButtonSize: 60, skipIconSize: 21, playIconSize: 23, spacing: 20)
+
+                        volumeControlRow
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("待播队列 (\(viewModel.upcomingTracks.count))")
+                                    .font(.system(size: 14, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(palette.inkPrimary)
+                                Spacer()
+                                if !viewModel.upNextQueue.isEmpty {
+                                    Button {
+                                        viewModel.clearUpNextQueue()
+                                    } label: {
+                                        Text("清空插播")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundStyle(palette.accent)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 4)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 6))
+                                }
+                            }
+
+                            upcomingQueueRows(limit: 8)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 12)
+                    .frame(maxWidth: 600)
+                    .frame(maxWidth: .infinity)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            modeCapsuleBar(
+                queueTitle: "封面与队列",
+                lyricsTitle: "同步歌词",
+                lyricsFirst: false
+            )
+            .padding(.horizontal, 20)
+            .padding(.top, 10)
+            .padding(.bottom, 14)
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
+    @ViewBuilder
+    private var playerTopBar: some View {
+        HStack {
+            Button {
+                viewModel.isShowingNowPlaying = false
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(palette.inkPrimary)
+                    .frame(width: 38, height: 38)
+                    .background(
+                        Circle()
+                            .fill(palette.surfacePrimary.opacity(palette.isDark ? 0.44 : 0.72))
+                    )
+                    .overlay(
+                        Circle()
+                            .strokeBorder(palette.cardBorder, lineWidth: 1)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 19))
+            .accessibilityLabel("收起正在播放")
+
+            Spacer()
+            Text("正在播放")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(palette.inkSecondary)
+            Spacer()
+
+            AirPlayRoutePicker(tint: UIColor(palette.inkPrimary))
+                .frame(width: 36, height: 36)
+        }
+    }
+
+    @ViewBuilder
+    private func modeCapsuleBar(
+        queueTitle: String,
+        lyricsTitle: String,
+        lyricsFirst: Bool
+    ) -> some View {
+        let orderedTabs: [InspectorTab] = lyricsFirst ? [.lyrics, .queue] : [.queue, .lyrics]
+        HStack(spacing: 3) {
+            ForEach(orderedTabs) { tab in
+                let isSelected = viewModel.inspectorTab == tab
+                let label = tab == .lyrics ? lyricsTitle : queueTitle
+                let icon = tab == .lyrics ? "quote.bubble" : "music.note.list"
+                Button {
+                    guard viewModel.inspectorTab != tab else { return }
+                    onHaptic()
+                    viewModel.inspectorTab = tab
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: icon)
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(label)
+                            .font(.system(size: 13, weight: .bold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(isSelected ? palette.primaryForeground : palette.inkSecondary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background {
+                        if isSelected {
+                            Capsule()
+                                .fill(palette.primaryGradient)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 16))
+            }
+        }
+        .padding(3.5)
+        .background(
+            Capsule()
+                .fill(palette.surfacePrimary.opacity(palette.isDark ? 0.56 : 0.80))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(palette.cardBorder, lineWidth: 1)
+        )
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    @ViewBuilder
+    private func transportControls(
+        playButtonSize: CGFloat,
+        skipIconSize: CGFloat,
+        playIconSize: CGFloat,
+        spacing: CGFloat
+    ) -> some View {
+        HStack(spacing: spacing) {
+            Button {
+                onHaptic()
+                viewModel.toggleShuffle()
+            } label: {
+                Image(systemName: "shuffle")
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(viewModel.shuffle ? palette.accent : palette.inkTertiary)
+                    .frame(width: 42, height: 42)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 21))
+
+            Button {
+                onHaptic()
+                Task { await viewModel.playAdjacent(direction: -1) }
+            } label: {
+                Image(systemName: "backward.fill")
+                    .font(.system(size: skipIconSize, weight: .semibold))
+                    .foregroundStyle(palette.inkPrimary)
+                    .frame(width: 46, height: 46)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 23))
+            .disabled(!viewModel.canSkipPrevious)
+
+            Button {
+                onHaptic()
+                Task { await viewModel.togglePlayback() }
+            } label: {
+                Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: playIconSize, weight: .bold))
+                    .foregroundStyle(palette.primaryForeground)
+                    .frame(width: playButtonSize, height: playButtonSize)
+                    .background(Circle().fill(palette.accent))
+                    .shadow(color: palette.accent.opacity(palette.isDark ? 0.36 : 0.22), radius: 8, x: 0, y: 3)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: playButtonSize * 0.5))
+
+            Button {
+                onHaptic()
+                Task { await viewModel.playAdjacent(direction: 1) }
+            } label: {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: skipIconSize, weight: .semibold))
+                    .foregroundStyle(palette.inkPrimary)
+                    .frame(width: 46, height: 46)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 23))
+            .disabled(!viewModel.canSkipNext)
+
+            Button {
+                onHaptic()
+                viewModel.cycleLoopMode()
+            } label: {
+                Image(systemName: viewModel.loopMode == .one ? "repeat.1" : "repeat")
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(viewModel.loopMode != .off ? palette.accent : palette.inkTertiary)
+                    .frame(width: 42, height: 42)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 21))
+        }
+    }
+
+    @ViewBuilder
+    private var volumeControlRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "speaker.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(palette.inkTertiary)
+            Slider(
+                value: Binding(
+                    get: { viewModel.volume },
+                    set: { viewModel.setVolume($0) }
+                ),
+                in: 0.0...1.0
+            )
+            .tint(palette.accent)
+            Image(systemName: "speaker.wave.3.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(palette.inkTertiary)
+        }
+    }
+
+    @ViewBuilder
+    private func upcomingQueueRows(limit: Int) -> some View {
+        let items = Array(viewModel.upcomingTracks.prefix(limit))
+        if items.isEmpty {
+            Text("待播队列暂无更多曲目")
+                .font(.system(size: 13))
+                .foregroundStyle(palette.inkTertiary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 20)
+        } else {
+            ForEach(items) { item in
+                let isManual = viewModel.isManualUpNext(trackId: item.id)
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await viewModel.playFromUpcomingQueue(item) }
+                    } label: {
+                        HStack(spacing: 10) {
+                            ArtworkView(
+                                artworkData: nil,
+                                seedText: item.displayTitle,
+                                size: 34,
+                                cornerRadius: 7,
+                                palette: palette
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.displayTitle)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(palette.inkPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text(isManual ? "插播 · \(item.folderPath)" : item.folderPath)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(isManual ? palette.accent : palette.inkTertiary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            QualitySpecBadge(
+                                qualityBadge: item.qualityBadge,
+                                track: item,
+                                palette: palette
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 8, pressScale: 0.992))
+
+                    if isManual {
+                        Button {
+                            viewModel.removeFromQueue(trackId: item.id)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(palette.inkTertiary)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 16))
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(palette.surfacePrimary.opacity(palette.isDark ? 0.46 : 0.72))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(palette.cardBorder, lineWidth: 0.75)
+                )
+            }
+        }
     }
 }
 #endif

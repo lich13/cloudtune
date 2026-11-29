@@ -434,26 +434,38 @@ class CloudTuneSnapshotTest {
             )
             assertEquals("exports", SafExporter.persistTreePermission(activity, treeUri))
 
+            val stagedFull = File(tempRoot, "staged.part")
             val part0 = File(tempRoot, "0000.part")
-            val part1 = File(tempRoot, "0001.part")
             val newBytes = ByteArray(100_000) { ((it * 19 + 3) and 0xFF).toByte() }
+            stagedFull.writeBytes(newBytes)
             part0.writeBytes(newBytes.copyOfRange(0, 50_000))
-            part1.writeBytes(newBytes.copyOfRange(50_000, 100_000))
 
             // 1) Directory collision MUST throw and keep directory + children intact
             val collidingDir = File(exportRoot, "Collision.flac").apply { mkdirs() }
             val childInside = File(collidingDir, "keep.txt").apply { writeText("precious") }
             assertThrows(CloudTuneException::class.java) {
-                SafExporter.exportPartsToSafTree(
+                SafExporter.exportToSafTree(
                     context = activity,
                     treeUriString = treeUriStr,
-                    partFiles = listOf(part0, part1),
+                    stagedFile = stagedFull,
                     expectedTotalBytes = newBytes.size.toLong(),
                     relativeSubpath = "Collision.flac",
                     mimeType = "audio/flac"
                 )
             }
             assertTrue(childInside.isFile)
+
+            // 1b) Truncated staged file vs expectedTotalBytes MUST reject before touching SAF
+            assertThrows(CloudTuneException::class.java) {
+                SafExporter.exportToSafTree(
+                    context = activity,
+                    treeUriString = treeUriStr,
+                    stagedFile = part0,
+                    expectedTotalBytes = newBytes.size.toLong(),
+                    relativeSubpath = "Truncated.flac",
+                    mimeType = "audio/flac"
+                )
+            }
 
             // 2) Mid-stream write failure during SAF overwrite MUST preserve existing target file intact & clean up temp sibling
             val albumDir = File(exportRoot, "CD 1").apply { mkdirs() }
@@ -462,10 +474,10 @@ class CloudTuneSnapshotTest {
             existingFile.writeBytes(oldBytes)
 
             assertThrows(CloudTuneException::class.java) {
-                SafExporter.exportPartsToSafTree(
+                SafExporter.exportToSafTree(
                     context = activity,
                     treeUriString = treeUriStr,
-                    partFiles = listOf(part0, part1),
+                    stagedFile = stagedFull,
                     expectedTotalBytes = newBytes.size.toLong(),
                     relativeSubpath = "CD 1/Existing.flac",
                     mimeType = "audio/flac",
@@ -505,10 +517,10 @@ class CloudTuneSnapshotTest {
             MockSafDocumentsProvider.failRenames = true
             try {
                 assertThrows(CloudTuneException::class.java) {
-                    SafExporter.exportPartsToSafTree(
+                    SafExporter.exportToSafTree(
                         context = activity,
                         treeUriString = treeUriStr,
-                        partFiles = listOf(part0, part1),
+                        stagedFile = stagedFull,
                         expectedTotalBytes = newBytes.size.toLong(),
                         relativeSubpath = "CD 1/Existing.flac",
                         mimeType = "audio/flac",
@@ -531,11 +543,11 @@ class CloudTuneSnapshotTest {
                 MockSafDocumentsProvider.failRenames = false
             }
 
-            // 3) Valid multi-part replacement writes via sibling temp document, verifies byte count, and replaces cleanly
-            SafExporter.exportPartsToSafTree(
+            // 3) Valid staged file replacement writes via sibling temp document, verifies byte count, and replaces cleanly
+            SafExporter.exportToSafTree(
                 context = activity,
                 treeUriString = treeUriStr,
-                partFiles = listOf(part0, part1),
+                stagedFile = stagedFull,
                 expectedTotalBytes = newBytes.size.toLong(),
                 relativeSubpath = "CD 1/Existing.flac",
                 mimeType = "audio/flac"

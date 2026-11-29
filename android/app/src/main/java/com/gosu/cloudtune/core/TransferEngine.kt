@@ -2,15 +2,18 @@ package com.gosu.cloudtune.core
 
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.exp
+import kotlin.math.roundToLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -42,44 +45,10 @@ fun interface StagedFileExporter {
         accountId: String,
         exportTreeUri: String?
     ): String
-
-    suspend fun exportParts(
-        partFiles: List<File>,
-        expectedTotalBytes: Long,
-        relativeSubpath: String,
-        accountId: String,
-        exportTreeUri: String?
-    ): String {
-        if (partFiles.isEmpty()) {
-            throw CloudTuneException("待导出的本地暂存分片不存在")
-        }
-        if (partFiles.size == 1) {
-            return export(partFiles[0], relativeSubpath, accountId, exportTreeUri)
-        }
-        val parent = partFiles[0].parentFile ?: File(System.getProperty("java.io.tmpdir"))
-        val compatTmp = File(parent, ".compat-export-${UUID.randomUUID()}.tmp")
-        return try {
-            FileOutputStream(compatTmp).use { out ->
-                val buf = ByteArray(262_144)
-                for (part in partFiles) {
-                    FileInputStream(part).use { input ->
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            if (n > 0) out.write(buf, 0, n)
-                        }
-                    }
-                }
-                out.fd.sync()
-            }
-            export(compatTmp, relativeSubpath, accountId, exportTreeUri)
-        } finally {
-            compatTmp.delete()
-        }
-    }
 }
 
 data class StagedDownloadManifest(
+    val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
     val taskId: String,
     val accountHash: String,
     val trackId: String,
@@ -88,8 +57,252 @@ data class StagedDownloadManifest(
     val totalSize: Long,
     val partCount: Int,
     val state: String,
-    val exportTreeUri: String? = null
-)
+    val exportTreeUri: String? = null,
+    val completedIntervals: List<ByteInterval> = emptyList()
+) {
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 2
+    }
+}
+
+private class PositionedStagingFile(
+    val file: File,
+    private val sidecarFile: File?,
+    initialIntervals: List<ByteInterval> = emptyList()
+) : AutoCloseable {
+    private val lock = Any()
+    private val sidecarLock = Any()
+    private val raf: RandomAccessFile
+    private val channel: FileChannel
+    private val completed: DisjointByteIntervals
+    private var dirtyBytesSincePersist: Long = 0L
+    private var mutationSeq: Long = 0L
+    private var persistedSeq: Long = 0L
+    private var closed = false
+
+    init {
+        file.parentFile?.mkdirs()
+        raf = RandomAccessFile(file, "rw")
+        channel = raf.channel
+        val merged = DisjointByteIntervals(initialIntervals)
+        if (sidecarFile != null && sidecarFile.isFile) {
+            for (span in TransferIntervalCodec.readFromFile(sidecarFile)) {
+                merged.insert(span.start, span.endExclusive)
+            }
+        }
+        val diskLen = runCatching { channel.size().coerceAtLeast(0L) }.getOrDefault(0L)
+        if (diskLen <= 0L) {
+            merged.clamp(0L)
+        } else {
+            merged.clamp(diskLen)
+        }
+        completed = merged
+    }
+
+    fun currentIntervalsSnapshot(): DisjointByteIntervals = synchronized(lock) {
+        completed.copy()
+    }
+
+    private fun persistLatestSidecar() {
+        val sidecar = sidecarFile ?: return
+        synchronized(sidecarLock) {
+            val (seq, snapshot) = synchronized(lock) {
+                if (mutationSeq <= persistedSeq) {
+                    return
+                }
+                dirtyBytesSincePersist = 0L
+                mutationSeq to completed.intervals
+            }
+            if (runCatching { TransferIntervalCodec.writeToFile(sidecar, snapshot) }.isSuccess) {
+                persistedSeq = seq
+            }
+        }
+    }
+
+    fun writePositioned(bytes: ByteArray, offsetInBuf: Int, length: Int, filePosition: Long) {
+        if (length <= 0) return
+        val buf = ByteBuffer.wrap(bytes, offsetInBuf, length)
+        var pos = filePosition
+        while (buf.hasRemaining()) {
+            val n = channel.write(buf, pos)
+            if (n <= 0) throw IOException("定位写入暂存文件返回 $n 字节")
+            pos += n.toLong()
+        }
+        var shouldPersist = false
+        synchronized(lock) {
+            val wasEmpty = completed.isEmpty
+            completed.insertLength(filePosition, length.toLong())
+            mutationSeq += 1L
+            dirtyBytesSincePersist += length.toLong()
+            if (sidecarFile != null && (wasEmpty || dirtyBytesSincePersist >= 32_768L)) {
+                dirtyBytesSincePersist = 0L
+                shouldPersist = true
+            }
+        }
+        if (shouldPersist) {
+            persistLatestSidecar()
+        }
+    }
+
+    fun flushSidecarNow() {
+        persistLatestSidecar()
+    }
+
+    fun syncAndClose(expectedTotalBytes: Long?) {
+        synchronized(lock) {
+            if (closed) return
+            closed = true
+            dirtyBytesSincePersist = 0L
+        }
+        try {
+            if (expectedTotalBytes != null && expectedTotalBytes > 0L) {
+                channel.truncate(expectedTotalBytes)
+            }
+            channel.force(false)
+        } finally {
+            runCatching { channel.close() }
+            runCatching { raf.close() }
+        }
+    }
+
+    override fun close() {
+        val alreadyClosed = synchronized(lock) {
+            if (closed) true else {
+                closed = true
+                false
+            }
+        }
+        if (alreadyClosed) return
+        persistLatestSidecar()
+        runCatching { channel.close() }
+        runCatching { raf.close() }
+    }
+}
+
+private object TransferIntervalCodec {
+    fun toJsonArray(intervals: List<ByteInterval>): JSONArray {
+        val arr = JSONArray()
+        for (span in intervals) {
+            if (span.endExclusive > span.start) {
+                arr.put(JSONObject().put("start", span.start).put("endExclusive", span.endExclusive))
+            }
+        }
+        return arr
+    }
+
+    fun fromJsonArray(arr: JSONArray?): List<ByteInterval> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<ByteInterval>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val start = obj.optLong("start", -1L)
+            val end = obj.optLong("endExclusive", -1L)
+            if (start >= 0L && end > start) {
+                out.add(ByteInterval(start, end))
+            }
+        }
+        return out
+    }
+
+    fun writeToFile(file: File, intervals: List<ByteInterval>) {
+        AtomicFileIO.writeText(file, toJsonArray(intervals).toString())
+    }
+
+    fun readFromFile(file: File): List<ByteInterval> {
+        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return emptyList()
+        return fromJsonArray(runCatching { JSONArray(raw) }.getOrNull())
+    }
+}
+
+private class DynamicLeaseCoordinator(
+    missingRanges: List<ByteInterval>,
+    leaseSize: Long,
+    private val nanoClock: () -> Long
+) {
+    private class ActiveWorkerLease(
+        var cursor: Long,
+        var endExclusive: Long,
+        var lastSplitNs: Long
+    )
+
+    private val lock = Any()
+    private val pendingLeases = ArrayDeque<ByteInterval>()
+    private val activeWorkers = HashMap<Int, ActiveWorkerLease>()
+    private var splitCount = 0
+
+    init {
+        val step = leaseSize.coerceAtLeast(65_536L)
+        for (range in missingRanges) {
+            if (range.endExclusive <= range.start) continue
+            var cursor = range.start
+            while (cursor < range.endExclusive) {
+                val gridNext = ((cursor / step) + 1L) * step
+                val nextEnd = minOf(range.endExclusive, maxOf(cursor + 1L, gridNext))
+                pendingLeases.addLast(ByteInterval(cursor, nextEnd))
+                cursor = nextEnd
+            }
+        }
+    }
+
+    fun claimNextLease(workerId: Int): ByteInterval? = synchronized(lock) {
+        activeWorkers.remove(workerId)
+        if (pendingLeases.isNotEmpty()) {
+            val next = pendingLeases.removeFirst()
+            activeWorkers[workerId] = ActiveWorkerLease(next.start, next.endExclusive, nanoClock())
+            return next
+        }
+        if (splitCount >= MAX_SPLITS_PER_TASK) return null
+        val nowNs = nanoClock()
+        var targetId: Int? = null
+        var largestRemaining = 0L
+        for ((otherId, state) in activeWorkers) {
+            val rem = state.endExclusive - state.cursor
+            if (rem < MIN_SPLIT_REMAINING_BYTES) continue
+            if (nowNs - state.lastSplitNs < SPLIT_COOLDOWN_NS) continue
+            if (rem > largestRemaining) {
+                largestRemaining = rem
+                targetId = otherId
+            }
+        }
+        val victim = targetId?.let { activeWorkers[it] } ?: return null
+        val rem = victim.endExclusive - victim.cursor
+        val mid = victim.cursor + (rem / 2L)
+        if (mid <= victim.cursor || mid >= victim.endExclusive) return null
+        val stolen = ByteInterval(mid, victim.endExclusive)
+        victim.endExclusive = mid
+        victim.lastSplitNs = nowNs
+        splitCount += 1
+        activeWorkers[workerId] = ActiveWorkerLease(stolen.start, stolen.endExclusive, nowNs)
+        stolen
+    }
+
+    fun advanceAndReadLimit(workerId: Int, newCursor: Long): Long = synchronized(lock) {
+        val state = activeWorkers[workerId] ?: return newCursor
+        state.cursor = minOf(newCursor, state.endExclusive)
+        state.endExclusive
+    }
+
+    fun currentEndExclusive(workerId: Int, fallback: Long): Long = synchronized(lock) {
+        activeWorkers[workerId]?.endExclusive ?: fallback
+    }
+
+    fun requeueUnfinished(workerId: Int, fromOffset: Long, fallbackEnd: Long) = synchronized(lock) {
+        val end = activeWorkers.remove(workerId)?.endExclusive ?: fallbackEnd
+        if (end > fromOffset) {
+            pendingLeases.addFirst(ByteInterval(fromOffset, end))
+        }
+    }
+
+    fun finishLease(workerId: Int): Unit = synchronized(lock) {
+        activeWorkers.remove(workerId)
+    }
+
+    companion object {
+        private const val MIN_SPLIT_REMAINING_BYTES = 1_048_576L
+        private const val SPLIT_COOLDOWN_NS = 250_000_000L
+        private const val MAX_SPLITS_PER_TASK = 32
+    }
+}
 
 class TransferEngine(
     private val limiter: GlobalTransferLimiter,
@@ -98,6 +311,7 @@ class TransferEngine(
     private val nanoClock: () -> Long = { System.nanoTime() },
     private val urlRefresher: (suspend (String, String?) -> String)? = null,
     private val edgeUrlRecorder: ((String, String) -> Unit)? = null,
+    private val cachedFileResolver: ((String, String) -> File?)? = null,
     private val urlResolver: suspend (String) -> String
 ) {
     private data class InFlightTrackRefresh(
@@ -126,13 +340,13 @@ class TransferEngine(
         val transferredBytes = AtomicLong(initialBytes)
         val windowDeltaBytes = AtomicLong(0L)
         @Volatile var lastSampleNs: Long = startNs
+        @Volatile var emaSpeedBps: Double = 0.0
         @Volatile var currentSpeedBps: Long = 0L
 
-        fun addDelta(delta: Long, nowNs: Long): Pair<Long, Long> {
-            val total = transferredBytes.addAndGet(delta)
+        fun addDelta(delta: Long, nowNs: Long): Boolean {
+            transferredBytes.addAndGet(delta)
             windowDeltaBytes.addAndGet(delta)
-            sampleIfElapsed(nowNs, minWindowNs = SPEED_SAMPLE_WINDOW_NS, allowProvisional = true)
-            return total to currentSpeedBps
+            return sampleIfElapsed(nowNs, minWindowNs = SPEED_SAMPLE_WINDOW_NS, allowProvisional = true)
         }
 
         fun sampleForSnapshot(nowNs: Long): Long {
@@ -140,20 +354,39 @@ class TransferEngine(
             return currentSpeedBps
         }
 
-        private fun sampleIfElapsed(nowNs: Long, minWindowNs: Long, allowProvisional: Boolean) {
+        private fun sampleIfElapsed(nowNs: Long, minWindowNs: Long, allowProvisional: Boolean): Boolean {
             synchronized(this) {
                 val elapsedNs = nowNs - lastSampleNs
                 if (elapsedNs >= minWindowNs) {
                     val delta = windowDeltaBytes.getAndSet(0L)
                     lastSampleNs = nowNs
-                    currentSpeedBps = (delta * 1_000_000_000L) / elapsedNs.coerceAtLeast(1L)
+                    val dtSec = elapsedNs.toDouble() / 1_000_000_000.0
+                    if (delta > 0L && dtSec > 0.0) {
+                        val instRate = delta.toDouble() / dtSec
+                        emaSpeedBps = if (emaSpeedBps <= 0.0) {
+                            instRate
+                        } else {
+                            val alpha = 1.0 - exp(-dtSec / EMA_TAU_SECONDS)
+                            alpha * instRate + (1.0 - alpha) * emaSpeedBps
+                        }
+                        currentSpeedBps = emaSpeedBps.roundToLong().coerceAtLeast(0L)
+                    } else if (delta == 0L && elapsedNs >= 1_500_000_000L) {
+                        val decayed = emaSpeedBps * exp(-dtSec / EMA_TAU_SECONDS)
+                        emaSpeedBps = if (decayed < 1024.0) 0.0 else decayed
+                        currentSpeedBps = emaSpeedBps.roundToLong().coerceAtLeast(0L)
+                    }
+                    return true
                 } else if (allowProvisional && currentSpeedBps == 0L) {
                     val pending = windowDeltaBytes.get()
                     if (pending > 0L) {
                         val safeElapsed = elapsedNs.coerceAtLeast(10_000_000L)
-                        currentSpeedBps = (pending * 1_000_000_000L) / safeElapsed
+                        val initial = (pending.toDouble() * 1_000_000_000.0) / safeElapsed.toDouble()
+                        emaSpeedBps = initial
+                        currentSpeedBps = initial.roundToLong().coerceAtLeast(0L)
+                        return true
                     }
                 }
+                return false
             }
         }
     }
@@ -167,6 +400,7 @@ class TransferEngine(
     private val manifests = ConcurrentHashMap<String, StagedDownloadManifest>()
     private val manifestAccountKeys = ConcurrentHashMap<String, String>()
     private val jobs = ConcurrentHashMap<String, Job>()
+    private val activeStagingFiles = ConcurrentHashMap<String, PositionedStagingFile>()
     private val speedCounters = ConcurrentHashMap<String, TaskSpeedCounter>()
     private val pendingExports = ConcurrentLinkedQueue<PendingExportWork>()
     private val exportTaskSemaphore = Semaphore(MAX_CONCURRENT_EXPORT_JOBS)
@@ -174,6 +408,7 @@ class TransferEngine(
     private val inFlightCacheDownloads = HashMap<String, InFlightCacheDownload>()
     @Volatile private var onActivityChange: ((TransferSnapshotPayload, Boolean) -> Unit)? = onActivityChangeInitial
     private var lastNotifiedHasActive: Boolean = false
+    private var lastThrottledPushNs: Long = 0L
     internal var retryDelayBaseMs: Long = 250L
 
     fun setOnActivityChange(listener: ((TransferSnapshotPayload, Boolean) -> Unit)?) {
@@ -181,6 +416,7 @@ class TransferEngine(
         synchronized(notifyLock) {
             onActivityChange = listener
             lastNotifiedHasActive = snap.hasActiveItems
+            lastThrottledPushNs = nanoClock()
         }
     }
 
@@ -189,12 +425,28 @@ class TransferEngine(
 
     private fun notifyActivityChanged(force: Boolean = false) {
         val listener = onActivityChange ?: return
+        val nowNs = nanoClock()
+        var allowPush = force
+        if (!allowPush) {
+            synchronized(notifyLock) {
+                if (nowNs - lastThrottledPushNs >= SPEED_SAMPLE_WINDOW_NS) {
+                    allowPush = true
+                }
+            }
+        }
+        if (!allowPush) return
         val snap = snapshot()
         val active = snap.hasActiveItems
         val shouldDispatch = synchronized(notifyLock) {
             val transitioned = active != lastNotifiedHasActive
             lastNotifiedHasActive = active
-            force || transitioned
+            val timedReady = active && (nowNs - lastThrottledPushNs >= SPEED_SAMPLE_WINDOW_NS)
+            if (force || transitioned || timedReady) {
+                lastThrottledPushNs = nowNs
+                true
+            } else {
+                false
+            }
         }
         if (shouldDispatch) {
             listener.invoke(snap, active)
@@ -266,7 +518,8 @@ class TransferEngine(
                         val fileName = Cloud189Protocol.optNonBlank(o, "fileName") ?: return@runCatching
                         val rawState = o.optString("state", "paused")
                         val restoredState = if (rawState == "running") "paused" else rawState
-                        val manifest = StagedDownloadManifest(
+                        val baseManifest = StagedDownloadManifest(
+                            schemaVersion = StagedDownloadManifest.CURRENT_SCHEMA_VERSION,
                             taskId = taskId,
                             accountHash = targetHash,
                             trackId = trackId,
@@ -275,12 +528,19 @@ class TransferEngine(
                             totalSize = o.optLong("totalSize", 0L).coerceAtLeast(0L),
                             partCount = o.optInt("partCount", 1).coerceAtLeast(1),
                             state = restoredState,
-                            exportTreeUri = o.optString("exportTreeUri").takeIf { it.isNotEmpty() }
+                            exportTreeUri = o.optString("exportTreeUri").takeIf { it.isNotEmpty() },
+                            completedIntervals = TransferIntervalCodec.fromJsonArray(o.optJSONArray("completedIntervals"))
                         )
+                        val resolvedIntervals = loadEffectiveIntervalsForManifest(baseManifest, stagingRootDir)
+                        val manifest = baseManifest.copy(completedIntervals = resolvedIntervals.intervals)
                         manifests[manifest.taskId] = manifest
                         manifestAccountKeys[manifest.taskId] = accountId
                         statusAccountHashes[manifest.taskId] = targetHash
-                        val completed = completedBytesForManifest(manifest, stagingRootDir)
+                        val completed = if (manifest.totalSize > 0L) {
+                            minOf(resolvedIntervals.totalCoveredBytes, manifest.totalSize)
+                        } else {
+                            resolvedIntervals.totalCoveredBytes
+                        }
                         statuses[manifest.taskId] = TransferStatus(
                             id = manifest.taskId,
                             label = manifest.fileName,
@@ -301,9 +561,15 @@ class TransferEngine(
 
         // Clean unreferenced staging/ entries ONLY AFTER manifests are loaded!
         if (canCleanOrphanedStaging && stagingRootDir.isDirectory) {
-            val referencedNames = manifests.values
-                .filter { it.accountHash == targetHash }
-                .mapTo(HashSet()) { "${Cloud189Protocol.sanitizeFileName(it.taskId)}.parts" }
+            val referencedNames = HashSet<String>()
+            for (m in manifests.values) {
+                if (m.accountHash == targetHash) {
+                    val safe = Cloud189Protocol.sanitizeFileName(m.taskId)
+                    referencedNames.add("$safe.part")
+                    referencedNames.add("$safe.part.intervals.json")
+                    referencedNames.add("$safe.parts")
+                }
+            }
             val children = stagingRootDir.listFiles()
             if (children != null) {
                 for (child in children) {
@@ -405,10 +671,16 @@ class TransferEngine(
             if (existing != null) {
                 existing.waiterIds.add(waiterId)
                 if (kind == "playback") {
+                    limiter.promoteOwner(cacheKey, TransferPriority.ACTIVE_STREAM_WINDOW)
                     statuses.computeIfPresent(existing.statusId) { _, prev -> prev.copy(kind = "playback") }
                 }
                 existing.deferred
             } else {
+                val initialPriority = if (kind == "prefetch") {
+                    TransferPriority.NEXT_TRACK_PREFETCH
+                } else {
+                    TransferPriority.ACTIVE_STREAM_WINDOW
+                }
                 val workerId = UUID.randomUUID()
                 val statusId = "$kind:${track.id}:$workerId"
                 statuses[statusId] = TransferStatus(
@@ -430,7 +702,8 @@ class TransferEngine(
                         dest = dest,
                         cacheManager = cacheManager,
                         parallelThreads = parallelThreads,
-                        cacheLimitBytes = cacheLimitBytes
+                        cacheLimitBytes = cacheLimitBytes,
+                        priority = initialPriority
                     )
                 }
                 inFlightCacheDownloads[cacheKey] = InFlightCacheDownload(
@@ -465,6 +738,7 @@ class TransferEngine(
             }
         }
         toCancel?.let {
+            limiter.clearPromotedOwner(cacheKey)
             speedCounters.remove(it.statusId)
             statuses.remove(it.statusId)
             statusAccountHashes.remove(it.statusId)
@@ -481,34 +755,50 @@ class TransferEngine(
         dest: File,
         cacheManager: CacheManager,
         parallelThreads: Int,
-        cacheLimitBytes: Long
+        cacheLimitBytes: Long,
+        priority: TransferPriority
     ): File = withContext(Dispatchers.IO) {
-        val partsDir = File(dest.parentFile, ".${dest.name}.$workerId.parts")
-        val mergedTmp = File(dest.parentFile, ".${dest.name}.$workerId.merged.part")
+        val stagedFile = File(dest.parentFile, ".${dest.name}.$workerId.part")
         speedCounters[statusId] = TaskSpeedCounter(initialBytes = 0L, startNs = nanoClock())
         try {
             val remoteUrl = urlResolver(track.id)
-            val (probedFinalUrl, totalSize, supportsRange) = probeTarget(track.id, remoteUrl, track.sizeBytes)
-            val effectiveParts = if (supportsRange && totalSize >= 1_048_576L) parallelThreads.coerceIn(1, 8) else 1
+            val (probedFinalUrl, totalSize, supportsRange) = probeTarget(
+                trackId = track.id,
+                url = remoteUrl,
+                fallbackSize = track.sizeBytes,
+                priority = priority,
+                ownerKey = cacheKey
+            )
+            val workerCount = if (supportsRange && totalSize >= 524_288L) {
+                parallelThreads.coerceIn(1, AccountSettings.MAX_CACHE_THREADS)
+            } else {
+                1
+            }
             if (totalSize > 0L) {
                 statuses.computeIfPresent(statusId) { _, prev -> prev.copy(totalBytes = totalSize) }
             }
 
-            partsDir.deleteRecursively()
-            partsDir.mkdirs()
-            downloadParts(statusId, track.id, probedFinalUrl, totalSize, effectiveParts, partsDir)
-            ensureActive()
-
-            if (effectiveParts == 1) {
-                val part0 = partFileForIndex(partsDir, 0)
-                if (!part0.isFile || (totalSize > 0L && part0.length() != totalSize)) {
-                    throw CloudTuneException("缓存分片长度不匹配：${part0.length()} != $totalSize")
-                }
-                AtomicFileIO.replaceAtomically(part0, dest)
-            } else {
-                mergeParts(partsDir, effectiveParts, mergedTmp, totalSize)
-                AtomicFileIO.replaceAtomically(mergedTmp, dest)
+            stagedFile.delete()
+            PositionedStagingFile(stagedFile, sidecarFile = null).use { staging ->
+                downloadWithDynamicLeases(
+                    taskId = statusId,
+                    trackId = track.id,
+                    initialUrl = probedFinalUrl,
+                    totalSize = totalSize,
+                    supportsRange = supportsRange,
+                    workerCount = workerCount,
+                    priority = priority,
+                    ownerKey = cacheKey,
+                    stagingFile = staging
+                )
+                ensureActive()
+                staging.syncAndClose(totalSize.takeIf { it > 0L })
             }
+
+            if (!stagedFile.isFile || (totalSize > 0L && stagedFile.length() != totalSize)) {
+                throw CloudTuneException("缓存文件长度不匹配：${stagedFile.length()} != $totalSize")
+            }
+            AtomicFileIO.replaceAtomically(stagedFile, dest)
 
             cacheManager.recordCompletedFile(
                 trackId = track.id,
@@ -518,6 +808,7 @@ class TransferEngine(
             )
             dest
         } finally {
+            limiter.clearPromotedOwner(cacheKey)
             synchronized(cacheDownloadLock) {
                 if (inFlightCacheDownloads[cacheKey]?.workerId == workerId) {
                     inFlightCacheDownloads.remove(cacheKey)
@@ -526,8 +817,7 @@ class TransferEngine(
             speedCounters.remove(statusId)
             statuses.remove(statusId)
             statusAccountHashes.remove(statusId)
-            partsDir.deleteRecursively()
-            mergedTmp.delete()
+            stagedFile.delete()
             notifyActivityChanged(force = true)
         }
     }
@@ -563,7 +853,7 @@ class TransferEngine(
         exporter: StagedFileExporter
     ): List<String> {
         if (items.isEmpty()) return emptyList()
-        val partCount = parallelThreads.coerceIn(1, 16)
+        val partCount = parallelThreads.coerceIn(1, AccountSettings.MAX_DOWNLOAD_THREADS)
         val accountHash = Cloud189Protocol.accountBucketHash(accountId)
         val normalizedTreeUri = exportTreeUri?.takeIf { it.isNotBlank() }
         val taskIds = ArrayList<String>(items.size)
@@ -618,13 +908,34 @@ class TransferEngine(
 
     fun pauseTransfer(id: String, manifestsFile: File) {
         pendingExports.removeIf { it.taskId == id }
+        val liveStaging = activeStagingFiles[id]
+        liveStaging?.flushSidecarNow()
         jobs.remove(id)?.cancel()
         speedCounters.remove(id)
         val m = manifests[id] ?: return
-        manifests[id] = m.copy(state = "paused")
+        val stagingDir = manifestsFile.parentFile?.let { File(it, "staging") }
+        val resolvedIntervalsObj = liveStaging?.currentIntervalsSnapshot()
+            ?: if (stagingDir != null && stagingDir.isDirectory) {
+                loadEffectiveIntervalsForManifest(m, stagingDir)
+            } else {
+                DisjointByteIntervals(m.completedIntervals)
+            }
+        val intervals = resolvedIntervalsObj.intervals
+        val completedBytes = if (m.totalSize > 0L) {
+            minOf(resolvedIntervalsObj.totalCoveredBytes, m.totalSize)
+        } else {
+            resolvedIntervalsObj.totalCoveredBytes
+        }
+        manifests[id] = m.copy(state = "paused", completedIntervals = intervals)
         statusAccountHashes[id] = m.accountHash
         statuses[id]?.let {
-            statuses[id] = it.copy(state = "paused", canPause = false, canResume = true, bytesPerSecond = 0L)
+            statuses[id] = it.copy(
+                state = "paused",
+                canPause = false,
+                canResume = true,
+                bytesPerSecond = 0L,
+                transferredBytes = maxOf(it.transferredBytes, completedBytes)
+            )
         }
         persistManifests(m.accountHash, manifestsFile)
         notifyActivityChanged(force = true)
@@ -670,6 +981,8 @@ class TransferEngine(
         statuses.remove(id)
         statusAccountHashes.remove(id)
         val safe = Cloud189Protocol.sanitizeFileName(id)
+        File(stagingRootDir, "$safe.part").delete()
+        File(stagingRootDir, "$safe.part.intervals.json").delete()
         File(stagingRootDir, "$safe.parts").deleteRecursively()
         File(stagingRootDir, "$safe.merged").delete()
         if (removedManifest != null) {
@@ -751,52 +1064,128 @@ class TransferEngine(
     ) {
         val id = manifest.taskId
         val safe = Cloud189Protocol.sanitizeFileName(id)
-        val partsDir = File(stagingRootDir, "$safe.parts").apply { mkdirs() }
+        val stagedFile = File(stagingRootDir, "$safe.part")
+        val sidecarFile = File(stagingRootDir, "$safe.part.intervals.json")
+        val legacyPartsDir = File(stagingRootDir, "$safe.parts")
+        stagingRootDir.mkdirs()
         try {
+            // Fast-path: if the track is already present in local media cache, export directly with 0 network bytes!
+            val cachedFile = cachedFileResolver?.invoke(accountKey, manifest.trackId)
+            if (cachedFile != null && cachedFile.isFile && cachedFile.length() > 0L) {
+                val cachedLen = cachedFile.length()
+                val exportedDisplay = exporter.export(
+                    stagedFile = cachedFile,
+                    relativeSubpath = manifest.relativeSubpath,
+                    accountId = accountKey,
+                    exportTreeUri = manifest.exportTreeUri
+                )
+                stagedFile.delete()
+                sidecarFile.delete()
+                legacyPartsDir.deleteRecursively()
+                if (!manifests.containsKey(id)) return
+                manifests.remove(id)
+                manifestAccountKeys.remove(id)
+                speedCounters.remove(id)
+                statusAccountHashes[id] = manifest.accountHash
+                statuses[id] = TransferStatus(
+                    id = id,
+                    label = manifest.fileName,
+                    kind = "download",
+                    state = "completed",
+                    path = exportedDisplay,
+                    canPause = false,
+                    canResume = false,
+                    canDelete = true,
+                    bytesPerSecond = 0L,
+                    transferredBytes = cachedLen,
+                    totalBytes = cachedLen
+                )
+                persistManifests(manifest.accountHash, manifestsFile)
+                notifyActivityChanged(force = true)
+                return
+            }
+
             val remoteUrl = urlResolver(manifest.trackId)
-            val (probedFinalUrl, probedTotal, supportsRange) = probeTarget(manifest.trackId, remoteUrl, manifest.totalSize)
+            val (probedFinalUrl, probedTotal, supportsRange) = probeTarget(
+                trackId = manifest.trackId,
+                url = remoteUrl,
+                fallbackSize = manifest.totalSize,
+                priority = TransferPriority.USER_EXPORT_DOWNLOAD,
+                ownerKey = id
+            )
             val totalSize = maxOf(probedTotal, manifest.totalSize)
-            val effectiveParts = if (supportsRange && totalSize >= 524_288L) manifest.partCount else 1
+            val effectiveParts = if (supportsRange && totalSize >= 524_288L) {
+                manifest.partCount.coerceIn(1, AccountSettings.MAX_DOWNLOAD_THREADS)
+            } else {
+                1
+            }
 
             if (!manifests.containsKey(id)) return
-            val updatedManifest = manifest.copy(totalSize = totalSize, partCount = effectiveParts)
-            manifests[id] = updatedManifest
-            persistManifests(manifest.accountHash, manifestsFile)
-            val resumedCompleted = completedBytesForManifest(updatedManifest, stagingRootDir)
-            speedCounters[id] = TaskSpeedCounter(initialBytes = resumedCompleted, startNs = nanoClock())
-            statuses.computeIfPresent(id) { _, prev ->
-                prev.copy(
-                    transferredBytes = resumedCompleted,
-                    totalBytes = totalSize.takeIf { it > 0L }
-                )
+            var updatedManifest = (manifests[id] ?: manifest).copy(
+                schemaVersion = StagedDownloadManifest.CURRENT_SCHEMA_VERSION,
+                totalSize = totalSize,
+                partCount = effectiveParts
+            )
+            migrateLegacyPartsIfNeeded(updatedManifest, legacyPartsDir, stagedFile, sidecarFile)?.let { migratedIntervals ->
+                updatedManifest = updatedManifest.copy(completedIntervals = migratedIntervals)
+            }
+            if (!supportsRange && !DisjointByteIntervals(updatedManifest.completedIntervals).isComplete(totalSize)) {
+                updatedManifest = updatedManifest.copy(completedIntervals = emptyList())
+                stagedFile.delete()
+                sidecarFile.delete()
             }
 
-            downloadParts(id, manifest.trackId, probedFinalUrl, totalSize, effectiveParts, partsDir)
-            currentCoroutineContext().ensureActive()
+            PositionedStagingFile(stagedFile, sidecarFile, updatedManifest.completedIntervals).use { staging ->
+                activeStagingFiles[id] = staging
+                try {
+                    val initialIntervals = staging.currentIntervalsSnapshot()
+                    updatedManifest = updatedManifest.copy(completedIntervals = initialIntervals.intervals)
+                    manifests[id] = updatedManifest
+                    persistManifests(manifest.accountHash, manifestsFile)
+                    val resumedCompleted = if (totalSize > 0L) {
+                        minOf(initialIntervals.totalCoveredBytes, totalSize)
+                    } else {
+                        initialIntervals.totalCoveredBytes
+                    }
+                    speedCounters[id] = TaskSpeedCounter(initialBytes = resumedCompleted, startNs = nanoClock())
+                    statuses.computeIfPresent(id) { _, prev ->
+                        prev.copy(
+                            transferredBytes = resumedCompleted,
+                            totalBytes = totalSize.takeIf { it > 0L }
+                        )
+                    }
 
-            val orderedParts = (0 until effectiveParts.coerceAtLeast(1)).map { idx ->
-                partFileForIndex(partsDir, idx)
-            }
-            var verifiedSum = 0L
-            for (part in orderedParts) {
-                if (!part.isFile) {
-                    throw CloudTuneException("分片文件缺失：${part.name}")
+                    downloadWithDynamicLeases(
+                        taskId = id,
+                        trackId = manifest.trackId,
+                        initialUrl = probedFinalUrl,
+                        totalSize = totalSize,
+                        supportsRange = supportsRange,
+                        workerCount = effectiveParts,
+                        priority = TransferPriority.USER_EXPORT_DOWNLOAD,
+                        ownerKey = id,
+                        stagingFile = staging
+                    )
+                    currentCoroutineContext().ensureActive()
+                    staging.syncAndClose(totalSize.takeIf { it > 0L })
+                } finally {
+                    activeStagingFiles.remove(id, staging)
                 }
-                verifiedSum += part.length()
-            }
-            if (totalSize > 0L && verifiedSum != totalSize) {
-                throw CloudTuneException("分片总长度不匹配：$verifiedSum != $totalSize")
             }
 
-            // Keep partsDir intact until export succeeds; stream ordered parts directly without staging .merged!
-            val exportedDisplay = exporter.exportParts(
-                partFiles = orderedParts,
-                expectedTotalBytes = totalSize,
+            if (!stagedFile.isFile || (totalSize > 0L && stagedFile.length() != totalSize)) {
+                throw CloudTuneException("暂存文件长度不匹配：${stagedFile.length()} != $totalSize")
+            }
+
+            val exportedDisplay = exporter.export(
+                stagedFile = stagedFile,
                 relativeSubpath = updatedManifest.relativeSubpath,
                 accountId = accountKey,
                 exportTreeUri = updatedManifest.exportTreeUri
             )
-            partsDir.deleteRecursively()
+            stagedFile.delete()
+            sidecarFile.delete()
+            legacyPartsDir.deleteRecursively()
 
             if (!manifests.containsKey(id)) return
             manifests.remove(id)
@@ -824,7 +1213,8 @@ class TransferEngine(
             speedCounters.remove(id)
             if (manifests.containsKey(id)) {
                 val latest = manifests[id] ?: manifest
-                manifests[id] = latest.copy(state = "paused")
+                val savedIntervals = loadEffectiveIntervalsForManifest(latest, stagingRootDir).intervals
+                manifests[id] = latest.copy(state = "paused", completedIntervals = savedIntervals)
                 persistManifests(manifest.accountHash, manifestsFile)
             }
             statusAccountHashes[id] = manifest.accountHash
@@ -890,12 +1280,18 @@ class TransferEngine(
         }
     }
 
-    private suspend fun probeTarget(trackId: String, url: String, fallbackSize: Long): Triple<String, Long, Boolean> =
+    private suspend fun probeTarget(
+        trackId: String,
+        url: String,
+        fallbackSize: Long,
+        priority: TransferPriority,
+        ownerKey: String?
+    ): Triple<String, Long, Boolean> =
         withContext(Dispatchers.IO) {
             var candidateUrl = url
             for (attempt in 0 until 2) {
                 var needsRefresh = false
-                val probeOutcome: Triple<String, Long, Boolean>? = limiter.withPermit {
+                val probeOutcome: Triple<String, Long, Boolean>? = limiter.withPermit(priority = priority, ownerKey = ownerKey) {
                     val opened = opener.open(candidateUrl, "bytes=0-0")
                     try {
                         if (opened.statusCode in listOf(403, 404, 410) && attempt == 0) {
@@ -941,58 +1337,98 @@ class TransferEngine(
             throw CloudTuneException("探测媒体长度失败")
         }
 
-    private suspend fun downloadParts(
+    private suspend fun downloadWithDynamicLeases(
         taskId: String,
         trackId: String,
         initialUrl: String,
         totalSize: Long,
-        partCount: Int,
-        partsDir: File
+        supportsRange: Boolean,
+        workerCount: Int,
+        priority: TransferPriority,
+        ownerKey: String?,
+        stagingFile: PositionedStagingFile
     ) = withContext(Dispatchers.IO) {
+        if (!supportsRange || totalSize <= 0L) {
+            downloadUnboundedStream(
+                taskId = taskId,
+                trackId = trackId,
+                initialUrl = initialUrl,
+                expectedTotal = totalSize.takeIf { it > 0L },
+                priority = priority,
+                ownerKey = ownerKey,
+                stagingFile = stagingFile
+            )
+            return@withContext
+        }
+
+        val missing = stagingFile.currentIntervalsSnapshot().missingRanges(0L, totalSize)
+        if (missing.isEmpty()) return@withContext
+
+        val clampedWorkers = workerCount.coerceAtLeast(1)
+        val fairShare = (totalSize + clampedWorkers.toLong() - 1L) / clampedWorkers.toLong()
+        val leaseSize = minOf(BOUNDED_RANGE_SLICE_BYTES, maxOf(65_536L, fairShare))
+        val coordinator = DynamicLeaseCoordinator(missing, leaseSize, nanoClock)
+
         coroutineScope {
-            if (partCount <= 1 || totalSize <= 0L) {
-                downloadPart(taskId, trackId, initialUrl, 0L, if (totalSize > 0L) totalSize - 1L else null, partFileForIndex(partsDir, 0))
-            } else {
-                val ranges = RangeHeaderValidator.splitByteRanges(totalSize, partCount)
-                ranges.mapIndexed { idx, (start, endInclusive) ->
-                    async(Dispatchers.IO) {
-                        downloadPart(taskId, trackId, initialUrl, start, endInclusive, partFileForIndex(partsDir, idx))
+            (0 until clampedWorkers).map { workerId ->
+                async(Dispatchers.IO) {
+                    while (true) {
+                        ensureActive()
+                        val lease = coordinator.claimNextLease(workerId) ?: break
+                        executeDynamicLease(
+                            workerId = workerId,
+                            lease = lease,
+                            coordinator = coordinator,
+                            taskId = taskId,
+                            trackId = trackId,
+                            initialUrl = initialUrl,
+                            priority = priority,
+                            ownerKey = ownerKey,
+                            stagingFile = stagingFile
+                        )
                     }
-                }.awaitAll()
-            }
+                }
+            }.awaitAll()
+        }
+
+        val remainingMissing = stagingFile.currentIntervalsSnapshot().missingRanges(0L, totalSize)
+        if (remainingMissing.isNotEmpty()) {
+            throw CloudTuneException("动态分片未完整覆盖目标区间（剩余 ${remainingMissing.size} 段缺口）")
         }
     }
 
-    private suspend fun downloadPart(
+    private suspend fun executeDynamicLease(
+        workerId: Int,
+        lease: ByteInterval,
+        coordinator: DynamicLeaseCoordinator,
         taskId: String,
         trackId: String,
         initialUrl: String,
-        start: Long,
-        endInclusive: Long?,
-        partFile: File
-    ) = withContext(Dispatchers.IO) {
-        val expectedLen = endInclusive?.let { it - start + 1L }
-        var written = if (partFile.isFile) {
-            expectedLen?.let { minOf(partFile.length(), it) } ?: 0L
-        } else 0L
-        if (expectedLen != null && written >= expectedLen) return@withContext
-
-        var currentUrl = initialUrl
+        priority: TransferPriority,
+        ownerKey: String?,
+        stagingFile: PositionedStagingFile
+    ) {
+        var cursor = lease.start
+        var currentUrl = synchronized(trackRefreshLock) { latestTrackUrls[trackId] } ?: initialUrl
         var attempt = 0
+        val buf = ByteArray(131_072)
 
         while (true) {
-            ensureActive()
-            if (expectedLen != null && written >= expectedLen) return@withContext
-            val current = start + written
-            val sliceEnd = endInclusive?.let { minOf(it, current + BOUNDED_RANGE_SLICE_BYTES - 1L) }
-            val sliceExpectedLen = sliceEnd?.let { it - current + 1L }
-            val rangeSpec = if (current == 0L && sliceEnd == null) null else ParsedByteRange(current, sliceEnd).headerValue
+            currentCoroutineContext().ensureActive()
+            val activeLimit = coordinator.currentEndExclusive(workerId, lease.endExclusive)
+            if (cursor >= activeLimit) {
+                coordinator.finishLease(workerId)
+                return
+            }
+
+            val sliceEndExclusive = minOf(activeLimit, cursor + BOUNDED_RANGE_SLICE_BYTES)
+            val rangeSpec = ParsedByteRange(cursor, sliceEndExclusive - 1L).headerValue
             var bytesThisSlice = 0L
 
             try {
                 var needsRefresh = false
                 val failedUrlSnapshot = currentUrl
-                limiter.withPermit {
+                limiter.withPermit(priority = priority, ownerKey = ownerKey) {
                     val opened = opener.open(currentUrl, rangeSpec)
                     try {
                         if (opened.statusCode in listOf(403, 404, 410)) {
@@ -1006,45 +1442,137 @@ class TransferEngine(
                                 }
                                 edgeUrlRecorder?.invoke(trackId, resolvedFinal)
                             }
-                            if (current > 0L) {
+                            if (cursor > 0L) {
                                 RangeHeaderValidator.validateResumeResponse(
-                                    expectedStartOffset = current,
+                                    expectedStartOffset = cursor,
                                     statusCode = opened.statusCode,
                                     contentRangeHeader = opened.headers["content-range"]
                                 )
-                            } else if (opened.statusCode != 200 && opened.statusCode != 206) {
+                            } else if (opened.statusCode != 206 && opened.statusCode != 200) {
                                 throw CloudTuneException("分片请求失败 (HTTP ${opened.statusCode})")
                             }
 
-                            RandomAccessFile(partFile, "rw").use { raf ->
-                                raf.seek(written)
-                                val buf = ByteArray(131_072)
-                                while (true) {
-                                    ensureActive()
-                                    val n = opened.bodyStream.read(buf)
-                                    if (n < 0) break
-                                    if (n == 0) continue
-                                    val toWrite = if (sliceExpectedLen != null) {
-                                        minOf(n.toLong(), sliceExpectedLen - bytesThisSlice).toInt()
-                                    } else n
-                                    if (toWrite <= 0) break
-                                    raf.write(buf, 0, toWrite)
-                                    written += toWrite.toLong()
-                                    bytesThisSlice += toWrite.toLong()
-                                    recordProgressDelta(taskId, toWrite.toLong())
-                                    attempt = 0
-                                    if (sliceExpectedLen != null && bytesThisSlice >= sliceExpectedLen) {
-                                        break
-                                    }
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val currentLimit = coordinator.currentEndExclusive(workerId, sliceEndExclusive)
+                                val targetStop = minOf(sliceEndExclusive, currentLimit)
+                                if (cursor >= targetStop) break
+                                val n = opened.bodyStream.read(buf)
+                                if (n < 0) break
+                                if (n == 0) continue
+                                val toWrite = minOf(n.toLong(), targetStop - cursor).toInt()
+                                if (toWrite <= 0) break
+                                stagingFile.writePositioned(buf, 0, toWrite, cursor)
+                                cursor += toWrite.toLong()
+                                bytesThisSlice += toWrite.toLong()
+                                val updatedEnd = coordinator.advanceAndReadLimit(workerId, cursor)
+                                recordProgressDelta(taskId, toWrite.toLong())
+                                attempt = 0
+                                if (cursor >= minOf(sliceEndExclusive, updatedEnd)) {
+                                    break
                                 }
                             }
+                            stagingFile.flushSidecarNow()
                         }
                     } finally {
+                        stagingFile.flushSidecarNow()
+                        runCatching { opened.bodyStream.close(); opened.onClose() }
+                    }
+                }
+
+                if (needsRefresh) {
+                    currentUrl = refreshTrackUrl(trackId, failedUrlSnapshot)
+                    attempt += 1
+                    if (attempt > MAX_PART_RETRIES) {
+                        coordinator.requeueUnfinished(workerId, cursor, lease.endExclusive)
+                        throw CloudTuneException("下载地址刷新后仍不可用 (HTTP 403)")
+                    }
+                    continue
+                }
+
+                val latestEnd = coordinator.currentEndExclusive(workerId, lease.endExclusive)
+                if (cursor >= latestEnd) {
+                    coordinator.finishLease(workerId)
+                    return
+                }
+                if (bytesThisSlice > 0L) {
+                    attempt = 0
+                    continue
+                }
+                throw IOException("上游分片提前 EOF")
+            } catch (ce: CancellationException) {
+                coordinator.requeueUnfinished(workerId, cursor, lease.endExclusive)
+                throw ce
+            } catch (err: Exception) {
+                attempt += 1
+                if (attempt > MAX_PART_RETRIES) {
+                    coordinator.requeueUnfinished(workerId, cursor, lease.endExclusive)
+                    throw err
+                }
+                val backoff = retryDelayBaseMs.coerceAtLeast(0L) * attempt
+                if (backoff > 0L) delay(backoff)
+            }
+        }
+    }
+
+    private suspend fun downloadUnboundedStream(
+        taskId: String,
+        trackId: String,
+        initialUrl: String,
+        expectedTotal: Long?,
+        priority: TransferPriority,
+        ownerKey: String?,
+        stagingFile: PositionedStagingFile
+    ) {
+        var currentUrl = synchronized(trackRefreshLock) { latestTrackUrls[trackId] } ?: initialUrl
+        var attempt = 0
+        val buf = ByteArray(131_072)
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            var written = 0L
+            try {
+                var needsRefresh = false
+                val failedUrlSnapshot = currentUrl
+                limiter.withPermit(priority = priority, ownerKey = ownerKey) {
+                    val opened = opener.open(currentUrl, null)
+                    try {
+                        if (opened.statusCode in listOf(403, 404, 410)) {
+                            needsRefresh = true
+                        } else {
+                            val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() }
+                            if (resolvedFinal != null && resolvedFinal != currentUrl) {
+                                currentUrl = resolvedFinal
+                                synchronized(trackRefreshLock) {
+                                    latestTrackUrls[trackId] = resolvedFinal
+                                }
+                                edgeUrlRecorder?.invoke(trackId, resolvedFinal)
+                            }
+                            if (opened.statusCode != 200 && opened.statusCode != 206) {
+                                throw CloudTuneException("流式下载请求失败 (HTTP ${opened.statusCode})")
+                            }
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val n = opened.bodyStream.read(buf)
+                                if (n < 0) break
+                                if (n == 0) continue
+                                val toWrite = if (expectedTotal != null) {
+                                    minOf(n.toLong(), expectedTotal - written).toInt()
+                                } else n
+                                if (toWrite <= 0) break
+                                stagingFile.writePositioned(buf, 0, toWrite, written)
+                                written += toWrite.toLong()
+                                recordProgressDelta(taskId, toWrite.toLong())
+                                if (expectedTotal != null && written >= expectedTotal) break
+                            }
+                            stagingFile.flushSidecarNow()
+                        }
+                    } finally {
+                        stagingFile.flushSidecarNow()
                         runCatching { opened.bodyStream.close(); opened.onClose() }
                     }
                 }
                 if (needsRefresh) {
-                    // Permit has ALREADY been released before awaiting single-flight URL refresh.
                     currentUrl = refreshTrackUrl(trackId, failedUrlSnapshot)
                     attempt += 1
                     if (attempt > MAX_PART_RETRIES) {
@@ -1052,39 +1580,35 @@ class TransferEngine(
                     }
                     continue
                 }
-                if (expectedLen == null || written >= expectedLen) {
-                    RandomAccessFile(partFile, "rw").use { it.fd.sync() }
-                    return@withContext
+                if (expectedTotal != null && written < expectedTotal) {
+                    throw IOException("无 Range 上游提前 EOF ($written / $expectedTotal)")
                 }
-                if (sliceExpectedLen != null && bytesThisSlice >= sliceExpectedLen) {
-                    continue
-                }
-                if (bytesThisSlice > 0L) {
-                    attempt = 0
-                    continue
-                }
-                throw IOException("上游分片提前 EOF (已读 $written / $expectedLen 字节)")
+                return
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Exception) {
                 attempt += 1
                 if (attempt > MAX_PART_RETRIES) throw err
                 val backoff = retryDelayBaseMs.coerceAtLeast(0L) * attempt
-                if (backoff > 0L) {
-                    delay(backoff)
-                }
+                if (backoff > 0L) delay(backoff)
             }
         }
     }
 
     private fun recordProgressDelta(taskId: String, delta: Long) {
+        if (delta <= 0L) return
         val nowNs = nanoClock()
         val counter = speedCounters[taskId]
         if (counter != null) {
-            val (total, speed) = counter.addDelta(delta, nowNs)
-            statuses.computeIfPresent(taskId) { _, prev ->
-                val clamped = prev.totalBytes?.let { minOf(total, it) } ?: total
-                prev.copy(transferredBytes = maxOf(prev.transferredBytes, clamped), bytesPerSecond = speed)
+            val sampledNow = counter.addDelta(delta, nowNs)
+            if (sampledNow) {
+                val total = counter.transferredBytes.get()
+                val speed = counter.currentSpeedBps
+                statuses.computeIfPresent(taskId) { _, prev ->
+                    val clamped = prev.totalBytes?.let { minOf(total, it) } ?: total
+                    prev.copy(transferredBytes = maxOf(prev.transferredBytes, clamped), bytesPerSecond = speed)
+                }
+                notifyActivityChanged(force = false)
             }
         } else {
             statuses.computeIfPresent(taskId) { _, prev ->
@@ -1092,6 +1616,7 @@ class TransferEngine(
                     ?: (prev.transferredBytes + delta)
                 prev.copy(transferredBytes = nextTransferred)
             }
+            notifyActivityChanged(force = false)
         }
     }
 
@@ -1101,51 +1626,90 @@ class TransferEngine(
         return File(partsDir, String.format(Locale.US, "%04d.part", idx))
     }
 
-    private suspend fun mergeParts(partsDir: File, partCount: Int, dest: File, expectedTotal: Long) =
-        withContext(Dispatchers.IO) {
-            dest.delete()
-            var mergedBytes = 0L
-            FileOutputStream(dest).use { out ->
-                val buf = ByteArray(262_144)
-                for (idx in 0 until partCount.coerceAtLeast(1)) {
-                    val part = partFileForIndex(partsDir, idx)
-                    FileInputStream(part).use { input ->
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            if (n > 0) {
-                                out.write(buf, 0, n)
-                                mergedBytes += n.toLong()
-                            }
-                        }
-                    }
-                }
-                out.fd.sync()
-            }
-            if (expectedTotal > 0L && mergedBytes != expectedTotal) {
-                throw CloudTuneException("分片合并长度不匹配：$mergedBytes != $expectedTotal")
-            }
-        }
-
-    private fun completedBytesForManifest(manifest: StagedDownloadManifest, stagingRootDir: File): Long {
-        val safe = Cloud189Protocol.sanitizeFileName(manifest.taskId)
-        val partsDir = File(stagingRootDir, "$safe.parts")
-        if (!partsDir.isDirectory) return 0L
+    private fun migrateLegacyPartsIfNeeded(
+        manifest: StagedDownloadManifest,
+        legacyPartsDir: File,
+        stagedFile: File,
+        sidecarFile: File
+    ): List<ByteInterval>? {
+        if (!legacyPartsDir.isDirectory) return null
         val ranges = if (manifest.partCount > 1 && manifest.totalSize > 0L) {
             RangeHeaderValidator.splitByteRanges(manifest.totalSize, manifest.partCount)
         } else {
             emptyList()
         }
-        var sum = 0L
-        for (idx in 0 until manifest.partCount.coerceAtLeast(1)) {
-            val part = partFileForIndex(partsDir, idx)
-            if (part.isFile) {
-                val raw = part.length().coerceAtLeast(0L)
-                val clamped = ranges.getOrNull(idx)?.let { (start, end) -> minOf(raw, end - start + 1L) } ?: raw
-                sum += clamped
+        val migrated = PositionedStagingFile(stagedFile, sidecarFile, manifest.completedIntervals).use { writer ->
+            val buf = ByteArray(262_144)
+            for (idx in 0 until manifest.partCount.coerceAtLeast(1)) {
+                val part = partFileForIndex(legacyPartsDir, idx)
+                if (!part.isFile) continue
+                val startOffset = ranges.getOrNull(idx)?.first ?: 0L
+                val maxSpanLen = ranges.getOrNull(idx)?.let { it.second - it.first + 1L } ?: Long.MAX_VALUE
+                var copied = 0L
+                FileInputStream(part).use { input ->
+                    while (copied < maxSpanLen) {
+                        val toRead = minOf(buf.size.toLong(), maxSpanLen - copied).toInt()
+                        val n = input.read(buf, 0, toRead)
+                        if (n <= 0) break
+                        writer.writePositioned(buf, 0, n, startOffset + copied)
+                        copied += n.toLong()
+                    }
+                }
+            }
+            writer.flushSidecarNow()
+            writer.currentIntervalsSnapshot().intervals
+        }
+        legacyPartsDir.deleteRecursively()
+        return migrated
+    }
+
+    private fun loadEffectiveIntervalsForManifest(
+        manifest: StagedDownloadManifest,
+        stagingRootDir: File
+    ): DisjointByteIntervals {
+        val safe = Cloud189Protocol.sanitizeFileName(manifest.taskId)
+        val stagedFile = File(stagingRootDir, "$safe.part")
+        val sidecarFile = File(stagingRootDir, "$safe.part.intervals.json")
+        val resolved = DisjointByteIntervals(manifest.completedIntervals)
+
+        if (sidecarFile.isFile) {
+            for (span in TransferIntervalCodec.readFromFile(sidecarFile)) {
+                resolved.insert(span.start, span.endExclusive)
             }
         }
-        return if (manifest.totalSize > 0L) minOf(sum, manifest.totalSize) else sum
+        if (stagedFile.isFile) {
+            val diskLen = stagedFile.length().coerceAtLeast(0L)
+            val clampLimit = if (manifest.totalSize > 0L) minOf(diskLen, manifest.totalSize) else diskLen
+            resolved.clamp(clampLimit)
+        } else if (!resolved.isEmpty) {
+            resolved.clamp(0L)
+        }
+
+        val partsDir = File(stagingRootDir, "$safe.parts")
+        if (partsDir.isDirectory) {
+            val ranges = if (manifest.partCount > 1 && manifest.totalSize > 0L) {
+                RangeHeaderValidator.splitByteRanges(manifest.totalSize, manifest.partCount)
+            } else {
+                emptyList()
+            }
+            for (idx in 0 until manifest.partCount.coerceAtLeast(1)) {
+                val part = partFileForIndex(partsDir, idx)
+                if (part.isFile) {
+                    val raw = part.length().coerceAtLeast(0L)
+                    if (raw <= 0L) continue
+                    val span = ranges.getOrNull(idx)
+                    if (span != null) {
+                        resolved.insertLength(span.first, minOf(raw, span.second - span.first + 1L))
+                    } else {
+                        resolved.insertLength(0L, raw)
+                    }
+                }
+            }
+        }
+        if (manifest.totalSize > 0L) {
+            resolved.clamp(manifest.totalSize)
+        }
+        return resolved
     }
 
     private fun persistManifests(accountHash: String, manifestsFile: File) {
@@ -1153,6 +1717,7 @@ class TransferEngine(
             val arr = JSONArray()
             manifests.values.filter { it.accountHash == accountHash }.sortedBy { it.taskId }.forEach { m ->
                 val obj = JSONObject()
+                    .put("schemaVersion", StagedDownloadManifest.CURRENT_SCHEMA_VERSION)
                     .put("taskId", m.taskId)
                     .put("trackId", m.trackId)
                     .put("fileName", m.fileName)
@@ -1160,8 +1725,14 @@ class TransferEngine(
                     .put("totalSize", m.totalSize)
                     .put("partCount", m.partCount)
                     .put("state", m.state)
+                if (m.accountHash.isNotEmpty()) {
+                    obj.put("accountHash", m.accountHash)
+                }
                 if (!m.exportTreeUri.isNullOrEmpty()) {
                     obj.put("exportTreeUri", m.exportTreeUri)
+                }
+                if (m.completedIntervals.isNotEmpty()) {
+                    obj.put("completedIntervals", TransferIntervalCodec.toJsonArray(m.completedIntervals))
                 }
                 arr.put(obj)
             }
@@ -1171,8 +1742,9 @@ class TransferEngine(
 
     companion object {
         const val MAX_PART_RETRIES = 4
-        const val MAX_CONCURRENT_EXPORT_JOBS = 4
+        const val MAX_CONCURRENT_EXPORT_JOBS = 3
         private const val BOUNDED_RANGE_SLICE_BYTES = 2L * 1024L * 1024L
         private const val SPEED_SAMPLE_WINDOW_NS = 200_000_000L
+        private const val EMA_TAU_SECONDS = 2.0
     }
 }

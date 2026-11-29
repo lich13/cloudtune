@@ -280,9 +280,11 @@ class AccountStore(val rootDir: File) {
             AccountSettings(
                 musicFolder = mf,
                 cacheLimitMb = o.optLong("cacheLimitMb", 1024L).coerceAtLeast(AccountSettings.MIN_CACHE_LIMIT_MB),
-                downloadThreads = o.optInt("downloadThreads", 8).coerceIn(1, AccountSettings.MAX_DOWNLOAD_THREADS),
-                cacheThreads = o.optInt("cacheThreads", 4).coerceIn(1, AccountSettings.MAX_CACHE_THREADS),
-                playbackMode = PlaybackMode.fromWire(o.optString("playbackMode")),
+                downloadThreads = o.optInt("downloadThreads", AccountSettings.DEFAULT_DOWNLOAD_THREADS)
+                    .coerceIn(1, AccountSettings.MAX_DOWNLOAD_THREADS),
+                cacheThreads = o.optInt("cacheThreads", AccountSettings.DEFAULT_CACHE_THREADS)
+                    .coerceIn(1, AccountSettings.MAX_CACHE_THREADS),
+                playbackMode = PlaybackMode.fromWire(o.optString("playbackMode", PlaybackMode.STREAM_CACHE.wireValue)),
                 exportTreeUri = o.optString("exportTreeUri").takeIf { it.isNotEmpty() },
                 exportFolderDisplayName = o.optString("exportFolderDisplayName").takeIf { it.isNotEmpty() },
                 appearanceMode = AppearanceMode.fromWire(o.optString("appearanceMode")),
@@ -430,41 +432,19 @@ object SafExporter {
         stagedFile: File,
         relativeSubpath: String,
         mimeType: String,
-        openOutputStreamOverride: ((Uri) -> OutputStream?)? = null
-    ): String {
-        if (!stagedFile.isFile) {
-            throw CloudTuneException("待导出的本地暂存文件不存在")
-        }
-        return exportPartsToSafTree(
-            context = context,
-            treeUriString = treeUriString,
-            partFiles = listOf(stagedFile),
-            expectedTotalBytes = stagedFile.length(),
-            relativeSubpath = relativeSubpath,
-            mimeType = mimeType,
-            openOutputStreamOverride = openOutputStreamOverride
-        )
-    }
-
-    fun exportPartsToSafTree(
-        context: Context,
-        treeUriString: String?,
-        partFiles: List<File>,
-        expectedTotalBytes: Long,
-        relativeSubpath: String,
-        mimeType: String,
+        expectedTotalBytes: Long = stagedFile.length(),
         openOutputStreamOverride: ((Uri) -> OutputStream?)? = null
     ): String {
         if (treeUriString.isNullOrBlank()) {
             throw CloudTuneException("尚未选择导出目录，请先授权下载文件夹。")
         }
-        if (partFiles.isEmpty() || partFiles.any { !it.isFile }) {
+        if (!stagedFile.isFile) {
             throw CloudTuneException("待导出的本地暂存文件不存在")
         }
-        val summedPartBytes = partFiles.sumOf { it.length().coerceAtLeast(0L) }
-        val expectedBytes = if (expectedTotalBytes > 0L) expectedTotalBytes else summedPartBytes
-        if (expectedTotalBytes > 0L && summedPartBytes != expectedTotalBytes) {
-            throw CloudTuneException("待导出分片长度不完整：$summedPartBytes != $expectedTotalBytes")
+        val actualFileBytes = stagedFile.length().coerceAtLeast(0L)
+        val expectedBytes = if (expectedTotalBytes > 0L) expectedTotalBytes else actualFileBytes
+        if (expectedTotalBytes > 0L && actualFileBytes != expectedTotalBytes) {
+            throw CloudTuneException("待导出暂存文件长度不完整：$actualFileBytes != $expectedTotalBytes")
         }
 
         val resolver = context.contentResolver
@@ -528,12 +508,12 @@ object SafExporter {
         val openStream: (Uri) -> OutputStream? = openOutputStreamOverride
             ?: { docUri -> resolver.openOutputStream(docUri, "wt") ?: resolver.openOutputStream(docUri) }
 
-        return writePartsWithSiblingRollback(
+        return writeStagedFileWithSiblingRollback(
             resolver = resolver,
             treeUri = treeUri,
             parentDirDocId = currentDirDocId,
             targetName = targetName,
-            partFiles = partFiles,
+            stagedFile = stagedFile,
             expectedBytes = expectedBytes,
             mimeType = mimeType,
             openOutputStream = openStream
@@ -570,12 +550,12 @@ object SafExporter {
         return null
     }
 
-    private fun writePartsWithSiblingRollback(
+    private fun writeStagedFileWithSiblingRollback(
         resolver: ContentResolver,
         treeUri: Uri,
         parentDirDocId: String,
         targetName: String,
-        partFiles: List<File>,
+        stagedFile: File,
         expectedBytes: Long,
         mimeType: String,
         openOutputStream: (Uri) -> OutputStream?
@@ -598,7 +578,7 @@ object SafExporter {
 
         var tempPromoted = false
         try {
-            val writtenBytes = streamPartsToUri(partFiles, tempDocUri, openOutputStream)
+            val writtenBytes = streamFileToUri(stagedFile, tempDocUri, openOutputStream)
             if (writtenBytes != expectedBytes) {
                 throw CloudTuneException("导出文件写入长度不完整：$writtenBytes != $expectedBytes")
             }
@@ -615,7 +595,7 @@ object SafExporter {
                     tempDocUri = tempDocUri,
                     targetName = targetName,
                     mimeType = mimeType,
-                    partFiles = partFiles,
+                    stagedFile = stagedFile,
                     expectedBytes = expectedBytes,
                     openOutputStream = openOutputStream,
                     onTempPromoted = { tempPromoted = true }
@@ -647,7 +627,7 @@ object SafExporter {
                         tempDocUri = tempDocUri,
                         targetName = targetName,
                         mimeType = mimeType,
-                        partFiles = partFiles,
+                        stagedFile = stagedFile,
                         expectedBytes = expectedBytes,
                         openOutputStream = openOutputStream,
                         onTempPromoted = { tempPromoted = true }
@@ -678,7 +658,7 @@ object SafExporter {
             }
 
             try {
-                val overwrittenBytes = streamPartsToUri(partFiles, existingDocUri, openOutputStream)
+                val overwrittenBytes = streamFileToUri(stagedFile, existingDocUri, openOutputStream)
                 if (overwrittenBytes != expectedBytes) {
                     throw CloudTuneException("导出文件写入长度不完整：$overwrittenBytes != $expectedBytes")
                 }
@@ -704,7 +684,7 @@ object SafExporter {
         tempDocUri: Uri,
         targetName: String,
         mimeType: String,
-        partFiles: List<File>,
+        stagedFile: File,
         expectedBytes: Long,
         openOutputStream: (Uri) -> OutputStream?,
         onTempPromoted: () -> Unit
@@ -726,7 +706,7 @@ object SafExporter {
             DocumentsContract.getDocumentId(rawFallbackUri)
         )
         try {
-            val fallbackWritten = streamPartsToUri(partFiles, fallbackDocUri, openOutputStream)
+            val fallbackWritten = streamFileToUri(stagedFile, fallbackDocUri, openOutputStream)
             if (fallbackWritten != expectedBytes) {
                 throw CloudTuneException("导出文件写入长度不完整：$fallbackWritten != $expectedBytes")
             }
@@ -760,8 +740,8 @@ object SafExporter {
         }
     }
 
-    private fun streamPartsToUri(
-        partFiles: List<File>,
+    private fun streamFileToUri(
+        stagedFile: File,
         targetUri: Uri,
         openOutputStream: (Uri) -> OutputStream?
     ): Long {
@@ -775,15 +755,13 @@ object SafExporter {
             var written = 0L
             stream.use { out ->
                 val buf = ByteArray(262_144)
-                for (part in partFiles) {
-                    FileInputStream(part).use { input ->
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            if (n > 0) {
-                                out.write(buf, 0, n)
-                                written += n.toLong()
-                            }
+                FileInputStream(stagedFile).use { input ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (n > 0) {
+                            out.write(buf, 0, n)
+                            written += n.toLong()
                         }
                     }
                 }

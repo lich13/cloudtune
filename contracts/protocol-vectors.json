@@ -120,7 +120,9 @@
   },
   "playbackFallbackPolicy": {
     "largeTrackThresholdBytes": 16777216,
-    "globalMaxRemotePermits": 8,
+    "globalMaxRemotePermits": 36,
+    "urgentPlaybackPermits": 4,
+    "sharedTransferPermits": 32,
     "sampleLargeTrackBytes": 48234496,
     "sampleSmallTrackBytes": 8388608
   },

@@ -20,8 +20,10 @@ enum class PlaybackMode(val wireValue: String, val displayTitle: String) {
     STREAM_CACHE("stream_cache", "边播边缓存");
 
     companion object {
-        fun fromWire(raw: String?): PlaybackMode =
-            entries.firstOrNull { it.wireValue == raw } ?: DOWNLOAD_FIRST
+        fun fromWire(raw: String?): PlaybackMode {
+            val clean = raw?.trim()?.lowercase(Locale.ROOT)
+            return entries.firstOrNull { it.wireValue == clean } ?: STREAM_CACHE
+        }
     }
 }
 
@@ -228,9 +230,9 @@ data class BrowserPaneState(
 data class AccountSettings(
     val musicFolder: FolderSelection? = null,
     val cacheLimitMb: Long = 1024L,
-    val downloadThreads: Int = 8,
-    val cacheThreads: Int = 4,
-    val playbackMode: PlaybackMode = PlaybackMode.DOWNLOAD_FIRST,
+    val downloadThreads: Int = DEFAULT_DOWNLOAD_THREADS,
+    val cacheThreads: Int = DEFAULT_CACHE_THREADS,
+    val playbackMode: PlaybackMode = PlaybackMode.STREAM_CACHE,
     val exportTreeUri: String? = null,
     val exportFolderDisplayName: String? = null,
     val appearanceMode: AppearanceMode = AppearanceMode.SYSTEM,
@@ -240,8 +242,10 @@ data class AccountSettings(
 
     companion object {
         const val MIN_CACHE_LIMIT_MB = 256L
-        const val MAX_DOWNLOAD_THREADS = 16
-        const val MAX_CACHE_THREADS = 8
+        const val MAX_DOWNLOAD_THREADS = 32
+        const val MAX_CACHE_THREADS = 16
+        const val DEFAULT_DOWNLOAD_THREADS = 16
+        const val DEFAULT_CACHE_THREADS = 6
     }
 }
 

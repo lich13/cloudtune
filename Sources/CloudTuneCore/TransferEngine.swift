@@ -1,6 +1,10 @@
+import Darwin
 import Foundation
 
 package struct StagedDownloadManifest: Codable, Equatable, Sendable {
+    package static let currentSchemaVersion = 2
+
+    package var schemaVersion: Int
     package var taskId: String
     package var accountHash: String
     package var trackId: String
@@ -10,8 +14,10 @@ package struct StagedDownloadManifest: Codable, Equatable, Sendable {
     package var partCount: Int
     package var state: String
     package var exportBookmarkData: Data? = nil
+    package var completedIntervals: DisjointByteIntervals
 
     private enum CodingKeys: String, CodingKey {
+        case schemaVersion
         case taskId
         case accountId
         case accountHash
@@ -22,9 +28,11 @@ package struct StagedDownloadManifest: Codable, Equatable, Sendable {
         case partCount
         case state
         case exportBookmarkData
+        case completedIntervals
     }
 
     package init(
+        schemaVersion: Int = StagedDownloadManifest.currentSchemaVersion,
         taskId: String,
         accountHash: String,
         trackId: String,
@@ -33,8 +41,10 @@ package struct StagedDownloadManifest: Codable, Equatable, Sendable {
         totalSize: UInt64,
         partCount: Int,
         state: String,
-        exportBookmarkData: Data? = nil
+        exportBookmarkData: Data? = nil,
+        completedIntervals: DisjointByteIntervals = DisjointByteIntervals()
     ) {
+        self.schemaVersion = schemaVersion
         self.taskId = taskId
         self.accountHash = accountHash
         self.trackId = trackId
@@ -44,10 +54,12 @@ package struct StagedDownloadManifest: Codable, Equatable, Sendable {
         self.partCount = partCount
         self.state = state
         self.exportBookmarkData = exportBookmarkData
+        self.completedIntervals = completedIntervals
     }
 
     package init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
         self.taskId = try c.decode(String.self, forKey: .taskId)
         if let hash = try c.decodeIfPresent(String.self, forKey: .accountHash), !hash.isEmpty {
             self.accountHash = hash
@@ -63,11 +75,16 @@ package struct StagedDownloadManifest: Codable, Equatable, Sendable {
         self.partCount = max(1, try c.decodeIfPresent(Int.self, forKey: .partCount) ?? 1)
         self.state = try c.decodeIfPresent(String.self, forKey: .state) ?? "paused"
         self.exportBookmarkData = try c.decodeIfPresent(Data.self, forKey: .exportBookmarkData)
+        self.completedIntervals = (try? c.decodeIfPresent(DisjointByteIntervals.self, forKey: .completedIntervals)) ?? DisjointByteIntervals()
     }
 
     package func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(schemaVersion, forKey: .schemaVersion)
         try c.encode(taskId, forKey: .taskId)
+        if !accountHash.isEmpty {
+            try c.encode(accountHash, forKey: .accountHash)
+        }
         try c.encode(trackId, forKey: .trackId)
         try c.encode(fileName, forKey: .fileName)
         try c.encode(relativeExportSubpath, forKey: .relativeExportSubpath)
@@ -75,6 +92,266 @@ package struct StagedDownloadManifest: Codable, Equatable, Sendable {
         try c.encode(partCount, forKey: .partCount)
         try c.encode(state, forKey: .state)
         try c.encodeIfPresent(exportBookmarkData, forKey: .exportBookmarkData)
+        if !completedIntervals.isEmpty {
+            try c.encode(completedIntervals, forKey: .completedIntervals)
+        }
+    }
+}
+
+private final class PositionedStagingFile: @unchecked Sendable {
+    private let lock = NSLock()
+    private let sidecarLock = NSLock()
+    private var fd: Int32
+    let fileURL: URL
+    private let intervalsSidecarURL: URL?
+    private var completedIntervals: DisjointByteIntervals
+    private var dirtyBytesSincePersist: UInt64 = 0
+    private var mutationSeq: UInt64 = 0
+    private var persistedSeq: UInt64 = 0
+
+    init(
+        fileURL: URL,
+        intervalsSidecarURL: URL?,
+        initialIntervals: DisjointByteIntervals = DisjointByteIntervals()
+    ) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let openedFD = Darwin.open(fileURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard openedFD >= 0 else {
+            throw CloudTuneError.storageError("无法创建或打开暂存文件：\(fileURL.lastPathComponent)")
+        }
+        self.fd = openedFD
+        self.fileURL = fileURL
+        self.intervalsSidecarURL = intervalsSidecarURL
+
+        var resolvedIntervals = initialIntervals
+        if let sidecar = intervalsSidecarURL,
+           let raw = try? Data(contentsOf: sidecar),
+           let decoded = try? JSONDecoder().decode(DisjointByteIntervals.self, from: raw) {
+            for span in decoded.intervals {
+                resolvedIntervals.insert(start: span.start, endExclusive: span.endExclusive)
+            }
+        }
+        var st = stat()
+        let diskBytes: UInt64 = (Darwin.fstat(openedFD, &st) == 0 && st.st_size > 0) ? UInt64(st.st_size) : 0
+        if diskBytes == 0 {
+            resolvedIntervals = DisjointByteIntervals()
+        } else {
+            resolvedIntervals.clamp(to: diskBytes)
+        }
+        self.completedIntervals = resolvedIntervals
+    }
+
+    deinit {
+        closeAndFlushSidecar(syncData: false)
+    }
+
+    var currentIntervals: DisjointByteIntervals {
+        lock.withLock { completedIntervals }
+    }
+
+    func writePositioned(_ data: Data, at offset: UInt64) throws {
+        guard !data.isEmpty else { return }
+        let writtenCount: Int = try data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return 0 }
+            var remaining = rawBuf.count
+            var localOff = 0
+            while remaining > 0 {
+                let n = Darwin.pwrite(fd, base.advanced(by: localOff), remaining, off_t(offset + UInt64(localOff)))
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw CloudTuneError.storageError("定位写入暂存文件失败 (errno=\(errno))")
+                }
+                if n == 0 {
+                    throw CloudTuneError.storageError("定位写入暂存文件返回 0 字节")
+                }
+                localOff += n
+                remaining -= n
+            }
+            return localOff
+        }
+        var shouldPersist = false
+        lock.withLock {
+            let wasEmpty = completedIntervals.isEmpty
+            completedIntervals.insert(start: offset, length: UInt64(writtenCount))
+            mutationSeq &+= 1
+            dirtyBytesSincePersist += UInt64(writtenCount)
+            if intervalsSidecarURL != nil && (wasEmpty || dirtyBytesSincePersist >= 32_768) {
+                dirtyBytesSincePersist = 0
+                shouldPersist = true
+            }
+        }
+        if shouldPersist {
+            persistLatestSidecar()
+        }
+    }
+
+    private func persistLatestSidecar() {
+        guard let sidecar = intervalsSidecarURL else { return }
+        sidecarLock.withLock {
+            let candidate = lock.withLock { () -> (UInt64, DisjointByteIntervals)? in
+                guard mutationSeq > persistedSeq else { return nil }
+                dirtyBytesSincePersist = 0
+                return (mutationSeq, completedIntervals)
+            }
+            guard let (seq, snapshot) = candidate else { return }
+            if let encoded = try? JSONEncoder().encode(snapshot),
+               (try? encoded.write(to: sidecar, options: .atomic)) != nil {
+                lock.withLock {
+                    if seq > persistedSeq {
+                        persistedSeq = seq
+                    }
+                }
+            }
+        }
+    }
+
+    func flushSidecarNow() {
+        persistLatestSidecar()
+    }
+
+    func syncAndClose(expectedTotalBytes: UInt64?) throws {
+        let currentFD = lock.withLock { () -> Int32 in
+            let current = fd
+            fd = -1
+            dirtyBytesSincePersist = 0
+            return current
+        }
+        guard currentFD >= 0 else { return }
+        if let expectedTotalBytes, expectedTotalBytes > 0 {
+            _ = Darwin.ftruncate(currentFD, off_t(expectedTotalBytes))
+        }
+        _ = Darwin.fsync(currentFD)
+        _ = Darwin.close(currentFD)
+    }
+
+    func closeAndFlushSidecar(syncData: Bool) {
+        let currentFD = lock.withLock { () -> Int32 in
+            let current = fd
+            fd = -1
+            return current
+        }
+        persistLatestSidecar()
+        if currentFD >= 0 {
+            if syncData { _ = Darwin.fsync(currentFD) }
+            _ = Darwin.close(currentFD)
+        }
+    }
+}
+
+private final class DynamicLeaseCoordinator: @unchecked Sendable {
+    private static let minSplitRemainingBytes: UInt64 = 1_048_576
+    private static let splitCooldownDuration: Duration = .milliseconds(250)
+    private static let maxSplitsPerTask: Int = 32
+
+    private struct ActiveWorkerLease {
+        var cursor: UInt64
+        var endExclusive: UInt64
+        var lastSplitInstant: ContinuousClock.Instant
+    }
+
+    private let lock = NSLock()
+    private var pendingLeases: [ByteInterval]
+    private var activeWorkers: [Int: ActiveWorkerLease] = [:]
+    private var splitCount: Int = 0
+
+    init(missingRanges: [ByteInterval], leaseSize: UInt64) {
+        let step = max(65_536, leaseSize)
+        var sliced: [ByteInterval] = []
+        for range in missingRanges where range.endExclusive > range.start {
+            var cursor = range.start
+            while cursor < range.endExclusive {
+                let gridNext = ((cursor / step) + 1) * step
+                let nextEnd = min(range.endExclusive, max(cursor + 1, gridNext))
+                sliced.append(ByteInterval(start: cursor, endExclusive: nextEnd))
+                cursor = nextEnd
+            }
+        }
+        self.pendingLeases = sliced
+    }
+
+    func claimNextLease(workerID: Int) -> ByteInterval? {
+        lock.withLock {
+            activeWorkers.removeValue(forKey: workerID)
+            if !pendingLeases.isEmpty {
+                let next = pendingLeases.removeFirst()
+                activeWorkers[workerID] = ActiveWorkerLease(
+                    cursor: next.start,
+                    endExclusive: next.endExclusive,
+                    lastSplitInstant: .now
+                )
+                return next
+            }
+
+            guard splitCount < Self.maxSplitsPerTask else {
+                return nil
+            }
+            let now = ContinuousClock.now
+            var candidateWorker: Int?
+            var largestRemaining: UInt64 = 0
+            for (otherID, state) in activeWorkers where state.endExclusive > state.cursor {
+                let rem = state.endExclusive - state.cursor
+                guard rem >= Self.minSplitRemainingBytes else { continue }
+                guard state.lastSplitInstant.duration(to: now) >= Self.splitCooldownDuration else { continue }
+                if rem > largestRemaining {
+                    largestRemaining = rem
+                    candidateWorker = otherID
+                }
+            }
+            guard let targetID = candidateWorker, var victim = activeWorkers[targetID] else {
+                return nil
+            }
+            let remaining = victim.endExclusive - victim.cursor
+            let midpoint = victim.cursor + (remaining / 2)
+            guard midpoint > victim.cursor, midpoint < victim.endExclusive else {
+                return nil
+            }
+            let stolen = ByteInterval(start: midpoint, endExclusive: victim.endExclusive)
+            victim.endExclusive = midpoint
+            victim.lastSplitInstant = now
+            activeWorkers[targetID] = victim
+            splitCount += 1
+
+            activeWorkers[workerID] = ActiveWorkerLease(
+                cursor: stolen.start,
+                endExclusive: stolen.endExclusive,
+                lastSplitInstant: now
+            )
+            return stolen
+        }
+    }
+
+    func advanceAndReadLimit(workerID: Int, newCursor: UInt64) -> UInt64 {
+        lock.withLock {
+            guard var state = activeWorkers[workerID] else {
+                return newCursor
+            }
+            state.cursor = min(newCursor, state.endExclusive)
+            activeWorkers[workerID] = state
+            return state.endExclusive
+        }
+    }
+
+    func currentEndExclusive(workerID: Int, fallback: UInt64) -> UInt64 {
+        lock.withLock {
+            activeWorkers[workerID]?.endExclusive ?? fallback
+        }
+    }
+
+    func requeueUnfinished(workerID: Int, from offset: UInt64, fallbackEnd: UInt64) {
+        lock.withLock {
+            let end = activeWorkers[workerID]?.endExclusive ?? fallbackEnd
+            activeWorkers.removeValue(forKey: workerID)
+            if end > offset {
+                pendingLeases.insert(ByteInterval(start: offset, endExclusive: end), at: 0)
+            }
+        }
+    }
+
+    func finishLease(workerID: Int) {
+        _ = lock.withLock {
+            activeWorkers.removeValue(forKey: workerID)
+        }
     }
 }
 
@@ -118,10 +395,23 @@ package actor TransferEngine {
         let task: Task<URL, Error>
     }
 
+    private static let maxConcurrentExportJobs = 3
+    private static let emaTauSeconds: Double = 2.0
+    private static let minSampleWindow: Duration = .milliseconds(200)
+
+    private struct PendingExportWork {
+        let taskId: String
+        let accountHash: String
+        let accountKey: String
+        let explicitDirectoryURL: URL?
+        let accountStore: AccountScopedStore
+    }
+
     private struct TaskSpeedSample {
         var monotonicBytes: UInt64
         var lastSampleBytes: UInt64
         var lastSampleInstant: ContinuousClock.Instant
+        var emaBytesPerSecond: Double
         var bytesPerSecond: UInt64
     }
 
@@ -130,14 +420,17 @@ package actor TransferEngine {
     private let urlResolver: @Sendable (String) async throws -> URL
     private let urlRefresher: (@Sendable (String, URL?) async throws -> URL)?
     private let edgeURLRecorder: (@Sendable (String, URL) async -> Void)?
+    private let cachedFileResolver: (@Sendable (String, String) async -> URL?)?
     private let retryBaseDelayMs: Int
     private nonisolated let cancellationBag = ActiveTaskCancellationBag()
     private var statuses: [String: TransferStatus] = [:]
     private var statusAccountHashes: [String: String] = [:]
     private var manifests: [String: StagedDownloadManifest] = [:]
     private var manifestAccountKeys: [String: String] = [:]
+    private var pendingExportQueue: [PendingExportWork] = []
     private var runningTasks: [String: Task<Void, Error>] = [:]
     private var runningTaskTokens: [String: UUID] = [:]
+    private var activeStagingFiles: [String: PositionedStagingFile] = [:]
     private var inFlightCacheDownloads: [String: InFlightCacheDownload] = [:]
     private var latestTrackURLs: [String: URL] = [:]
     private var inFlightTrackRefreshes: [String: (failedURL: URL?, task: Task<URL, Error>)] = [:]
@@ -145,7 +438,9 @@ package actor TransferEngine {
     private var aggregateMonotonicBytes: UInt64 = 0
     private var aggregateLastSampleBytes: UInt64 = 0
     private var aggregateLastSampleInstant: ContinuousClock.Instant = .now
+    private var aggregateEmaBytesPerSecond: Double = 0
     private var aggregateBytesPerSecond: UInt64 = 0
+    private var lastThrottledPushInstant: ContinuousClock.Instant = .now
     private var onActivityChange: (@Sendable (TransferSnapshotPayload, Bool) -> Void)?
     private var lastNotifiedHasActive: Bool = false
     private let fm = FileManager.default
@@ -157,6 +452,7 @@ package actor TransferEngine {
         onActivityChange: (@Sendable (TransferSnapshotPayload, Bool) -> Void)? = nil,
         urlRefresher: (@Sendable (String, URL?) async throws -> URL)? = nil,
         edgeURLRecorder: (@Sendable (String, URL) async -> Void)? = nil,
+        cachedFileResolver: (@Sendable (String, String) async -> URL?)? = nil,
         urlResolver: @escaping @Sendable (String) async throws -> URL
     ) {
         self.semaphore = semaphore
@@ -165,6 +461,7 @@ package actor TransferEngine {
         self.onActivityChange = onActivityChange
         self.urlRefresher = urlRefresher
         self.edgeURLRecorder = edgeURLRecorder
+        self.cachedFileResolver = cachedFileResolver
         self.urlResolver = urlResolver
     }
 
@@ -186,11 +483,13 @@ package actor TransferEngine {
 
     private func notifyActivityChanged(force: Bool = false) {
         guard let onActivityChange else { return }
+        let now = ContinuousClock.now
         let snap = snapshot()
         let active = snap.hasActiveItems
         let transitioned = (active != lastNotifiedHasActive)
         lastNotifiedHasActive = active
-        if force || transitioned {
+        if force || transitioned || (active && lastThrottledPushInstant.duration(to: now) >= Self.minSampleWindow) {
+            lastThrottledPushInstant = now
             onActivityChange(snap, active)
         }
     }
@@ -216,13 +515,18 @@ package actor TransferEngine {
                 continue
             }
             item.accountHash = targetHash
+            item.schemaVersion = StagedDownloadManifest.currentSchemaVersion
             if item.state == "running" {
                 item.state = "paused"
             }
+            let resolvedIntervals = loadEffectiveIntervalsForManifest(item, stagingDir: paths.stagingDir)
+            item.completedIntervals = resolvedIntervals
             manifests[item.taskId] = item
             manifestAccountKeys[item.taskId] = accountId
             statusAccountHashes[item.taskId] = targetHash
-            let completed = completedBytesForManifest(item, stagingDir: paths.stagingDir)
+            let completed = item.totalSize > 0
+                ? min(resolvedIntervals.totalCoveredBytes, item.totalSize)
+                : resolvedIntervals.totalCoveredBytes
             statuses[item.taskId] = TransferStatus(
                 id: item.taskId,
                 label: item.fileName,
@@ -238,10 +542,12 @@ package actor TransferEngine {
             )
         }
 
-        // Clean orphaned staging directories/files AFTER manifests are loaded so referenced partsDir entries survive.
+        // Clean orphaned staging directories/files AFTER manifests are loaded so referenced staging entries survive.
         var referencedStagingNames = Set<String>()
         for manifest in manifests.values where manifest.accountHash == targetHash {
             let safeKey = Cloud189Protocol.sanitizeFileName(manifest.taskId)
+            referencedStagingNames.insert("\(safeKey).part")
+            referencedStagingNames.insert("\(safeKey).part.intervals.json")
             referencedStagingNames.insert("\(safeKey).parts")
         }
         if let children = try? fm.contentsOfDirectory(at: paths.stagingDir, includingPropertiesForKeys: nil) {
@@ -259,11 +565,22 @@ package actor TransferEngine {
         Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
     }
 
+    private static func updateEmaRate(previousEma: Double, windowBytes: UInt64, elapsedSeconds: Double) -> Double {
+        guard elapsedSeconds > 0 else { return previousEma }
+        let instRate = Double(windowBytes) / elapsedSeconds
+        if previousEma <= 0 {
+            return instRate
+        }
+        let alpha = 1.0 - Foundation.exp(-elapsedSeconds / emaTauSeconds)
+        return alpha * instRate + (1.0 - alpha) * previousEma
+    }
+
     private func ensureSpeedTrackingStarted(for taskId: String, initialBytes: UInt64 = 0, initialSpeed: UInt64 = 0) {
         let now = ContinuousClock.now
         if speedSamples.isEmpty {
             aggregateLastSampleBytes = aggregateMonotonicBytes
             aggregateLastSampleInstant = now
+            aggregateEmaBytesPerSecond = 0
             aggregateBytesPerSecond = 0
         }
         if speedSamples[taskId] == nil {
@@ -271,6 +588,7 @@ package actor TransferEngine {
                 monotonicBytes: initialBytes,
                 lastSampleBytes: initialBytes,
                 lastSampleInstant: now,
+                emaBytesPerSecond: Double(initialSpeed),
                 bytesPerSecond: initialSpeed
             )
         }
@@ -279,6 +597,7 @@ package actor TransferEngine {
     private func clearSpeedTracking(for taskId: String) {
         speedSamples.removeValue(forKey: taskId)
         if speedSamples.isEmpty {
+            aggregateEmaBytesPerSecond = 0
             aggregateBytesPerSecond = 0
             aggregateLastSampleBytes = aggregateMonotonicBytes
             aggregateLastSampleInstant = .now
@@ -297,18 +616,25 @@ package actor TransferEngine {
             let pendingDelta = sample.monotonicBytes >= sample.lastSampleBytes
                 ? (sample.monotonicBytes - sample.lastSampleBytes)
                 : 0
-            if pendingDelta > 0 && elapsed >= .milliseconds(200) && secs > 0 {
-                sample.bytesPerSecond = UInt64(Double(pendingDelta) / secs)
+            if pendingDelta > 0 && elapsed >= Self.minSampleWindow && secs > 0 {
+                sample.emaBytesPerSecond = Self.updateEmaRate(
+                    previousEma: sample.emaBytesPerSecond,
+                    windowBytes: pendingDelta,
+                    elapsedSeconds: secs
+                )
+                sample.bytesPerSecond = UInt64(max(0, sample.emaBytesPerSecond.rounded()))
                 sample.lastSampleBytes = sample.monotonicBytes
                 sample.lastSampleInstant = now
                 speedSamples[id] = sample
                 status.bytesPerSecond = sample.bytesPerSecond
                 statuses[id] = status
             } else if pendingDelta == 0 && elapsed >= .milliseconds(1500) && sample.monotonicBytes > 0 {
-                sample.bytesPerSecond = 0
+                let decayed = sample.emaBytesPerSecond * Foundation.exp(-secs / Self.emaTauSeconds)
+                sample.emaBytesPerSecond = decayed < 1024.0 ? 0 : decayed
+                sample.bytesPerSecond = UInt64(sample.emaBytesPerSecond.rounded())
                 sample.lastSampleInstant = now
                 speedSamples[id] = sample
-                status.bytesPerSecond = 0
+                status.bytesPerSecond = sample.bytesPerSecond
                 statuses[id] = status
             }
         }
@@ -316,6 +642,7 @@ package actor TransferEngine {
         let items = statuses.values.sorted { $0.id < $1.id }
         let activeItems = items.filter { $0.state == "running" || $0.state == "streaming" }
         guard !activeItems.isEmpty else {
+            aggregateEmaBytesPerSecond = 0
             aggregateBytesPerSecond = 0
             aggregateLastSampleBytes = aggregateMonotonicBytes
             aggregateLastSampleInstant = now
@@ -327,12 +654,19 @@ package actor TransferEngine {
         let aggDelta = aggregateMonotonicBytes >= aggregateLastSampleBytes
             ? (aggregateMonotonicBytes - aggregateLastSampleBytes)
             : 0
-        if aggDelta > 0 && aggElapsed >= .milliseconds(200) && aggSecs > 0 {
-            aggregateBytesPerSecond = UInt64(Double(aggDelta) / aggSecs)
+        if aggDelta > 0 && aggElapsed >= Self.minSampleWindow && aggSecs > 0 {
+            aggregateEmaBytesPerSecond = Self.updateEmaRate(
+                previousEma: aggregateEmaBytesPerSecond,
+                windowBytes: aggDelta,
+                elapsedSeconds: aggSecs
+            )
+            aggregateBytesPerSecond = UInt64(max(0, aggregateEmaBytesPerSecond.rounded()))
             aggregateLastSampleBytes = aggregateMonotonicBytes
             aggregateLastSampleInstant = now
         } else if aggDelta == 0 && aggElapsed >= .milliseconds(1500) {
-            aggregateBytesPerSecond = 0
+            let decayed = aggregateEmaBytesPerSecond * Foundation.exp(-aggSecs / Self.emaTauSeconds)
+            aggregateEmaBytesPerSecond = decayed < 1024.0 ? 0 : decayed
+            aggregateBytesPerSecond = UInt64(aggregateEmaBytesPerSecond.rounded())
             aggregateLastSampleInstant = now
         }
 
@@ -356,12 +690,19 @@ package actor TransferEngine {
                         let elapsed = sample.lastSampleInstant.duration(to: now)
                         let secs = Self.durationSeconds(elapsed)
                         let windowDelta = sample.monotonicBytes - sample.lastSampleBytes
-                        if elapsed >= .milliseconds(200) && secs > 0 {
-                            sample.bytesPerSecond = UInt64(Double(windowDelta) / secs)
+                        if elapsed >= Self.minSampleWindow && secs > 0 {
+                            sample.emaBytesPerSecond = Self.updateEmaRate(
+                                previousEma: sample.emaBytesPerSecond,
+                                windowBytes: windowDelta,
+                                elapsedSeconds: secs
+                            )
+                            sample.bytesPerSecond = UInt64(max(0, sample.emaBytesPerSecond.rounded()))
                             sample.lastSampleBytes = sample.monotonicBytes
                             sample.lastSampleInstant = now
                         } else if sample.bytesPerSecond == 0 && secs > 0.005 {
-                            sample.bytesPerSecond = UInt64(Double(windowDelta) / secs)
+                            let initial = Double(windowDelta) / secs
+                            sample.emaBytesPerSecond = initial
+                            sample.bytesPerSecond = UInt64(initial.rounded())
                         }
                         status.bytesPerSecond = sample.bytesPerSecond
                     } else if status.bytesPerSecond > 0 {
@@ -396,6 +737,7 @@ package actor TransferEngine {
 
     package func cancelAll(forAccountId accountId: String) {
         let targetHash = Cloud189Protocol.accountBucketHash(for: accountId)
+        pendingExportQueue.removeAll { $0.accountHash == targetHash }
         for (id, manifest) in manifests where manifest.accountHash == targetHash {
             runningTasks[id]?.cancel()
             runningTasks.removeValue(forKey: id)
@@ -460,9 +802,12 @@ package actor TransferEngine {
         if var existingInFlight = inFlightCacheDownloads[cacheKey] {
             existingInFlight.waiterIDs.insert(waiterID)
             inFlightCacheDownloads[cacheKey] = existingInFlight
-            if kind == "playback", var currentStatus = statuses[existingInFlight.statusId] {
-                currentStatus.kind = "playback"
-                statuses[existingInFlight.statusId] = currentStatus
+            if kind == "playback" {
+                await semaphore.promoteOwner(cacheKey, to: .activeStreamWindow)
+                if var currentStatus = statuses[existingInFlight.statusId] {
+                    currentStatus.kind = "playback"
+                    statuses[existingInFlight.statusId] = currentStatus
+                }
             }
             let sharedTask = existingInFlight.task
             return try await withTaskCancellationHandler {
@@ -474,6 +819,7 @@ package actor TransferEngine {
             }
         }
 
+        let initialPriority: TransferPriority = (kind == "prefetch") ? .nextTrackPrefetch : .activeStreamWindow
         let workerID = UUID()
         let statusId = "\(kind):\(track.id):\(workerID.uuidString.lowercased())"
         statuses[statusId] = TransferStatus(
@@ -503,7 +849,8 @@ package actor TransferEngine {
                 destination: destination,
                 cacheStore: cacheStore,
                 parallelThreads: parallelThreads,
-                cacheLimitBytes: cacheLimitBytes
+                cacheLimitBytes: cacheLimitBytes,
+                priority: initialPriority
             )
         }
         let bagToken = cancellationBag.register { worker.cancel() }
@@ -538,6 +885,7 @@ package actor TransferEngine {
             statuses.removeValue(forKey: inFlight.statusId)
             statusAccountHashes.removeValue(forKey: inFlight.statusId)
             inFlight.task.cancel()
+            Task { await semaphore.clearPromotedOwner(cacheKey) }
             notifyActivityChanged(force: true)
         } else {
             inFlightCacheDownloads[cacheKey] = inFlight
@@ -552,70 +900,78 @@ package actor TransferEngine {
         destination: URL,
         cacheStore: CacheStore,
         parallelThreads: Int,
-        cacheLimitBytes: UInt64
+        cacheLimitBytes: UInt64,
+        priority: TransferPriority
     ) async throws -> URL {
         let parentDir = destination.deletingLastPathComponent()
-        let partsDir = parentDir.appendingPathComponent(
-            ".\(destination.lastPathComponent).\(workerID.uuidString.lowercased()).parts",
-            isDirectory: true
-        )
-        let tempMerged = parentDir.appendingPathComponent(
-            ".\(destination.lastPathComponent).\(workerID.uuidString.lowercased()).merged.part",
+        let stagedFileURL = parentDir.appendingPathComponent(
+            ".\(destination.lastPathComponent).\(workerID.uuidString.lowercased()).part",
             isDirectory: false
         )
         defer {
+            Task { await semaphore.clearPromotedOwner(cacheKey) }
             if inFlightCacheDownloads[cacheKey]?.workerID == workerID {
                 inFlightCacheDownloads.removeValue(forKey: cacheKey)
             }
             clearSpeedTracking(for: statusId)
             statuses.removeValue(forKey: statusId)
             statusAccountHashes.removeValue(forKey: statusId)
-            try? fm.removeItem(at: partsDir)
-            try? fm.removeItem(at: tempMerged)
+            try? fm.removeItem(at: stagedFileURL)
             notifyActivityChanged(force: true)
         }
 
         let remoteURL = try await urlResolver(track.id)
-        let probe = try await probeTarget(trackId: track.id, url: remoteURL, fallbackSize: track.sizeBytes)
-        let totalSize = probe.totalSize
-        let partCount = (probe.supportsRange && totalSize >= 1_048_576) ? min(max(1, parallelThreads), 8) : 1
-
-        try? fm.removeItem(at: partsDir)
-        try fm.createDirectory(at: partsDir, withIntermediateDirectories: true)
-
-        try await downloadParts(
-            taskId: statusId,
+        let probe = try await probeTarget(
             trackId: track.id,
-            initialURL: probe.finalURL,
-            totalSize: totalSize,
-            partCount: partCount,
-            partsDir: partsDir
+            url: remoteURL,
+            fallbackSize: track.sizeBytes,
+            priority: priority,
+            ownerKey: cacheKey
         )
-        try Task.checkCancellation()
-
-        let recordedSize: UInt64
-        if partCount <= 1 {
-            let singlePartURL = partsDir.appendingPathComponent("00.part")
-            let attrs = try fm.attributesOfItem(atPath: singlePartURL.path)
-            let diskSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-            if totalSize > 0 && diskSize != totalSize {
-                throw CloudTuneError.storageError("缓存单分片校验失败：实际 \(diskSize) 字节，预期 \(totalSize) 字节")
-            }
-            if fm.fileExists(atPath: destination.path) {
-                _ = try fm.replaceItemAt(destination, withItemAt: singlePartURL)
-            } else {
-                try fm.moveItem(at: singlePartURL, to: destination)
-            }
-            recordedSize = totalSize > 0 ? totalSize : diskSize
-        } else {
-            try mergeParts(partsDir: partsDir, partCount: partCount, into: tempMerged, expectedTotal: totalSize)
-            if fm.fileExists(atPath: destination.path) {
-                _ = try fm.replaceItemAt(destination, withItemAt: tempMerged)
-            } else {
-                try fm.moveItem(at: tempMerged, to: destination)
-            }
-            recordedSize = totalSize > 0 ? totalSize : track.sizeBytes
+        let totalSize = probe.totalSize
+        let workerCount = (probe.supportsRange && totalSize >= 524_288)
+            ? min(max(1, parallelThreads), AccountSettings.maxCacheThreads)
+            : 1
+        if totalSize > 0, var s = statuses[statusId] {
+            s.totalBytes = totalSize
+            statuses[statusId] = s
         }
+
+        try? fm.removeItem(at: stagedFileURL)
+        let stagingFile = try PositionedStagingFile(
+            fileURL: stagedFileURL,
+            intervalsSidecarURL: nil
+        )
+        do {
+            try await downloadWithDynamicLeases(
+                taskId: statusId,
+                trackId: track.id,
+                initialURL: probe.finalURL,
+                totalSize: totalSize,
+                supportsRange: probe.supportsRange,
+                workerCount: workerCount,
+                priority: priority,
+                ownerKey: cacheKey,
+                stagingFile: stagingFile
+            )
+            try Task.checkCancellation()
+            try stagingFile.syncAndClose(expectedTotalBytes: totalSize > 0 ? totalSize : nil)
+        } catch {
+            stagingFile.closeAndFlushSidecar(syncData: false)
+            throw error
+        }
+
+        let attrs = try fm.attributesOfItem(atPath: stagedFileURL.path)
+        let diskSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        if totalSize > 0 && diskSize != totalSize {
+            throw CloudTuneError.storageError("缓存文件长度校验失败：实际 \(diskSize) 字节，预期 \(totalSize) 字节")
+        }
+        if fm.fileExists(atPath: destination.path) {
+            _ = try fm.replaceItemAt(destination, withItemAt: stagedFileURL)
+        } else {
+            try fm.moveItem(at: stagedFileURL, to: destination)
+        }
+        let recordedSize = totalSize > 0 ? totalSize : diskSize
 
         _ = try await cacheStore.recordCompletedFile(
             trackId: track.id,
@@ -636,7 +992,7 @@ package actor TransferEngine {
         accountStore: AccountScopedStore
     ) async throws -> [String] {
         guard !items.isEmpty else { return [] }
-        let partCount = min(max(1, parallelThreads), 16)
+        let partCount = min(max(1, parallelThreads), AccountSettings.maxDownloadThreads)
         let accountHash = Cloud189Protocol.accountBucketHash(for: accountId)
         let exportBookmarkData = await accountStore.captureExportBookmarkData(
             explicitDirectoryURL: explicitDirectoryURL,
@@ -696,13 +1052,17 @@ package actor TransferEngine {
         }
         notifyActivityChanged(force: true)
         for manifest in createdManifests {
-            spawnExportTask(
-                manifest: manifest,
-                accountKey: accountId,
-                explicitDirectoryURL: explicitDirectoryURL,
-                accountStore: accountStore
+            pendingExportQueue.append(
+                PendingExportWork(
+                    taskId: manifest.taskId,
+                    accountHash: accountHash,
+                    accountKey: accountId,
+                    explicitDirectoryURL: explicitDirectoryURL,
+                    accountStore: accountStore
+                )
             )
         }
+        pumpPendingExportsIfNeeded()
         return taskIds
     }
 
@@ -727,18 +1087,31 @@ package actor TransferEngine {
     }
 
     package func pauseTransfer(id: String, accountStore: AccountScopedStore) async {
+        pendingExportQueue.removeAll { $0.taskId == id }
+        let liveStaging = activeStagingFiles.removeValue(forKey: id)
+        liveStaging?.flushSidecarNow()
         runningTasks[id]?.cancel()
         runningTasks.removeValue(forKey: id)
         runningTaskTokens.removeValue(forKey: id)
         clearSpeedTracking(for: id)
         if var m = manifests[id] {
             m.state = "paused"
+            if let liveStaging {
+                m.completedIntervals = liveStaging.currentIntervals
+            } else if let accountKey = manifestAccountKeys[id],
+                      let paths = try? await accountStore.paths(for: accountKey) {
+                m.completedIntervals = loadEffectiveIntervalsForManifest(m, stagingDir: paths.stagingDir)
+            }
             manifests[id] = m
+            let completedBytes = m.totalSize > 0
+                ? min(m.completedIntervals.totalCoveredBytes, m.totalSize)
+                : m.completedIntervals.totalCoveredBytes
             if var s = statuses[id] {
                 s.state = "paused"
                 s.canPause = false
                 s.canResume = true
                 s.bytesPerSecond = 0
+                s.transferredBytes = max(s.transferredBytes, completedBytes)
                 statuses[id] = s
             }
             if let accountKey = manifestAccountKeys[id] {
@@ -746,6 +1119,7 @@ package actor TransferEngine {
             }
             notifyActivityChanged(force: true)
         }
+        pumpPendingExportsIfNeeded()
     }
 
     package func resumeTransfer(id: String, explicitDirectoryURL: URL? = nil, accountStore: AccountScopedStore) async {
@@ -760,19 +1134,31 @@ package actor TransferEngine {
         m.state = "running"
         manifests[id] = m
         statusAccountHashes[id] = m.accountHash
+        let initialCompleted = statuses[id]?.transferredBytes ?? m.completedIntervals.totalCoveredBytes
         if var s = statuses[id] {
             s.state = "running"
             s.canPause = true
             s.canResume = false
             statuses[id] = s
         }
-        ensureSpeedTrackingStarted(for: id)
+        ensureSpeedTrackingStarted(for: id, initialBytes: initialCompleted)
         await persistManifests(forAccountKey: accountKey, accountHash: m.accountHash, accountStore: accountStore)
         notifyActivityChanged(force: true)
-        spawnExportTask(manifest: m, accountKey: accountKey, explicitDirectoryURL: explicitDirectoryURL, accountStore: accountStore)
+        pendingExportQueue.removeAll { $0.taskId == id }
+        pendingExportQueue.append(
+            PendingExportWork(
+                taskId: m.taskId,
+                accountHash: m.accountHash,
+                accountKey: accountKey,
+                explicitDirectoryURL: explicitDirectoryURL,
+                accountStore: accountStore
+            )
+        )
+        pumpPendingExportsIfNeeded()
     }
 
     package func deleteTransfer(id: String, accountStore: AccountScopedStore) async {
+        pendingExportQueue.removeAll { $0.taskId == id }
         runningTasks[id]?.cancel()
         runningTasks.removeValue(forKey: id)
         runningTaskTokens.removeValue(forKey: id)
@@ -783,11 +1169,29 @@ package actor TransferEngine {
         statusAccountHashes.removeValue(forKey: id)
         if let accountKey, let manifest, let paths = try? await accountStore.paths(for: accountKey) {
             let safeKey = Cloud189Protocol.sanitizeFileName(id)
+            try? fm.removeItem(at: paths.stagingDir.appendingPathComponent("\(safeKey).part"))
+            try? fm.removeItem(at: paths.stagingDir.appendingPathComponent("\(safeKey).part.intervals.json"))
             try? fm.removeItem(at: paths.stagingDir.appendingPathComponent("\(safeKey).parts"))
             try? fm.removeItem(at: paths.stagingDir.appendingPathComponent("\(safeKey).merged"))
             await persistManifests(forAccountKey: accountKey, accountHash: manifest.accountHash, accountStore: accountStore)
         }
         notifyActivityChanged(force: true)
+        pumpPendingExportsIfNeeded()
+    }
+
+    private func pumpPendingExportsIfNeeded() {
+        while runningTasks.count < Self.maxConcurrentExportJobs, !pendingExportQueue.isEmpty {
+            let work = pendingExportQueue.removeFirst()
+            guard let manifest = manifests[work.taskId], manifest.state == "running" else {
+                continue
+            }
+            spawnExportTask(
+                manifest: manifest,
+                accountKey: work.accountKey,
+                explicitDirectoryURL: work.explicitDirectoryURL,
+                accountStore: work.accountStore
+            )
+        }
     }
 
     private func spawnExportTask(
@@ -829,68 +1233,162 @@ package actor TransferEngine {
         accountStore: AccountScopedStore
     ) async {
         let id = manifest.taskId
+        defer {
+            if runningTaskTokens[id] == runToken {
+                runningTasks.removeValue(forKey: id)
+                runningTaskTokens.removeValue(forKey: id)
+                pumpPendingExportsIfNeeded()
+            }
+        }
         do {
             guard isActiveExportRun(id: id, runToken: runToken) else { return }
             let paths = try await accountStore.paths(for: accountKey)
             let safeKey = Cloud189Protocol.sanitizeFileName(id)
-            let partsDir = paths.stagingDir.appendingPathComponent("\(safeKey).parts", isDirectory: true)
-            try fm.createDirectory(at: partsDir, withIntermediateDirectories: true)
+            let stagedFileURL = paths.stagingDir.appendingPathComponent("\(safeKey).part", isDirectory: false)
+            let sidecarURL = paths.stagingDir.appendingPathComponent("\(safeKey).part.intervals.json", isDirectory: false)
+            let legacyPartsDir = paths.stagingDir.appendingPathComponent("\(safeKey).parts", isDirectory: true)
+
+            // Fast-path: if the track is already present in local media cache, export directly with 0 network bytes!
+            if let cachedURL = await cachedFileResolver?(accountKey, manifest.trackId),
+               let cachedAttrs = try? fm.attributesOfItem(atPath: cachedURL.path),
+               let cachedNum = cachedAttrs[.size] as? NSNumber,
+               cachedNum.uint64Value > 0 {
+                let cachedSize = cachedNum.uint64Value
+                let exportedURL = try await accountStore.exportStagedParts(
+                    partURLs: [cachedURL],
+                    expectedTotalBytes: cachedSize,
+                    relativeSubpath: manifest.relativeExportSubpath,
+                    explicitDirectoryURL: explicitDirectoryURL,
+                    manifestBookmarkData: manifest.exportBookmarkData,
+                    consumeSingleStagedFile: false,
+                    for: accountKey
+                )
+                guard isActiveExportRun(id: id, runToken: runToken) else {
+                    clearSpeedTracking(for: id)
+                    return
+                }
+                try? fm.removeItem(at: stagedFileURL)
+                try? fm.removeItem(at: sidecarURL)
+                try? fm.removeItem(at: legacyPartsDir)
+                clearSpeedTracking(for: id)
+                manifests.removeValue(forKey: id)
+                manifestAccountKeys.removeValue(forKey: id)
+                statusAccountHashes[id] = manifest.accountHash
+                statuses[id] = TransferStatus(
+                    id: id,
+                    label: manifest.fileName,
+                    kind: "download",
+                    state: "completed",
+                    path: exportedURL.path,
+                    canPause: false,
+                    canResume: false,
+                    canDelete: true,
+                    bytesPerSecond: 0,
+                    transferredBytes: cachedSize,
+                    totalBytes: cachedSize
+                )
+                await persistManifests(forAccountKey: accountKey, accountHash: manifest.accountHash, accountStore: accountStore)
+                notifyActivityChanged(force: true)
+                return
+            }
 
             let remoteURL = try await urlResolver(manifest.trackId)
-            let probe = try await probeTarget(trackId: manifest.trackId, url: remoteURL, fallbackSize: manifest.totalSize)
+            let probe = try await probeTarget(
+                trackId: manifest.trackId,
+                url: remoteURL,
+                fallbackSize: manifest.totalSize,
+                priority: .userExportDownload,
+                ownerKey: id
+            )
             let totalSize = max(probe.totalSize, manifest.totalSize)
-            let effectiveParts = (probe.supportsRange && totalSize >= 524_288) ? manifest.partCount : 1
+            let effectiveParts = (probe.supportsRange && totalSize >= 524_288)
+                ? min(max(1, manifest.partCount), AccountSettings.maxDownloadThreads)
+                : 1
 
             guard isActiveExportRun(id: id, runToken: runToken) else {
                 clearSpeedTracking(for: id)
                 return
             }
             var updatedManifest = manifests[id] ?? manifest
+            updatedManifest.schemaVersion = StagedDownloadManifest.currentSchemaVersion
             updatedManifest.totalSize = totalSize
             updatedManifest.partCount = effectiveParts
+            try migrateLegacyPartsIfNeeded(
+                manifest: &updatedManifest,
+                legacyPartsDir: legacyPartsDir,
+                stagedFileURL: stagedFileURL,
+                sidecarURL: sidecarURL
+            )
+            if !probe.supportsRange, !updatedManifest.completedIntervals.isComplete(totalSize: totalSize) {
+                updatedManifest.completedIntervals = DisjointByteIntervals()
+                try? fm.removeItem(at: stagedFileURL)
+                try? fm.removeItem(at: sidecarURL)
+            }
+            let stagingFile = try PositionedStagingFile(
+                fileURL: stagedFileURL,
+                intervalsSidecarURL: sidecarURL,
+                initialIntervals: updatedManifest.completedIntervals
+            )
+            activeStagingFiles[id] = stagingFile
+            defer {
+                if activeStagingFiles[id] === stagingFile {
+                    activeStagingFiles.removeValue(forKey: id)
+                }
+            }
+            updatedManifest.completedIntervals = stagingFile.currentIntervals
             manifests[id] = updatedManifest
             await persistManifests(forAccountKey: accountKey, accountHash: manifest.accountHash, accountStore: accountStore)
 
-            let resumedCompleted = completedBytesForManifest(updatedManifest, stagingDir: paths.stagingDir)
+            let resumedCompleted = totalSize > 0
+                ? min(updatedManifest.completedIntervals.totalCoveredBytes, totalSize)
+                : updatedManifest.completedIntervals.totalCoveredBytes
             if var s = statuses[id] {
                 s.transferredBytes = resumedCompleted
                 s.totalBytes = totalSize > 0 ? totalSize : nil
                 statuses[id] = s
             }
 
-            try await downloadParts(
-                taskId: id,
-                trackId: manifest.trackId,
-                initialURL: probe.finalURL,
-                totalSize: totalSize,
-                partCount: effectiveParts,
-                partsDir: partsDir
-            )
-            try Task.checkCancellation()
+            do {
+                try await downloadWithDynamicLeases(
+                    taskId: id,
+                    trackId: manifest.trackId,
+                    initialURL: probe.finalURL,
+                    totalSize: totalSize,
+                    supportsRange: probe.supportsRange,
+                    workerCount: effectiveParts,
+                    priority: .userExportDownload,
+                    ownerKey: id,
+                    stagingFile: stagingFile
+                )
+                try Task.checkCancellation()
+                try stagingFile.syncAndClose(expectedTotalBytes: totalSize > 0 ? totalSize : nil)
+            } catch {
+                stagingFile.closeAndFlushSidecar(syncData: false)
+                throw error
+            }
+
             guard isActiveExportRun(id: id, runToken: runToken) else {
                 clearSpeedTracking(for: id)
                 return
             }
 
-            let orderedPartURLs = (0..<max(1, effectiveParts)).map { idx in
-                partsDir.appendingPathComponent(String(format: "%02d.part", idx))
-            }
             let exportedURL = try await accountStore.exportStagedParts(
-                partURLs: orderedPartURLs,
+                partURLs: [stagedFileURL],
                 expectedTotalBytes: totalSize,
                 relativeSubpath: updatedManifest.relativeExportSubpath,
                 explicitDirectoryURL: explicitDirectoryURL,
                 manifestBookmarkData: updatedManifest.exportBookmarkData,
+                consumeSingleStagedFile: true,
                 for: accountKey
             )
             guard isActiveExportRun(id: id, runToken: runToken) else {
                 clearSpeedTracking(for: id)
                 return
             }
-            try? fm.removeItem(at: partsDir)
+            try? fm.removeItem(at: stagedFileURL)
+            try? fm.removeItem(at: sidecarURL)
+            try? fm.removeItem(at: legacyPartsDir)
 
-            runningTasks.removeValue(forKey: id)
-            runningTaskTokens.removeValue(forKey: id)
             clearSpeedTracking(for: id)
             manifests.removeValue(forKey: id)
             manifestAccountKeys.removeValue(forKey: id)
@@ -917,11 +1415,12 @@ package actor TransferEngine {
             return
         } catch {
             guard isActiveExportRun(id: id, runToken: runToken) else { return }
-            runningTasks.removeValue(forKey: id)
-            runningTaskTokens.removeValue(forKey: id)
             clearSpeedTracking(for: id)
             if var m = manifests[id] {
                 m.state = "paused"
+                if let paths = try? await accountStore.paths(for: accountKey) {
+                    m.completedIntervals = loadEffectiveIntervalsForManifest(m, stagingDir: paths.stagingDir)
+                }
                 manifests[id] = m
                 await persistManifests(forAccountKey: accountKey, accountHash: m.accountHash, accountStore: accountStore)
             }
@@ -968,19 +1467,25 @@ package actor TransferEngine {
         }
     }
 
-    private func probeTarget(trackId: String, url: URL, fallbackSize: UInt64) async throws -> (finalURL: URL, totalSize: UInt64, supportsRange: Bool) {
+    private func probeTarget(
+        trackId: String,
+        url: URL,
+        fallbackSize: UInt64,
+        priority: TransferPriority,
+        ownerKey: String?
+    ) async throws -> (finalURL: URL, totalSize: UInt64, supportsRange: Bool) {
         var candidateURL = url
         for attempt in 0..<2 {
-            try await semaphore.acquire()
+            let granted = try await semaphore.acquire(priority: priority, ownerKey: ownerKey)
             let opened: OpenedUpstreamStream
             do {
                 opened = try await fetcher.openUpstream(url: candidateURL, rangeHeader: "bytes=0-0")
                 if opened.statusCode == 206, opened.headers["content-length"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
                     for try await _ in opened.chunks {}
                 }
-                await semaphore.release()
+                await semaphore.release(priority: granted)
             } catch {
-                await semaphore.release()
+                await semaphore.release(priority: granted)
                 throw error
             }
             if [403, 404, 410].contains(opened.statusCode), attempt == 0 {
@@ -1001,79 +1506,101 @@ package actor TransferEngine {
         throw CloudTuneError.protocolError("探测媒体长度失败")
     }
 
-    private func downloadParts(
+    private func downloadWithDynamicLeases(
         taskId: String,
         trackId: String,
         initialURL: URL,
         totalSize: UInt64,
-        partCount: Int,
-        partsDir: URL
+        supportsRange: Bool,
+        workerCount: Int,
+        priority: TransferPriority,
+        ownerKey: String?,
+        stagingFile: PositionedStagingFile
     ) async throws {
-        if partCount <= 1 || totalSize == 0 {
-            let partURL = partsDir.appendingPathComponent("00.part")
-            try await downloadSingleRange(
+        if !supportsRange || totalSize == 0 {
+            try await downloadUnboundedStream(
                 taskId: taskId,
                 trackId: trackId,
                 url: initialURL,
-                start: 0,
-                end: totalSize > 0 ? (totalSize - 1) : nil,
-                partURL: partURL
+                expectedTotal: totalSize > 0 ? totalSize : nil,
+                priority: priority,
+                ownerKey: ownerKey,
+                stagingFile: stagingFile
             )
             return
         }
 
-        let ranges = RangeHeaderValidator.splitByteRanges(totalSize: totalSize, partCount: partCount)
+        let currentDone = stagingFile.currentIntervals
+        let missing = currentDone.missingRanges(in: 0, endExclusive: totalSize)
+        if missing.isEmpty {
+            return
+        }
+
+        let clampedWorkers = max(1, workerCount)
+        let fairShare = (totalSize + UInt64(clampedWorkers) - 1) / UInt64(clampedWorkers)
+        let leaseSize = min(2 * 1024 * 1024, max(65_536, fairShare))
+        let coordinator = DynamicLeaseCoordinator(missingRanges: missing, leaseSize: leaseSize)
+
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for (index, span) in ranges.enumerated() {
-                let partURL = partsDir.appendingPathComponent(String(format: "%02d.part", index))
+            for workerIdx in 0..<clampedWorkers {
                 group.addTask {
-                    try await self.downloadSingleRange(
-                        taskId: taskId,
-                        trackId: trackId,
-                        url: initialURL,
-                        start: span.start,
-                        end: span.end,
-                        partURL: partURL
-                    )
+                    while let lease = coordinator.claimNextLease(workerID: workerIdx) {
+                        try Task.checkCancellation()
+                        try await self.executeDynamicLease(
+                            workerID: workerIdx,
+                            lease: lease,
+                            coordinator: coordinator,
+                            taskId: taskId,
+                            trackId: trackId,
+                            initialURL: initialURL,
+                            priority: priority,
+                            ownerKey: ownerKey,
+                            stagingFile: stagingFile
+                        )
+                    }
                 }
             }
             try await group.waitForAll()
         }
+
+        let remainingAfterGroup = stagingFile.currentIntervals.missingRanges(in: 0, endExclusive: totalSize)
+        if !remainingAfterGroup.isEmpty {
+            throw CloudTuneError.storageError("动态分片未完整覆盖目标区间（剩余 \(remainingAfterGroup.count) 段缺口）")
+        }
     }
 
-    private func downloadSingleRange(
+    private func executeDynamicLease(
+        workerID: Int,
+        lease: ByteInterval,
+        coordinator: DynamicLeaseCoordinator,
         taskId: String,
         trackId: String,
-        url: URL,
-        start: UInt64,
-        end: UInt64?,
-        partURL: URL
+        initialURL: URL,
+        priority: TransferPriority,
+        ownerKey: String?,
+        stagingFile: PositionedStagingFile
     ) async throws {
-        let expectedLen = end.map { $0 - start + 1 }
-        var written: UInt64 = 0
-        if let attrs = try? fm.attributesOfItem(atPath: partURL.path),
-           let size = attrs[.size] as? NSNumber {
-            written = expectedLen.map { min(size.uint64Value, $0) } ?? 0
-        }
-        if let expectedLen, written >= expectedLen {
-            return
-        }
-
-        var currentURL = url
+        var cursor = lease.start
+        var currentURL = latestTrackURLs[trackId] ?? initialURL
         var attempt = 0
         let maxRetries = 5
 
         while true {
             try Task.checkCancellation()
-            if let expectedLen, written >= expectedLen { return }
-            let reqStart = start + written
-            let rangeSpec = (reqStart == 0 && end == nil) ? nil : ParsedByteRange(start: reqStart, end: end).headerValue
+            let activeLimit = coordinator.currentEndExclusive(workerID: workerID, fallback: lease.endExclusive)
+            if cursor >= activeLimit {
+                coordinator.finishLease(workerID: workerID)
+                return
+            }
+
+            let sliceEndExclusive = min(activeLimit, cursor + 2 * 1024 * 1024)
+            let rangeSpec = ParsedByteRange(start: cursor, end: sliceEndExclusive - 1).headerValue
             var bytesThisAttempt: UInt64 = 0
 
             do {
                 var needsURLRefresh = false
                 let failedURLSnapshot = currentURL
-                try await semaphore.acquire()
+                let granted = try await semaphore.acquire(priority: priority, ownerKey: ownerKey)
                 do {
                     let opened = try await fetcher.openUpstream(url: currentURL, rangeHeader: rangeSpec)
                     if [403, 404, 410].contains(opened.statusCode) {
@@ -1084,84 +1611,174 @@ package actor TransferEngine {
                             latestTrackURLs[trackId] = opened.finalURL
                             await edgeURLRecorder?(trackId, opened.finalURL)
                         }
-                        if reqStart > 0 {
+                        if cursor > 0 {
                             try RangeHeaderValidator.validateResumeResponse(
-                                expectedStartOffset: reqStart,
+                                expectedStartOffset: cursor,
                                 statusCode: opened.statusCode,
                                 contentRangeHeader: opened.headers["content-range"]
                             )
-                        } else if opened.statusCode != 200 && opened.statusCode != 206 {
+                        } else if opened.statusCode != 206 && opened.statusCode != 200 {
                             throw CloudTuneError.httpStatus(opened.statusCode, "分片响应异常")
                         }
-
-                        if !fm.fileExists(atPath: partURL.path) || written == 0 {
-                            fm.createFile(atPath: partURL.path, contents: nil)
-                        }
-                        let fh = try FileHandle(forWritingTo: partURL)
-                        defer { try? fh.close() }
-                        try fh.seek(toOffset: written)
 
                         var windowBytes: UInt64 = 0
                         var windowStart = ContinuousClock.now
                         for try await chunk in opened.chunks {
                             try Task.checkCancellation()
                             guard !chunk.isEmpty else { continue }
+                            let currentEndLimit = coordinator.currentEndExclusive(workerID: workerID, fallback: sliceEndExclusive)
+                            let targetStop = min(sliceEndExclusive, currentEndLimit)
+                            if cursor >= targetStop { break }
+                            let maxAllowed = Int(targetStop - cursor)
+                            let slice = chunk.count > maxAllowed ? chunk.prefix(maxAllowed) : chunk
+                            try stagingFile.writePositioned(slice, at: cursor)
+                            let sliceLen = UInt64(slice.count)
+                            cursor += sliceLen
+                            bytesThisAttempt += sliceLen
+                            windowBytes += sliceLen
+                            let updatedEnd = coordinator.advanceAndReadLimit(workerID: workerID, newCursor: cursor)
+                            if windowStart.duration(to: .now) >= Self.minSampleWindow {
+                                recordProgressDelta(taskId: taskId, deltaBytes: windowBytes)
+                                windowBytes = 0
+                                windowStart = .now
+                            }
+                            if cursor >= min(sliceEndExclusive, updatedEnd) {
+                                break
+                            }
+                        }
+                        stagingFile.flushSidecarNow()
+                        if windowBytes > 0 {
+                            recordProgressDelta(taskId: taskId, deltaBytes: windowBytes)
+                        }
+                    }
+                    await semaphore.release(priority: granted)
+                } catch {
+                    stagingFile.flushSidecarNow()
+                    await semaphore.release(priority: granted)
+                    throw error
+                }
+
+                if needsURLRefresh {
+                    currentURL = try await refreshTrackURL(trackId: trackId, failedURL: failedURLSnapshot)
+                    attempt += 1
+                    if attempt >= maxRetries {
+                        coordinator.requeueUnfinished(workerID: workerID, from: cursor, fallbackEnd: lease.endExclusive)
+                        throw CloudTuneError.httpStatus(403, "下载地址刷新后仍不可用")
+                    }
+                    continue
+                }
+
+                let latestEnd = coordinator.currentEndExclusive(workerID: workerID, fallback: lease.endExclusive)
+                if cursor >= latestEnd {
+                    coordinator.finishLease(workerID: workerID)
+                    return
+                }
+                if bytesThisAttempt > 0 {
+                    attempt = 0
+                    continue
+                }
+                throw CloudTuneError.protocolError("上游提前关闭连接且未返回任何分片数据")
+            } catch is CancellationError {
+                coordinator.requeueUnfinished(workerID: workerID, from: cursor, fallbackEnd: lease.endExclusive)
+                throw CancellationError()
+            } catch {
+                if bytesThisAttempt > 0 {
+                    attempt = 0
+                }
+                attempt += 1
+                if attempt >= maxRetries {
+                    coordinator.requeueUnfinished(workerID: workerID, from: cursor, fallbackEnd: lease.endExclusive)
+                    throw error
+                }
+                try await Task.sleep(for: .milliseconds(retryBaseDelayMs * attempt))
+            }
+        }
+    }
+
+    private func downloadUnboundedStream(
+        taskId: String,
+        trackId: String,
+        url: URL,
+        expectedTotal: UInt64?,
+        priority: TransferPriority,
+        ownerKey: String?,
+        stagingFile: PositionedStagingFile
+    ) async throws {
+        var currentURL = latestTrackURLs[trackId] ?? url
+        var attempt = 0
+        let maxRetries = 5
+
+        while true {
+            try Task.checkCancellation()
+            var written: UInt64 = 0
+            var bytesThisAttempt: UInt64 = 0
+            do {
+                var needsURLRefresh = false
+                let failedURLSnapshot = currentURL
+                let granted = try await semaphore.acquire(priority: priority, ownerKey: ownerKey)
+                do {
+                    let opened = try await fetcher.openUpstream(url: currentURL, rangeHeader: nil)
+                    if [403, 404, 410].contains(opened.statusCode) {
+                        needsURLRefresh = true
+                    } else {
+                        if opened.finalURL != currentURL {
+                            currentURL = opened.finalURL
+                            latestTrackURLs[trackId] = opened.finalURL
+                            await edgeURLRecorder?(trackId, opened.finalURL)
+                        }
+                        guard opened.statusCode == 200 || opened.statusCode == 206 else {
+                            throw CloudTuneError.httpStatus(opened.statusCode, "流式下载响应异常")
+                        }
+                        var windowBytes: UInt64 = 0
+                        var windowStart = ContinuousClock.now
+                        for try await chunk in opened.chunks {
+                            try Task.checkCancellation()
+                            guard !chunk.isEmpty else { continue }
                             let slice: Data
-                            if let expectedLen {
-                                let remaining = Int(expectedLen - written)
-                                if remaining <= 0 { break }
-                                slice = chunk.count > remaining ? chunk.prefix(remaining) : chunk
+                            if let expectedTotal {
+                                if written >= expectedTotal { break }
+                                let rem = Int(expectedTotal - written)
+                                slice = chunk.count > rem ? chunk.prefix(rem) : chunk
                             } else {
                                 slice = chunk
                             }
-                            try fh.write(contentsOf: slice)
+                            try stagingFile.writePositioned(slice, at: written)
                             let sliceLen = UInt64(slice.count)
                             written += sliceLen
                             bytesThisAttempt += sliceLen
                             windowBytes += sliceLen
-                            if windowStart.duration(to: .now) >= .milliseconds(150) {
+                            if windowStart.duration(to: .now) >= Self.minSampleWindow {
                                 recordProgressDelta(taskId: taskId, deltaBytes: windowBytes)
                                 windowBytes = 0
                                 windowStart = .now
                             }
                         }
+                        stagingFile.flushSidecarNow()
                         if windowBytes > 0 {
                             recordProgressDelta(taskId: taskId, deltaBytes: windowBytes)
                         }
                     }
-                    await semaphore.release()
+                    await semaphore.release(priority: granted)
                 } catch {
-                    await semaphore.release()
+                    stagingFile.flushSidecarNow()
+                    await semaphore.release(priority: granted)
                     throw error
                 }
                 if needsURLRefresh {
-                    // Permit has ALREADY been released above before awaiting single-flight refresh.
-                    let refreshed = try await refreshTrackURL(trackId: trackId, failedURL: failedURLSnapshot)
-                    currentURL = refreshed
+                    currentURL = try await refreshTrackURL(trackId: trackId, failedURL: failedURLSnapshot)
                     attempt += 1
                     if attempt >= maxRetries {
                         throw CloudTuneError.httpStatus(403, "下载地址刷新后仍不可用")
                     }
                     continue
                 }
-                if let expectedLen {
-                    if written >= expectedLen {
-                        return
-                    }
-                    if bytesThisAttempt > 0 {
-                        attempt = 0
-                        continue
-                    }
-                    throw CloudTuneError.protocolError("上游提前关闭连接且未返回任何分片数据")
-                } else {
-                    return
+                if let expectedTotal, written < expectedTotal {
+                    throw CloudTuneError.protocolError("无 Range 上游提前断开（已写 \(written)/\(expectedTotal) 字节）")
                 }
+                return
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                if bytesThisAttempt > 0 {
-                    attempt = 0
-                }
                 attempt += 1
                 if attempt >= maxRetries {
                     throw error
@@ -1186,63 +1803,115 @@ package actor TransferEngine {
             let elapsed = sample.lastSampleInstant.duration(to: now)
             let secs = Self.durationSeconds(elapsed)
             let windowDelta = sample.monotonicBytes - sample.lastSampleBytes
-            if elapsed >= .milliseconds(200) && secs > 0 {
-                sample.bytesPerSecond = UInt64(Double(windowDelta) / secs)
+            if elapsed >= Self.minSampleWindow && secs > 0 {
+                sample.emaBytesPerSecond = Self.updateEmaRate(
+                    previousEma: sample.emaBytesPerSecond,
+                    windowBytes: windowDelta,
+                    elapsedSeconds: secs
+                )
+                sample.bytesPerSecond = UInt64(max(0, sample.emaBytesPerSecond.rounded()))
                 sample.lastSampleBytes = sample.monotonicBytes
                 sample.lastSampleInstant = now
             } else if sample.bytesPerSecond == 0 && secs >= 0.01 {
-                sample.bytesPerSecond = UInt64(Double(windowDelta) / secs)
+                let initial = Double(windowDelta) / secs
+                sample.emaBytesPerSecond = initial
+                sample.bytesPerSecond = UInt64(initial.rounded())
             }
             speedSamples[taskId] = sample
             status.bytesPerSecond = sample.bytesPerSecond
         }
         statuses[taskId] = status
+        notifyActivityChanged(force: false)
     }
 
-    private func mergeParts(partsDir: URL, partCount: Int, into destination: URL, expectedTotal: UInt64) throws {
-        if fm.fileExists(atPath: destination.path) {
-            try fm.removeItem(at: destination)
+    private func migrateLegacyPartsIfNeeded(
+        manifest: inout StagedDownloadManifest,
+        legacyPartsDir: URL,
+        stagedFileURL: URL,
+        sidecarURL: URL
+    ) throws {
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: legacyPartsDir.path, isDirectory: &isDir), isDir.boolValue else {
+            return
         }
-        fm.createFile(atPath: destination.path, contents: nil)
-        let out = try FileHandle(forWritingTo: destination)
-        defer { try? out.close() }
-
-        var totalWritten: UInt64 = 0
-        for index in 0..<max(1, partCount) {
-            let partURL = partsDir.appendingPathComponent(String(format: "%02d.part", index))
-            let inHandle = try FileHandle(forReadingFrom: partURL)
-            defer { try? inHandle.close() }
-            while let chunk = try inHandle.read(upToCount: 262_144), !chunk.isEmpty {
-                try out.write(contentsOf: chunk)
-                totalWritten += UInt64(chunk.count)
-            }
-        }
-        if expectedTotal > 0 && totalWritten != expectedTotal {
-            throw CloudTuneError.storageError("分片合并校验失败：实际 \(totalWritten) 字节，预期 \(expectedTotal) 字节")
-        }
-    }
-
-    private func completedBytesForManifest(_ manifest: StagedDownloadManifest, stagingDir: URL) -> UInt64 {
-        let safeKey = Cloud189Protocol.sanitizeFileName(manifest.taskId)
-        let partsDir = stagingDir.appendingPathComponent("\(safeKey).parts", isDirectory: true)
         let ranges = (manifest.partCount > 1 && manifest.totalSize > 0)
             ? RangeHeaderValidator.splitByteRanges(totalSize: manifest.totalSize, partCount: manifest.partCount)
             : []
-        var sum: UInt64 = 0
+        let writer = try PositionedStagingFile(
+            fileURL: stagedFileURL,
+            intervalsSidecarURL: sidecarURL,
+            initialIntervals: manifest.completedIntervals
+        )
+        defer { writer.closeAndFlushSidecar(syncData: true) }
+
         for idx in 0..<max(1, manifest.partCount) {
-            let p = partsDir.appendingPathComponent(String(format: "%02d.part", idx))
-            if let attrs = try? fm.attributesOfItem(atPath: p.path),
-               let size = attrs[.size] as? NSNumber {
-                let raw = size.uint64Value
-                if ranges.indices.contains(idx) {
-                    let spanLen = ranges[idx].end - ranges[idx].start + 1
-                    sum += min(raw, spanLen)
-                } else {
-                    sum += raw
+            let partURL = legacyPartsDir.appendingPathComponent(String(format: "%02d.part", idx))
+            guard fm.fileExists(atPath: partURL.path),
+                  let inHandle = try? FileHandle(forReadingFrom: partURL) else {
+                continue
+            }
+            defer { try? inHandle.close() }
+            let startOffset = ranges.indices.contains(idx) ? ranges[idx].start : 0
+            let maxSpanLen = ranges.indices.contains(idx)
+                ? (ranges[idx].end - ranges[idx].start + 1)
+                : UInt64.max
+            var copied: UInt64 = 0
+            while copied < maxSpanLen,
+                  let chunk = try inHandle.read(upToCount: Int(min(262_144, maxSpanLen - copied))),
+                  !chunk.isEmpty {
+                try writer.writePositioned(chunk, at: startOffset + copied)
+                copied += UInt64(chunk.count)
+            }
+        }
+        manifest.completedIntervals = writer.currentIntervals
+        try? fm.removeItem(at: legacyPartsDir)
+    }
+
+    private func loadEffectiveIntervalsForManifest(_ manifest: StagedDownloadManifest, stagingDir: URL) -> DisjointByteIntervals {
+        let safeKey = Cloud189Protocol.sanitizeFileName(manifest.taskId)
+        let stagedFileURL = stagingDir.appendingPathComponent("\(safeKey).part", isDirectory: false)
+        let sidecarURL = stagingDir.appendingPathComponent("\(safeKey).part.intervals.json", isDirectory: false)
+        var resolved = manifest.completedIntervals
+
+        if let sidecarData = try? Data(contentsOf: sidecarURL),
+           let sidecarIntervals = try? JSONDecoder().decode(DisjointByteIntervals.self, from: sidecarData) {
+            for span in sidecarIntervals.intervals {
+                resolved.insert(start: span.start, endExclusive: span.endExclusive)
+            }
+        }
+        if fm.fileExists(atPath: stagedFileURL.path) {
+            let diskSize = ((try? fm.attributesOfItem(atPath: stagedFileURL.path))?[.size] as? NSNumber)?.uint64Value ?? 0
+            let clampLimit = manifest.totalSize > 0 ? min(diskSize, manifest.totalSize) : diskSize
+            resolved.clamp(to: clampLimit)
+        } else if !resolved.isEmpty {
+            resolved = DisjointByteIntervals()
+        }
+
+        let legacyPartsDir = stagingDir.appendingPathComponent("\(safeKey).parts", isDirectory: true)
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: legacyPartsDir.path, isDirectory: &isDir), isDir.boolValue {
+            let ranges = (manifest.partCount > 1 && manifest.totalSize > 0)
+                ? RangeHeaderValidator.splitByteRanges(totalSize: manifest.totalSize, partCount: manifest.partCount)
+                : []
+            for idx in 0..<max(1, manifest.partCount) {
+                let p = legacyPartsDir.appendingPathComponent(String(format: "%02d.part", idx))
+                if let attrs = try? fm.attributesOfItem(atPath: p.path),
+                   let size = attrs[.size] as? NSNumber {
+                    let raw = size.uint64Value
+                    guard raw > 0 else { continue }
+                    if ranges.indices.contains(idx) {
+                        let spanLen = ranges[idx].end - ranges[idx].start + 1
+                        resolved.insert(start: ranges[idx].start, length: min(raw, spanLen))
+                    } else {
+                        resolved.insert(start: 0, length: raw)
+                    }
                 }
             }
         }
-        return manifest.totalSize > 0 ? min(sum, manifest.totalSize) : sum
+        if manifest.totalSize > 0 {
+            resolved.clamp(to: manifest.totalSize)
+        }
+        return resolved
     }
 
     private func persistManifestsChecked(

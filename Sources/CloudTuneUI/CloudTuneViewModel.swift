@@ -116,6 +116,21 @@ private final class EarlyMetadataEventRelay: @unchecked Sendable {
     }
 }
 
+private final class WeakViewModelCacheLookupBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var owner: CloudTuneViewModel?
+
+    func bind(_ vm: CloudTuneViewModel) {
+        lock.withLock { owner = vm }
+    }
+
+    func lookupCachedFile(accountKey: String, trackId: String) async -> URL? {
+        let vm = lock.withLock { owner }
+        guard let vm else { return nil }
+        return await vm.existingCachedFileForExport(accountKey: accountKey, trackId: trackId)
+    }
+}
+
 private enum DraftSyncScope {
     case none
     case cacheLimitOnly
@@ -174,8 +189,8 @@ public final class CloudTuneViewModel {
     // Strictly separated committed vs draft settings
     package private(set) var committedSettings: AccountSettings = AccountSettings()
     package var cacheLimitDraft: String = "1024"
-    package var downloadThreadsDraft: String = "8"
-    package var cacheThreadsDraft: String = "4"
+    package var downloadThreadsDraft: String = String(AccountSettings.defaultDownloadThreads)
+    package var cacheThreadsDraft: String = String(AccountSettings.defaultCacheThreads)
     package var settingsValidationError: String?
 
     package var cacheUsageBytes: UInt64 = 0
@@ -388,7 +403,6 @@ public final class CloudTuneViewModel {
     private var bootstrappingAccountKeyHint: String?
     private var hasRegisteredCredentialCallback: Bool = false
     private var qrPollTask: Task<Void, Never>?
-    private var transferRefreshTask: Task<Void, Never>?
     private var retrySleepTask: Task<Void, Error>?
     private var prefetchTask: Task<Void, Never>?
     private var sidecarLoadTask: Task<Void, Never>?
@@ -422,7 +436,7 @@ public final class CloudTuneViewModel {
         cloudClient: Cloud189Client = Cloud189Client(),
         accountStore: AccountScopedStore? = nil,
         keychainBackend: KeychainBackend? = nil,
-        semaphore: GlobalTransferSemaphore = GlobalTransferSemaphore(maxPermits: 8),
+        semaphore: GlobalTransferSemaphore = GlobalTransferSemaphore(),
         upstreamFetcher: UpstreamStreamFetcher = URLSessionUpstreamStreamFetcher(),
         userDefaults: UserDefaults = .standard,
         enableLiveObservers: Bool
@@ -452,6 +466,7 @@ public final class CloudTuneViewModel {
             }
         }
 
+        let cacheLookupBox = WeakViewModelCacheLookupBox()
         let engine = TransferEngine(
             semaphore: semaphore,
             fetcher: upstreamFetcher,
@@ -460,6 +475,9 @@ public final class CloudTuneViewModel {
             },
             edgeURLRecorder: { [cloudClient] trackId, finalURL in
                 await cloudClient.recordResolvedEdgeURL(fileId: trackId, finalURL: finalURL)
+            },
+            cachedFileResolver: { [cacheLookupBox] accountKey, trackId in
+                await cacheLookupBox.lookupCachedFile(accountKey: accountKey, trackId: trackId)
             }
         ) { [cloudClient] trackId in
             try await cloudClient.resolveDownloadURL(fileId: trackId)
@@ -498,6 +516,7 @@ public final class CloudTuneViewModel {
             self.streamServer = nil
         }
 
+        cacheLookupBox.bind(self)
         if let startupWarning {
             self.setStatus(startupWarning, kind: .error)
         }
@@ -1480,8 +1499,6 @@ public final class CloudTuneViewModel {
         isBootstrapping = false
         qrPollTask?.cancel()
         qrPollTask = nil
-        transferRefreshTask?.cancel()
-        transferRefreshTask = nil
         retrySleepTask?.cancel()
         retrySleepTask = nil
         sidecarLoadTask?.cancel()
@@ -1571,8 +1588,6 @@ public final class CloudTuneViewModel {
         activeBootstrapTask = nil
         qrPollTask?.cancel()
         qrPollTask = nil
-        transferRefreshTask?.cancel()
-        transferRefreshTask = nil
         retrySleepTask?.cancel()
         retrySleepTask = nil
         sidecarLoadTask?.cancel()
@@ -3339,41 +3354,18 @@ public final class CloudTuneViewModel {
         }
     }
 
-    // MARK: - Event-Driven Transfer Refresh & Idempotent Player / RemoteCommand Observers
+    // MARK: - Event-Driven Transfer Push & Idempotent Player / RemoteCommand Observers
+
+    fileprivate func existingCachedFileForExport(accountKey: String, trackId: String) async -> URL? {
+        guard isAuthenticated, activeAccountKey == accountKey, let store = cacheStore else {
+            return nil
+        }
+        return await store.existingCachedFile(trackId: trackId)
+    }
 
     private func handleTransferActivityChange(snapshot: TransferSnapshotPayload, hasActive: Bool) async {
         transferSnapshot = snapshot
-        if hasActive && enableLiveObservers {
-            if transferRefreshTask == nil {
-                transferRefreshTask = Task { [weak self] in
-                    while !Task.isCancelled {
-                        do {
-                            try await Task.sleep(for: .milliseconds(400))
-                        } catch {
-                            break
-                        }
-                        guard !Task.isCancelled, let self else { break }
-                        let latest = await self.transferEngine.snapshot()
-                        self.transferSnapshot = latest
-                        if !latest.hasActiveItems {
-                            if let store = self.cacheStore {
-                                let expectedAccount = self.activeAccountKey
-                                let bytes = await store.usageBytes()
-                                if self.isAuthenticated, self.activeAccountKey == expectedAccount, self.cacheStore === store {
-                                    self.cacheUsageBytes = bytes
-                                }
-                            }
-                            break
-                        }
-                    }
-                    if let self {
-                        self.transferRefreshTask = nil
-                    }
-                }
-            }
-        } else {
-            transferRefreshTask?.cancel()
-            transferRefreshTask = nil
+        if !hasActive {
             if let store = cacheStore {
                 let expectedAccount = activeAccountKey
                 let bytes = await store.usageBytes()

@@ -1,39 +1,316 @@
 package com.gosu.cloudtune.core
 
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicInteger
-import kotlinx.coroutines.sync.Semaphore
+import java.util.UUID
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+
+enum class TransferPriority(val rank: Int) {
+    URGENT_PLAYBACK(0),
+    ACTIVE_STREAM_WINDOW(1),
+    USER_EXPORT_DOWNLOAD(2),
+    NEXT_TRACK_PREFETCH(3)
+}
 
 /**
- * Shared global remote request limiter (`maxPermits = 8`) governing loopback stream proxy,
- * background next-track prefetch, full-track playback cache, and user export downloads.
+ * Priority remote transfer scheduler (`4` dedicated `P0 URGENT_PLAYBACK` slots + `32` shared fair slots = `36` default)
+ * governing media cache sessions, active stream windows, user export downloads, and next-track prefetches.
  */
-class GlobalTransferLimiter(val maxPermits: Int = 8) {
-    private val semaphore = Semaphore(maxPermits.coerceAtLeast(1))
-    private val active = AtomicInteger(0)
-    private val peak = AtomicInteger(0)
+class GlobalTransferLimiter private constructor(
+    val urgentPermits: Int,
+    val sharedPermits: Int
+) {
+    constructor() : this(DEFAULT_URGENT_PERMITS, DEFAULT_SHARED_PERMITS)
 
-    val activePermits: Int get() = active.get()
-    val peakObservedPermits: Int get() = peak.get()
+    constructor(maxPermits: Int) : this(0, maxPermits.coerceAtLeast(1))
 
-    suspend fun acquire() {
-        semaphore.acquire()
-        val nowActive = active.incrementAndGet()
-        peak.updateAndGet { prev -> maxOf(prev, nowActive) }
+    val maxPermits: Int = urgentPermits + sharedPermits
+
+    private class Waiter(
+        val id: UUID = UUID.randomUUID(),
+        @Volatile var priority: TransferPriority,
+        val ownerKey: String?,
+        val continuation: CancellableContinuation<TransferPriority>
+    )
+
+    private val lock = Any()
+    private var activeCount = 0
+    private var activeUrgentCount = 0
+    private var activeNonUrgentCount = 0
+    private var peakCount = 0
+    private val waiters = ArrayList<Waiter>()
+    private val promotedOwners = HashMap<String, TransferPriority>()
+    private val lastDispatchedOwnerByPriority = HashMap<TransferPriority, String>()
+
+    val activePermits: Int get() = synchronized(lock) { activeCount }
+    val peakObservedPermits: Int get() = synchronized(lock) { peakCount }
+
+    private fun canGrantLocked(priority: TransferPriority): Boolean {
+        if (activeCount >= maxPermits) return false
+        if (priority == TransferPriority.URGENT_PLAYBACK) return true
+        return activeNonUrgentCount < sharedPermits
     }
 
-    fun release() {
-        active.decrementAndGet()
-        semaphore.release()
+    private fun recordGrantLocked(priority: TransferPriority) {
+        activeCount += 1
+        if (priority == TransferPriority.URGENT_PLAYBACK) {
+            activeUrgentCount += 1
+        } else {
+            activeNonUrgentCount += 1
+        }
+        if (activeCount > peakCount) {
+            peakCount = activeCount
+        }
     }
 
-    suspend fun <T> withPermit(block: suspend () -> T): T {
-        acquire()
+    suspend fun acquire(
+        priority: TransferPriority = TransferPriority.ACTIVE_STREAM_WINDOW,
+        ownerKey: String? = null
+    ): TransferPriority {
+        var immediateGrant: TransferPriority? = null
+        synchronized(lock) {
+            val promoted = ownerKey?.let { promotedOwners[it] }
+            val effective = if (promoted != null && promoted.rank < priority.rank) promoted else priority
+            if (canGrantLocked(effective)) {
+                recordGrantLocked(effective)
+                immediateGrant = effective
+            }
+        }
+        if (immediateGrant != null) {
+            return immediateGrant
+        }
+
+        return suspendCancellableCoroutine { cont ->
+            val waiter: Waiter
+            synchronized(lock) {
+                val promoted = ownerKey?.let { promotedOwners[it] }
+                val effective = if (promoted != null && promoted.rank < priority.rank) promoted else priority
+                if (canGrantLocked(effective)) {
+                    recordGrantLocked(effective)
+                    cont.resume(effective)
+                    return@suspendCancellableCoroutine
+                }
+                waiter = Waiter(priority = effective, ownerKey = ownerKey, continuation = cont)
+                waiters.add(waiter)
+            }
+            cont.invokeOnCancellation {
+                synchronized(lock) {
+                    waiters.removeIf { it.id == waiter.id }
+                }
+            }
+        }
+    }
+
+    fun release(priority: TransferPriority = TransferPriority.ACTIVE_STREAM_WINDOW) {
+        val toResume = ArrayList<Pair<CancellableContinuation<TransferPriority>, TransferPriority>>(2)
+        synchronized(lock) {
+            if (activeCount <= 0) return
+            activeCount -= 1
+            if (priority == TransferPriority.URGENT_PLAYBACK) {
+                if (activeUrgentCount > 0) activeUrgentCount -= 1
+                else if (activeNonUrgentCount > 0) activeNonUrgentCount -= 1
+            } else {
+                if (activeNonUrgentCount > 0) activeNonUrgentCount -= 1
+                else if (activeUrgentCount > 0) activeUrgentCount -= 1
+            }
+            while (waiters.isNotEmpty() && activeCount < maxPermits) {
+                val idx = selectNextEligibleWaiterIndexLocked() ?: break
+                val next = waiters.removeAt(idx)
+                if (!next.continuation.isActive) continue
+                if (next.ownerKey != null) {
+                    lastDispatchedOwnerByPriority[next.priority] = next.ownerKey
+                }
+                recordGrantLocked(next.priority)
+                toResume.add(next.continuation to next.priority)
+            }
+        }
+        for ((cont, granted) in toResume) {
+            cont.resume(granted)
+        }
+    }
+
+    private fun selectNextEligibleWaiterIndexLocked(): Int? {
+        for (tier in TransferPriority.entries) {
+            if (!canGrantLocked(tier)) continue
+            var firstMatch: Int? = null
+            val lastOwner = lastDispatchedOwnerByPriority[tier]
+            for (i in waiters.indices) {
+                val w = waiters[i]
+                if (w.priority != tier) continue
+                if (firstMatch == null) firstMatch = i
+                if (lastOwner != null && w.ownerKey != null && w.ownerKey != lastOwner) {
+                    return i
+                }
+            }
+            if (firstMatch != null) return firstMatch
+        }
+        return null
+    }
+
+    fun promoteOwner(ownerKey: String, newPriority: TransferPriority) {
+        synchronized(lock) {
+            val prev = promotedOwners[ownerKey]
+            if (prev == null || newPriority.rank < prev.rank) {
+                promotedOwners[ownerKey] = newPriority
+            }
+            for (w in waiters) {
+                if (w.ownerKey == ownerKey && newPriority.rank < w.priority.rank) {
+                    w.priority = newPriority
+                }
+            }
+        }
+    }
+
+    fun clearPromotedOwner(ownerKey: String) {
+        synchronized(lock) {
+            promotedOwners.remove(ownerKey)
+        }
+    }
+
+    fun availableSharedPermits(): Int = synchronized(lock) {
+        minOf(maxPermits - activeCount, sharedPermits - activeNonUrgentCount).coerceAtLeast(0)
+    }
+
+    fun hasHigherPriorityWaiters(than: TransferPriority): Boolean = synchronized(lock) {
+        waiters.any { it.priority.rank < than.rank }
+    }
+
+    suspend fun <T> withPermit(
+        priority: TransferPriority = TransferPriority.ACTIVE_STREAM_WINDOW,
+        ownerKey: String? = null,
+        block: suspend () -> T
+    ): T {
+        val granted = acquire(priority = priority, ownerKey = ownerKey)
         return try {
             block()
         } finally {
-            release()
+            release(priority = granted)
         }
+    }
+
+    companion object {
+        const val DEFAULT_URGENT_PERMITS = 4
+        const val DEFAULT_SHARED_PERMITS = 32
+    }
+}
+
+data class ByteInterval(
+    val start: Long,
+    val endExclusive: Long
+) {
+    val length: Long get() = (endExclusive - start).coerceAtLeast(0L)
+}
+
+class DisjointByteIntervals(initial: List<ByteInterval> = emptyList()) {
+    private val spans = ArrayList<ByteInterval>()
+
+    init {
+        for (s in initial) {
+            if (s.endExclusive > s.start && s.start >= 0L) {
+                insert(s.start, s.endExclusive)
+            }
+        }
+    }
+
+    val intervals: List<ByteInterval> get() = spans.toList()
+    val isEmpty: Boolean get() = spans.isEmpty()
+    val totalCoveredBytes: Long get() = spans.sumOf { it.length }
+
+    fun copy(): DisjointByteIntervals = DisjointByteIntervals(spans)
+
+    fun insertLength(start: Long, length: Long) {
+        if (length <= 0L || start < 0L) return
+        val end = if (Long.MAX_VALUE - start < length) Long.MAX_VALUE else start + length
+        insert(start, end)
+    }
+
+    fun insert(start: Long, endExclusive: Long) {
+        if (start < 0L || endExclusive <= start) return
+        var newStart = start
+        var newEnd = endExclusive
+        val merged = ArrayList<ByteInterval>(spans.size + 1)
+        var inserted = false
+
+        for (cur in spans) {
+            if (cur.endExclusive < newStart) {
+                merged.add(cur)
+            } else if (cur.start > newEnd) {
+                if (!inserted) {
+                    merged.add(ByteInterval(newStart, newEnd))
+                    inserted = true
+                }
+                merged.add(cur)
+            } else {
+                newStart = minOf(newStart, cur.start)
+                newEnd = maxOf(newEnd, cur.endExclusive)
+            }
+        }
+        if (!inserted) {
+            merged.add(ByteInterval(newStart, newEnd))
+        }
+        spans.clear()
+        spans.addAll(merged)
+    }
+
+    fun clamp(totalSize: Long) {
+        if (totalSize <= 0L) {
+            spans.clear()
+            return
+        }
+        val clamped = ArrayList<ByteInterval>(spans.size)
+        for (s in spans) {
+            if (s.start >= totalSize) continue
+            val end = minOf(s.endExclusive, totalSize)
+            if (end > s.start) {
+                clamped.add(ByteInterval(s.start, end))
+            }
+        }
+        spans.clear()
+        spans.addAll(clamped)
+    }
+
+    fun contiguousAvailableFrom(offset: Long): Long {
+        if (offset < 0L) return 0L
+        var low = 0
+        var high = spans.size - 1
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            val cur = spans[mid]
+            when {
+                offset < cur.start -> high = mid - 1
+                offset >= cur.endExclusive -> low = mid + 1
+                else -> return cur.endExclusive - offset
+            }
+        }
+        return 0L
+    }
+
+    fun contains(start: Long, endExclusive: Long): Boolean {
+        if (endExclusive <= start) return true
+        return contiguousAvailableFrom(start) >= (endExclusive - start)
+    }
+
+    fun isComplete(totalSize: Long): Boolean =
+        totalSize > 0L && spans.size == 1 && spans[0].start == 0L && spans[0].endExclusive >= totalSize
+
+    fun missingRanges(start: Long, endExclusive: Long): List<ByteInterval> {
+        if (endExclusive <= start) return emptyList()
+        var cursor = start.coerceAtLeast(0L)
+        val missing = ArrayList<ByteInterval>()
+        for (s in spans) {
+            if (s.endExclusive <= cursor) continue
+            if (s.start >= endExclusive) break
+            if (s.start > cursor) {
+                missing.add(ByteInterval(cursor, minOf(s.start, endExclusive)))
+            }
+            cursor = maxOf(cursor, s.endExclusive)
+            if (cursor >= endExclusive) break
+        }
+        if (cursor < endExclusive) {
+            missing.add(ByteInterval(cursor, endExclusive))
+        }
+        return missing
     }
 }
 

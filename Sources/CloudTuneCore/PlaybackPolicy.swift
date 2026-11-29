@@ -1,37 +1,112 @@
 import Foundation
 
-/// Global remote request concurrency limiter (`maxPermits = 8`) shared across stream proxy,
-/// background next-track prefetch, full-track playback cache, and user export downloads.
+package enum TransferPriority: Int, Comparable, Sendable {
+    case urgentPlayback = 0
+    case activeStreamWindow = 1
+    case userExportDownload = 2
+    case nextTrackPrefetch = 3
+
+    package static func < (lhs: TransferPriority, rhs: TransferPriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+/// Priority remote transfer scheduler (`4` dedicated `P0 UrgentPlayback` slots + `32` shared fair slots = `36` default)
+/// governing loopback/cache media sessions, active stream windows, user export downloads, and next-track prefetches.
 package actor GlobalTransferSemaphore {
+    package static let defaultUrgentPermits = 4
+    package static let defaultSharedPermits = 32
+
     private struct Waiter {
         let id: UUID
-        let continuation: CheckedContinuation<Void, Error>
+        var priority: TransferPriority
+        let ownerKey: String?
+        let continuation: CheckedContinuation<TransferPriority, Error>
     }
 
+    package let urgentPermits: Int
+    package let sharedPermits: Int
     package let maxPermits: Int
     package private(set) var activePermits: Int = 0
+    package private(set) var activeUrgentPermits: Int = 0
+    package private(set) var activeNonUrgentPermits: Int = 0
     package private(set) var peakObservedPermits: Int = 0
     private var waiters: [Waiter] = []
+    private var promotedOwners: [String: TransferPriority] = [:]
+    private var lastDispatchedOwnerByPriority: [TransferPriority: String] = [:]
 
-    package init(maxPermits: Int = 8) {
-        self.maxPermits = max(1, maxPermits)
+    package init() {
+        self.urgentPermits = Self.defaultUrgentPermits
+        self.sharedPermits = Self.defaultSharedPermits
+        self.maxPermits = Self.defaultUrgentPermits + Self.defaultSharedPermits
     }
 
-    package func acquire() async throws {
-        try Task.checkCancellation()
-        if activePermits < maxPermits {
-            activePermits += 1
-            peakObservedPermits = max(peakObservedPermits, activePermits)
-            return
+    package init(urgentPermits: Int, sharedPermits: Int) {
+        let u = max(0, urgentPermits)
+        let s = max(1, sharedPermits)
+        self.urgentPermits = u
+        self.sharedPermits = s
+        self.maxPermits = u + s
+    }
+
+    package init(maxPermits: Int) {
+        let clamped = max(1, maxPermits)
+        self.urgentPermits = 0
+        self.sharedPermits = clamped
+        self.maxPermits = clamped
+    }
+
+    private func canGrantImmediately(for priority: TransferPriority) -> Bool {
+        guard activePermits < maxPermits else { return false }
+        if priority == .urgentPlayback {
+            return true
         }
+        return activeNonUrgentPermits < sharedPermits
+    }
+
+    private func recordGrant(for priority: TransferPriority) {
+        activePermits += 1
+        if priority == .urgentPlayback {
+            activeUrgentPermits += 1
+        } else {
+            activeNonUrgentPermits += 1
+        }
+        peakObservedPermits = max(peakObservedPermits, activePermits)
+    }
+
+    @discardableResult
+    package func acquire(
+        priority: TransferPriority = .activeStreamWindow,
+        ownerKey: String? = nil
+    ) async throws -> TransferPriority {
+        try Task.checkCancellation()
+        let effectivePriority: TransferPriority
+        if let ownerKey, let promoted = promotedOwners[ownerKey], promoted < priority {
+            effectivePriority = promoted
+        } else {
+            effectivePriority = priority
+        }
+
+        if canGrantImmediately(for: effectivePriority) {
+            recordGrant(for: effectivePriority)
+            return effectivePriority
+        }
+
         let waiterID = UUID()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+        let grantedPriority = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<TransferPriority, Error>) in
                 if Task.isCancelled {
                     cont.resume(throwing: CancellationError())
                     return
                 }
-                waiters.append(Waiter(id: waiterID, continuation: cont))
+                waiters.append(
+                    Waiter(
+                        id: waiterID,
+                        priority: effectivePriority,
+                        ownerKey: ownerKey,
+                        continuation: cont
+                    )
+                )
             }
         } onCancel: {
             Task {
@@ -39,8 +114,48 @@ package actor GlobalTransferSemaphore {
             }
         }
         if Task.isCancelled {
-            release()
+            release(priority: grantedPriority)
             throw CancellationError()
+        }
+        return grantedPriority
+    }
+
+    package func promoteOwner(_ ownerKey: String, to newPriority: TransferPriority) {
+        if let existing = promotedOwners[ownerKey], existing <= newPriority {
+            // Already at equal or higher priority
+        } else {
+            promotedOwners[ownerKey] = newPriority
+        }
+        for idx in waiters.indices where waiters[idx].ownerKey == ownerKey && newPriority < waiters[idx].priority {
+            waiters[idx].priority = newPriority
+        }
+    }
+
+    package func clearPromotedOwner(_ ownerKey: String) {
+        promotedOwners.removeValue(forKey: ownerKey)
+    }
+
+    package func hasHigherPriorityWaiters(than priority: TransferPriority) -> Bool {
+        waiters.contains { $0.priority < priority }
+    }
+
+    package func availableSharedPermits() -> Int {
+        max(0, min(maxPermits - activePermits, sharedPermits - activeNonUrgentPermits))
+    }
+
+    package func withPermit<T: Sendable>(
+        priority: TransferPriority = .activeStreamWindow,
+        ownerKey: String? = nil,
+        operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        let granted = try await acquire(priority: priority, ownerKey: ownerKey)
+        do {
+            let value = try await operation()
+            release(priority: granted)
+            return value
+        } catch {
+            release(priority: granted)
+            throw error
         }
     }
 
@@ -50,14 +165,186 @@ package actor GlobalTransferSemaphore {
         removed.continuation.resume(throwing: CancellationError())
     }
 
-    package func release() {
+    package func release(priority: TransferPriority = .activeStreamWindow) {
         guard activePermits > 0 else { return }
-        while !waiters.isEmpty {
-            let next = waiters.removeFirst()
-            next.continuation.resume(returning: ())
+        activePermits -= 1
+        if priority == .urgentPlayback {
+            if activeUrgentPermits > 0 {
+                activeUrgentPermits -= 1
+            } else if activeNonUrgentPermits > 0 {
+                activeNonUrgentPermits -= 1
+            }
+        } else {
+            if activeNonUrgentPermits > 0 {
+                activeNonUrgentPermits -= 1
+            } else if activeUrgentPermits > 0 {
+                activeUrgentPermits -= 1
+            }
+        }
+        dispatchEligibleWaiters()
+    }
+
+    private func dispatchEligibleWaiters() {
+        while !waiters.isEmpty && activePermits < maxPermits {
+            guard let nextIdx = selectNextEligibleWaiterIndex() else {
+                break
+            }
+            let next = waiters.remove(at: nextIdx)
+            if let owner = next.ownerKey {
+                lastDispatchedOwnerByPriority[next.priority] = owner
+            }
+            recordGrant(for: next.priority)
+            next.continuation.resume(returning: next.priority)
+        }
+    }
+
+    private func selectNextEligibleWaiterIndex() -> Int? {
+        for tier in [
+            TransferPriority.urgentPlayback,
+            .activeStreamWindow,
+            .userExportDownload,
+            .nextTrackPrefetch
+        ] {
+            guard canGrantImmediately(for: tier) else { continue }
+            var firstMatching: Int?
+            let lastOwner = lastDispatchedOwnerByPriority[tier]
+            for idx in waiters.indices where waiters[idx].priority == tier {
+                if firstMatching == nil {
+                    firstMatching = idx
+                }
+                if let lastOwner, let candidateOwner = waiters[idx].ownerKey, candidateOwner != lastOwner {
+                    return idx
+                }
+            }
+            if let firstMatching {
+                return firstMatching
+            }
+        }
+        return nil
+    }
+}
+
+package struct ByteInterval: Codable, Equatable, Sendable {
+    package var start: UInt64
+    package var endExclusive: UInt64
+
+    package init(start: UInt64, endExclusive: UInt64) {
+        self.start = start
+        self.endExclusive = max(start, endExclusive)
+    }
+
+    package var length: UInt64 {
+        endExclusive >= start ? (endExclusive - start) : 0
+    }
+}
+
+package struct DisjointByteIntervals: Codable, Equatable, Sendable {
+    package private(set) var intervals: [ByteInterval] = []
+
+    package init(intervals: [ByteInterval] = []) {
+        for span in intervals where span.endExclusive > span.start {
+            insert(start: span.start, endExclusive: span.endExclusive)
+        }
+    }
+
+    package var isEmpty: Bool {
+        intervals.isEmpty
+    }
+
+    package var totalCoveredBytes: UInt64 {
+        intervals.reduce(0) { $0 + $1.length }
+    }
+
+    package mutating func insert(start: UInt64, length: UInt64) {
+        guard length > 0 else { return }
+        let (end, overflow) = start.addingReportingOverflow(length)
+        insert(start: start, endExclusive: overflow ? UInt64.max : end)
+    }
+
+    package mutating func insert(start: UInt64, endExclusive: UInt64) {
+        guard endExclusive > start else { return }
+        var newStart = start
+        var newEnd = endExclusive
+        var merged: [ByteInterval] = []
+        merged.reserveCapacity(intervals.count + 1)
+        var inserted = false
+
+        for cur in intervals {
+            if cur.endExclusive < newStart {
+                merged.append(cur)
+            } else if cur.start > newEnd {
+                if !inserted {
+                    merged.append(ByteInterval(start: newStart, endExclusive: newEnd))
+                    inserted = true
+                }
+                merged.append(cur)
+            } else {
+                newStart = min(newStart, cur.start)
+                newEnd = max(newEnd, cur.endExclusive)
+            }
+        }
+        if !inserted {
+            merged.append(ByteInterval(start: newStart, endExclusive: newEnd))
+        }
+        intervals = merged
+    }
+
+    package mutating func clamp(to totalSize: UInt64) {
+        guard totalSize > 0 else {
+            intervals.removeAll()
             return
         }
-        activePermits -= 1
+        intervals = intervals.compactMap { span in
+            guard span.start < totalSize else { return nil }
+            let clampedEnd = min(span.endExclusive, totalSize)
+            return clampedEnd > span.start ? ByteInterval(start: span.start, endExclusive: clampedEnd) : nil
+        }
+    }
+
+    package func contiguousAvailable(from offset: UInt64) -> UInt64 {
+        var low = 0
+        var high = intervals.count - 1
+        while low <= high {
+            let mid = (low + high) / 2
+            let cur = intervals[mid]
+            if offset < cur.start {
+                if mid == 0 { break }
+                high = mid - 1
+            } else if offset >= cur.endExclusive {
+                low = mid + 1
+            } else {
+                return cur.endExclusive - offset
+            }
+        }
+        return 0
+    }
+
+    package func contains(start: UInt64, endExclusive: UInt64) -> Bool {
+        guard endExclusive > start else { return true }
+        return contiguousAvailable(from: start) >= (endExclusive - start)
+    }
+
+    package func isComplete(totalSize: UInt64) -> Bool {
+        totalSize > 0 && intervals.count == 1 && intervals[0].start == 0 && intervals[0].endExclusive >= totalSize
+    }
+
+    package func missingRanges(in start: UInt64, endExclusive: UInt64) -> [ByteInterval] {
+        guard endExclusive > start else { return [] }
+        var cursor = start
+        var missing: [ByteInterval] = []
+        for span in intervals {
+            if span.endExclusive <= cursor { continue }
+            if span.start >= endExclusive { break }
+            if span.start > cursor {
+                missing.append(ByteInterval(start: cursor, endExclusive: min(span.start, endExclusive)))
+            }
+            cursor = max(cursor, span.endExclusive)
+            if cursor >= endExclusive { break }
+        }
+        if cursor < endExclusive {
+            missing.append(ByteInterval(start: cursor, endExclusive: endExclusive))
+        }
+        return missing
     }
 }
 

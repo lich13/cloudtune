@@ -144,7 +144,7 @@ class CloudTuneAppRuntime(
         appContext?.applicationContext?.filesDir ?: File(System.getProperty("java.io.tmpdir"), "cloudtune-android")
     ),
     credentialStore: CredentialStore? = DefaultCredentialStoreSentinel,
-    val limiter: GlobalTransferLimiter = GlobalTransferLimiter(maxPermits = 8),
+    val limiter: GlobalTransferLimiter = GlobalTransferLimiter(),
     val enableLiveLoops: Boolean = true,
     dispatcher: CoroutineDispatcher = if (appContext != null) Dispatchers.Main.immediate else Dispatchers.Unconfined,
     private val ioDispatcher: CoroutineDispatcher = if (appContext != null) Dispatchers.IO else Dispatchers.Unconfined
@@ -195,8 +195,8 @@ class CloudTuneAppRuntime(
     var committedSettings by mutableStateOf(AccountSettings())
         internal set
     var cacheLimitDraft by mutableStateOf("1024")
-    var downloadThreadsDraft by mutableStateOf("8")
-    var cacheThreadsDraft by mutableStateOf("4")
+    var downloadThreadsDraft by mutableStateOf(AccountSettings.DEFAULT_DOWNLOAD_THREADS.toString())
+    var cacheThreadsDraft by mutableStateOf(AccountSettings.DEFAULT_CACHE_THREADS.toString())
     var settingsValidationError by mutableStateOf<String?>(null)
         internal set
 
@@ -291,6 +291,13 @@ class CloudTuneAppRuntime(
         },
         edgeUrlRecorder = { trackId, finalUrl ->
             cloudClient.recordResolvedEdgeUrl(trackId, finalUrl)
+        },
+        cachedFileResolver = { accountKey, trackId ->
+            if (isAuthenticated && activeAccountKey == accountKey) {
+                cacheManager?.existingCachedFile(trackId)
+            } else {
+                null
+            }
         }
     ) { trackId ->
         cloudClient.resolveDownloadUrl(trackId)
@@ -347,7 +354,6 @@ class CloudTuneAppRuntime(
     private var pendingMediaItem: MediaItem? = null
     internal var lastPreparedPlaybackUrl: String? = null
     private var qrPollJob: Job? = null
-    private var transferRefreshJob: Job? = null
     private var uiProgressClockJob: Job? = null
     private var scheduledPrefetchJob: Job? = null
     private var activePrefetchJob: Job? = null
@@ -385,8 +391,8 @@ class CloudTuneAppRuntime(
         if (enableLiveLoops) {
             bindSkipBridge()
             updateUiProgressClock()
-            if (isAuthenticated && transferEngine.hasActiveTransfers()) {
-                ensureTransferRefreshRunning()
+            if (isAuthenticated) {
+                transferSnapshot = transferEngine.snapshot()
             }
         }
     }
@@ -398,8 +404,6 @@ class CloudTuneAppRuntime(
         if (attachedUiCount > 0) return
         qrPollJob?.cancel()
         qrPollJob = null
-        transferRefreshJob?.cancel()
-        transferRefreshJob = null
         updateUiProgressClock()
     }
 
@@ -412,9 +416,6 @@ class CloudTuneAppRuntime(
         updateUiProgressClock()
         if (visible && isAuthenticated) {
             transferSnapshot = transferEngine.snapshot()
-            if (transferSnapshot.hasActiveItems) {
-                ensureTransferRefreshRunning()
-            }
             mediaController?.let { mc ->
                 if (mc.duration > 0L) duration = mc.duration / 1000.0
                 if (!isUserScrubbing) updateCurrentTimeAndSyncThreshold(mc.currentPosition.coerceAtLeast(0L) / 1000.0)
@@ -1337,8 +1338,6 @@ class CloudTuneAppRuntime(
         }
         qrPollJob?.cancel()
         qrPollJob = null
-        transferRefreshJob?.cancel()
-        transferRefreshJob = null
         uiProgressClockJob?.cancel()
         uiProgressClockJob = null
         scheduledPrefetchJob?.cancel()
@@ -2937,44 +2936,18 @@ class CloudTuneAppRuntime(
         accountKey: String,
         explicitTreeUri: String?,
         fallbackTreeUri: String?
-    ): StagedFileExporter = object : StagedFileExporter {
-        private fun resolveEffectiveTreeUri(manifestTreeUri: String?): String? =
-            explicitTreeUri
-                ?: manifestTreeUri?.takeIf { it.isNotBlank() }
-                ?: accountStore.loadSettingsOrNull(accountKey)?.exportTreeUri
-                ?: fallbackTreeUri
-
-        override suspend fun export(
-            stagedFile: File,
-            relativeSubpath: String,
-            accountId: String,
-            exportTreeUri: String?
-        ): String {
-            return SafExporter.exportToSafTree(
-                context = appContextRef,
-                treeUriString = resolveEffectiveTreeUri(exportTreeUri),
-                stagedFile = stagedFile,
-                relativeSubpath = relativeSubpath,
-                mimeType = Cloud189Protocol.guessMimeType(relativeSubpath)
-            )
-        }
-
-        override suspend fun exportParts(
-            partFiles: List<File>,
-            expectedTotalBytes: Long,
-            relativeSubpath: String,
-            accountId: String,
-            exportTreeUri: String?
-        ): String {
-            return SafExporter.exportPartsToSafTree(
-                context = appContextRef,
-                treeUriString = resolveEffectiveTreeUri(exportTreeUri),
-                partFiles = partFiles,
-                expectedTotalBytes = expectedTotalBytes,
-                relativeSubpath = relativeSubpath,
-                mimeType = Cloud189Protocol.guessMimeType(relativeSubpath)
-            )
-        }
+    ): StagedFileExporter = StagedFileExporter { stagedFile, relativeSubpath, _, exportTreeUri ->
+        val effectiveTreeUri = explicitTreeUri
+            ?: exportTreeUri?.takeIf { it.isNotBlank() }
+            ?: accountStore.loadSettingsOrNull(accountKey)?.exportTreeUri
+            ?: fallbackTreeUri
+        SafExporter.exportToSafTree(
+            context = appContextRef,
+            treeUriString = effectiveTreeUri,
+            stagedFile = stagedFile,
+            relativeSubpath = relativeSubpath,
+            mimeType = Cloud189Protocol.guessMimeType(relativeSubpath)
+        )
     }
 
     fun enqueueDownload(
@@ -3176,42 +3149,19 @@ class CloudTuneAppRuntime(
         }
     }
 
-    // MARK: - Event-Driven Transfer Refresh, Foreground UI Clock & One-Shot Prefetch Scheduler
+    // MARK: - Event-Driven Transfer Push, Foreground UI Clock & One-Shot Prefetch Scheduler
 
     private fun handleTransferActivityChange(snapshot: TransferSnapshotPayload, hasActive: Boolean) {
-        transferSnapshot = snapshot
-        if (hasActive && enableLiveLoops && attachedUiCount > 0 && isUiForegroundVisible) {
-            ensureTransferRefreshRunning()
-        } else if (!hasActive) {
-            transferRefreshJob?.cancel()
-            transferRefreshJob = null
-            cacheManager?.let { cm ->
-                scope.launch {
+        scope.launch {
+            transferSnapshot = snapshot
+            if (!hasActive) {
+                cacheManager?.let { cm ->
                     val bytes = withContext(ioDispatcher) { cm.usageBytes() }
                     if (cm === cacheManager) {
                         cacheUsageBytes = bytes
                     }
                 }
             }
-        }
-    }
-
-    private fun ensureTransferRefreshRunning() {
-        if (transferRefreshJob?.isActive == true) return
-        transferRefreshJob = scope.launch {
-            while (isActive && attachedUiCount > 0 && isUiForegroundVisible) {
-                delay(400L)
-                val latest = transferEngine.snapshot()
-                transferSnapshot = latest
-                if (!latest.hasActiveItems) {
-                    cacheManager?.let { cm ->
-                        val bytes = withContext(ioDispatcher) { cm.usageBytes() }
-                        if (cm === cacheManager) cacheUsageBytes = bytes
-                    }
-                    break
-                }
-            }
-            transferRefreshJob = null
         }
     }
 
@@ -3462,7 +3412,7 @@ class CloudTuneViewModel(
             appContext?.applicationContext?.filesDir ?: File(System.getProperty("java.io.tmpdir"), "cloudtune-android")
         ),
         credentialStore: CredentialStore? = DefaultCredentialStoreSentinel,
-        limiter: GlobalTransferLimiter = GlobalTransferLimiter(maxPermits = 8),
+        limiter: GlobalTransferLimiter = GlobalTransferLimiter(),
         enableLiveLoops: Boolean = true
     ) : this(
         CloudTuneAppRuntime(

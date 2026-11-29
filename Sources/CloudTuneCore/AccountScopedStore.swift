@@ -216,14 +216,15 @@ package actor AccountScopedStore {
         return try? Data(contentsOf: p.exportBookmarkURL)
     }
 
-    /// Exports ordered staged part files sequentially (single-pass `128 KB` streaming) into the user-selected folder
-    /// using security-scoped bookmark + off-actor `NSFileCoordinator`.
+    /// Exports ordered staged part files (or moves a single ephemeral staged file on same-volume exports)
+    /// into the user-selected folder using security-scoped bookmark + off-actor `NSFileCoordinator`.
     package func exportStagedParts(
         partURLs: [URL],
         expectedTotalBytes: UInt64? = nil,
         relativeSubpath: String,
         explicitDirectoryURL: URL? = nil,
         manifestBookmarkData: Data? = nil,
+        consumeSingleStagedFile: Bool = false,
         for accountId: String
     ) async throws -> URL {
         guard !partURLs.isEmpty else {
@@ -238,7 +239,8 @@ package actor AccountScopedStore {
             partURLs: partURLs,
             expectedTotalBytes: expectedTotalBytes,
             relativeSubpath: relativeSubpath,
-            folderURL: folderURL
+            folderURL: folderURL,
+            consumeSingleStagedFile: consumeSingleStagedFile
         )
     }
 
@@ -301,7 +303,8 @@ package actor AccountScopedStore {
         partURLs: [URL],
         expectedTotalBytes: UInt64?,
         relativeSubpath: String,
-        folderURL: URL
+        folderURL: URL,
+        consumeSingleStagedFile: Bool
     ) async throws -> URL {
         try Task.checkCancellation()
         let token = ExportCancellationToken()
@@ -314,6 +317,7 @@ package actor AccountScopedStore {
                             expectedTotalBytes: expectedTotalBytes,
                             relativeSubpath: relativeSubpath,
                             folderURL: folderURL,
+                            consumeSingleStagedFile: consumeSingleStagedFile,
                             cancellationToken: token
                         )
                         continuation.resume(returning: result)
@@ -332,6 +336,7 @@ package actor AccountScopedStore {
         expectedTotalBytes: UInt64?,
         relativeSubpath: String,
         folderURL: URL,
+        consumeSingleStagedFile: Bool,
         cancellationToken: ExportCancellationToken
     ) throws -> URL {
         if cancellationToken.isCancelled {
@@ -401,40 +406,59 @@ package actor AccountScopedStore {
                     try? fm.removeItem(at: tempURL)
                 }
 
-                guard fm.createFile(atPath: tempURL.path, contents: nil) else {
-                    throw CloudTuneError.exportPermissionRevoked("无法在导出目录中创建临时文件")
-                }
-                let outHandle = try FileHandle(forWritingTo: tempURL)
-                var totalWritten: UInt64 = 0
-                do {
-                    for partURL in partURLs {
-                        if cancellationToken.isCancelled {
-                            throw CancellationError()
+                var movedSingleFileDirectly = false
+                if consumeSingleStagedFile, partURLs.count == 1 {
+                    let singleURL = partURLs[0]
+                    if let attrs = try? fm.attributesOfItem(atPath: singleURL.path),
+                       let rawSize = attrs[.size] as? NSNumber {
+                        let diskSize = rawSize.uint64Value
+                        if expectedTotalBytes == nil || expectedTotalBytes == 0 || diskSize == expectedTotalBytes {
+                            if (try? fm.moveItem(at: singleURL, to: tempURL)) != nil {
+                                movedSingleFileDirectly = true
+                            }
                         }
-                        let inHandle = try FileHandle(forReadingFrom: partURL)
-                        defer { try? inHandle.close() }
-                        while let chunk = try inHandle.read(upToCount: 131_072), !chunk.isEmpty {
+                    }
+                }
+
+                if !movedSingleFileDirectly {
+                    guard fm.createFile(atPath: tempURL.path, contents: nil) else {
+                        throw CloudTuneError.exportPermissionRevoked("无法在导出目录中创建临时文件")
+                    }
+                    let outHandle = try FileHandle(forWritingTo: tempURL)
+                    var totalWritten: UInt64 = 0
+                    do {
+                        for partURL in partURLs {
                             if cancellationToken.isCancelled {
                                 throw CancellationError()
                             }
-                            try outHandle.write(contentsOf: chunk)
-                            totalWritten += UInt64(chunk.count)
+                            let inHandle = try FileHandle(forReadingFrom: partURL)
+                            defer { try? inHandle.close() }
+                            while let chunk = try inHandle.read(upToCount: 131_072), !chunk.isEmpty {
+                                if cancellationToken.isCancelled {
+                                    throw CancellationError()
+                                }
+                                try outHandle.write(contentsOf: chunk)
+                                totalWritten += UInt64(chunk.count)
+                            }
                         }
+                        try outHandle.close()
+                    } catch {
+                        try? outHandle.close()
+                        throw error
                     }
-                    try outHandle.close()
-                } catch {
-                    try? outHandle.close()
-                    throw error
-                }
 
-                if cancellationToken.isCancelled {
+                    if cancellationToken.isCancelled {
+                        throw CancellationError()
+                    }
+
+                    if let expectedTotalBytes, expectedTotalBytes > 0, totalWritten != expectedTotalBytes {
+                        throw CloudTuneError.storageError(
+                            "导出分片大小校验失败：实际写入 \(totalWritten) 字节，预期 \(expectedTotalBytes) 字节"
+                        )
+                    }
+                } else if cancellationToken.isCancelled {
+                    try? fm.moveItem(at: tempURL, to: partURLs[0])
                     throw CancellationError()
-                }
-
-                if let expectedTotalBytes, expectedTotalBytes > 0, totalWritten != expectedTotalBytes {
-                    throw CloudTuneError.storageError(
-                        "导出分片大小校验失败：实际写入 \(totalWritten) 字节，预期 \(expectedTotalBytes) 字节"
-                    )
                 }
 
                 var replaceIsDir: ObjCBool = false

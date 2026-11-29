@@ -417,8 +417,10 @@ package struct FolderBrowsePayload: Codable, Equatable, Sendable {
 
 package struct AccountSettings: Codable, Equatable, Sendable {
     package static let minCacheLimitMB: UInt64 = 256
-    package static let maxDownloadThreads: Int = 16
-    package static let maxCacheThreads: Int = 8
+    package static let maxDownloadThreads: Int = 32
+    package static let maxCacheThreads: Int = 16
+    package static let defaultDownloadThreads: Int = 16
+    package static let defaultCacheThreads: Int = 6
 
     package var musicFolder: FolderSelection?
     package var cacheLimitMb: UInt64
@@ -432,9 +434,9 @@ package struct AccountSettings: Codable, Equatable, Sendable {
     package init(
         musicFolder: FolderSelection? = nil,
         cacheLimitMb: UInt64 = 1024,
-        downloadThreads: Int = 8,
-        cacheThreads: Int = 4,
-        playbackMode: PlaybackMode = .downloadFirst,
+        downloadThreads: Int = AccountSettings.defaultDownloadThreads,
+        cacheThreads: Int = AccountSettings.defaultCacheThreads,
+        playbackMode: PlaybackMode = .streamCache,
         exportFolderDisplayName: String? = nil,
         appearanceMode: AppearanceMode = .system,
         dynamicColorEnabled: Bool = false
@@ -458,11 +460,11 @@ package struct AccountSettings: Codable, Equatable, Sendable {
         self.musicFolder = try c.decodeIfPresent(FolderSelection.self, forKey: .musicFolder)
         let rawLimit = try c.decodeIfPresent(UInt64.self, forKey: .cacheLimitMb) ?? 1024
         self.cacheLimitMb = max(Self.minCacheLimitMB, rawLimit)
-        let rawDl = try c.decodeIfPresent(Int.self, forKey: .downloadThreads) ?? 8
+        let rawDl = try c.decodeIfPresent(Int.self, forKey: .downloadThreads) ?? Self.defaultDownloadThreads
         self.downloadThreads = min(max(1, rawDl), Self.maxDownloadThreads)
-        let rawCache = try c.decodeIfPresent(Int.self, forKey: .cacheThreads) ?? 4
+        let rawCache = try c.decodeIfPresent(Int.self, forKey: .cacheThreads) ?? Self.defaultCacheThreads
         self.cacheThreads = min(max(1, rawCache), Self.maxCacheThreads)
-        self.playbackMode = try c.decodeIfPresent(PlaybackMode.self, forKey: .playbackMode) ?? .downloadFirst
+        self.playbackMode = try c.decodeIfPresent(PlaybackMode.self, forKey: .playbackMode) ?? .streamCache
         self.exportFolderDisplayName = try c.decodeIfPresent(String.self, forKey: .exportFolderDisplayName)
         self.appearanceMode = (try? c.decodeIfPresent(AppearanceMode.self, forKey: .appearanceMode)) ?? .system
         self.dynamicColorEnabled = try c.decodeIfPresent(Bool.self, forKey: .dynamicColorEnabled) ?? false

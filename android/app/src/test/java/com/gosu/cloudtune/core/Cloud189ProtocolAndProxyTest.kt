@@ -1940,28 +1940,9 @@ class Cloud189ProtocolAndProxyTest {
                 parallelThreads = 2,
                 stagingRootDir = acctPaths.stagingDir,
                 manifestsFile = acctPaths.transfersFile,
-                exporter = object : StagedFileExporter {
-                    override suspend fun export(stagedFile: File, relativeSubpath: String, accountId: String, exportTreeUri: String?): String {
-                        exportedFiles[relativeSubpath] = stagedFile.readBytes()
-                        return relativeSubpath
-                    }
-                    override suspend fun exportParts(
-                        partFiles: List<File>,
-                        expectedTotalBytes: Long,
-                        relativeSubpath: String,
-                        accountId: String,
-                        exportTreeUri: String?
-                    ): String {
-                        val combined = ByteArray(expectedTotalBytes.toInt())
-                        var pos = 0
-                        for (p in partFiles) {
-                            val b = p.readBytes()
-                            System.arraycopy(b, 0, combined, pos, b.size)
-                            pos += b.size
-                        }
-                        exportedFiles[relativeSubpath] = combined
-                        return relativeSubpath
-                    }
+                exporter = StagedFileExporter { stagedFile, relativeSubpath, _, _ ->
+                    exportedFiles[relativeSubpath] = stagedFile.readBytes()
+                    relativeSubpath
                 }
             )
             assertEquals(3, batchIds.size)

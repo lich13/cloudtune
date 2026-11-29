@@ -109,7 +109,7 @@ package final class URLSessionCloudHTTPTransport: CloudHTTPTransport, @unchecked
         config.httpCookieStorage = storage
         config.timeoutIntervalForRequest = 25
         config.timeoutIntervalForResource = 120
-        config.httpAdditionalHeaders = ["User-Agent": Cloud189Constants.userAgent]
+        config.httpAdditionalHeaders = ["User-Agent": Cloud189Constants.desktopBrowserUserAgent]
         return (URLSession(configuration: config), storage)
     }
 
@@ -176,7 +176,28 @@ package final class URLSessionCloudHTTPTransport: CloudHTTPTransport, @unchecked
     }
 }
 
+package struct ProgressiveRestoreResult: Sendable {
+    package let payload: Cloud189Protocol.ParsedSessionPayload
+    package let epoch: UInt64
+    package let initialRootBrowse: FolderBrowsePayload?
+    package let tierUsed: Int
+
+    package init(
+        payload: Cloud189Protocol.ParsedSessionPayload,
+        epoch: UInt64,
+        initialRootBrowse: FolderBrowsePayload?,
+        tierUsed: Int
+    ) {
+        self.payload = payload
+        self.epoch = epoch
+        self.initialRootBrowse = initialRootBrowse
+        self.tierUsed = tierUsed
+    }
+}
+
 package actor Cloud189Client {
+    package typealias ProgressiveRestoreResult = CloudTuneCore.ProgressiveRestoreResult
+
     private struct PendingQrLogin: Sendable {
         let lt: String
         let paramId: String
@@ -186,13 +207,29 @@ package actor Cloud189Client {
     }
 
     private let transport: CloudHTTPTransport
+    private let sleepSeconds: @Sendable (Double) async throws -> Void
+    private var onCredentialRefreshed: (@Sendable (PersistedRefreshCredential, UInt64) async -> Void)?
     package private(set) var activeSession: ActiveCloudSession?
     package private(set) var persistedCredential: PersistedRefreshCredential?
     private var pendingQr: PendingQrLogin?
     private var sessionEpoch: UInt64 = 0
+    private var authCycleId: UInt64 = 0
+    private var inFlightRenewal: (authCycle: UInt64, failedEpoch: UInt64, task: Task<Void, Error>)?
 
-    package init(transport: CloudHTTPTransport = URLSessionCloudHTTPTransport()) {
+    package init(
+        transport: CloudHTTPTransport = URLSessionCloudHTTPTransport(),
+        sleepSeconds: @escaping @Sendable (Double) async throws -> Void = {
+            try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000))
+        }
+    ) {
         self.transport = transport
+        self.sleepSeconds = sleepSeconds
+    }
+
+    package func setOnCredentialRefreshed(
+        _ handler: (@Sendable (PersistedRefreshCredential, UInt64) async -> Void)?
+    ) {
+        self.onCredentialRefreshed = handler
     }
 
     package var currentSessionEpoch: UInt64 {
@@ -212,6 +249,9 @@ package actor Cloud189Client {
             guard sessionEpoch == expectedEpoch else { return }
         }
         sessionEpoch &+= 1
+        authCycleId &+= 1
+        inFlightRenewal?.task.cancel()
+        inFlightRenewal = nil
         activeSession = nil
         persistedCredential = nil
         pendingQr = nil
@@ -220,6 +260,9 @@ package actor Cloud189Client {
 
     package func invalidateInFlightAuth() {
         sessionEpoch &+= 1
+        authCycleId &+= 1
+        inFlightRenewal?.task.cancel()
+        inFlightRenewal = nil
         pendingQr = nil
     }
 
@@ -242,50 +285,242 @@ package actor Cloud189Client {
     package func restoreSessionWithEpoch(
         _ credential: PersistedRefreshCredential
     ) async throws -> (payload: Cloud189Protocol.ParsedSessionPayload, epoch: UInt64) {
-        let startEpoch = sessionEpoch
-        var req = URLRequest(url: URL(string: "\(Cloud189Constants.authURL)/api/oauth2/refreshToken.do")!)
-        req.httpMethod = "POST"
-        req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
-        req.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Accept")
-        req.setValue(Cloud189Constants.referer, forHTTPHeaderField: "Referer")
-        req.httpBody = formEncoded([
-            ("clientId", Cloud189Constants.appId),
-            ("refreshToken", credential.refreshToken),
-            ("grantType", "refresh_token"),
-            ("format", "json")
-        ])
+        let res = try await restoreSessionProgressive(credential)
+        return (res.payload, res.epoch)
+    }
 
-        let resp = try await transport.send(req)
+    package func restoreSessionProgressive(
+        _ credential: PersistedRefreshCredential,
+        onIntermediateCredentialPersisted: (@Sendable (PersistedRefreshCredential) async -> Void)? = nil
+    ) async throws -> ProgressiveRestoreResult {
+        let startEpoch = sessionEpoch
+        let appId = credential.appId?.trimmedNilIfEmpty ?? Cloud189Constants.appId
+        let hasAccessToken = (credential.accessToken?.trimmedNilIfEmpty != nil)
+        let hasRefreshToken = (credential.refreshToken?.trimmedNilIfEmpty != nil)
+
+        // Tier 1: Directly probe root folder page 1 with persisted (sessionKey, sessionSecret)
+        if let sk = credential.sessionKey?.trimmedNilIfEmpty,
+           let ss = credential.sessionSecret?.trimmedNilIfEmpty {
+            let probeResp = try await sendSignedGetRaw(
+                sessionKey: sk,
+                sessionSecret: ss,
+                path: "/listFiles.action",
+                query: Self.listFilesQuery(folderId: Cloud189Constants.rootFolderId, pageNum: 1)
+            )
+            guard sessionEpoch == startEpoch else {
+                throw CancellationError()
+            }
+            let probeBody = probeResp.text
+            if Cloud189Protocol.isInvalidSessionKeyResponse(statusCode: probeResp.statusCode, body: probeBody) {
+                guard hasAccessToken || hasRefreshToken else {
+                    throw CloudTuneError.sessionExpired
+                }
+            } else {
+                guard (200..<300).contains(probeResp.statusCode) else {
+                    throw CloudTuneError.httpStatus(probeResp.statusCode, "恢复云盘会话请求失败")
+                }
+                if let apiErr = Cloud189Protocol.extractAPIErrorMessage(probeBody) {
+                    throw CloudTuneError.protocolError(apiErr)
+                }
+                guard let probeData = probeBody.data(using: .utf8),
+                      let probeJSON = try? JSONSerialization.jsonObject(with: probeData) as? [String: Any],
+                      let firstBlock = probeJSON["fileListAO"] as? [String: Any],
+                      firstBlock["count"] != nil || firstBlock["folderList"] != nil || firstBlock["fileList"] != nil else {
+                    throw CloudTuneError.protocolError("云盘目录响应缺少合法 fileListAO 结构")
+                }
+                guard let active = ActiveCloudSession(
+                    accessToken: credential.accessToken ?? "",
+                    sessionKey: sk,
+                    sessionSecret: ss,
+                    loginName: credential.accountName
+                ) else {
+                    throw CloudTuneError.sessionExpired
+                }
+                let storageKey = active.loginName?.nilIfNotDefaultDisplayName
+                    ?? credential.accountKey?.nilIfNotDefaultDisplayName
+                    ?? Cloud189Protocol.deriveFallbackAccountKey(
+                        refreshToken: credential.refreshToken,
+                        accessToken: active.accessToken,
+                        sessionKey: active.sessionKey
+                    )
+                let normalizedCred = PersistedRefreshCredential(
+                    refreshToken: credential.refreshToken,
+                    accessToken: credential.accessToken,
+                    sessionKey: sk,
+                    sessionSecret: ss,
+                    appId: appId,
+                    accountName: active.loginName,
+                    accountKey: storageKey
+                )
+                guard sessionEpoch == startEpoch else {
+                    throw CancellationError()
+                }
+                sessionEpoch &+= 1
+                authCycleId &+= 1
+                let committedEpoch = sessionEpoch
+                self.activeSession = active
+                self.persistedCredential = normalizedCred
+
+                var folders: [RemoteFolder] = []
+                var audioFiles: [TrackSummary] = []
+                var videoFiles: [TrackSummary] = []
+                var otherFiles: [TrackSummary] = []
+                let firstPageItems = Self.appendFileListPage(
+                    block: firstBlock,
+                    resolvedFolderPath: Cloud189Constants.rootFolderName,
+                    folders: &folders,
+                    audioFiles: &audioFiles,
+                    videoFiles: &videoFiles,
+                    otherFiles: &otherFiles
+                )
+                if firstPageItems >= 1000 {
+                    var pageNum = 2
+                    while pageNum <= 200 {
+                        let nextJSON = try await signedGetJSON(
+                            path: "/listFiles.action",
+                            query: Self.listFilesQuery(folderId: Cloud189Constants.rootFolderId, pageNum: pageNum)
+                        )
+                        guard let nextBlock = nextJSON["fileListAO"] as? [String: Any],
+                              nextBlock["count"] != nil || nextBlock["folderList"] != nil || nextBlock["fileList"] != nil else {
+                            throw CloudTuneError.protocolError("云盘目录响应缺少 fileListAO 字段")
+                        }
+                        let added = Self.appendFileListPage(
+                            block: nextBlock,
+                            resolvedFolderPath: Cloud189Constants.rootFolderName,
+                            folders: &folders,
+                            audioFiles: &audioFiles,
+                            videoFiles: &videoFiles,
+                            otherFiles: &otherFiles
+                        )
+                        if added < 1000 { break }
+                        pageNum += 1
+                    }
+                }
+                let rootBrowse = Self.finalizeFolderBrowsePayload(
+                    targetId: Cloud189Constants.rootFolderId,
+                    resolvedFolderName: Cloud189Constants.rootFolderName,
+                    isRoot: true,
+                    folders: folders,
+                    audioFiles: audioFiles,
+                    videoFiles: videoFiles,
+                    otherFiles: otherFiles
+                )
+                let parsed = Cloud189Protocol.ParsedSessionPayload(
+                    activeSession: active,
+                    persistedCredential: normalizedCred
+                )
+                return ProgressiveRestoreResult(
+                    payload: parsed,
+                    epoch: committedEpoch,
+                    initialRootBrowse: rootBrowse,
+                    tierUsed: 1
+                )
+            }
+        }
+
+        // Tier 2: Exchange persisted accessToken via getSessionForPC.action (0 requests to open.e.189.cn)
+        if let at = credential.accessToken?.trimmedNilIfEmpty {
+            let resp = try await sendGetSessionByAccessTokenRaw(accessToken: at, appId: appId)
+            guard sessionEpoch == startEpoch else {
+                throw CancellationError()
+            }
+            let body = resp.text
+            let apiErr = Cloud189Protocol.extractAPIErrorMessage(body)
+            let isOpenTokenInvalid = Cloud189Protocol.isInvalidOpenTokenError(body)
+                || (apiErr.map(Cloud189Protocol.isInvalidOpenTokenError) == true)
+            if isOpenTokenInvalid {
+                guard hasRefreshToken else {
+                    throw CloudTuneError.sessionExpired
+                }
+            } else {
+                guard (200..<300).contains(resp.statusCode) else {
+                    if let apiErr {
+                        throw CloudTuneError.protocolError(apiErr)
+                    }
+                    throw CloudTuneError.httpStatus(resp.statusCode, "会话刷新失败")
+                }
+                let parsed = try Cloud189Protocol.parseSessionResponse(
+                    body,
+                    statusCode: resp.statusCode,
+                    fallbackAccessToken: at,
+                    fallbackRefreshToken: credential.refreshToken ?? "",
+                    fallbackAccountName: credential.accountName,
+                    fallbackAccountKey: credential.accountKey,
+                    appId: appId
+                )
+                guard sessionEpoch == startEpoch else {
+                    throw CancellationError()
+                }
+                sessionEpoch &+= 1
+                authCycleId &+= 1
+                let committedEpoch = sessionEpoch
+                self.activeSession = parsed.activeSession
+                self.persistedCredential = parsed.persistedCredential
+                if let updatedCred = parsed.persistedCredential {
+                    await onIntermediateCredentialPersisted?(updatedCred)
+                    await onCredentialRefreshed?(updatedCred, committedEpoch)
+                }
+                return ProgressiveRestoreResult(
+                    payload: parsed,
+                    epoch: committedEpoch,
+                    initialRootBrowse: nil,
+                    tierUsed: 2
+                )
+            }
+        }
+
+        // Tier 3: Refresh OAuth token via open.e.189.cn (429 Retry-After aware + persist-before-exchange)
+        guard let rt = credential.refreshToken?.trimmedNilIfEmpty else {
+            throw CloudTuneError.sessionExpired
+        }
+        let (accessToken, nextRefresh) = try await refreshAccessTokenViaGateway(
+            refreshToken: rt,
+            appId: appId,
+            isStillValid: { self.sessionEpoch == startEpoch }
+        )
         guard sessionEpoch == startEpoch else {
             throw CancellationError()
         }
-        if let err = Cloud189Protocol.extractAPIErrorMessage(resp.text) {
-            throw CloudTuneError.protocolError(err)
+        if let intermediateCred = PersistedRefreshCredential(
+            refreshToken: nextRefresh,
+            accessToken: accessToken,
+            sessionKey: nil,
+            sessionSecret: nil,
+            appId: appId,
+            accountName: credential.accountName,
+            accountKey: credential.accountKey
+        ) {
+            self.persistedCredential = intermediateCred
+            await onIntermediateCredentialPersisted?(intermediateCred)
+            await onCredentialRefreshed?(intermediateCred, startEpoch)
         }
-        guard (200..<300).contains(resp.statusCode) else {
-            throw CloudTuneError.httpStatus(resp.statusCode, "刷新登录态请求失败")
+        guard sessionEpoch == startEpoch else {
+            throw CancellationError()
         }
-        guard let data = resp.text.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let accessToken = Cloud189Protocol.stringValue(json["accessToken"]),
-              !accessToken.isEmpty else {
-            throw CloudTuneError.protocolError("刷新登录态失败，未拿到 accessToken")
-        }
-        let nextRefresh = Cloud189Protocol.stringValue(json["refreshToken"]) ?? credential.refreshToken
         let parsed = try await exchangeAccessTokenForSession(
             accessToken: accessToken,
             fallbackRefreshToken: nextRefresh,
             fallbackAccountName: credential.accountName,
-            fallbackAccountKey: credential.accountKey
+            fallbackAccountKey: credential.accountKey,
+            appId: appId
         )
         guard sessionEpoch == startEpoch else {
             throw CancellationError()
         }
         sessionEpoch &+= 1
+        authCycleId &+= 1
         let committedEpoch = sessionEpoch
         self.activeSession = parsed.activeSession
         self.persistedCredential = parsed.persistedCredential
-        return (parsed, committedEpoch)
+        if let finalCred = parsed.persistedCredential {
+            await onCredentialRefreshed?(finalCred, committedEpoch)
+        }
+        return ProgressiveRestoreResult(
+            payload: parsed,
+            epoch: committedEpoch,
+            initialRootBrowse: nil,
+            tierUsed: 3
+        )
     }
 
     package func startQrLogin() async throws -> QrLoginStart {
@@ -425,6 +660,9 @@ package actor Cloud189Client {
             throw CancellationError()
         }
         sessionEpoch &+= 1
+        authCycleId &+= 1
+        inFlightRenewal?.task.cancel()
+        inFlightRenewal = nil
         let committedEpoch = sessionEpoch
         self.activeSession = parsed.activeSession
         self.persistedCredential = parsed.persistedCredential
@@ -461,17 +699,7 @@ package actor Cloud189Client {
         while pageNum <= 200 {
             let json = try await signedGetJSON(
                 path: "/listFiles.action",
-                query: [
-                    ("folderId", targetId),
-                    ("fileType", "0"),
-                    ("mediaAttr", "0"),
-                    ("iconOption", "5"),
-                    ("pageNum", String(pageNum)),
-                    ("pageSize", "1000"),
-                    ("recursive", "0"),
-                    ("orderBy", "filename"),
-                    ("descending", "false")
-                ]
+                query: Self.listFilesQuery(folderId: targetId, pageNum: pageNum)
             )
             guard let block = json["fileListAO"] as? [String: Any] else {
                 throw CloudTuneError.protocolError("云盘目录响应缺少 fileListAO 字段")
@@ -479,58 +707,21 @@ package actor Cloud189Client {
             guard block["count"] != nil || block["folderList"] != nil || block["fileList"] != nil else {
                 throw CloudTuneError.protocolError("云盘目录 fileListAO 结构无效")
             }
-            let count = Cloud189Protocol.intValue(block["count"]) ?? 0
-            if count == 0 && (block["folderList"] as? [[String: Any]] ?? []).isEmpty && (block["fileList"] as? [[String: Any]] ?? []).isEmpty {
-                break
-            }
-
-            let rawFolders = (block["folderList"] as? [[String: Any]]) ?? []
-            let rawFiles = (block["fileList"] as? [[String: Any]]) ?? []
-            if rawFolders.isEmpty && rawFiles.isEmpty { break }
-
-            for item in rawFolders {
-                if let id = Cloud189Protocol.stringValue(item["id"]),
-                   let name = Cloud189Protocol.stringValue(item["name"]) {
-                    folders.append(RemoteFolder(
-                        id: id,
-                        name: name,
-                        parentId: Cloud189Protocol.stringValue(item["parentId"])
-                    ))
-                }
-            }
-            for item in rawFiles {
-                if let id = Cloud189Protocol.stringValue(item["id"]),
-                   let name = Cloud189Protocol.stringValue(item["name"]) {
-                    let size = UInt64(max(0, Cloud189Protocol.intValue(item["size"]) ?? 0))
-                    let summary = TrackSummary(
-                        id: id,
-                        name: name,
-                        folderPath: resolvedFolderPath,
-                        sizeBytes: size,
-                        modifiedAt: Cloud189Protocol.stringValue(item["lastOpTime"])
-                    )
-                    if Cloud189Protocol.isAudioFile(name) {
-                        audioFiles.append(summary)
-                    } else if Cloud189Protocol.isVideoFile(name) {
-                        videoFiles.append(summary)
-                    } else {
-                        otherFiles.append(summary)
-                    }
-                }
-            }
-            if rawFolders.count + rawFiles.count < 1000 { break }
+            let added = Self.appendFileListPage(
+                block: block,
+                resolvedFolderPath: resolvedFolderPath,
+                folders: &folders,
+                audioFiles: &audioFiles,
+                videoFiles: &videoFiles,
+                otherFiles: &otherFiles
+            )
+            if added < 1000 { break }
             pageNum += 1
         }
 
-        folders.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        audioFiles.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        videoFiles.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        otherFiles.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-
-        return FolderBrowsePayload(
-            currentFolderId: targetId,
-            currentFolderName: resolvedFolderName,
-            parentFolderId: nil,
+        return Self.finalizeFolderBrowsePayload(
+            targetId: targetId,
+            resolvedFolderName: resolvedFolderName,
             isRoot: isRoot,
             folders: folders,
             audioFiles: audioFiles,
@@ -631,15 +822,104 @@ package actor Cloud189Client {
         return collected
     }
 
-    private func exchangeAccessTokenForSession(
+    private static func listFilesQuery(folderId: String, pageNum: Int) -> [(String, String)] {
+        [
+            ("folderId", folderId),
+            ("fileType", "0"),
+            ("mediaAttr", "0"),
+            ("iconOption", "5"),
+            ("pageNum", String(pageNum)),
+            ("pageSize", "1000"),
+            ("recursive", "0"),
+            ("orderBy", "filename"),
+            ("descending", "false")
+        ]
+    }
+
+    private static func appendFileListPage(
+        block: [String: Any],
+        resolvedFolderPath: String,
+        folders: inout [RemoteFolder],
+        audioFiles: inout [TrackSummary],
+        videoFiles: inout [TrackSummary],
+        otherFiles: inout [TrackSummary]
+    ) -> Int {
+        let count = Cloud189Protocol.intValue(block["count"]) ?? 0
+        let rawFolders = (block["folderList"] as? [[String: Any]]) ?? []
+        let rawFiles = (block["fileList"] as? [[String: Any]]) ?? []
+        if (count == 0 && rawFolders.isEmpty && rawFiles.isEmpty) || (rawFolders.isEmpty && rawFiles.isEmpty) {
+            return 0
+        }
+        for item in rawFolders {
+            if let id = Cloud189Protocol.stringValue(item["id"]),
+               let name = Cloud189Protocol.stringValue(item["name"]) {
+                folders.append(RemoteFolder(
+                    id: id,
+                    name: name,
+                    parentId: Cloud189Protocol.stringValue(item["parentId"])
+                ))
+            }
+        }
+        for item in rawFiles {
+            if let id = Cloud189Protocol.stringValue(item["id"]),
+               let name = Cloud189Protocol.stringValue(item["name"]) {
+                let size = UInt64(max(0, Cloud189Protocol.intValue(item["size"]) ?? 0))
+                let summary = TrackSummary(
+                    id: id,
+                    name: name,
+                    folderPath: resolvedFolderPath,
+                    sizeBytes: size,
+                    modifiedAt: Cloud189Protocol.stringValue(item["lastOpTime"])
+                )
+                if Cloud189Protocol.isAudioFile(name) {
+                    audioFiles.append(summary)
+                } else if Cloud189Protocol.isVideoFile(name) {
+                    videoFiles.append(summary)
+                } else {
+                    otherFiles.append(summary)
+                }
+            }
+        }
+        return rawFolders.count + rawFiles.count
+    }
+
+    private static func finalizeFolderBrowsePayload(
+        targetId: String,
+        resolvedFolderName: String,
+        isRoot: Bool,
+        folders: [RemoteFolder],
+        audioFiles: [TrackSummary],
+        videoFiles: [TrackSummary],
+        otherFiles: [TrackSummary]
+    ) -> FolderBrowsePayload {
+        var sortedFolders = folders
+        var sortedAudio = audioFiles
+        var sortedVideo = videoFiles
+        var sortedOther = otherFiles
+        sortedFolders.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        sortedAudio.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        sortedVideo.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        sortedOther.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        sortedAudio = Cloud189Protocol.associateSidecarFiles(audioFiles: sortedAudio, otherFiles: sortedOther)
+        return FolderBrowsePayload(
+            currentFolderId: targetId,
+            currentFolderName: resolvedFolderName,
+            parentFolderId: nil,
+            isRoot: isRoot,
+            folders: sortedFolders,
+            audioFiles: sortedAudio,
+            videoFiles: sortedVideo,
+            otherFiles: sortedOther
+        )
+    }
+
+    private func sendGetSessionByAccessTokenRaw(
         accessToken: String,
-        fallbackRefreshToken: String,
-        fallbackAccountName: String?,
-        fallbackAccountKey: String? = nil
-    ) async throws -> Cloud189Protocol.ParsedSessionPayload {
+        appId: String
+    ) async throws -> CloudHTTPResponse {
         var comps = URLComponents(string: "\(Cloud189Constants.apiURL)/getSessionForPC.action")!
         comps.queryItems = clientSuffixItems() + [
-            URLQueryItem(name: "appId", value: Cloud189Constants.appId),
+            URLQueryItem(name: "appId", value: appId),
             URLQueryItem(name: "accessToken", value: accessToken)
         ]
         var req = URLRequest(url: comps.url!)
@@ -647,8 +927,17 @@ package actor Cloud189Client {
         req.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Accept")
         req.setValue(Cloud189Constants.referer, forHTTPHeaderField: "Referer")
         req.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "X-Request-ID")
+        return try await transport.send(req)
+    }
 
-        let resp = try await transport.send(req)
+    private func exchangeAccessTokenForSession(
+        accessToken: String,
+        fallbackRefreshToken: String,
+        fallbackAccountName: String?,
+        fallbackAccountKey: String? = nil,
+        appId: String = Cloud189Constants.appId
+    ) async throws -> Cloud189Protocol.ParsedSessionPayload {
+        let resp = try await sendGetSessionByAccessTokenRaw(accessToken: accessToken, appId: appId)
         guard (200..<300).contains(resp.statusCode) else {
             if let err = Cloud189Protocol.extractAPIErrorMessage(resp.text) {
                 throw CloudTuneError.protocolError(err)
@@ -661,8 +950,262 @@ package actor Cloud189Client {
             fallbackAccessToken: accessToken,
             fallbackRefreshToken: fallbackRefreshToken,
             fallbackAccountName: fallbackAccountName,
-            fallbackAccountKey: fallbackAccountKey
+            fallbackAccountKey: fallbackAccountKey,
+            appId: appId
         )
+    }
+
+    private func refreshAccessTokenViaGateway(
+        refreshToken: String,
+        appId: String,
+        isStillValid: () -> Bool
+    ) async throws -> (accessToken: String, nextRefreshToken: String) {
+        var lastResp: CloudHTTPResponse?
+        for attempt in 0..<2 {
+            var req = URLRequest(url: URL(string: "\(Cloud189Constants.authURL)/api/oauth2/refreshToken.do")!)
+            req.httpMethod = "POST"
+            req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Accept")
+            req.setValue(Cloud189Constants.authReferer, forHTTPHeaderField: "Referer")
+            req.setValue(Cloud189Constants.authOrigin, forHTTPHeaderField: "Origin")
+            req.httpBody = formEncoded([
+                ("clientId", appId),
+                ("refreshToken", refreshToken),
+                ("grantType", "refresh_token"),
+                ("format", "json")
+            ])
+
+            let resp = try await transport.send(req)
+            guard isStillValid() else {
+                throw CancellationError()
+            }
+            if resp.statusCode == 429 {
+                let retryHeader = Cloud189Protocol.headerValue(in: resp.headers, name: "Retry-After")
+                if attempt == 0,
+                   let retryAfter = Cloud189Protocol.parseRetryAfterSeconds(retryHeader),
+                   retryAfter > 0 && retryAfter <= 5.0 {
+                    try await sleepSeconds(retryAfter)
+                    guard isStillValid() else {
+                        throw CancellationError()
+                    }
+                    continue
+                }
+                throw CloudTuneError.httpStatus(
+                    429,
+                    "刷新登录态触发限流，已保留本地凭据；请稍后重试或使用官方网页登录恢复"
+                )
+            }
+            lastResp = resp
+            break
+        }
+
+        guard let resp = lastResp else {
+            throw CloudTuneError.httpStatus(
+                429,
+                "刷新登录态触发限流，已保留本地凭据；请稍后重试或使用官方网页登录恢复"
+            )
+        }
+        if let err = Cloud189Protocol.extractAPIErrorMessage(resp.text) {
+            throw CloudTuneError.protocolError(err)
+        }
+        guard (200..<300).contains(resp.statusCode) else {
+            throw CloudTuneError.httpStatus(resp.statusCode, "刷新登录态请求失败")
+        }
+        guard let data = resp.text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let accessToken = Cloud189Protocol.stringValue(json["accessToken"]),
+              !accessToken.isEmpty else {
+            throw CloudTuneError.protocolError("刷新登录态失败，未拿到 accessToken")
+        }
+        let nextRefresh = Cloud189Protocol.stringValue(json["refreshToken"]) ?? refreshToken
+        return (accessToken, nextRefresh)
+    }
+
+    private func sendSignedGetRaw(
+        sessionKey: String,
+        sessionSecret: String,
+        path: String,
+        query: [(String, String)]
+    ) async throws -> CloudHTTPResponse {
+        var comps = URLComponents(string: "\(Cloud189Constants.apiURL)\(path)")!
+        comps.queryItems = clientSuffixItems() + query.map { URLQueryItem(name: $0.0, value: $0.1) }
+        let url = comps.url!
+        let dateHeader = Cloud189Protocol.formatHTTPDate()
+        let (_, signature) = try Cloud189Protocol.computeSignature(
+            sessionKey: sessionKey,
+            sessionSecret: sessionSecret,
+            method: "GET",
+            urlString: url.absoluteString,
+            dateHeader: dateHeader
+        )
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Accept")
+        req.setValue(Cloud189Constants.referer, forHTTPHeaderField: "Referer")
+        req.setValue(dateHeader, forHTTPHeaderField: "Date")
+        req.setValue(sessionKey, forHTTPHeaderField: "SessionKey")
+        req.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "X-Request-ID")
+        req.setValue(signature, forHTTPHeaderField: "Signature")
+        return try await transport.send(req)
+    }
+
+    private func renewSessionSingleFlight(
+        failedEpoch: UInt64,
+        authCycle: UInt64,
+        failedSession: ActiveCloudSession
+    ) async throws {
+        guard authCycleId == authCycle else {
+            throw CancellationError()
+        }
+        guard activeSession != nil else {
+            throw CloudTuneError.unauthenticated
+        }
+        if sessionEpoch != failedEpoch {
+            return
+        }
+        if let existing = inFlightRenewal,
+           existing.authCycle == authCycle,
+           existing.failedEpoch == failedEpoch {
+            try await existing.task.value
+            guard authCycleId == authCycle else {
+                throw CancellationError()
+            }
+            return
+        }
+
+        let renewalTask = Task<Void, Error> {
+            try await self.performRuntimeSessionRenewal(
+                failedEpoch: failedEpoch,
+                authCycle: authCycle,
+                failedSession: failedSession
+            )
+        }
+        inFlightRenewal = (authCycle: authCycle, failedEpoch: failedEpoch, task: renewalTask)
+        do {
+            try await renewalTask.value
+            if inFlightRenewal?.authCycle == authCycle && inFlightRenewal?.failedEpoch == failedEpoch {
+                inFlightRenewal = nil
+            }
+            guard authCycleId == authCycle else {
+                throw CancellationError()
+            }
+        } catch {
+            if inFlightRenewal?.authCycle == authCycle && inFlightRenewal?.failedEpoch == failedEpoch {
+                inFlightRenewal = nil
+            }
+            throw error
+        }
+    }
+
+    private func performRuntimeSessionRenewal(
+        failedEpoch: UInt64,
+        authCycle: UInt64,
+        failedSession: ActiveCloudSession
+    ) async throws {
+        guard authCycleId == authCycle, sessionEpoch == failedEpoch, activeSession != nil else {
+            if authCycleId != authCycle {
+                throw CancellationError()
+            }
+            return
+        }
+        let fallbackCred = persistedCredential
+        let appId = fallbackCred?.appId?.trimmedNilIfEmpty ?? Cloud189Constants.appId
+        let candidateAccess = failedSession.accessToken.trimmedNilIfEmpty
+            ?? fallbackCred?.accessToken?.trimmedNilIfEmpty
+        let candidateRefresh = fallbackCred?.refreshToken?.trimmedNilIfEmpty
+        let accountName = failedSession.loginName ?? fallbackCred?.accountName
+        let accountKey = fallbackCred?.accountKey
+
+        guard candidateAccess != nil || candidateRefresh != nil else {
+            throw CloudTuneError.sessionExpired
+        }
+
+        if let at = candidateAccess {
+            let resp = try await sendGetSessionByAccessTokenRaw(accessToken: at, appId: appId)
+            guard authCycleId == authCycle, sessionEpoch == failedEpoch else {
+                throw CancellationError()
+            }
+            let body = resp.text
+            let apiErr = Cloud189Protocol.extractAPIErrorMessage(body)
+            let isOpenTokenInvalid = Cloud189Protocol.isInvalidOpenTokenError(body)
+                || (apiErr.map(Cloud189Protocol.isInvalidOpenTokenError) == true)
+            if !isOpenTokenInvalid {
+                guard (200..<300).contains(resp.statusCode) else {
+                    if let apiErr {
+                        throw CloudTuneError.protocolError(apiErr)
+                    }
+                    throw CloudTuneError.httpStatus(resp.statusCode, "会话刷新失败")
+                }
+                let refreshed = try Cloud189Protocol.parseSessionResponse(
+                    body,
+                    statusCode: resp.statusCode,
+                    fallbackAccessToken: at,
+                    fallbackRefreshToken: candidateRefresh ?? "",
+                    fallbackAccountName: accountName,
+                    fallbackAccountKey: accountKey,
+                    appId: appId
+                )
+                guard authCycleId == authCycle, sessionEpoch == failedEpoch else {
+                    throw CancellationError()
+                }
+                sessionEpoch &+= 1
+                let committedEpoch = sessionEpoch
+                self.activeSession = refreshed.activeSession
+                self.persistedCredential = refreshed.persistedCredential
+                if let cred = refreshed.persistedCredential {
+                    await onCredentialRefreshed?(cred, committedEpoch)
+                }
+                return
+            }
+            guard candidateRefresh != nil else {
+                throw CloudTuneError.sessionExpired
+            }
+        }
+
+        guard let rt = candidateRefresh else {
+            throw CloudTuneError.sessionExpired
+        }
+        let (newAccess, nextRefresh) = try await refreshAccessTokenViaGateway(
+            refreshToken: rt,
+            appId: appId,
+            isStillValid: { self.authCycleId == authCycle && self.sessionEpoch == failedEpoch }
+        )
+        guard authCycleId == authCycle, sessionEpoch == failedEpoch else {
+            throw CancellationError()
+        }
+        if let intermediateCred = PersistedRefreshCredential(
+            refreshToken: nextRefresh,
+            accessToken: newAccess,
+            sessionKey: nil,
+            sessionSecret: nil,
+            appId: appId,
+            accountName: accountName,
+            accountKey: accountKey
+        ) {
+            self.persistedCredential = intermediateCred
+            await onCredentialRefreshed?(intermediateCred, failedEpoch)
+        }
+        guard authCycleId == authCycle, sessionEpoch == failedEpoch else {
+            throw CancellationError()
+        }
+        let refreshed = try await exchangeAccessTokenForSession(
+            accessToken: newAccess,
+            fallbackRefreshToken: nextRefresh,
+            fallbackAccountName: accountName,
+            fallbackAccountKey: accountKey,
+            appId: appId
+        )
+        guard authCycleId == authCycle, sessionEpoch == failedEpoch else {
+            throw CancellationError()
+        }
+        sessionEpoch &+= 1
+        let committedEpoch = sessionEpoch
+        self.activeSession = refreshed.activeSession
+        self.persistedCredential = refreshed.persistedCredential
+        if let cred = refreshed.persistedCredential {
+            await onCredentialRefreshed?(cred, committedEpoch)
+        }
     }
 
     private func signedGetJSON(path: String, query: [(String, String)]) async throws -> [String: Any] {
@@ -670,46 +1213,25 @@ package actor Cloud189Client {
             guard let session = activeSession else {
                 throw CloudTuneError.unauthenticated
             }
-            let startEpoch = sessionEpoch
-            var comps = URLComponents(string: "\(Cloud189Constants.apiURL)\(path)")!
-            comps.queryItems = clientSuffixItems() + query.map { URLQueryItem(name: $0.0, value: $0.1) }
-            let url = comps.url!
-            let dateHeader = Cloud189Protocol.formatHTTPDate()
-            let (_, signature) = try Cloud189Protocol.computeSignature(
+            let requestEpoch = sessionEpoch
+            let requestAuthCycle = authCycleId
+            let resp = try await sendSignedGetRaw(
                 sessionKey: session.sessionKey,
                 sessionSecret: session.sessionSecret,
-                method: "GET",
-                urlString: url.absoluteString,
-                dateHeader: dateHeader
+                path: path,
+                query: query
             )
-
-            var req = URLRequest(url: url)
-            req.httpMethod = "GET"
-            req.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Accept")
-            req.setValue(Cloud189Constants.referer, forHTTPHeaderField: "Referer")
-            req.setValue(dateHeader, forHTTPHeaderField: "Date")
-            req.setValue(session.sessionKey, forHTTPHeaderField: "SessionKey")
-            req.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "X-Request-ID")
-            req.setValue(signature, forHTTPHeaderField: "Signature")
-
-            let resp = try await transport.send(req)
-            guard sessionEpoch == startEpoch else {
+            guard authCycleId == requestAuthCycle else {
                 throw CancellationError()
             }
             let body = resp.text
-            if body.contains("userSessionBO is null") || body.contains("InvalidSessionKey") {
-                if attempt == 0, !session.accessToken.isEmpty {
-                    let refreshed = try await exchangeAccessTokenForSession(
-                        accessToken: session.accessToken,
-                        fallbackRefreshToken: persistedCredential?.refreshToken ?? "",
-                        fallbackAccountName: session.loginName,
-                        fallbackAccountKey: persistedCredential?.accountKey
+            if Cloud189Protocol.isInvalidSessionKeyResponse(statusCode: resp.statusCode, body: body) {
+                if attempt == 0 {
+                    try await renewSessionSingleFlight(
+                        failedEpoch: requestEpoch,
+                        authCycle: requestAuthCycle,
+                        failedSession: session
                     )
-                    guard sessionEpoch == startEpoch else {
-                        throw CancellationError()
-                    }
-                    self.activeSession = refreshed.activeSession
-                    self.persistedCredential = refreshed.persistedCredential
                     continue
                 }
                 throw CloudTuneError.sessionExpired

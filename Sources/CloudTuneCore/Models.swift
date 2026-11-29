@@ -109,16 +109,46 @@ package struct ActiveCloudSession: Equatable, Sendable {
     }
 }
 
-/// Persisted cold-start refresh credential. Only created when a non-empty refreshToken exists.
+/// Persisted cold-start credential supporting 3-tier progressive session restoration.
 package struct PersistedRefreshCredential: Codable, Equatable, Sendable {
-    package let refreshToken: String
+    package let refreshToken: String?
+    package let accessToken: String?
+    package let sessionKey: String?
+    package let sessionSecret: String?
+    package let appId: String?
     package let accountName: String?
     package let accountKey: String?
 
-    package init?(refreshToken: String, accountName: String?, accountKey: String? = nil) {
-        let trimmed = refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        self.refreshToken = trimmed
+    package init?(
+        refreshToken: String? = nil,
+        accessToken: String? = nil,
+        sessionKey: String? = nil,
+        sessionSecret: String? = nil,
+        appId: String? = nil,
+        accountName: String? = nil,
+        accountKey: String? = nil
+    ) {
+        let normRefresh = refreshToken?.trimmedNilIfEmpty
+        let normAccess = accessToken?.trimmedNilIfEmpty
+        let rawKey = sessionKey?.trimmedNilIfEmpty
+        let rawSecret = sessionSecret?.trimmedNilIfEmpty
+        let normKey: String?
+        let normSecret: String?
+        if let rawKey, let rawSecret {
+            normKey = rawKey
+            normSecret = rawSecret
+        } else {
+            normKey = nil
+            normSecret = nil
+        }
+        guard normRefresh != nil || normAccess != nil || (normKey != nil && normSecret != nil) else {
+            return nil
+        }
+        self.refreshToken = normRefresh
+        self.accessToken = normAccess
+        self.sessionKey = normKey
+        self.sessionSecret = normSecret
+        self.appId = appId?.trimmedNilIfEmpty
         let normalizedName = accountName?.trimmedNilIfEmpty
         self.accountName = normalizedName
         let normalizedKey = accountKey?.trimmedNilIfEmpty
@@ -127,19 +157,47 @@ package struct PersistedRefreshCredential: Codable, Equatable, Sendable {
 
     package init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let rawToken = (try c.decodeIfPresent(String.self, forKey: .refreshToken) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawToken.isEmpty else {
-            throw DecodingError.dataCorruptedError(forKey: .refreshToken, in: c, debugDescription: "Empty refreshToken")
+        let normRefresh = (try c.decodeIfPresent(String.self, forKey: .refreshToken))?.trimmedNilIfEmpty
+        let normAccess = (try c.decodeIfPresent(String.self, forKey: .accessToken))?.trimmedNilIfEmpty
+        let rawKey = (try c.decodeIfPresent(String.self, forKey: .sessionKey))?.trimmedNilIfEmpty
+        let rawSecret = (try c.decodeIfPresent(String.self, forKey: .sessionSecret))?.trimmedNilIfEmpty
+        let normKey: String?
+        let normSecret: String?
+        if let rawKey, let rawSecret {
+            normKey = rawKey
+            normSecret = rawSecret
+        } else {
+            normKey = nil
+            normSecret = nil
         }
-        self.refreshToken = rawToken
+        guard normRefresh != nil || normAccess != nil || (normKey != nil && normSecret != nil) else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: c.codingPath,
+                    debugDescription: "Empty persisted credential"
+                )
+            )
+        }
+        self.refreshToken = normRefresh
+        self.accessToken = normAccess
+        self.sessionKey = normKey
+        self.sessionSecret = normSecret
+        self.appId = (try c.decodeIfPresent(String.self, forKey: .appId))?.trimmedNilIfEmpty
         let decodedName = (try c.decodeIfPresent(String.self, forKey: .accountName))?.trimmedNilIfEmpty
         self.accountName = decodedName
         self.accountKey = (try c.decodeIfPresent(String.self, forKey: .accountKey))?.trimmedNilIfEmpty ?? decodedName
     }
 
     package func withAccountKey(_ key: String) -> PersistedRefreshCredential {
-        PersistedRefreshCredential(refreshToken: refreshToken, accountName: accountName, accountKey: key) ?? self
+        PersistedRefreshCredential(
+            refreshToken: refreshToken,
+            accessToken: accessToken,
+            sessionKey: sessionKey,
+            sessionSecret: sessionSecret,
+            appId: appId,
+            accountName: accountName,
+            accountKey: key.trimmedNilIfEmpty ?? accountKey
+        ) ?? self
     }
 }
 
@@ -196,19 +254,40 @@ package struct TrackSummary: Codable, Equatable, Identifiable, Hashable, Sendabl
     package var folderPath: String
     package var sizeBytes: UInt64
     package var modifiedAt: String?
+    package var title: String?
+    package var artist: String?
+    package var album: String?
+    package var durationSeconds: Double?
+    package var qualityBadge: String?
+    package var coverFileId: String?
+    package var lyricsFileId: String?
 
     package init(
         id: String,
         name: String,
         folderPath: String,
         sizeBytes: UInt64,
-        modifiedAt: String? = nil
+        modifiedAt: String? = nil,
+        title: String? = nil,
+        artist: String? = nil,
+        album: String? = nil,
+        durationSeconds: Double? = nil,
+        qualityBadge: String? = nil,
+        coverFileId: String? = nil,
+        lyricsFileId: String? = nil
     ) {
         self.id = id
         self.name = name
         self.folderPath = folderPath
         self.sizeBytes = sizeBytes
         self.modifiedAt = modifiedAt
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.durationSeconds = durationSeconds
+        self.qualityBadge = qualityBadge
+        self.coverFileId = coverFileId
+        self.lyricsFileId = lyricsFileId
     }
 
     package init(from decoder: Decoder) throws {
@@ -218,6 +297,13 @@ package struct TrackSummary: Codable, Equatable, Identifiable, Hashable, Sendabl
         self.folderPath = try c.decodeIfPresent(String.self, forKey: .folderPath) ?? ""
         self.sizeBytes = try c.decodeIfPresent(UInt64.self, forKey: .sizeBytes) ?? 0
         self.modifiedAt = try c.decodeIfPresent(String.self, forKey: .modifiedAt)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title)
+        self.artist = try c.decodeIfPresent(String.self, forKey: .artist)
+        self.album = try c.decodeIfPresent(String.self, forKey: .album)
+        self.durationSeconds = try c.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        self.qualityBadge = try c.decodeIfPresent(String.self, forKey: .qualityBadge)
+        self.coverFileId = try c.decodeIfPresent(String.self, forKey: .coverFileId)
+        self.lyricsFileId = try c.decodeIfPresent(String.self, forKey: .lyricsFileId)
     }
 
     package var fileExtensionUpper: String {
@@ -227,6 +313,56 @@ package struct TrackSummary: Codable, Equatable, Identifiable, Hashable, Sendabl
 
     package var isLosslessAudio: Bool {
         Cloud189Protocol.isLosslessAudioFile(name)
+    }
+
+    package var displayTitle: String {
+        if let explicit = title?.trimmedNilIfEmpty {
+            return explicit
+        }
+        return Cloud189Protocol.cleanedDisplayTitle(fromFileName: name)
+    }
+
+    package var displayArtist: String? {
+        artist?.trimmedNilIfEmpty
+    }
+
+    package var displayAlbum: String {
+        if let explicit = album?.trimmedNilIfEmpty {
+            return explicit
+        }
+        let leaf = folderPath
+            .split(separator: "/")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .last { !$0.isEmpty }
+        return leaf ?? "CloudTune"
+    }
+
+    package static func mergingCachedMetadata(
+        fresh: [TrackSummary],
+        cached: [TrackSummary]
+    ) -> [TrackSummary] {
+        guard !fresh.isEmpty, !cached.isEmpty else { return fresh }
+        var cachedById: [String: TrackSummary] = [:]
+        cachedById.reserveCapacity(cached.count)
+        for item in cached where cachedById[item.id] == nil {
+            cachedById[item.id] = item
+        }
+        return fresh.map { item in
+            guard let old = cachedById[item.id],
+                  old.sizeBytes == item.sizeBytes,
+                  old.modifiedAt == item.modifiedAt else {
+                return item
+            }
+            var merged = item
+            merged.title = item.title?.trimmedNilIfEmpty ?? old.title?.trimmedNilIfEmpty
+            merged.artist = item.artist?.trimmedNilIfEmpty ?? old.artist?.trimmedNilIfEmpty
+            merged.album = item.album?.trimmedNilIfEmpty ?? old.album?.trimmedNilIfEmpty
+            merged.durationSeconds = item.durationSeconds ?? old.durationSeconds
+            merged.qualityBadge = item.qualityBadge?.trimmedNilIfEmpty ?? old.qualityBadge?.trimmedNilIfEmpty
+            merged.coverFileId = item.coverFileId?.trimmedNilIfEmpty ?? old.coverFileId?.trimmedNilIfEmpty
+            merged.lyricsFileId = item.lyricsFileId?.trimmedNilIfEmpty ?? old.lyricsFileId?.trimmedNilIfEmpty
+            return merged
+        }
     }
 }
 
@@ -529,6 +665,8 @@ package enum PlaybackQueueResolver {
         return loopMode != .off
     }
 
+    package static let restartThresholdSeconds: Double = 3.5
+
     package static func canSkipPrevious(
         currentTrack: TrackSummary?,
         libraryTracks: [TrackSummary],
@@ -536,8 +674,12 @@ package enum PlaybackQueueResolver {
         shuffleOrderIds: [String],
         loopMode: LoopMode,
         orderedTracks: [TrackSummary]? = nil,
-        orderedIndexById: [String: Int]? = nil
+        orderedIndexById: [String: Int]? = nil,
+        currentTimeSeconds: Double = 0
     ) -> Bool {
+        if currentTrack != nil && currentTimeSeconds >= restartThresholdSeconds {
+            return true
+        }
         let ordered = orderedTracks
             ?? orderedBaseTracks(libraryTracks: libraryTracks, shuffle: shuffle, shuffleOrderIds: shuffleOrderIds)
         guard !ordered.isEmpty else {
@@ -747,13 +889,27 @@ package struct NowPlayingMetadata: Equatable, Sendable {
         }
     }
     package private(set) var artworkDigest: SHA256Digest?
+    package var qualityBadge: String?
+    package var embeddedLyrics: String?
+    package var durationSeconds: Double?
 
-    package init(title: String, artist: String? = nil, album: String? = nil, artworkData: Data? = nil) {
+    package init(
+        title: String,
+        artist: String? = nil,
+        album: String? = nil,
+        artworkData: Data? = nil,
+        qualityBadge: String? = nil,
+        embeddedLyrics: String? = nil,
+        durationSeconds: Double? = nil
+    ) {
         self.title = title
         self.artist = artist
         self.album = album
         self.artworkData = artworkData
         self.artworkDigest = artworkData.map { SHA256.hash(data: $0) }
+        self.qualityBadge = qualityBadge
+        self.embeddedLyrics = embeddedLyrics
+        self.durationSeconds = durationSeconds
     }
 }
 

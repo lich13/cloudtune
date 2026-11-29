@@ -59,9 +59,13 @@ class EncryptedCredentialStore(context: Context) : CredentialStore {
             cipher.init(Cipher.DECRYPT_MODE, secret, GCMParameterSpec(128, iv))
             val plain = JSONObject(cipher.doFinal(ct).toString(Charsets.UTF_8))
             PersistedRefreshCredential.createOrNull(
-                refreshToken = plain.optString("refreshToken"),
-                accountName = plain.optString("accountName"),
-                accountKey = plain.optString("accountKey")
+                refreshToken = Cloud189Protocol.optNonBlank(plain, "refreshToken"),
+                accountName = Cloud189Protocol.optNonBlank(plain, "accountName"),
+                accountKey = Cloud189Protocol.optNonBlank(plain, "accountKey"),
+                accessToken = Cloud189Protocol.optNonBlank(plain, "accessToken"),
+                sessionKey = Cloud189Protocol.optNonBlank(plain, "sessionKey"),
+                sessionSecret = Cloud189Protocol.optNonBlank(plain, "sessionSecret"),
+                appId = Cloud189Protocol.optNonBlank(plain, "appId")
             )
         }.getOrNull()
     }
@@ -70,7 +74,11 @@ class EncryptedCredentialStore(context: Context) : CredentialStore {
         synchronized(lock) {
             val secret = getOrCreateKey()
             val plain = JSONObject()
-                .put("refreshToken", credential.refreshToken)
+                .put("refreshToken", credential.refreshToken.orEmpty())
+                .put("accessToken", credential.accessToken.orEmpty())
+                .put("sessionKey", credential.sessionKey.orEmpty())
+                .put("sessionSecret", credential.sessionSecret.orEmpty())
+                .put("appId", credential.appId.orEmpty())
                 .put("accountName", credential.accountName.orEmpty())
                 .put("accountKey", credential.accountKey.orEmpty())
                 .toString()
@@ -99,7 +107,10 @@ class EncryptedCredentialStore(context: Context) : CredentialStore {
 
     override fun clearCredential() {
         synchronized(lock) {
-            runCatching { file.delete() }
+            file.delete()
+            if (file.baseFile.exists()) {
+                throw IOException("无法删除本地加密登录凭据文件")
+            }
         }
     }
 
@@ -285,17 +296,25 @@ class AccountStore(val rootDir: File) {
                 val o = arr.optJSONObject(i) ?: return@runCatching null
                 val id = Cloud189Protocol.optNonBlank(o, "id") ?: return@runCatching null
                 val name = Cloud189Protocol.optNonBlank(o, "name") ?: return@runCatching null
-                val modified = if (o.isNull("modifiedAt")) {
-                    null
+                val modified = Cloud189Protocol.optNonBlank(o, "modifiedAt")
+                val durationSeconds = if (o.has("durationSeconds") && !o.isNull("durationSeconds")) {
+                    o.optDouble("durationSeconds").takeIf { it.isFinite() }
                 } else {
-                    o.optString("modifiedAt").trim().takeIf { it.isNotEmpty() }
+                    null
                 }
                 TrackSummary(
                     id = id,
                     name = name,
                     folderPath = o.optString("folderPath"),
                     sizeBytes = o.optLong("sizeBytes", 0L).coerceAtLeast(0L),
-                    modifiedAt = modified
+                    modifiedAt = modified,
+                    title = Cloud189Protocol.optNonBlank(o, "title"),
+                    artist = Cloud189Protocol.optNonBlank(o, "artist"),
+                    album = Cloud189Protocol.optNonBlank(o, "album"),
+                    durationSeconds = durationSeconds,
+                    qualityBadge = Cloud189Protocol.optNonBlank(o, "qualityBadge"),
+                    coverFileId = Cloud189Protocol.optNonBlank(o, "coverFileId"),
+                    lyricsFileId = Cloud189Protocol.optNonBlank(o, "lyricsFileId")
                 )
             }.getOrNull()
             if (decoded != null) {
@@ -309,6 +328,11 @@ class AccountStore(val rootDir: File) {
         val f = paths(accountId).libraryFile
         val arr = JSONArray()
         for (t in tracks) {
+            val durationVal: Any = if (t.durationSeconds != null && t.durationSeconds.isFinite()) {
+                t.durationSeconds
+            } else {
+                JSONObject.NULL
+            }
             arr.put(
                 JSONObject()
                     .put("id", t.id)
@@ -316,6 +340,13 @@ class AccountStore(val rootDir: File) {
                     .put("folderPath", t.folderPath)
                     .put("sizeBytes", t.sizeBytes)
                     .put("modifiedAt", t.modifiedAt ?: JSONObject.NULL)
+                    .put("title", t.title ?: JSONObject.NULL)
+                    .put("artist", t.artist ?: JSONObject.NULL)
+                    .put("album", t.album ?: JSONObject.NULL)
+                    .put("durationSeconds", durationVal)
+                    .put("qualityBadge", t.qualityBadge ?: JSONObject.NULL)
+                    .put("coverFileId", t.coverFileId ?: JSONObject.NULL)
+                    .put("lyricsFileId", t.lyricsFileId ?: JSONObject.NULL)
             )
         }
         writeAtomicText(f, arr.toString())

@@ -3,6 +3,7 @@ package com.gosu.cloudtune.core
 import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
@@ -13,7 +14,11 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import org.json.JSONObject
 
-class CloudTuneException(message: String, val isSessionExpired: Boolean = false) : Exception(message)
+class CloudTuneException(
+    message: String,
+    val isSessionExpired: Boolean = false,
+    val httpStatusCode: Int? = null
+) : Exception(message)
 
 object Cloud189Constants {
     const val ROOT_FOLDER_ID = "-11"
@@ -29,7 +34,10 @@ object Cloud189Constants {
     const val VERSION = "6.2"
     const val CHANNEL_ID = "web_cloud.189.cn"
     const val USER_AGENT = "CloudTune/1.0.0"
+    const val DESKTOP_BROWSER_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
     const val REFERER = "https://cloud.189.cn/"
+    const val AUTH_ORIGIN = "https://open.e.189.cn"
+    const val AUTH_REFERER = "https://open.e.189.cn/"
 }
 
 object Cloud189Protocol {
@@ -48,6 +56,16 @@ object Cloud189Protocol {
     private val httpDateFormatter = DateTimeFormatter
         .ofPattern("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US)
         .withZone(ZoneOffset.UTC)
+
+    private val httpDateParseFormatters: List<DateTimeFormatter> = listOf(
+        DateTimeFormatter.RFC_1123_DATE_TIME,
+        DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US).withZone(ZoneOffset.UTC),
+        DateTimeFormatter.ofPattern("EEEE, dd-MMM-yy HH:mm:ss zzz", Locale.US).withZone(ZoneOffset.UTC),
+        DateTimeFormatter.ofPattern("EEE MMM ppd HH:mm:ss yyyy", Locale.US).withZone(ZoneOffset.UTC)
+    )
+
+    private val trackPrefixSeparatorRegex = Regex("""^(?:\d{1,2}-)?\d{1,3}\s*[._\-–—)]+\s*(.+)$""")
+    private val trackPrefixZeroPaddedRegex = Regex("""^(?:\d{1,2}-\d{1,3}|0\d{1,2})\s+(.+)$""")
 
     private val qrPollDateFormatter = DateTimeFormatter
         .ofPattern("yyyy-MM-ddHH:mm:ss.SSS", Locale.US)
@@ -166,7 +184,8 @@ object Cloud189Protocol {
         fallbackAccessToken: String = "",
         fallbackRefreshToken: String = "",
         fallbackAccountName: String? = null,
-        fallbackAccountKey: String? = null
+        fallbackAccountKey: String? = null,
+        appId: String = Cloud189Constants.APP_ID
     ): ParsedSessionPayload {
         val cleaned = normalizeBody(body)
         if (cleaned.isEmpty()) {
@@ -200,7 +219,11 @@ object Cloud189Protocol {
             val persisted = PersistedRefreshCredential.createOrNull(
                 refreshToken = fallbackRefreshToken,
                 accountName = active.loginName,
-                accountKey = storageKey
+                accountKey = storageKey,
+                accessToken = active.accessToken,
+                sessionKey = active.sessionKey,
+                sessionSecret = active.sessionSecret,
+                appId = appId
             )
             return ParsedSessionPayload(active, persisted)
         }
@@ -239,7 +262,11 @@ object Cloud189Protocol {
         val persisted = PersistedRefreshCredential.createOrNull(
             refreshToken = refreshToken,
             accountName = active.loginName,
-            accountKey = storageKey
+            accountKey = storageKey,
+            accessToken = active.accessToken,
+            sessionKey = active.sessionKey,
+            sessionSecret = active.sessionSecret,
+            appId = appId
         )
         return ParsedSessionPayload(active, persisted)
     }
@@ -352,7 +379,180 @@ object Cloud189Protocol {
         optNonBlank(json, "error")?.let { err ->
             return optNonBlank(json, "message") ?: optNonBlank(json, "msg") ?: err
         }
+        if (!json.has("accessToken") && !json.has("uuid") && !json.has("status") &&
+            json.has("result") && !json.isNull("result")
+        ) {
+            val raw = json.get("result").toString().trim()
+            if (raw.isNotEmpty() && raw != "0" && !raw.equals("SUCCESS", ignoreCase = true)) {
+                return optNonBlank(json, "msg")
+                    ?: optNonBlank(json, "message")
+                    ?: optNonBlank(json, "res_message")
+                    ?: "189Cloud error $raw"
+            }
+        }
         return null
+    }
+
+    fun headerValue(headers: Map<String, String>, name: String): String? {
+        headers[name]?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        val lowerName = name.lowercase(Locale.US)
+        for ((k, v) in headers) {
+            if (k.lowercase(Locale.US) == lowerName) {
+                v.trim().takeIf { it.isNotEmpty() }?.let { return it }
+            }
+        }
+        return null
+    }
+
+    fun parseRetryAfterSeconds(headerValue: String?, now: java.util.Date): Double? =
+        parseRetryAfterSeconds(headerValue, now.toInstant())
+
+    fun parseRetryAfterSeconds(headerValue: String?, now: Instant = Instant.now()): Double? {
+        val raw = headerValue?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        raw.toDoubleOrNull()?.let { numeric ->
+            if (!numeric.isFinite() || numeric < 0.0) return null
+            return numeric
+        }
+        for (formatter in httpDateParseFormatters) {
+            val parsedInstant = runCatching {
+                ZonedDateTime.parse(raw, formatter).toInstant()
+            }.getOrNull()
+            if (parsedInstant != null) {
+                val deltaSeconds = Duration.between(now, parsedInstant).toMillis().toDouble() / 1000.0
+                return deltaSeconds.coerceAtLeast(0.0)
+            }
+        }
+        return null
+    }
+
+    fun isInvalidSessionKeyResponse(statusCode: Int, body: String): Boolean {
+        @Suppress("UNUSED_PARAMETER")
+        val unused = statusCode
+        return body.contains("InvalidSessionKey", ignoreCase = true) ||
+            body.contains("userSessionBO is null", ignoreCase = true)
+    }
+
+    fun isInvalidOpenTokenError(bodyOrMessage: String): Boolean {
+        val lower = bodyOrMessage.lowercase(Locale.ROOT)
+        if (lower.contains("userinvalidopentoken") ||
+            lower.contains("invalidaccesstoken") ||
+            lower.contains("invalidopentoken") ||
+            lower.contains("accesstokenexpired") ||
+            lower.contains("opentokenexpired")
+        ) {
+            return true
+        }
+        if (lower.contains("accesstoken") && (
+                lower.contains("invalid") ||
+                    lower.contains("expire") ||
+                    lower.contains("失效") ||
+                    lower.contains("过期") ||
+                    lower.contains("无效")
+                )
+        ) {
+            return true
+        }
+        return false
+    }
+
+    fun cleanedDisplayTitle(fileName: String): String {
+        val trimmed = fileName.trim()
+        if (trimmed.isEmpty()) return fileName
+        val dot = trimmed.lastIndexOf('.')
+        val stem = if (dot > 0 && dot < trimmed.lastIndex) {
+            val ext = trimmed.substring(dot + 1)
+            if (!ext.contains('/') && !ext.contains('\\')) {
+                trimmed.substring(0, dot).trim()
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        }
+        if (stem.isEmpty()) return trimmed
+
+        for (regex in listOf(trackPrefixSeparatorRegex, trackPrefixZeroPaddedRegex)) {
+            val match = regex.matchEntire(stem)
+            val candidate = match?.groupValues?.getOrNull(1)?.trim()
+            if (!candidate.isNullOrEmpty()) {
+                return candidate
+            }
+        }
+        return stem
+    }
+
+    private val SIDECAR_IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
+    private val FOLDER_COVER_STEM_PRIORITY = listOf("cover", "folder", "front", "album", "artwork")
+
+    private fun splitStemAndExtension(fileName: String): Pair<String, String>? {
+        val trimmed = fileName.trim()
+        val dot = trimmed.lastIndexOf('.')
+        if (dot <= 0 || dot >= trimmed.lastIndex) return null
+        val stem = trimmed.substring(0, dot).trim()
+        val extLower = trimmed.substring(dot + 1).trim().lowercase(Locale.ROOT)
+        if (stem.isEmpty() || extLower.isEmpty() || extLower.contains('/') || extLower.contains('\\')) {
+            return null
+        }
+        return stem to extLower
+    }
+
+    fun associateSidecarFiles(
+        audioFiles: List<TrackSummary>,
+        otherFiles: List<TrackSummary>
+    ): List<TrackSummary> {
+        if (audioFiles.isEmpty() || otherFiles.isEmpty()) return audioFiles
+
+        val exactLrcByStem = LinkedHashMap<String, String>()
+        val lrcIdsByCleanedStem = LinkedHashMap<String, MutableList<String>>()
+        val exactImageByStem = LinkedHashMap<String, String>()
+
+        for (file in otherFiles) {
+            val (stem, extLower) = splitStemAndExtension(file.name) ?: continue
+            val stemLower = stem.lowercase(Locale.ROOT)
+            if (extLower == "lrc") {
+                exactLrcByStem.putIfAbsent(stemLower, file.id)
+                val cleanedLower = cleanedDisplayTitle(file.name).lowercase(Locale.ROOT)
+                if (cleanedLower.isNotEmpty()) {
+                    lrcIdsByCleanedStem.getOrPut(cleanedLower) { mutableListOf() }.add(file.id)
+                }
+            } else if (extLower in SIDECAR_IMAGE_EXTENSIONS) {
+                exactImageByStem.putIfAbsent(stemLower, file.id)
+            }
+        }
+
+        val audioCountByCleanedStem = HashMap<String, Int>(audioFiles.size)
+        for (audio in audioFiles) {
+            val cleanedLower = cleanedDisplayTitle(audio.name).lowercase(Locale.ROOT)
+            if (cleanedLower.isNotEmpty()) {
+                audioCountByCleanedStem[cleanedLower] = (audioCountByCleanedStem[cleanedLower] ?: 0) + 1
+            }
+        }
+
+        val folderCoverId = FOLDER_COVER_STEM_PRIORITY.firstNotNullOfOrNull { exactImageByStem[it] }
+
+        return audioFiles.map { audio ->
+            val stemLower = splitStemAndExtension(audio.name)?.first?.lowercase(Locale.ROOT)
+                ?: audio.name.trim().lowercase(Locale.ROOT)
+            val cleanedLower = cleanedDisplayTitle(audio.name).lowercase(Locale.ROOT)
+
+            val matchedLrcId = exactLrcByStem[stemLower]
+                ?: if (cleanedLower.isNotEmpty() && audioCountByCleanedStem[cleanedLower] == 1) {
+                    lrcIdsByCleanedStem[cleanedLower]?.singleOrNull()
+                } else {
+                    null
+                }
+
+            val matchedCoverId = exactImageByStem[stemLower] ?: folderCoverId
+
+            if (matchedLrcId == null && matchedCoverId == null) {
+                audio
+            } else {
+                audio.copy(
+                    lyricsFileId = matchedLrcId ?: audio.lyricsFileId,
+                    coverFileId = matchedCoverId ?: audio.coverFileId
+                )
+            }
+        }
     }
 
     fun accountBucketHash(accountId: String): String {

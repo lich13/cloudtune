@@ -43,7 +43,10 @@ package enum Cloud189Constants {
     package static let version = "6.2"
     package static let channelId = "web_cloud.189.cn"
     package static let userAgent = "CloudTune/1.0.0"
+    package static let desktopBrowserUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
     package static let referer = "https://cloud.189.cn/"
+    package static let authOrigin = "https://open.e.189.cn"
+    package static let authReferer = "https://open.e.189.cn/"
 }
 
 package enum Cloud189Protocol {
@@ -105,6 +108,27 @@ package enum Cloud189Protocol {
         formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
         return formatter
     }()
+    private static let httpDateParseFormatters: [DateFormatter] = {
+        let patterns = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEE, dd MMM yyyy HH:mm:ss 'GMT'",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        ]
+        return patterns.map { pattern in
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.timeZone = TimeZone(secondsFromGMT: 0)
+            f.dateFormat = pattern
+            return f
+        }
+    }()
+    private static let trackPrefixSeparatorRegex = try! NSRegularExpression(
+        pattern: #"^(?:\d{1,2}-)?\d{1,3}\s*[._\-–—)]+\s*(.+)$"#
+    )
+    private static let trackPrefixZeroPaddedRegex = try! NSRegularExpression(
+        pattern: #"^(?:\d{1,2}-\d{1,3}|0\d{1,2})\s+(.+)$"#
+    )
     private static let qrPollDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -229,7 +253,8 @@ package enum Cloud189Protocol {
         fallbackAccessToken: String = "",
         fallbackRefreshToken: String = "",
         fallbackAccountName: String? = nil,
-        fallbackAccountKey: String? = nil
+        fallbackAccountKey: String? = nil,
+        appId: String = Cloud189Constants.appId
     ) throws -> ParsedSessionPayload {
         let cleaned = normalizeBody(body)
         guard !cleaned.isEmpty else {
@@ -292,6 +317,10 @@ package enum Cloud189Protocol {
             )
         let persisted = PersistedRefreshCredential(
             refreshToken: refreshToken,
+            accessToken: active.accessToken,
+            sessionKey: active.sessionKey,
+            sessionSecret: active.sessionSecret,
+            appId: appId,
             accountName: active.loginName,
             accountKey: storageKey
         )
@@ -407,7 +436,198 @@ package enum Cloud189Protocol {
         if let err = stringValue(json["error"]) {
             return stringValue(json["message"]) ?? stringValue(json["msg"]) ?? err
         }
+        if json["accessToken"] == nil,
+           json["uuid"] == nil,
+           json["status"] == nil,
+           let resultVal = json["result"] {
+            if let num = intValue(resultVal), num != 0 {
+                return stringValue(json["msg"])
+                    ?? stringValue(json["message"])
+                    ?? stringValue(json["res_message"])
+                    ?? "189Cloud error \(num)"
+            }
+            if let str = stringValue(resultVal), str != "0", str.uppercased() != "SUCCESS" {
+                return stringValue(json["msg"])
+                    ?? stringValue(json["message"])
+                    ?? stringValue(json["res_message"])
+                    ?? "189Cloud error \(str)"
+            }
+        }
         return nil
+    }
+
+    package static func headerValue(in headers: [String: String], name: String) -> String? {
+        if let exact = headers[name]?.trimmedNilIfEmpty {
+            return exact
+        }
+        let target = name.lowercased()
+        for (k, v) in headers where k.lowercased() == target {
+            if let trimmed = v.trimmedNilIfEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    package static func parseRetryAfterSeconds(_ headerValue: String?, now: Date = Date()) -> Double? {
+        guard let raw = headerValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        if let seconds = Double(raw), seconds.isFinite {
+            return seconds >= 0 ? seconds : nil
+        }
+        let parsedDate: Date? = formatterLock.withLock {
+            for formatter in httpDateParseFormatters {
+                if let date = formatter.date(from: raw) {
+                    return date
+                }
+            }
+            return nil
+        }
+        guard let parsedDate else { return nil }
+        return max(0, parsedDate.timeIntervalSince(now))
+    }
+
+    package static func isInvalidSessionKeyResponse(statusCode: Int, body: String) -> Bool {
+        _ = statusCode
+        return body.range(of: "InvalidSessionKey", options: .caseInsensitive) != nil
+            || body.range(of: "userSessionBO is null", options: .caseInsensitive) != nil
+    }
+
+    package static func isInvalidOpenTokenError(_ bodyOrMessage: String) -> Bool {
+        let lower = bodyOrMessage.lowercased()
+        if lower.contains("userinvalidopentoken")
+            || lower.contains("invalidaccesstoken")
+            || lower.contains("invalidopentoken")
+            || lower.contains("accesstokenexpired")
+            || lower.contains("opentokenexpired") {
+            return true
+        }
+        if lower.contains("accesstoken")
+            && (lower.contains("invalid")
+                || lower.contains("expire")
+                || lower.contains("失效")
+                || lower.contains("过期")
+                || lower.contains("无效")) {
+            return true
+        }
+        return false
+    }
+
+    package static func cleanedDisplayTitle(fromFileName fileName: String) -> String {
+        let trimmed = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return fileName }
+        let stem: String
+        if let dotIndex = trimmed.lastIndex(of: "."),
+           dotIndex > trimmed.startIndex,
+           dotIndex < trimmed.index(before: trimmed.endIndex) {
+            let ext = trimmed[trimmed.index(after: dotIndex)...]
+            if !ext.contains("/") && !ext.contains("\\") {
+                stem = String(trimmed[..<dotIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                stem = trimmed
+            }
+        } else {
+            stem = trimmed
+        }
+        guard !stem.isEmpty else { return trimmed }
+
+        for regex in [trackPrefixSeparatorRegex, trackPrefixZeroPaddedRegex] {
+            let nsRange = NSRange(stem.startIndex..<stem.endIndex, in: stem)
+            if let match = regex.firstMatch(in: stem, range: nsRange),
+               match.numberOfRanges > 1,
+               let groupRange = Range(match.range(at: 1), in: stem) {
+                let candidate = String(stem[groupRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty {
+                    return candidate
+                }
+            }
+        }
+        return stem
+    }
+
+    private static let sidecarImageExtensions: Set<String> = ["jpg", "jpeg", "png", "webp"]
+    private static let folderCoverStemPriority: [String] = ["cover", "folder", "front", "album", "artwork"]
+
+    private static func splitStemAndExtension(_ fileName: String) -> (stem: String, extLower: String)? {
+        let trimmed = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let dotIndex = trimmed.lastIndex(of: "."),
+              dotIndex > trimmed.startIndex,
+              dotIndex < trimmed.index(before: trimmed.endIndex) else {
+            return nil
+        }
+        let stem = String(trimmed[..<dotIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let ext = String(trimmed[trimmed.index(after: dotIndex)...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !stem.isEmpty, !ext.isEmpty, !ext.contains("/"), !ext.contains("\\") else {
+            return nil
+        }
+        return (stem, ext)
+    }
+
+    package static func associateSidecarFiles(
+        audioFiles: [TrackSummary],
+        otherFiles: [TrackSummary]
+    ) -> [TrackSummary] {
+        guard !audioFiles.isEmpty, !otherFiles.isEmpty else { return audioFiles }
+
+        var exactLrcByStem: [String: String] = [:]
+        var lrcIdsByCleanedStem: [String: [String]] = [:]
+        var exactImageByStem: [String: String] = [:]
+
+        for file in otherFiles {
+            guard let (stem, extLower) = splitStemAndExtension(file.name) else { continue }
+            let stemLower = stem.lowercased()
+            if extLower == "lrc" {
+                if exactLrcByStem[stemLower] == nil {
+                    exactLrcByStem[stemLower] = file.id
+                }
+                let cleanedLower = cleanedDisplayTitle(fromFileName: file.name).lowercased()
+                if !cleanedLower.isEmpty {
+                    lrcIdsByCleanedStem[cleanedLower, default: []].append(file.id)
+                }
+            } else if sidecarImageExtensions.contains(extLower) {
+                if exactImageByStem[stemLower] == nil {
+                    exactImageByStem[stemLower] = file.id
+                }
+            }
+        }
+
+        var audioCountByCleanedStem: [String: Int] = [:]
+        audioCountByCleanedStem.reserveCapacity(audioFiles.count)
+        for audio in audioFiles {
+            let cleanedLower = cleanedDisplayTitle(fromFileName: audio.name).lowercased()
+            if !cleanedLower.isEmpty {
+                audioCountByCleanedStem[cleanedLower, default: 0] += 1
+            }
+        }
+
+        let folderCoverId = folderCoverStemPriority.lazy.compactMap { exactImageByStem[$0] }.first
+
+        return audioFiles.map { audio in
+            var copy = audio
+            let stemLower = splitStemAndExtension(audio.name)?.stem.lowercased()
+                ?? audio.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cleanedLower = cleanedDisplayTitle(fromFileName: audio.name).lowercased()
+
+            if let exactLrc = exactLrcByStem[stemLower] {
+                copy.lyricsFileId = exactLrc
+            } else if !cleanedLower.isEmpty,
+                      audioCountByCleanedStem[cleanedLower] == 1,
+                      let candidates = lrcIdsByCleanedStem[cleanedLower],
+                      candidates.count == 1 {
+                copy.lyricsFileId = candidates[0]
+            }
+
+            if let trackImage = exactImageByStem[stemLower] {
+                copy.coverFileId = trackImage
+            } else if let folderCoverId {
+                copy.coverFileId = folderCoverId
+            }
+            return copy
+        }
     }
 
     package static func accountBucketHash(for accountId: String) -> String {

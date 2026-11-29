@@ -10,11 +10,14 @@ import java.net.URLEncoder
 import java.util.Collections
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.roundToLong
 import kotlin.random.Random
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -73,7 +76,7 @@ class HttpUrlConnectionTransport : CloudHttpTransport {
                 connectTimeout = 20_000
                 readTimeout = 30_000
                 useCaches = false
-                setRequestProperty("User-Agent", Cloud189Constants.USER_AGENT)
+                setRequestProperty("User-Agent", Cloud189Constants.DESKTOP_BROWSER_USER_AGENT)
             }
 
             var keepAliveReusable = false
@@ -230,8 +233,17 @@ class HttpUrlConnectionTransport : CloudHttpTransport {
     }
 }
 
+data class ProgressiveRestoreResult(
+    val payload: Cloud189Protocol.ParsedSessionPayload,
+    val epoch: Int,
+    val initialRootBrowse: FolderBrowsePayload?,
+    val tierUsed: Int
+)
+
 class Cloud189Client(
-    private val transport: CloudHttpTransport = HttpUrlConnectionTransport()
+    private val transport: CloudHttpTransport = HttpUrlConnectionTransport(),
+    private val sleepMillis: suspend (Long) -> Unit = { delay(it) },
+    @Volatile var onCredentialRefreshed: ((PersistedRefreshCredential, Int) -> Unit)? = null
 ) {
     private data class PendingQrLogin(
         val lt: String,
@@ -239,6 +251,12 @@ class Cloud189Client(
         val reqId: String,
         val uuid: String,
         val encryUuid: String
+    )
+
+    private data class InFlightRenewal(
+        val authCycle: Long,
+        val failedEpoch: Int,
+        val deferred: CompletableDeferred<Unit>
     )
 
     private val mutex = Mutex()
@@ -251,6 +269,7 @@ class Cloud189Client(
     @Volatile var persistedCredential: PersistedRefreshCredential? = null
         private set
     private var pendingQr: PendingQrLogin? = null
+    private var inFlightRenewal: InFlightRenewal? = null
 
     val isAuthenticated: Boolean get() = activeSession != null
     val accountName: String? get() = activeSession?.loginName ?: persistedCredential?.accountName
@@ -262,10 +281,22 @@ class Cloud189Client(
             }
             sessionEpoch += 1
             authCycleId += 1L
+            inFlightRenewal?.deferred?.cancel()
+            inFlightRenewal = null
             activeSession = null
             persistedCredential = null
             pendingQr = null
             transport.clearCookies()
+        }
+    }
+
+    fun invalidateInFlightAuth() {
+        synchronized(sessionLock) {
+            sessionEpoch += 1
+            authCycleId += 1L
+            inFlightRenewal?.deferred?.cancel()
+            inFlightRenewal = null
+            pendingQr = null
         }
     }
 
@@ -279,43 +310,244 @@ class Cloud189Client(
     ): Cloud189Protocol.ParsedSessionPayload =
         restoreFromRefreshCredentialWithEpoch(credential).first
 
-    internal suspend fun restoreFromRefreshCredentialWithEpoch(
+    suspend fun restoreFromRefreshCredentialWithEpoch(
         credential: PersistedRefreshCredential
-    ): Pair<Cloud189Protocol.ParsedSessionPayload, Int> = mutex.withLock {
+    ): Pair<Cloud189Protocol.ParsedSessionPayload, Int> {
+        val res = restoreSessionProgressive(credential)
+        return res.payload to res.epoch
+    }
+
+    suspend fun restoreSessionProgressive(
+        credential: PersistedRefreshCredential,
+        onIntermediateCredentialPersisted: (suspend (PersistedRefreshCredential) -> Unit)? = null
+    ): ProgressiveRestoreResult = mutex.withLock {
         val startEpoch = synchronized(sessionLock) { sessionEpoch }
-        val resp = transport.send(
-            url = "${Cloud189Constants.AUTH_URL}/api/oauth2/refreshToken.do",
-            method = "POST",
-            headers = mapOf(
-                "Accept" to "application/json;charset=UTF-8",
-                "Referer" to Cloud189Constants.REFERER
-            ),
-            formBody = listOf(
-                "clientId" to Cloud189Constants.APP_ID,
-                "refreshToken" to credential.refreshToken,
-                "grantType" to "refresh_token",
-                "format" to "json"
+        val appId = credential.appId?.trim()?.takeIf { it.isNotEmpty() } ?: Cloud189Constants.APP_ID
+        val hasAccessToken = !credential.accessToken?.trim().isNullOrEmpty()
+        val hasRefreshToken = !credential.refreshToken?.trim().isNullOrEmpty()
+
+        // Tier 1: Directly probe root folder page 1 with persisted (sessionKey, sessionSecret)
+        val candidateSk = credential.sessionKey?.trim()?.takeIf { it.isNotEmpty() }
+        val candidateSs = credential.sessionSecret?.trim()?.takeIf { it.isNotEmpty() }
+        if (candidateSk != null && candidateSs != null) {
+            val probeResp = sendSignedGetRaw(
+                sessionKey = candidateSk,
+                sessionSecret = candidateSs,
+                path = "/listFiles.action",
+                query = listFilesQuery(Cloud189Constants.ROOT_FOLDER_ID, 1)
             )
+            if (synchronized(sessionLock) { sessionEpoch != startEpoch }) {
+                throw CloudTuneException("登录会话已变更，请重试")
+            }
+            val probeBody = probeResp.text
+            if (Cloud189Protocol.isInvalidSessionKeyResponse(probeResp.statusCode, probeBody)) {
+                if (!hasAccessToken && !hasRefreshToken) {
+                    throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+                }
+            } else {
+                if (probeResp.statusCode !in 200..299) {
+                    throw CloudTuneException(
+                        "恢复云盘会话请求失败 (HTTP ${probeResp.statusCode})",
+                        httpStatusCode = probeResp.statusCode
+                    )
+                }
+                Cloud189Protocol.extractApiErrorMessage(probeBody)?.let { throw CloudTuneException(it) }
+                val probeJson = runCatching { JSONObject(probeBody) }.getOrElse {
+                    throw CloudTuneException("云盘目录响应非有效 JSON")
+                }
+                val firstAo = probeJson.optJSONObject("fileListAO")
+                    ?: throw CloudTuneException("云盘目录响应缺少 fileListAO 字段")
+                if (!firstAo.has("count") && !firstAo.has("folderList") && !firstAo.has("fileList")) {
+                    throw CloudTuneException("云盘目录 fileListAO 结构无效")
+                }
+
+                val active = ActiveCloudSession.createOrNull(
+                    accessToken = credential.accessToken.orEmpty(),
+                    sessionKey = candidateSk,
+                    sessionSecret = candidateSs,
+                    loginName = credential.accountName
+                ) ?: throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+
+                val explicitLogin = active.loginName?.takeIf {
+                    it != Cloud189Constants.DEFAULT_ACCOUNT_DISPLAY_NAME
+                }
+                val validFallbackKey = credential.accountKey?.trim()?.takeIf {
+                    it.isNotEmpty() && it != Cloud189Constants.DEFAULT_ACCOUNT_DISPLAY_NAME
+                }
+                val storageKey = explicitLogin
+                    ?: validFallbackKey
+                    ?: Cloud189Protocol.deriveFallbackAccountKey(
+                        refreshToken = credential.refreshToken,
+                        accessToken = active.accessToken,
+                        sessionKey = active.sessionKey
+                    )
+                val normalizedCred = PersistedRefreshCredential.createOrNull(
+                    refreshToken = credential.refreshToken,
+                    accountName = active.loginName,
+                    accountKey = storageKey,
+                    accessToken = credential.accessToken,
+                    sessionKey = candidateSk,
+                    sessionSecret = candidateSs,
+                    appId = appId
+                )
+
+                val committedEpoch = synchronized(sessionLock) {
+                    if (sessionEpoch != startEpoch) {
+                        throw CloudTuneException("登录会话已变更，请重试")
+                    }
+                    sessionEpoch += 1
+                    authCycleId += 1L
+                    activeSession = active
+                    persistedCredential = normalizedCred
+                    sessionEpoch
+                }
+
+                val folders = mutableListOf<RemoteFolder>()
+                val audioFiles = mutableListOf<TrackSummary>()
+                val videoFiles = mutableListOf<TrackSummary>()
+                val otherFiles = mutableListOf<TrackSummary>()
+                val firstPageItems = appendFileListPage(
+                    ao = firstAo,
+                    resolvedFolderPath = Cloud189Constants.ROOT_FOLDER_NAME,
+                    folders = folders,
+                    audioFiles = audioFiles,
+                    videoFiles = videoFiles,
+                    otherFiles = otherFiles
+                )
+                if (firstPageItems >= 1000) {
+                    var pageNum = 2
+                    while (pageNum <= 200) {
+                        val nextJson = signedGetJson(
+                            path = "/listFiles.action",
+                            query = listFilesQuery(Cloud189Constants.ROOT_FOLDER_ID, pageNum)
+                        )
+                        val nextAo = nextJson.optJSONObject("fileListAO")
+                            ?: throw CloudTuneException("云盘目录响应缺少 fileListAO 字段")
+                        if (!nextAo.has("count") && !nextAo.has("folderList") && !nextAo.has("fileList")) {
+                            throw CloudTuneException("云盘目录 fileListAO 结构无效")
+                        }
+                        val added = appendFileListPage(
+                            ao = nextAo,
+                            resolvedFolderPath = Cloud189Constants.ROOT_FOLDER_NAME,
+                            folders = folders,
+                            audioFiles = audioFiles,
+                            videoFiles = videoFiles,
+                            otherFiles = otherFiles
+                        )
+                        if (added < 1000) break
+                        pageNum += 1
+                    }
+                }
+                val rootBrowse = finalizeFolderBrowsePayload(
+                    targetId = Cloud189Constants.ROOT_FOLDER_ID,
+                    resolvedFolderName = Cloud189Constants.ROOT_FOLDER_NAME,
+                    isRoot = true,
+                    folders = folders,
+                    audioFiles = audioFiles,
+                    videoFiles = videoFiles,
+                    otherFiles = otherFiles
+                )
+                val parsed = Cloud189Protocol.ParsedSessionPayload(active, normalizedCred)
+                return@withLock ProgressiveRestoreResult(
+                    payload = parsed,
+                    epoch = committedEpoch,
+                    initialRootBrowse = rootBrowse,
+                    tierUsed = 1
+                )
+            }
+        }
+
+        // Tier 2: Exchange persisted accessToken via getSessionForPC.action (0 requests to open.e.189.cn)
+        val candidateAt = credential.accessToken?.trim()?.takeIf { it.isNotEmpty() }
+        if (candidateAt != null) {
+            val resp = sendGetSessionByAccessTokenRaw(accessToken = candidateAt, appId = appId)
+            if (synchronized(sessionLock) { sessionEpoch != startEpoch }) {
+                throw CloudTuneException("登录会话已变更，请重试")
+            }
+            val body = resp.text
+            val apiErr = Cloud189Protocol.extractApiErrorMessage(body)
+            val isOpenTokenInvalid = Cloud189Protocol.isInvalidOpenTokenError(body) ||
+                (apiErr != null && Cloud189Protocol.isInvalidOpenTokenError(apiErr))
+            if (isOpenTokenInvalid) {
+                if (!hasRefreshToken) {
+                    throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+                }
+            } else {
+                if (resp.statusCode !in 200..299) {
+                    apiErr?.let { throw CloudTuneException(it) }
+                    throw CloudTuneException("会话刷新失败 (HTTP ${resp.statusCode})", httpStatusCode = resp.statusCode)
+                }
+                val parsed = Cloud189Protocol.parseSessionResponse(
+                    body = body,
+                    statusCode = resp.statusCode,
+                    fallbackAccessToken = candidateAt,
+                    fallbackRefreshToken = credential.refreshToken.orEmpty(),
+                    fallbackAccountName = credential.accountName,
+                    fallbackAccountKey = credential.accountKey,
+                    appId = appId
+                )
+                val committedEpoch = synchronized(sessionLock) {
+                    if (sessionEpoch != startEpoch) {
+                        throw CloudTuneException("登录会话已变更，请重试")
+                    }
+                    sessionEpoch += 1
+                    authCycleId += 1L
+                    activeSession = parsed.activeSession
+                    persistedCredential = parsed.persistedCredential
+                    sessionEpoch
+                }
+                parsed.persistedCredential?.let { updatedCred ->
+                    onIntermediateCredentialPersisted?.invoke(updatedCred)
+                    onCredentialRefreshed?.invoke(updatedCred, committedEpoch)
+                }
+                return@withLock ProgressiveRestoreResult(
+                    payload = parsed,
+                    epoch = committedEpoch,
+                    initialRootBrowse = null,
+                    tierUsed = 2
+                )
+            }
+        }
+
+        // Tier 3: Refresh OAuth token via open.e.189.cn (429 Retry-After aware + persist-before-exchange)
+        val rt = credential.refreshToken?.trim()?.takeIf { it.isNotEmpty() }
+            ?: throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+        val (accessToken, nextRefresh) = refreshAccessTokenViaGateway(
+            refreshToken = rt,
+            appId = appId,
+            isStillValid = { synchronized(sessionLock) { sessionEpoch == startEpoch } }
         )
+        val intermediateCred = PersistedRefreshCredential.createOrNull(
+            refreshToken = nextRefresh,
+            accountName = credential.accountName,
+            accountKey = credential.accountKey,
+            accessToken = accessToken,
+            sessionKey = null,
+            sessionSecret = null,
+            appId = appId
+        )
+        synchronized(sessionLock) {
+            if (sessionEpoch != startEpoch) {
+                throw CloudTuneException("登录会话已变更，请重试")
+            }
+            if (intermediateCred != null) {
+                persistedCredential = intermediateCred
+            }
+        }
+        if (intermediateCred != null) {
+            onIntermediateCredentialPersisted?.invoke(intermediateCred)
+            onCredentialRefreshed?.invoke(intermediateCred, startEpoch)
+        }
         if (synchronized(sessionLock) { sessionEpoch != startEpoch }) {
             throw CloudTuneException("登录会话已变更，请重试")
         }
-        Cloud189Protocol.extractApiErrorMessage(resp.text)?.let { throw CloudTuneException(it) }
-        if (resp.statusCode !in 200..299) {
-            throw CloudTuneException("刷新登录态失败 (HTTP ${resp.statusCode})")
-        }
-        val json = runCatching { JSONObject(resp.text) }.getOrElse {
-            throw CloudTuneException("刷新登录态失败 (HTTP ${resp.statusCode})")
-        }
-        val accessToken = Cloud189Protocol.optNonBlank(json, "accessToken")
-            ?: throw CloudTuneException("刷新登录态失败，未拿到 accessToken")
-        val nextRefresh = Cloud189Protocol.optNonBlank(json, "refreshToken") ?: credential.refreshToken
 
         val parsed = exchangeAccessTokenUnlocked(
             accessToken = accessToken,
             fallbackRefreshToken = nextRefresh,
             fallbackAccountName = credential.accountName,
-            fallbackAccountKey = credential.accountKey
+            fallbackAccountKey = credential.accountKey,
+            appId = appId
         )
         val committedEpoch = synchronized(sessionLock) {
             if (sessionEpoch != startEpoch) {
@@ -327,7 +559,15 @@ class Cloud189Client(
             persistedCredential = parsed.persistedCredential
             sessionEpoch
         }
-        parsed to committedEpoch
+        parsed.persistedCredential?.let { finalCred ->
+            onCredentialRefreshed?.invoke(finalCred, committedEpoch)
+        }
+        ProgressiveRestoreResult(
+            payload = parsed,
+            epoch = committedEpoch,
+            initialRootBrowse = null,
+            tierUsed = 3
+        )
     }
 
     suspend fun startQrLogin(): QrLoginStart = mutex.withLock {
@@ -467,64 +707,28 @@ class Cloud189Client(
         while (pageNum <= 200) {
             val json = signedGetJson(
                 path = "/listFiles.action",
-                query = listOf(
-                    "folderId" to targetId,
-                    "fileType" to "0",
-                    "mediaAttr" to "0",
-                    "iconOption" to "5",
-                    "pageNum" to pageNum.toString(),
-                    "pageSize" to "1000",
-                    "recursive" to "0",
-                    "orderBy" to "filename",
-                    "descending" to "false"
-                )
+                query = listFilesQuery(targetId, pageNum)
             )
             val ao = json.optJSONObject("fileListAO")
                 ?: throw CloudTuneException("云盘目录响应缺少 fileListAO 字段")
             if (!ao.has("count") && !ao.has("folderList") && !ao.has("fileList")) {
                 throw CloudTuneException("云盘目录 fileListAO 结构无效")
             }
-            val folderArr = ao.optJSONArray("folderList") ?: JSONArray()
-            val fileArr = ao.optJSONArray("fileList") ?: JSONArray()
-            if (ao.optInt("count", 0) == 0 && folderArr.length() == 0 && fileArr.length() == 0) break
-            if (folderArr.length() == 0 && fileArr.length() == 0) break
-
-            for (i in 0 until folderArr.length()) {
-                val o = folderArr.getJSONObject(i)
-                val id = Cloud189Protocol.optNonBlank(o, "id") ?: continue
-                val name = Cloud189Protocol.optNonBlank(o, "name") ?: continue
-                folders += RemoteFolder(id, name, Cloud189Protocol.optNonBlank(o, "parentId"))
-            }
-            for (i in 0 until fileArr.length()) {
-                val o = fileArr.getJSONObject(i)
-                val id = Cloud189Protocol.optNonBlank(o, "id") ?: continue
-                val name = Cloud189Protocol.optNonBlank(o, "name") ?: continue
-                val track = TrackSummary(
-                    id = id,
-                    name = name,
-                    folderPath = resolvedFolderPath,
-                    sizeBytes = o.optLong("size", 0L).coerceAtLeast(0L),
-                    modifiedAt = Cloud189Protocol.optNonBlank(o, "lastOpTime")
-                )
-                when {
-                    Cloud189Protocol.isAudioFile(name) -> audioFiles += track
-                    Cloud189Protocol.isVideoFile(name) -> videoFiles += track
-                    else -> otherFiles += track
-                }
-            }
-            if (folderArr.length() + fileArr.length() < 1000) break
+            val added = appendFileListPage(
+                ao = ao,
+                resolvedFolderPath = resolvedFolderPath,
+                folders = folders,
+                audioFiles = audioFiles,
+                videoFiles = videoFiles,
+                otherFiles = otherFiles
+            )
+            if (added < 1000) break
             pageNum += 1
         }
 
-        folders.sortBy { it.name.lowercase() }
-        audioFiles.sortBy { it.name.lowercase() }
-        videoFiles.sortBy { it.name.lowercase() }
-        otherFiles.sortBy { it.name.lowercase() }
-
-        return FolderBrowsePayload(
-            currentFolderId = targetId,
-            currentFolderName = resolvedFolderName,
-            parentFolderId = null,
+        return finalizeFolderBrowsePayload(
+            targetId = targetId,
+            resolvedFolderName = resolvedFolderName,
             isRoot = isRoot,
             folders = folders,
             audioFiles = audioFiles,
@@ -625,6 +829,8 @@ class Cloud189Client(
             }
             sessionEpoch += 1
             authCycleId += 1L
+            inFlightRenewal?.deferred?.cancel()
+            inFlightRenewal = null
             activeSession = parsed.activeSession
             persistedCredential = parsed.persistedCredential
             sessionEpoch
@@ -632,19 +838,94 @@ class Cloud189Client(
         return parsed to committedEpoch
     }
 
-    private suspend fun exchangeAccessTokenUnlocked(
+    private fun listFilesQuery(folderId: String, pageNum: Int): List<Pair<String, String>> = listOf(
+        "folderId" to folderId,
+        "fileType" to "0",
+        "mediaAttr" to "0",
+        "iconOption" to "5",
+        "pageNum" to pageNum.toString(),
+        "pageSize" to "1000",
+        "recursive" to "0",
+        "orderBy" to "filename",
+        "descending" to "false"
+    )
+
+    private fun appendFileListPage(
+        ao: JSONObject,
+        resolvedFolderPath: String,
+        folders: MutableList<RemoteFolder>,
+        audioFiles: MutableList<TrackSummary>,
+        videoFiles: MutableList<TrackSummary>,
+        otherFiles: MutableList<TrackSummary>
+    ): Int {
+        val folderArr = ao.optJSONArray("folderList") ?: JSONArray()
+        val fileArr = ao.optJSONArray("fileList") ?: JSONArray()
+        if (ao.optInt("count", 0) == 0 && folderArr.length() == 0 && fileArr.length() == 0) return 0
+        if (folderArr.length() == 0 && fileArr.length() == 0) return 0
+
+        for (i in 0 until folderArr.length()) {
+            val o = folderArr.getJSONObject(i)
+            val id = Cloud189Protocol.optNonBlank(o, "id") ?: continue
+            val name = Cloud189Protocol.optNonBlank(o, "name") ?: continue
+            folders += RemoteFolder(id, name, Cloud189Protocol.optNonBlank(o, "parentId"))
+        }
+        for (i in 0 until fileArr.length()) {
+            val o = fileArr.getJSONObject(i)
+            val id = Cloud189Protocol.optNonBlank(o, "id") ?: continue
+            val name = Cloud189Protocol.optNonBlank(o, "name") ?: continue
+            val track = TrackSummary(
+                id = id,
+                name = name,
+                folderPath = resolvedFolderPath,
+                sizeBytes = o.optLong("size", 0L).coerceAtLeast(0L),
+                modifiedAt = Cloud189Protocol.optNonBlank(o, "lastOpTime")
+            )
+            when {
+                Cloud189Protocol.isAudioFile(name) -> audioFiles += track
+                Cloud189Protocol.isVideoFile(name) -> videoFiles += track
+                else -> otherFiles += track
+            }
+        }
+        return folderArr.length() + fileArr.length()
+    }
+
+    private fun finalizeFolderBrowsePayload(
+        targetId: String,
+        resolvedFolderName: String,
+        isRoot: Boolean,
+        folders: MutableList<RemoteFolder>,
+        audioFiles: MutableList<TrackSummary>,
+        videoFiles: MutableList<TrackSummary>,
+        otherFiles: MutableList<TrackSummary>
+    ): FolderBrowsePayload {
+        folders.sortBy { it.name.lowercase(Locale.ROOT) }
+        audioFiles.sortBy { it.name.lowercase(Locale.ROOT) }
+        videoFiles.sortBy { it.name.lowercase(Locale.ROOT) }
+        otherFiles.sortBy { it.name.lowercase(Locale.ROOT) }
+        val associatedAudio = Cloud189Protocol.associateSidecarFiles(audioFiles, otherFiles)
+        return FolderBrowsePayload(
+            currentFolderId = targetId,
+            currentFolderName = resolvedFolderName,
+            parentFolderId = null,
+            isRoot = isRoot,
+            folders = folders,
+            audioFiles = associatedAudio,
+            videoFiles = videoFiles,
+            otherFiles = otherFiles
+        )
+    }
+
+    private suspend fun sendGetSessionByAccessTokenRaw(
         accessToken: String,
-        fallbackRefreshToken: String,
-        fallbackAccountName: String?,
-        fallbackAccountKey: String? = null
-    ): Cloud189Protocol.ParsedSessionPayload {
+        appId: String
+    ): CloudHttpResponse {
         val query = buildQuery(
             clientSuffix() + listOf(
-                "appId" to Cloud189Constants.APP_ID,
+                "appId" to appId,
                 "accessToken" to accessToken
             )
         )
-        val resp = transport.send(
+        return transport.send(
             url = "${Cloud189Constants.API_URL}/getSessionForPC.action?$query",
             method = "GET",
             headers = mapOf(
@@ -653,9 +934,19 @@ class Cloud189Client(
                 "X-Request-ID" to UUID.randomUUID().toString()
             )
         )
+    }
+
+    private suspend fun exchangeAccessTokenUnlocked(
+        accessToken: String,
+        fallbackRefreshToken: String,
+        fallbackAccountName: String?,
+        fallbackAccountKey: String? = null,
+        appId: String = Cloud189Constants.APP_ID
+    ): Cloud189Protocol.ParsedSessionPayload {
+        val resp = sendGetSessionByAccessTokenRaw(accessToken = accessToken, appId = appId)
         if (resp.statusCode !in 200..299) {
             Cloud189Protocol.extractApiErrorMessage(resp.text)?.let { throw CloudTuneException(it) }
-            throw CloudTuneException("会话刷新失败 (HTTP ${resp.statusCode})")
+            throw CloudTuneException("会话刷新失败 (HTTP ${resp.statusCode})", httpStatusCode = resp.statusCode)
         }
         return Cloud189Protocol.parseSessionResponse(
             body = resp.text,
@@ -663,8 +954,277 @@ class Cloud189Client(
             fallbackAccessToken = accessToken,
             fallbackRefreshToken = fallbackRefreshToken,
             fallbackAccountName = fallbackAccountName,
-            fallbackAccountKey = fallbackAccountKey
+            fallbackAccountKey = fallbackAccountKey,
+            appId = appId
         )
+    }
+
+    private suspend fun refreshAccessTokenViaGateway(
+        refreshToken: String,
+        appId: String,
+        isStillValid: () -> Boolean
+    ): Pair<String, String> {
+        var lastResp: CloudHttpResponse? = null
+        for (attempt in 0 until 2) {
+            val resp = transport.send(
+                url = "${Cloud189Constants.AUTH_URL}/api/oauth2/refreshToken.do",
+                method = "POST",
+                headers = mapOf(
+                    "Accept" to "application/json;charset=UTF-8",
+                    "Referer" to Cloud189Constants.AUTH_REFERER,
+                    "Origin" to Cloud189Constants.AUTH_ORIGIN
+                ),
+                formBody = listOf(
+                    "clientId" to appId,
+                    "refreshToken" to refreshToken,
+                    "grantType" to "refresh_token",
+                    "format" to "json"
+                )
+            )
+            if (!isStillValid()) {
+                throw CloudTuneException("登录会话已变更，请重试")
+            }
+            if (resp.statusCode == 429) {
+                val retryHeader = Cloud189Protocol.headerValue(resp.headers, "Retry-After")
+                val retryAfter = Cloud189Protocol.parseRetryAfterSeconds(retryHeader)
+                if (attempt == 0 && retryAfter != null && retryAfter > 0.0 && retryAfter <= 5.0) {
+                    val waitMs = (retryAfter * 1000.0).roundToLong().coerceAtLeast(1L)
+                    sleepMillis(waitMs)
+                    if (!isStillValid()) {
+                        throw CloudTuneException("登录会话已变更，请重试")
+                    }
+                    continue
+                }
+                throw CloudTuneException(
+                    "请求失败 (HTTP 429): 刷新登录态触发限流，已保留本地凭据；请稍后重试或使用官方网页登录恢复",
+                    isSessionExpired = false,
+                    httpStatusCode = 429
+                )
+            }
+            lastResp = resp
+            break
+        }
+
+        val resp = lastResp ?: throw CloudTuneException(
+            "请求失败 (HTTP 429): 刷新登录态触发限流，已保留本地凭据；请稍后重试或使用官方网页登录恢复",
+            isSessionExpired = false,
+            httpStatusCode = 429
+        )
+        Cloud189Protocol.extractApiErrorMessage(resp.text)?.let { throw CloudTuneException(it) }
+        if (resp.statusCode !in 200..299) {
+            throw CloudTuneException("刷新登录态失败 (HTTP ${resp.statusCode})", httpStatusCode = resp.statusCode)
+        }
+        val json = runCatching { JSONObject(resp.text) }.getOrElse {
+            throw CloudTuneException("刷新登录态失败 (HTTP ${resp.statusCode})")
+        }
+        val accessToken = Cloud189Protocol.optNonBlank(json, "accessToken")
+            ?: throw CloudTuneException("刷新登录态失败，未拿到 accessToken")
+        val nextRefresh = Cloud189Protocol.optNonBlank(json, "refreshToken") ?: refreshToken
+        return accessToken to nextRefresh
+    }
+
+    private suspend fun sendSignedGetRaw(
+        sessionKey: String,
+        sessionSecret: String,
+        path: String,
+        query: List<Pair<String, String>>
+    ): CloudHttpResponse {
+        val fullQuery = buildQuery(clientSuffix() + query)
+        val fullUrl = "${Cloud189Constants.API_URL}$path?$fullQuery"
+        val dateHeader = Cloud189Protocol.formatHttpDate()
+        val (_, signature) = Cloud189Protocol.computeSignature(
+            sessionKey = sessionKey,
+            sessionSecret = sessionSecret,
+            method = "GET",
+            urlString = fullUrl,
+            dateHeader = dateHeader
+        )
+        return transport.send(
+            url = fullUrl,
+            method = "GET",
+            headers = mapOf(
+                "Accept" to "application/json;charset=UTF-8",
+                "Referer" to Cloud189Constants.REFERER,
+                "Date" to dateHeader,
+                "SessionKey" to sessionKey,
+                "X-Request-ID" to UUID.randomUUID().toString(),
+                "Signature" to signature
+            )
+        )
+    }
+
+    private suspend fun renewSessionSingleFlight(
+        failedEpoch: Int,
+        authCycle: Long,
+        failedSession: ActiveCloudSession
+    ) {
+        var existingDeferred: CompletableDeferred<Unit>? = null
+        var ownedDeferred: CompletableDeferred<Unit>? = null
+        synchronized(sessionLock) {
+            if (authCycleId != authCycle || activeSession == null) {
+                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+            }
+            if (sessionEpoch != failedEpoch) {
+                return
+            }
+            val current = inFlightRenewal
+            if (current != null && current.authCycle == authCycle && current.failedEpoch == failedEpoch) {
+                existingDeferred = current.deferred
+            } else {
+                val created = CompletableDeferred<Unit>()
+                inFlightRenewal = InFlightRenewal(authCycle, failedEpoch, created)
+                ownedDeferred = created
+            }
+        }
+
+        if (existingDeferred != null) {
+            existingDeferred!!.await()
+            synchronized(sessionLock) {
+                if (authCycleId != authCycle || activeSession == null) {
+                    throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+                }
+            }
+            return
+        }
+
+        val deferred = ownedDeferred!!
+        try {
+            performRuntimeSessionRenewal(
+                failedEpoch = failedEpoch,
+                authCycle = authCycle,
+                failedSession = failedSession
+            )
+            synchronized(sessionLock) {
+                if (inFlightRenewal?.deferred === deferred) {
+                    inFlightRenewal = null
+                }
+            }
+            deferred.complete(Unit)
+        } catch (t: Throwable) {
+            synchronized(sessionLock) {
+                if (inFlightRenewal?.deferred === deferred) {
+                    inFlightRenewal = null
+                }
+            }
+            deferred.completeExceptionally(t)
+            throw t
+        }
+    }
+
+    private suspend fun performRuntimeSessionRenewal(
+        failedEpoch: Int,
+        authCycle: Long,
+        failedSession: ActiveCloudSession
+    ) {
+        val fallbackCred = synchronized(sessionLock) {
+            if (authCycleId != authCycle || activeSession == null) {
+                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+            }
+            if (sessionEpoch != failedEpoch) {
+                return
+            }
+            persistedCredential
+        }
+        val appId = fallbackCred?.appId?.trim()?.takeIf { it.isNotEmpty() } ?: Cloud189Constants.APP_ID
+        val candidateAccess = failedSession.accessToken.trim().takeIf { it.isNotEmpty() }
+            ?: fallbackCred?.accessToken?.trim()?.takeIf { it.isNotEmpty() }
+        val candidateRefresh = fallbackCred?.refreshToken?.trim()?.takeIf { it.isNotEmpty() }
+        val accountName = failedSession.loginName ?: fallbackCred?.accountName
+        val accountKey = fallbackCred?.accountKey
+
+        if (candidateAccess == null && candidateRefresh == null) {
+            throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+        }
+
+        if (candidateAccess != null) {
+            val resp = sendGetSessionByAccessTokenRaw(accessToken = candidateAccess, appId = appId)
+            if (synchronized(sessionLock) { authCycleId != authCycle || sessionEpoch != failedEpoch }) {
+                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+            }
+            val body = resp.text
+            val apiErr = Cloud189Protocol.extractApiErrorMessage(body)
+            val isOpenTokenInvalid = Cloud189Protocol.isInvalidOpenTokenError(body) ||
+                (apiErr != null && Cloud189Protocol.isInvalidOpenTokenError(apiErr))
+            if (!isOpenTokenInvalid) {
+                if (resp.statusCode !in 200..299) {
+                    apiErr?.let { throw CloudTuneException(it) }
+                    throw CloudTuneException("会话刷新失败 (HTTP ${resp.statusCode})", httpStatusCode = resp.statusCode)
+                }
+                val refreshed = Cloud189Protocol.parseSessionResponse(
+                    body = body,
+                    statusCode = resp.statusCode,
+                    fallbackAccessToken = candidateAccess,
+                    fallbackRefreshToken = candidateRefresh.orEmpty(),
+                    fallbackAccountName = accountName,
+                    fallbackAccountKey = accountKey,
+                    appId = appId
+                )
+                val committedEpoch = synchronized(sessionLock) {
+                    if (sessionEpoch != failedEpoch || authCycleId != authCycle) {
+                        throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+                    }
+                    sessionEpoch += 1
+                    activeSession = refreshed.activeSession
+                    persistedCredential = refreshed.persistedCredential
+                    sessionEpoch
+                }
+                refreshed.persistedCredential?.let { cred ->
+                    onCredentialRefreshed?.invoke(cred, committedEpoch)
+                }
+                return
+            }
+            if (candidateRefresh == null) {
+                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+            }
+        }
+
+        val rt = candidateRefresh
+            ?: throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+        val (newAccess, nextRefresh) = refreshAccessTokenViaGateway(
+            refreshToken = rt,
+            appId = appId,
+            isStillValid = { synchronized(sessionLock) { authCycleId == authCycle && sessionEpoch == failedEpoch } }
+        )
+        val intermediateCred = PersistedRefreshCredential.createOrNull(
+            refreshToken = nextRefresh,
+            accountName = accountName,
+            accountKey = accountKey,
+            accessToken = newAccess,
+            sessionKey = null,
+            sessionSecret = null,
+            appId = appId
+        )
+        synchronized(sessionLock) {
+            if (authCycleId != authCycle || sessionEpoch != failedEpoch) {
+                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+            }
+            if (intermediateCred != null) {
+                persistedCredential = intermediateCred
+            }
+        }
+        if (intermediateCred != null) {
+            onCredentialRefreshed?.invoke(intermediateCred, failedEpoch)
+        }
+
+        val refreshed = exchangeAccessTokenUnlocked(
+            accessToken = newAccess,
+            fallbackRefreshToken = nextRefresh,
+            fallbackAccountName = accountName,
+            fallbackAccountKey = accountKey,
+            appId = appId
+        )
+        val committedEpoch = synchronized(sessionLock) {
+            if (sessionEpoch != failedEpoch || authCycleId != authCycle) {
+                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+            }
+            sessionEpoch += 1
+            activeSession = refreshed.activeSession
+            persistedCredential = refreshed.persistedCredential
+            sessionEpoch
+        }
+        refreshed.persistedCredential?.let { cred ->
+            onCredentialRefreshed?.invoke(cred, committedEpoch)
+        }
     }
 
     private suspend fun signedGetJson(path: String, query: List<Pair<String, String>>): JSONObject {
@@ -673,74 +1233,30 @@ class Cloud189Client(
                 val active = activeSession ?: throw CloudTuneException("请先登录天翼云盘")
                 Triple(active, sessionEpoch, authCycleId)
             }
-            val fullQuery = buildQuery(clientSuffix() + query)
-            val fullUrl = "${Cloud189Constants.API_URL}$path?$fullQuery"
-            val dateHeader = Cloud189Protocol.formatHttpDate()
-            val (_, signature) = Cloud189Protocol.computeSignature(
+            val resp = sendSignedGetRaw(
                 sessionKey = session.sessionKey,
                 sessionSecret = session.sessionSecret,
-                method = "GET",
-                urlString = fullUrl,
-                dateHeader = dateHeader
+                path = path,
+                query = query
             )
-            val resp = transport.send(
-                url = fullUrl,
-                method = "GET",
-                headers = mapOf(
-                    "Accept" to "application/json;charset=UTF-8",
-                    "Referer" to Cloud189Constants.REFERER,
-                    "Date" to dateHeader,
-                    "SessionKey" to session.sessionKey,
-                    "X-Request-ID" to UUID.randomUUID().toString(),
-                    "Signature" to signature
-                )
-            )
+            if (synchronized(sessionLock) { authCycleId != requestAuthCycle }) {
+                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+            }
             val body = resp.text
-            if (body.contains("userSessionBO is null") || body.contains("InvalidSessionKey")) {
-                if (attempt == 0 && session.accessToken.isNotEmpty()) {
-                    var shouldRetry = false
-                    mutex.withLock {
-                        var currentEpoch = 0
-                        var currentAuthCycle = 0L
-                        var currentActive: ActiveCloudSession? = null
-                        var fallbackCred: PersistedRefreshCredential? = null
-                        synchronized(sessionLock) {
-                            currentEpoch = sessionEpoch
-                            currentAuthCycle = authCycleId
-                            currentActive = activeSession
-                            fallbackCred = persistedCredential
-                        }
-                        if (currentAuthCycle != requestAuthCycle || currentActive == null) {
-                            shouldRetry = false
-                        } else if (currentEpoch != requestEpoch) {
-                            shouldRetry = true
-                        } else {
-                            val refreshed = exchangeAccessTokenUnlocked(
-                                accessToken = session.accessToken,
-                                fallbackRefreshToken = fallbackCred?.refreshToken.orEmpty(),
-                                fallbackAccountName = session.loginName,
-                                fallbackAccountKey = fallbackCred?.accountKey
-                            )
-                            synchronized(sessionLock) {
-                                if (sessionEpoch != requestEpoch || authCycleId != requestAuthCycle) {
-                                    throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
-                                }
-                                sessionEpoch += 1
-                                activeSession = refreshed.activeSession
-                                persistedCredential = refreshed.persistedCredential
-                            }
-                            shouldRetry = true
-                        }
-                    }
-                    if (shouldRetry) {
-                        continue
-                    }
+            if (Cloud189Protocol.isInvalidSessionKeyResponse(resp.statusCode, body)) {
+                if (attempt == 0) {
+                    renewSessionSingleFlight(
+                        failedEpoch = requestEpoch,
+                        authCycle = requestAuthCycle,
+                        failedSession = session
+                    )
+                    continue
                 }
                 throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
             }
             Cloud189Protocol.extractApiErrorMessage(body)?.let { throw CloudTuneException(it) }
             if (resp.statusCode !in 200..299) {
-                throw CloudTuneException("读取天翼云盘接口失败 (HTTP ${resp.statusCode})")
+                throw CloudTuneException("读取天翼云盘接口失败 (HTTP ${resp.statusCode})", httpStatusCode = resp.statusCode)
             }
             return runCatching { JSONObject(body) }.getOrElse {
                 throw CloudTuneException("读取天翼云盘接口失败 (HTTP ${resp.statusCode})")

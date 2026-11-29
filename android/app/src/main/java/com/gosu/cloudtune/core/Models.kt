@@ -83,29 +83,46 @@ data class ActiveCloudSession(
     }
 }
 
-/** Cold-start persisted credential. Only created when a non-empty refreshToken is present. */
+/** Cold-start persisted credential supporting 3-tier progressive session restoration. */
 data class PersistedRefreshCredential(
-    val refreshToken: String,
-    val accountName: String?,
-    val accountKey: String? = accountName
+    val refreshToken: String? = null,
+    val accountName: String? = null,
+    val accountKey: String? = accountName,
+    val accessToken: String? = null,
+    val sessionKey: String? = null,
+    val sessionSecret: String? = null,
+    val appId: String? = null
 ) {
     fun withAccountKey(key: String): PersistedRefreshCredential =
         copy(accountKey = key.trim().takeIf { it.isNotEmpty() } ?: accountKey)
 
     companion object {
         fun createOrNull(
-            refreshToken: String?,
-            accountName: String?,
-            accountKey: String? = null
+            refreshToken: String? = null,
+            accountName: String? = null,
+            accountKey: String? = null,
+            accessToken: String? = null,
+            sessionKey: String? = null,
+            sessionSecret: String? = null,
+            appId: String? = null
         ): PersistedRefreshCredential? {
-            val rt = refreshToken?.trim().orEmpty()
-            if (rt.isEmpty()) return null
+            val rt = refreshToken?.trim()?.takeIf { it.isNotEmpty() }
+            val at = accessToken?.trim()?.takeIf { it.isNotEmpty() }
+            val rawSk = sessionKey?.trim()?.takeIf { it.isNotEmpty() }
+            val rawSs = sessionSecret?.trim()?.takeIf { it.isNotEmpty() }
+            val (sk, ss) = if (rawSk != null && rawSs != null) rawSk to rawSs else null to null
+            if (rt == null && at == null && sk == null) return null
+            val normAppId = appId?.trim()?.takeIf { it.isNotEmpty() }
             val normName = accountName?.trim()?.takeIf { it.isNotEmpty() }
             val normKey = accountKey?.trim()?.takeIf { it.isNotEmpty() } ?: normName
             return PersistedRefreshCredential(
                 refreshToken = rt,
                 accountName = normName,
-                accountKey = normKey
+                accountKey = normKey,
+                accessToken = at,
+                sessionKey = sk,
+                sessionSecret = ss,
+                appId = normAppId
             )
         }
     }
@@ -126,13 +143,69 @@ data class TrackSummary(
     val name: String,
     val folderPath: String,
     val sizeBytes: Long,
-    val modifiedAt: String? = null
+    val modifiedAt: String? = null,
+    val title: String? = null,
+    val artist: String? = null,
+    val album: String? = null,
+    val durationSeconds: Double? = null,
+    val qualityBadge: String? = null,
+    val coverFileId: String? = null,
+    val lyricsFileId: String? = null
 ) {
     val fileExtensionUpper: String
         get() = Cloud189Protocol.fileExtensionUpper(name)
 
     val isLosslessAudio: Boolean
         get() = Cloud189Protocol.isLosslessAudioFile(name)
+
+    val displayTitle: String
+        get() = title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: Cloud189Protocol.cleanedDisplayTitle(name)
+
+    val displayArtist: String?
+        get() = artist?.trim()?.takeIf { it.isNotEmpty() }
+
+    val displayAlbum: String
+        get() = album?.trim()?.takeIf { it.isNotEmpty() }
+            ?: folderPath.split('/')
+                .map { it.trim() }
+                .lastOrNull { it.isNotEmpty() }
+            ?: "CloudTune"
+
+    companion object {
+        fun mergeCachedMetadata(
+            fresh: List<TrackSummary>,
+            cached: List<TrackSummary>
+        ): List<TrackSummary> {
+            if (fresh.isEmpty() || cached.isEmpty()) return fresh
+            val cachedById = LinkedHashMap<String, TrackSummary>(cached.size)
+            for (item in cached) {
+                cachedById.putIfAbsent(item.id, item)
+            }
+            return fresh.map { item ->
+                val old = cachedById[item.id]
+                if (old == null || old.sizeBytes != item.sizeBytes || old.modifiedAt != item.modifiedAt) {
+                    item
+                } else {
+                    item.copy(
+                        title = item.title?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: old.title?.trim()?.takeIf { it.isNotEmpty() },
+                        artist = item.artist?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: old.artist?.trim()?.takeIf { it.isNotEmpty() },
+                        album = item.album?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: old.album?.trim()?.takeIf { it.isNotEmpty() },
+                        durationSeconds = item.durationSeconds ?: old.durationSeconds,
+                        qualityBadge = item.qualityBadge?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: old.qualityBadge?.trim()?.takeIf { it.isNotEmpty() },
+                        coverFileId = item.coverFileId?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: old.coverFileId?.trim()?.takeIf { it.isNotEmpty() },
+                        lyricsFileId = item.lyricsFileId?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: old.lyricsFileId?.trim()?.takeIf { it.isNotEmpty() }
+                    )
+                }
+            }
+        }
+    }
 }
 
 data class FolderBrowsePayload(
@@ -213,6 +286,7 @@ data class QueueStepResult(
 )
 
 object PlaybackQueueResolver {
+    const val RESTART_THRESHOLD_SECONDS: Double = 3.5
     fun buildShuffleOrder(tracks: List<TrackSummary>, anchorTrackId: String?): List<String> {
         if (tracks.isEmpty()) return emptyList()
         val ids = tracks.map { it.id }.toMutableList()
@@ -288,8 +362,10 @@ object PlaybackQueueResolver {
         shuffleOrderIds: List<String>,
         loopMode: LoopMode,
         precomputedOrdered: List<TrackSummary>? = null,
-        orderedIndexById: Map<String, Int>? = null
+        orderedIndexById: Map<String, Int>? = null,
+        currentTimeSeconds: Double = 0.0
     ): Boolean {
+        if (currentTrack != null && currentTimeSeconds >= RESTART_THRESHOLD_SECONDS) return true
         val ordered = precomputedOrdered ?: orderedBaseTracks(libraryTracks, shuffle, shuffleOrderIds)
         if (ordered.isEmpty()) return currentTrack != null && loopMode == LoopMode.ONE
         val currentId = currentTrack?.id ?: return true

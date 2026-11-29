@@ -27,6 +27,7 @@ import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.gosu.cloudtune.MainActivity
 import com.gosu.cloudtune.R
+import com.gosu.cloudtune.core.Cloud189Protocol
 import com.gosu.cloudtune.ui.CloudTuneAppRuntime
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -85,48 +86,6 @@ object AudioMetadataHelper {
     const val MAX_HIRES_ARTWORK_BYTES = 1_048_576
     private const val RICH_PREFIX_READ_CAP_BYTES = 4 * 1024 * 1024
     private const val TRAILING_MOOV_MAX_BYTES = 16 * 1024 * 1024
-
-    private val trackNumberPatterns = listOf(
-        Regex("""^\d{1,2}\s*[-.]\s*\d{1,3}(?:\s*[.、\-–—_]\s*|\s+)"""),
-        Regex("""^\d{1,3}\s*[.、]\s*"""),
-        Regex("""^\d{1,3}\s*[-–—]\s+"""),
-        Regex("""^\d{1,3}\s+[-–—]\s*"""),
-        Regex("""^0\d{1,2}(?:\s+|[-_]\s*)""")
-    )
-
-    fun cleanedTrackTitle(fileName: String): String {
-        val trimmedInput = fileName.trim()
-        if (trimmedInput.isEmpty()) return ""
-        val slashIdx = max(trimmedInput.lastIndexOf('/'), trimmedInput.lastIndexOf('\\'))
-        val lastComp = if (slashIdx >= 0 && slashIdx < trimmedInput.lastIndex) {
-            trimmedInput.substring(slashIdx + 1).trim().ifEmpty { trimmedInput }
-        } else {
-            trimmedInput
-        }
-        val dotIdx = lastComp.lastIndexOf('.')
-        val withoutExt = if (dotIdx > 0 && dotIdx < lastComp.lastIndex) {
-            val ext = lastComp.substring(dotIdx + 1)
-            val lowerExt = ext.lowercase(Locale.ROOT)
-            val isExt = lowerExt == "3gp" || lowerExt == "3g2" ||
-                (ext.length in 2..5 && ext[0].isLetter() && ext[0].code < 128 && ext.all { it.isLetterOrDigit() && it.code < 128 })
-            if (isExt) lastComp.substring(0, dotIdx).trim() else lastComp
-        } else {
-            lastComp
-        }
-
-        var cleaned = withoutExt
-        for (pattern in trackNumberPatterns) {
-            val m = pattern.find(cleaned)
-            if (m != null) {
-                val candidate = cleaned.substring(m.range.last + 1).trim()
-                if (candidate.isNotEmpty()) {
-                    cleaned = candidate
-                    break
-                }
-            }
-        }
-        return cleaned.ifEmpty { withoutExt }
-    }
 
     fun formatSampleRateKHz(hz: Int): String {
         if (hz <= 0) return ""
@@ -338,7 +297,7 @@ object AudioMetadataHelper {
             raw.artist != null ||
             raw.album != null ||
             raw.embeddedLyrics != null
-        val defaultTitle = fallbackTitle?.takeIf { it.isNotEmpty() } ?: cleanedTrackTitle(fileName)
+        val defaultTitle = fallbackTitle?.takeIf { it.isNotEmpty() } ?: Cloud189Protocol.cleanedDisplayTitle(fileName)
         val defaultAlbum = fallbackAlbum.ifEmpty { "CloudTune" }
         val extracted = ExtractedAudioMetadata(
             title = raw.title?.takeIf { it.isNotEmpty() } ?: defaultTitle,
@@ -368,7 +327,7 @@ object AudioMetadataHelper {
         fallbackAlbum: String
     ): ExtractedAudioMetadata {
         val resolvedFallbackTitle = fallbackTitle.ifEmpty {
-            localFile?.name?.let(::cleanedTrackTitle).orEmpty()
+            localFile?.name?.let(Cloud189Protocol::cleanedDisplayTitle).orEmpty()
         }
         val resolvedFallbackAlbum = fallbackAlbum.ifEmpty { "CloudTune" }
         if (localFile == null || !localFile.isFile || localFile.length() <= 0L) {
@@ -1477,7 +1436,6 @@ data class LyricsDocument(
 
     companion object {
         val empty = LyricsDocument(isSynchronized = false, lines = emptyList(), offsetSeconds = 0.0)
-        val EMPTY: LyricsDocument = empty
     }
 }
 
@@ -1687,7 +1645,6 @@ data class ArtworkPalette(
             secondary = ArtworkRGBColor(0x0D / 255.0, 0x26 / 255.0, 0x20 / 255.0),
             accent = ArtworkRGBColor(0x58 / 255.0, 0xA8 / 255.0, 0x8F / 255.0)
         )
-        val EMERALD_STUDIO_DEFAULT: ArtworkPalette = emeraldStudioDefault
     }
 }
 

@@ -16,7 +16,7 @@ package func cloudTuneResolvedDisplayTitle(for viewModel: CloudTuneViewModel) ->
            let explicitTrackTitle = viewModel.currentTrack?.title?.trimmedNilIfEmpty {
             return explicitTrackTitle
         }
-        let cleaned = AudioMetadataReader.cleanedTrackTitle(fromFileName: rawMetaTitle)
+        let cleaned = Cloud189Protocol.cleanedDisplayTitle(fromFileName: rawMetaTitle)
         if !cleaned.isEmpty {
             return cleaned
         }

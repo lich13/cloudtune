@@ -313,7 +313,7 @@ class AuthAndRecoveryTest {
             transport = sfTransport,
             onCredentialRefreshed = { refreshed, _ -> refreshedCreds.add(refreshed) }
         )
-        sfClient.exchangeRedirectForSession("https://m.cloud.189.cn/cb?paras=sf")
+        sfClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=sf")
 
         val urls = (1..5).map { idx ->
             async { sfClient.resolveDownloadUrl("track-$idx") }
@@ -359,7 +359,7 @@ class AuthAndRecoveryTest {
             }
         }
         val client = Cloud189Client(pageTransport)
-        client.exchangeRedirectForSession("https://m.cloud.189.cn/cb?paras=1")
+        client.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=1")
         val browse = client.listRemoteFolder("album-dir", "Chopin", "我的云盘/Classical/Chopin")
         val byId = browse.audioFiles.associateBy { it.id }
 

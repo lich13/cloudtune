@@ -373,10 +373,11 @@ class MediaAndLyricsTest {
 
     @Test
     fun verifyBinaryPrefixTruncationDualArtworkResolutionAndRichExtract() {
-        assertEquals("Goldberg Variations, BWV 988 - Aria", AudioMetadataHelper.cleanedTrackTitle("01. Goldberg Variations, BWV 988 - Aria.flac"))
-        assertEquals("Waltz for Debby", AudioMetadataHelper.cleanedTrackTitle("02 - Waltz for Debby.mp3"))
-        assertEquals("Summer (Live)", AudioMetadataHelper.cleanedTrackTitle("1-03 Summer (Live).m4a"))
-        assertEquals("Clair de Lune, L. 75 No. 3", AudioMetadataHelper.cleanedTrackTitle("04. Clair de Lune, L. 75 No. 3.wav"))
+        assertEquals("Goldberg Variations, BWV 988 - Aria", Cloud189Protocol.cleanedDisplayTitle("01. Goldberg Variations, BWV 988 - Aria.flac"))
+        assertEquals("Waltz for Debby", Cloud189Protocol.cleanedDisplayTitle("02 - Waltz for Debby.mp3"))
+        assertEquals("Summer (Live)", Cloud189Protocol.cleanedDisplayTitle("1-03 Summer (Live).m4a"))
+        assertEquals("Clair de Lune, L. 75 No. 3", Cloud189Protocol.cleanedDisplayTitle("04. Clair de Lune, L. 75 No. 3.wav"))
+        assertEquals("2025 室内乐现场录音", Cloud189Protocol.cleanedDisplayTitle("2025 室内乐现场录音.flac"))
 
         for (len in listOf(0, 1, 3, 7, 15)) {
             val tiny = AudioMetadataHelper.parsePrefixBytes(ByteArray(len) { 0xFF.toByte() }, "01. Tiny.flac")

@@ -126,6 +126,12 @@ internal enum class DraftSyncScope {
     ALL
 }
 
+private object DefaultCredentialStoreSentinel : CredentialStore {
+    override fun loadCredential(): com.gosu.cloudtune.core.PersistedRefreshCredential? = null
+    override fun saveCredential(credential: com.gosu.cloudtune.core.PersistedRefreshCredential) = Unit
+    override fun clearCredential() = Unit
+}
+
 /**
  * Application/service-scoped runtime keeping `LocalStreamServer`, `MediaController`,
  * unified queue state, lifecycle-safe video `ExoPlayer`, and lockscreen callbacks alive.
@@ -137,15 +143,25 @@ class CloudTuneAppRuntime(
     val accountStore: AccountStore = AccountStore(
         appContext?.applicationContext?.filesDir ?: File(System.getProperty("java.io.tmpdir"), "cloudtune-android")
     ),
-    val credentialStore: CredentialStore? = appContext?.applicationContext?.let {
-        runCatching { EncryptedCredentialStore(it) }.getOrNull()
-    },
+    credentialStore: CredentialStore? = DefaultCredentialStoreSentinel,
     val limiter: GlobalTransferLimiter = GlobalTransferLimiter(maxPermits = 8),
     val enableLiveLoops: Boolean = true,
     dispatcher: CoroutineDispatcher = if (appContext != null) Dispatchers.Main.immediate else Dispatchers.Unconfined,
     private val ioDispatcher: CoroutineDispatcher = if (appContext != null) Dispatchers.IO else Dispatchers.Unconfined
 ) {
     private val appCtx: Context? = appContext?.applicationContext
+    private var credentialStoreInitError: String? = null
+    val credentialStore: CredentialStore? = if (credentialStore !== DefaultCredentialStoreSentinel) {
+        credentialStore
+    } else {
+        appCtx?.let { ctx ->
+            runCatching { EncryptedCredentialStore(ctx) }
+                .onFailure { err ->
+                    credentialStoreInitError = "初始化安全凭据存储失败：${err.message ?: err.javaClass.simpleName}"
+                }
+                .getOrNull()
+        }
+    }
     private val uiPrefs = appCtx?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val scope = CoroutineScope(SupervisorJob() + dispatcher)
 
@@ -207,14 +223,6 @@ class CloudTuneAppRuntime(
         internal set
     var searchQuery by mutableStateOf("")
     var libraryViewMode by mutableStateOf(LibraryViewMode.LIST)
-
-    var breadcrumbs: List<BreadcrumbItem>
-        get() = cloudBrowser.breadcrumbs
-        internal set(value) { cloudBrowser = cloudBrowser.copy(breadcrumbs = value) }
-
-    var browser: FolderBrowsePayload?
-        get() = cloudBrowser.payload
-        internal set(value) { cloudBrowser = cloudBrowser.copy(payload = value) }
 
     // Playback & unified queue state
     var activeTrack by mutableStateOf<TrackSummary?>(null)
@@ -280,6 +288,7 @@ class CloudTuneAppRuntime(
         cloudClient.resolveDownloadUrl(trackId)
     }
 
+    private var streamServerInitError: String? = null
     internal val streamServer: LocalStreamServer? = if (enableLiveLoops) {
         runCatching {
             LocalStreamServer(
@@ -302,8 +311,16 @@ class CloudTuneAppRuntime(
                     }
                 }
             )
+        }.onFailure { err ->
+            streamServerInitError = "本地流媒体代理启动失败：${err.message ?: err.javaClass.simpleName}"
         }.getOrNull()
     } else null
+
+    init {
+        (streamServerInitError ?: credentialStoreInitError)?.let { errMsg ->
+            setStatus(errMsg, StatusKind.ERROR)
+        }
+    }
 
     private val sidecarOpener = HttpUrlConnectionStreamOpener()
     private val hasAndroidContext: Boolean = appCtx != null
@@ -719,11 +736,17 @@ class CloudTuneAppRuntime(
             draftSync = DraftSyncScope.CACHE_LIMIT_ONLY
         ) { prev -> prev.copy(cacheLimitMb = parsed) }
         if (ok && cm != null) {
-            val prunedUsage = runCatching {
+            runCatching {
                 withContext(ioDispatcher) { cm.pruneToLimit(parsed * 1024L * 1024L) }
-            }.getOrNull()
-            if (prunedUsage != null && isAuthenticated && activeAccountKey == expectedAccount && cm === cacheManager) {
-                cacheUsageBytes = prunedUsage
+            }.onSuccess { prunedUsage ->
+                if (isAuthenticated && activeAccountKey == expectedAccount && cm === cacheManager) {
+                    cacheUsageBytes = prunedUsage
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                if (isAuthenticated && activeAccountKey == expectedAccount && cm === cacheManager) {
+                    setStatus("清理超限缓存失败：${err.message ?: "磁盘访问异常"}", StatusKind.ERROR)
+                }
             }
         }
         return ok
@@ -805,6 +828,7 @@ class CloudTuneAppRuntime(
         var selfDeferred: Deferred<Unit>? = null
         val created = scope.async {
             var hadStoredCredential = false
+            var credentialReadFailed = false
             try {
                 if (pendingCleanup != null) {
                     try {
@@ -815,8 +839,15 @@ class CloudTuneAppRuntime(
                     }
                 }
                 if (!isActive || authEpoch != expectedAuthEpoch || isAuthenticated) return@async
-                val stored = withContext(ioDispatcher) {
-                    if (authEpoch == expectedAuthEpoch) credentialStore?.loadCredential() else null
+                val stored = try {
+                    withContext(ioDispatcher) {
+                        if (authEpoch == expectedAuthEpoch) credentialStore?.loadCredential() else null
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    credentialReadFailed = true
+                    throw e
                 } ?: run {
                     if (authEpoch == expectedAuthEpoch) {
                         canRetryStoredSessionRestore = false
@@ -909,7 +940,7 @@ class CloudTuneAppRuntime(
                 if (authEpoch == expectedAuthEpoch) {
                     isAuthenticated = false
                     val sessionExpired = (e as? CloudTuneException)?.isSessionExpired == true
-                    canRetryStoredSessionRestore = hadStoredCredential && !sessionExpired
+                    canRetryStoredSessionRestore = (hadStoredCredential || credentialReadFailed) && !sessionExpired
                     setStatus(e.message, StatusKind.ERROR)
                 }
             } finally {
@@ -2201,6 +2232,18 @@ class CloudTuneAppRuntime(
                             expectedGen = expectedGen,
                             cm = cm
                         )
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        if (
+                            isActive &&
+                            isAuthenticated &&
+                            authEpoch == capturedEpoch &&
+                            activeAccountKey == expectedAccount &&
+                            playbackGeneration == expectedGen &&
+                            currentTrackId == track.id
+                        ) {
+                            setStatus("加载外挂歌词失败：${err.message ?: err.javaClass.simpleName}", StatusKind.ERROR)
+                        }
                     }.getOrNull()
                     if (lrcBytes != null && lrcBytes.isNotEmpty()) {
                         val parsedDoc = withContext(ioDispatcher) { LyricsParser.parse(lrcBytes) }
@@ -2241,6 +2284,18 @@ class CloudTuneAppRuntime(
                             expectedGen = expectedGen,
                             cm = cm
                         )
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        if (
+                            isActive &&
+                            isAuthenticated &&
+                            authEpoch == capturedEpoch &&
+                            activeAccountKey == expectedAccount &&
+                            playbackGeneration == expectedGen &&
+                            currentTrackId == track.id
+                        ) {
+                            setStatus("加载外挂封面失败：${err.message ?: err.javaClass.simpleName}", StatusKind.ERROR)
+                        }
                     }.getOrNull()
                     if (covBytes != null && covBytes.isNotEmpty()) {
                         val (bmp, palette, compactThumb) = withContext(ioDispatcher) {
@@ -3395,9 +3450,7 @@ class CloudTuneViewModel(
         accountStore: AccountStore = AccountStore(
             appContext?.applicationContext?.filesDir ?: File(System.getProperty("java.io.tmpdir"), "cloudtune-android")
         ),
-        credentialStore: CredentialStore? = appContext?.applicationContext?.let {
-            runCatching { EncryptedCredentialStore(it) }.getOrNull()
-        },
+        credentialStore: CredentialStore? = DefaultCredentialStoreSentinel,
         limiter: GlobalTransferLimiter = GlobalTransferLimiter(maxPermits = 8),
         enableLiveLoops: Boolean = true
     ) : this(

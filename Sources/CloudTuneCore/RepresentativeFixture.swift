@@ -98,33 +98,3 @@ public struct RepresentativeFixture: Codable, Equatable, Sendable {
     }
 }
 #endif
-
-package enum CloudTuneFormatters {
-    package static func formatBytes(_ value: UInt64) -> String {
-        if value == 0 { return "0 MB" }
-        let units = ["B", "KB", "MB", "GB", "TB"]
-        var size = Double(value)
-        var index = 0
-        while size >= 1024.0 && index < units.count - 1 {
-            size /= 1024.0
-            index += 1
-        }
-        if index > 1 {
-            return String(format: "%.1f %@", size, units[index])
-        }
-        return String(format: "%.0f %@", size, units[index])
-    }
-
-    package static func formatClock(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "00:00" }
-        let total = Int(seconds.rounded(.down))
-        let mins = total / 60
-        let secs = total % 60
-        return String(format: "%02d:%02d", mins, secs)
-    }
-
-    package static func formatPercent(transferred: UInt64, total: UInt64?) -> Double? {
-        guard let total, total > 0 else { return nil }
-        return min(100.0, (Double(transferred) / Double(total)) * 100.0)
-    }
-}

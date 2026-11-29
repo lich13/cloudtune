@@ -317,10 +317,6 @@ private final class UpstreamSessionMultiplexer: NSObject, URLSessionDataDelegate
         return created
     }
 
-    var activeTaskCount: Int {
-        lock.withLock { contextsByTaskID.count }
-    }
-
     func openStream(
         url: URL,
         rangeHeader: String?,
@@ -417,10 +413,6 @@ package struct URLSessionUpstreamStreamFetcher: UpstreamStreamFetcher {
     ) {
         self.highWaterMarkBytes = highWaterMarkBytes
         self.lowWaterMarkBytes = lowWaterMarkBytes
-    }
-
-    package static var activePooledTaskCount: Int {
-        UpstreamSessionMultiplexer.shared.activeTaskCount
     }
 
     package func openStream(url: URL, rangeHeader: String?) async throws -> (

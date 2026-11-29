@@ -50,22 +50,7 @@ package enum CredentialIssue: Equatable, Sendable {
 package protocol KeychainBackend: Sendable {
     func readCredential() -> KeychainLoadResult
     func saveCredential(_ credential: PersistedRefreshCredential) throws
-    func deleteCredential()
     func deleteCredentialVerified() throws
-    func hasStoredCredential() -> Bool
-}
-
-package extension KeychainBackend {
-    func deleteCredentialVerified() throws {
-        deleteCredential()
-    }
-
-    func hasStoredCredential() -> Bool {
-        if case .found = readCredential() {
-            return true
-        }
-        return false
-    }
 }
 
 /// Pure state machine governing Keychain access classification, DarkWake deferral protection,
@@ -142,28 +127,11 @@ package struct CredentialStateMachine: Sendable {
         isKnownMissing = false
     }
 
-    package mutating func clear(backend: KeychainBackend) {
-        backend.deleteCredential()
-        cachedCredential = nil
-        activeIssue = nil
-        isKnownMissing = true
-    }
-
     package mutating func clearVerified(backend: KeychainBackend) throws {
         try backend.deleteCredentialVerified()
         cachedCredential = nil
         activeIssue = nil
         isKnownMissing = true
-    }
-
-    package func hasPersistedCredential(backend: KeychainBackend) -> Bool {
-        if cachedCredential != nil {
-            return true
-        }
-        if isKnownMissing {
-            return false
-        }
-        return backend.hasStoredCredential()
     }
 }
 
@@ -216,15 +184,6 @@ package struct SystemKeychainBackend: KeychainBackend {
         guard addStatus == errSecSuccess else {
             throw CloudTuneError.storageError("无法保存登录凭据到钥匙串 (OSStatus \(addStatus))")
         }
-    }
-
-    package func deleteCredential() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        _ = SecItemDelete(query as CFDictionary)
     }
 
     package func deleteCredentialVerified() throws {
@@ -403,14 +362,6 @@ package struct MacFileCredentialBackend: KeychainBackend, Sendable {
         }
     }
 
-    package func hasStoredCredential() -> Bool {
-        FileManager.default.fileExists(atPath: credentialFileURL.path)
-    }
-
-    package func deleteCredential() {
-        try? deleteCredentialVerified()
-    }
-
     package func deleteCredentialVerified() throws {
         let targetPath = credentialFileURL.path
         let res = targetPath.withCString { Darwin.unlink($0) }
@@ -465,10 +416,6 @@ package final class InMemoryKeychainBackend: KeychainBackend, @unchecked Sendabl
         lock.withLock { simulatedDeleteError = error }
     }
 
-    package func hasStoredCredential() -> Bool {
-        lock.withLock { stored != nil }
-    }
-
     package func readCredential() -> KeychainLoadResult {
         lock.withLock {
             _readCallCount += 1
@@ -488,16 +435,6 @@ package final class InMemoryKeychainBackend: KeychainBackend, @unchecked Sendabl
                 throw simulatedSaveError
             }
             stored = credential
-            nextReadOverride = nil
-        }
-    }
-
-    package func deleteCredential() {
-        lock.withLock {
-            if simulatedDeleteError != nil {
-                return
-            }
-            stored = nil
             nextReadOverride = nil
         }
     }

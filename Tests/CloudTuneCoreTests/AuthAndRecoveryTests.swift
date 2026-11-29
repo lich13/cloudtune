@@ -51,7 +51,6 @@ struct AuthAndRecoveryTests {
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
         let backend = MacFileCredentialBackend(rootDirectory: tempRoot)
-        #expect(backend.hasStoredCredential() == false)
         #expect(backend.readCredential() == .notFound)
 
         let credV1 = try #require(PersistedRefreshCredential(
@@ -64,7 +63,7 @@ struct AuthAndRecoveryTests {
             accountKey: "acct_alice"
         ))
         try backend.saveCredential(credV1)
-        #expect(backend.hasStoredCredential() == true)
+        #expect(backend.readCredential() == .found(credV1))
 
         var dirStat = stat()
         #expect(Darwin.lstat(backend.authDirectory.path, &dirStat) == 0)
@@ -112,21 +111,22 @@ struct AuthAndRecoveryTests {
         #expect(reloadedBackend.readCredential() == .notFound)
 
         try backend.deleteCredentialVerified()
-        #expect(backend.hasStoredCredential() == false)
+        #expect(backend.readCredential() == .notFound)
         try backend.deleteCredentialVerified() // idempotent on ENOENT
 
         #if DEBUG
         let mem = InMemoryKeychainBackend(credV1, simulatedDeleteError: CloudTuneError.storageError("disk locked"))
         var machine = CredentialStateMachine()
         _ = machine.load(isInteractiveGUI: true, backend: mem)
-        #expect(machine.hasPersistedCredential(backend: mem) == true)
+        #expect(machine.cachedCredential == credV1)
         #expect(throws: CloudTuneError.self) {
             try machine.clearVerified(backend: mem)
         }
         #expect(machine.cachedCredential == credV1)
         mem.setDeleteError(nil)
         try machine.clearVerified(backend: mem)
-        #expect(machine.hasPersistedCredential(backend: mem) == false)
+        #expect(machine.cachedCredential == nil)
+        #expect(mem.readCredential() == .notFound)
         #endif
     }
 
@@ -432,7 +432,7 @@ struct AuthAndRecoveryTests {
         await sfClient.setOnCredentialRefreshed { cred, _ in
             await barrier.recordRefreshed(cred)
         }
-        _ = try await sfClient.exchangeRedirectForSession(redirectURL: "https://m.cloud.189.cn/cb?paras=sf")
+        _ = try await sfClient.exchangeRedirectForSessionWithEpoch(redirectURL: "https://m.cloud.189.cn/cb?paras=sf")
 
         let resolvedURLs = try await withThrowingTaskGroup(of: URL.self) { group in
             for idx in 1...5 {
@@ -484,7 +484,7 @@ struct AuthAndRecoveryTests {
             return CloudHTTPResponse(statusCode: 200, body: data2, finalURL: url)
         }
         let client = Cloud189Client(transport: pageTransport)
-        _ = try await client.exchangeRedirectForSession(redirectURL: "https://m.cloud.189.cn/cb?paras=1")
+        _ = try await client.exchangeRedirectForSessionWithEpoch(redirectURL: "https://m.cloud.189.cn/cb?paras=1")
         let browse = try await client.listRemoteFolder(folderId: "album-dir", folderName: "Chopin", folderPath: "我的云盘/Classical/Chopin")
         let byId = Dictionary(uniqueKeysWithValues: browse.audioFiles.map { ($0.id, $0) })
 

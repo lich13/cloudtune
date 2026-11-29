@@ -8,7 +8,10 @@ enum class LoopMode(val wireValue: String) {
     ONE("one");
 
     companion object {
-        fun fromWire(raw: String?): LoopMode = entries.firstOrNull { it.wireValue == raw } ?: ALL
+        fun fromWire(raw: String?): LoopMode {
+            val clean = raw?.trim()?.lowercase(Locale.ROOT)
+            return entries.firstOrNull { it.wireValue == clean } ?: ALL
+        }
     }
 }
 

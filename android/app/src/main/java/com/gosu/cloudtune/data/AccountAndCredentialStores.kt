@@ -44,20 +44,45 @@ interface CredentialStore {
 
 class EncryptedCredentialStore(context: Context) : CredentialStore {
     private val file = AtomicFile(File(context.applicationContext.noBackupFilesDir, "cloudtune-session.enc"))
-    private val keyStore: KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private val alias = "com.gosu.cloudtune.master_session_key"
     private val lock = Any()
+    private var cachedKeyStore: KeyStore? = null
+
+    private fun openKeyStore(): KeyStore {
+        cachedKeyStore?.let { return it }
+        return KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.also {
+            cachedKeyStore = it
+        }
+    }
 
     override fun loadCredential(): PersistedRefreshCredential? = synchronized(lock) {
         if (!file.baseFile.exists()) return null
-        return runCatching {
-            val secret = keyStore.getKey(alias, null) as? SecretKey ?: return null
-            val obj = JSONObject(file.openRead().use { it.readBytes().toString(Charsets.UTF_8) })
-            val iv = Base64.decode(obj.getString("iv"), Base64.NO_WRAP)
-            val ct = Base64.decode(obj.getString("ct"), Base64.NO_WRAP)
+        val rawEnvelope = try {
+            file.openRead().use { it.readBytes().toString(Charsets.UTF_8) }
+        } catch (e: Exception) {
+            throw CloudTuneException("读取本地登录凭据文件失败：${e.message ?: e.javaClass.simpleName}")
+        }
+        val (iv, ct) = try {
+            val obj = JSONObject(rawEnvelope)
+            Base64.decode(obj.getString("iv"), Base64.NO_WRAP) to Base64.decode(obj.getString("ct"), Base64.NO_WRAP)
+        } catch (_: Exception) {
+            return null
+        }
+        val secret = try {
+            openKeyStore().getKey(alias, null) as? SecretKey
+        } catch (e: Exception) {
+            throw CloudTuneException("访问系统安全密钥库失败：${e.message ?: e.javaClass.simpleName}")
+        } ?: throw CloudTuneException("本地安全密钥已失效，请重新登录", isSessionExpired = true)
+
+        val plainText = try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, secret, GCMParameterSpec(128, iv))
-            val plain = JSONObject(cipher.doFinal(ct).toString(Charsets.UTF_8))
+            cipher.doFinal(ct).toString(Charsets.UTF_8)
+        } catch (e: Exception) {
+            throw CloudTuneException("解密本地登录凭据失败：${e.message ?: e.javaClass.simpleName}")
+        }
+        return runCatching {
+            val plain = JSONObject(plainText)
             PersistedRefreshCredential.createOrNull(
                 refreshToken = Cloud189Protocol.optNonBlank(plain, "refreshToken"),
                 accountName = Cloud189Protocol.optNonBlank(plain, "accountName"),
@@ -115,6 +140,7 @@ class EncryptedCredentialStore(context: Context) : CredentialStore {
     }
 
     private fun getOrCreateKey(): SecretKey {
+        val keyStore = openKeyStore()
         (keyStore.getKey(alias, null) as? SecretKey)?.let { return it }
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
             init(

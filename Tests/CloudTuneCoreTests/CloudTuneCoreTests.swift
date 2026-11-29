@@ -709,8 +709,8 @@ struct CloudTuneCoreTests {
         try Data("precious".utf8).write(to: childInsideDir)
 
         await #expect(throws: CloudTuneError.self) {
-            _ = try await store.exportStagedFile(
-                stagedFileURL: staged,
+            _ = try await store.exportStagedParts(
+                partURLs: [staged],
                 relativeSubpath: "Collision.flac",
                 explicitDirectoryURL: exportDir,
                 for: "alice@example.invalid"
@@ -725,8 +725,8 @@ struct CloudTuneCoreTests {
         let missingStaged = root.appendingPathComponent("nonexistent-source.flac")
 
         await #expect(throws: CloudTuneError.self) {
-            _ = try await store.exportStagedFile(
-                stagedFileURL: missingStaged,
+            _ = try await store.exportStagedParts(
+                partURLs: [missingStaged],
                 relativeSubpath: "Existing.flac",
                 explicitDirectoryURL: exportDir,
                 for: "alice@example.invalid"
@@ -735,8 +735,8 @@ struct CloudTuneCoreTests {
         #expect(try Data(contentsOf: existingTarget) == oldContent)
 
         // 3) Valid staged replacement atomically updates target and leaves no temporary sibling files
-        let replacedURL = try await store.exportStagedFile(
-            stagedFileURL: staged,
+        let replacedURL = try await store.exportStagedParts(
+            partURLs: [staged],
             relativeSubpath: "Existing.flac",
             explicitDirectoryURL: exportDir,
             for: "alice@example.invalid"
@@ -750,8 +750,8 @@ struct CloudTuneCoreTests {
         #expect(Cloud189Protocol.sanitizeFileName(".") == "_")
         let parentCanary = exportDir.deletingLastPathComponent().appendingPathComponent("cloudtune-outside-\(UUID().uuidString).flac")
         defer { try? FileManager.default.removeItem(at: parentCanary) }
-        let safeExported = try await store.exportStagedFile(
-            stagedFileURL: staged,
+        let safeExported = try await store.exportStagedParts(
+            partURLs: [staged],
             relativeSubpath: "../../\(parentCanary.lastPathComponent)",
             explicitDirectoryURL: exportDir,
             for: "alice@example.invalid"
@@ -819,13 +819,13 @@ struct CloudTuneCoreTests {
         }
 
         let gateway502Client = Cloud189Client(transport: MockTransport(statusCode: 502, bodyText: "{}"))
-        _ = try await gateway502Client.exchangeRedirectForSession(redirectURL: "https://m.cloud.189.cn/cb?paras=1")
+        _ = try await gateway502Client.exchangeRedirectForSessionWithEpoch(redirectURL: "https://m.cloud.189.cn/cb?paras=1")
         await #expect(throws: CloudTuneError.self) {
             _ = try await gateway502Client.listRemoteFolder(folderId: nil)
         }
 
         let missingAOClient = Cloud189Client(transport: MockTransport(statusCode: 200, bodyText: #"{"res_code":0}"#))
-        _ = try await missingAOClient.exchangeRedirectForSession(redirectURL: "https://m.cloud.189.cn/cb?paras=1")
+        _ = try await missingAOClient.exchangeRedirectForSessionWithEpoch(redirectURL: "https://m.cloud.189.cn/cb?paras=1")
         await #expect(throws: CloudTuneError.self) {
             _ = try await missingAOClient.scanMusicLibrary(folderId: "f1", folderName: "Music")
         }
@@ -1381,11 +1381,12 @@ struct CloudTuneCoreTests {
         )
         try mp3Bytes.write(to: mp3URL, options: .atomic)
 
-        let parsedMeta = await AudioMetadataReader.readMetadata(
+        let parsedMeta = await AudioMetadataReader.readRichMetadata(
             from: mp3URL,
             fallbackTitle: "Fallback",
-            fallbackAlbum: "FallbackAlbum"
-        )
+            fallbackAlbum: "FallbackAlbum",
+            maxArtworkPixelSize: 1024
+        ).nowPlaying
         #expect(parsedMeta.title == "Nocturne Op.9 No.2")
         #expect(parsedMeta.artist == "Frederic Chopin")
         #expect(parsedMeta.album == "Complete Nocturnes")
@@ -1458,12 +1459,12 @@ struct CloudTuneCoreTests {
 
         let staleCred = try #require(PersistedRefreshCredential(refreshToken: "rt_stale", accountName: "stale_restore@example.invalid"))
         let restoreTask = Task {
-            try await client.restoreFromRefreshCredential(staleCred)
+            try await client.restoreSessionWithEpoch(staleCred)
         }
         await transport.waitUntilEnteredRefresh()
 
-        // Newer interactive web login completes while restoreFromRefreshCredential is suspended
-        _ = try await client.exchangeRedirectForSession(redirectURL: "https://m.cloud.189.cn/cb?paras=fresh")
+        // Newer interactive web login completes while restoreSessionWithEpoch is suspended
+        _ = try await client.exchangeRedirectForSessionWithEpoch(redirectURL: "https://m.cloud.189.cn/cb?paras=fresh")
         let freshEpoch = await client.currentSessionEpoch
         #expect(freshEpoch == 1)
         #expect(await client.activeSession?.loginName == "fresh_login@example.invalid")
@@ -2024,7 +2025,7 @@ struct CloudTuneCoreTests {
         }
         let scanTransport = ConcurrencyTrackingTransport()
         let scanClient = Cloud189Client(transport: scanTransport)
-        _ = try await scanClient.exchangeRedirectForSession(redirectURL: "https://m.cloud.189.cn/cb?paras=1")
+        _ = try await scanClient.exchangeRedirectForSessionWithEpoch(redirectURL: "https://m.cloud.189.cn/cb?paras=1")
         let scanned = try await scanClient.scanAllFiles(folderId: "root", folderName: "BoxSet")
         let observedPeak = await scanTransport.peak
         #expect(observedPeak <= 4)

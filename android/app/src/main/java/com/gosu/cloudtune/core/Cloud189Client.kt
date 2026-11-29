@@ -305,12 +305,6 @@ class Cloud189Client(
         transport.importCookieHeader(domainUrl, cookieHeader)
     }
 
-    /** Cold-start restoration: only sets `activeSession` AFTER network exchange succeeds. */
-    suspend fun restoreFromRefreshCredential(
-        credential: PersistedRefreshCredential
-    ): Cloud189Protocol.ParsedSessionPayload =
-        restoreFromRefreshCredentialWithEpoch(credential).first
-
     suspend fun restoreFromRefreshCredentialWithEpoch(
         credential: PersistedRefreshCredential
     ): Pair<Cloud189Protocol.ParsedSessionPayload, Int> {
@@ -646,10 +640,7 @@ class Cloud189Client(
         QrLoginStart(qrContent = uuid, message = "请使用天翼云盘 App 扫码，并在手机端确认登录")
     }
 
-    suspend fun pollQrLogin(): QrPollResponse =
-        pollQrLoginWithEpoch().first
-
-    internal suspend fun pollQrLoginWithEpoch(): Pair<QrPollResponse, Int?> = mutex.withLock {
+    suspend fun pollQrLoginWithEpoch(): Pair<QrPollResponse, Int?> = mutex.withLock {
         val (pending, startEpoch) = synchronized(sessionLock) {
             (pendingQr ?: throw CloudTuneException("请先生成二维码，再轮询登录状态")) to sessionEpoch
         }
@@ -703,10 +694,7 @@ class Cloud189Client(
         }
     }
 
-    suspend fun exchangeRedirectForSession(redirectUrl: String): Cloud189Protocol.ParsedSessionPayload =
-        exchangeRedirectForSessionWithEpoch(redirectUrl).first
-
-    internal suspend fun exchangeRedirectForSessionWithEpoch(
+    suspend fun exchangeRedirectForSessionWithEpoch(
         redirectUrl: String
     ): Pair<Cloud189Protocol.ParsedSessionPayload, Int> = mutex.withLock {
         val startEpoch = synchronized(sessionLock) { sessionEpoch }

@@ -86,57 +86,6 @@ package enum AudioMetadataReader {
     private static let richPrefixReadCapBytes = 4 * 1024 * 1024
     private static let trailingMoovMaxBytes = 16 * 1024 * 1024
 
-    package static func cleanedTrackTitle(fromFileName rawFileName: String) -> String {
-        let trimmedInput = rawFileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedInput.isEmpty else { return "" }
-
-        let lastComponent: String = {
-            if let slashIdx = trimmedInput.lastIndex(where: { $0 == "/" || $0 == "\\" }) {
-                let tail = String(trimmedInput[trimmedInput.index(after: slashIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !tail.isEmpty { return tail }
-            }
-            return trimmedInput
-        }()
-
-        let withoutExt: String = {
-            guard let dotIdx = lastComponent.lastIndex(of: "."), dotIdx > lastComponent.startIndex else {
-                return lastComponent
-            }
-            let ext = String(lastComponent[lastComponent.index(after: dotIdx)...])
-            let lowerExt = ext.lowercased()
-            let isLikelyExtension: Bool = {
-                if lowerExt == "3gp" || lowerExt == "3g2" { return true }
-                guard (2...5).contains(ext.count),
-                      let first = ext.unicodeScalars.first,
-                      CharacterSet.letters.contains(first),
-                      first.isASCII else {
-                    return false
-                }
-                return ext.unicodeScalars.allSatisfy { $0.isASCII && CharacterSet.alphanumerics.contains($0) }
-            }()
-            return isLikelyExtension ? String(lastComponent[..<dotIdx]).trimmingCharacters(in: .whitespacesAndNewlines) : lastComponent
-        }()
-
-        let patterns = [
-            #"^\d{1,2}\s*[-.]\s*\d{1,3}(?:\s*[.、\-–—_]\s*|\s+)"#,
-            #"^\d{1,3}\s*[.、]\s*"#,
-            #"^\d{1,3}\s*[-–—]\s+"#,
-            #"^\d{1,3}\s+[-–—]\s*"#,
-            #"^0\d{1,2}(?:\s+|[-_]\s*)"#
-        ]
-        var cleaned = withoutExt
-        for pattern in patterns {
-            if let range = cleaned.range(of: pattern, options: .regularExpression) {
-                let candidate = String(cleaned[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !candidate.isEmpty {
-                    cleaned = candidate
-                    break
-                }
-            }
-        }
-        return cleaned.isEmpty ? withoutExt : cleaned
-    }
-
     package static func formatSampleRateKHz(_ hz: Int) -> String {
         guard hz > 0 else { return "" }
         if hz % 1000 == 0 {
@@ -160,23 +109,6 @@ package enum AudioMetadataReader {
         return codec
     }
 
-    package static func readMetadata(
-        from fileURL: URL,
-        fallbackTitle: String,
-        fallbackAlbum: String
-    ) async -> NowPlayingMetadata {
-        let resolvedFallback = fallbackTitle.isEmpty
-            ? fileURL.deletingPathExtension().lastPathComponent
-            : fallbackTitle
-        let rich = await readRichMetadata(
-            from: fileURL,
-            fallbackTitle: resolvedFallback,
-            fallbackAlbum: fallbackAlbum,
-            maxArtworkPixelSize: 1024
-        )
-        return rich.nowPlaying
-    }
-
     package static func readRichMetadata(
         from fileURL: URL,
         fallbackTitle: String,
@@ -184,7 +116,7 @@ package enum AudioMetadataReader {
         maxArtworkPixelSize: Int = 1600
     ) async -> (nowPlaying: NowPlayingMetadata, parsed: ParsedAudioMetadata) {
         let defaultTitle = fallbackTitle.isEmpty
-            ? cleanedTrackTitle(fromFileName: fileURL.lastPathComponent)
+            ? Cloud189Protocol.cleanedDisplayTitle(fromFileName: fileURL.lastPathComponent)
             : fallbackTitle
         let defaultAlbum = fallbackAlbum.isEmpty ? "CloudTune" : fallbackAlbum
         var parsed = ParsedAudioMetadata()

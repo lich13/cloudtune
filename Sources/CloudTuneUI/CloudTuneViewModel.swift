@@ -2438,7 +2438,13 @@ public final class CloudTuneViewModel {
                   self.activeAccountKey == expectedAccount else {
                 return
             }
-            try? await self.accountStore.saveLibrary(self.tracks, for: expectedAccount)
+            do {
+                try await self.accountStore.saveLibrary(self.tracks, for: expectedAccount)
+            } catch {
+                if self.isAuthenticated, self.activeAccountKey == expectedAccount {
+                    self.setStatus("保存曲库元数据失败：\(error.localizedDescription)", kind: .error)
+                }
+            }
         }
     }
 
@@ -2554,6 +2560,16 @@ public final class CloudTuneViewModel {
                 }
                 lrcData = downloaded
             } catch {
+                if !(error is CancellationError),
+                   !Task.isCancelled,
+                   self.sidecarGeneration == sidecarGen,
+                   self.authGeneration == expectedAuthGen,
+                   self.isAuthenticated,
+                   self.activeAccountKey == expectedAccount,
+                   self.currentTrackId == trackId,
+                   self.statusKind != .error {
+                    self.setStatus("外挂歌词加载失败：\(error.localizedDescription)", kind: .error)
+                }
                 return
             }
         }
@@ -2629,6 +2645,16 @@ public final class CloudTuneViewModel {
                 }
                 coverData = compacted
             } catch {
+                if !(error is CancellationError),
+                   !Task.isCancelled,
+                   self.sidecarGeneration == sidecarGen,
+                   self.authGeneration == expectedAuthGen,
+                   self.isAuthenticated,
+                   self.activeAccountKey == expectedAccount,
+                   self.currentTrackId == trackId,
+                   self.statusKind != .error {
+                    self.setStatus("外挂封面加载失败：\(error.localizedDescription)", kind: .error)
+                }
                 return
             }
         }

@@ -416,11 +416,11 @@ struct MediaAndLyricsTests {
     @Test("Binary prefix parser handles FLAC, ID3v2.4 UTF-16/USLT/APIC, WAV, M4A ALAC/AAC, track title cleaning & 4 KB truncation safely")
     func verifyBinaryPrefixAndRichFileParsing() async throws {
         // 1) Track title cleaning
-        #expect(AudioMetadataReader.cleanedTrackTitle(fromFileName: "01. Goldberg Variations, BWV 988 - Aria.flac") == "Goldberg Variations, BWV 988 - Aria")
-        #expect(AudioMetadataReader.cleanedTrackTitle(fromFileName: "02 - Waltz for Debby.mp3") == "Waltz for Debby")
-        #expect(AudioMetadataReader.cleanedTrackTitle(fromFileName: "1-03 Summer (Live).m4a") == "Summer (Live)")
-        #expect(AudioMetadataReader.cleanedTrackTitle(fromFileName: "04. Clair de Lune, L. 75 No. 3.wav") == "Clair de Lune, L. 75 No. 3")
-        #expect(AudioMetadataReader.cleanedTrackTitle(fromFileName: "2025 室内乐现场录音.flac") == "2025 室内乐现场录音")
+        #expect(Cloud189Protocol.cleanedDisplayTitle(fromFileName: "01. Goldberg Variations, BWV 988 - Aria.flac") == "Goldberg Variations, BWV 988 - Aria")
+        #expect(Cloud189Protocol.cleanedDisplayTitle(fromFileName: "02 - Waltz for Debby.mp3") == "Waltz for Debby")
+        #expect(Cloud189Protocol.cleanedDisplayTitle(fromFileName: "1-03 Summer (Live).m4a") == "Summer (Live)")
+        #expect(Cloud189Protocol.cleanedDisplayTitle(fromFileName: "04. Clair de Lune, L. 75 No. 3.wav") == "Clair de Lune, L. 75 No. 3")
+        #expect(Cloud189Protocol.cleanedDisplayTitle(fromFileName: "2025 室内乐现场录音.flac") == "2025 室内乐现场录音")
 
         // Tiny / degenerate prefix safety (never crashes)
         for len in [0, 1, 3, 7, 15] {

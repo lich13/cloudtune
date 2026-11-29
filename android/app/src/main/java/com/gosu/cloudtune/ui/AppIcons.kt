@@ -404,19 +404,4 @@ object AppIcons {
             }
         }.build()
     }
-
-    val SpeakerMuted: ImageVector by lazy {
-        ImageVector.Builder("SpeakerMuted", 24.dp, 24.dp, 24f, 24f).apply {
-            path(
-                stroke = SolidColor(Color.Black),
-                strokeLineWidth = 2f,
-                strokeLineCap = StrokeCap.Round,
-                strokeLineJoin = StrokeJoin.Round
-            ) {
-                moveTo(4f, 9.5f); lineTo(8f, 9.5f); lineTo(13f, 5.5f); lineTo(13f, 18.5f); lineTo(8f, 14.5f); lineTo(4f, 14.5f); close()
-                moveTo(16.5f, 9.5f); lineTo(21f, 14.5f)
-                moveTo(21f, 9.5f); lineTo(16.5f, 14.5f)
-            }
-        }.build()
-    }
 }

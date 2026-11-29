@@ -540,9 +540,9 @@ class Cloud189ProtocolAndProxyTest {
         )
         client.importWebCookies("https://open.e.189.cn", "SONORK=sonork_01")
         client.importWebCookies("https://cloud.189.cn", "SESSIONID=sess_cloud_01")
-        val exchanged = client.exchangeRedirectForSession(
+        val exchanged = client.exchangeRedirectForSessionWithEpoch(
             "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=CB_01"
-        )
+        ).first
         assertEquals("sk_web", exchanged.activeSession.sessionKey)
         assertEquals("alice@example.invalid", client.accountName)
         assertNotNull(capturedApiCookieHeader)
@@ -695,7 +695,7 @@ class Cloud189ProtocolAndProxyTest {
         )
 
         val client502 = mockClientReturning(502, "{}")
-        client502.exchangeRedirectForSession("https://m.cloud.189.cn/cb?paras=1")
+        client502.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=1")
         var threw502 = false
         try {
             client502.listRemoteFolder(null)
@@ -705,7 +705,7 @@ class Cloud189ProtocolAndProxyTest {
         assertTrue(threw502)
 
         val clientMissingAo = mockClientReturning(200, """{"res_code":0}""")
-        clientMissingAo.exchangeRedirectForSession("https://m.cloud.189.cn/cb?paras=1")
+        clientMissingAo.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=1")
         var threwMissingAo = false
         try {
             clientMissingAo.scanMusicLibrary("f1", "Music")
@@ -936,7 +936,7 @@ class Cloud189ProtocolAndProxyTest {
             // 1) Two accounts omitting loginName get display "天翼云盘用户" with distinct storage keys
             sessionIdx.set(1)
             runtime.completeEmbeddedWebLogin("https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=1", emptyMap())
-            awaitUntil { runtime.isAuthenticated && runtime.browser != null }
+            awaitUntil { runtime.isAuthenticated && runtime.cloudBrowser.payload != null }
             assertEquals("天翼云盘用户", runtime.accountName)
             val key1 = runtime.accountStorageKey
             assertNotNull("key1 should be assigned", key1)
@@ -946,7 +946,7 @@ class Cloud189ProtocolAndProxyTest {
             runtime.logout()
             sessionIdx.set(2)
             runtime.completeEmbeddedWebLogin("https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=2", emptyMap())
-            awaitUntil { runtime.isAuthenticated && runtime.browser != null }
+            awaitUntil { runtime.isAuthenticated && runtime.cloudBrowser.payload != null }
             val key2 = runtime.accountStorageKey
             assertNotNull("key2 should be assigned", key2)
             assertFalse("key1 and key2 must differ: $key1 vs $key2", key1 == key2)
@@ -954,15 +954,15 @@ class Cloud189ProtocolAndProxyTest {
 
             // 2) Real subfolder names & distinct relative export subpaths
             runtime.browseTo("cd1", listOf(BreadcrumbItem.ROOT, BreadcrumbItem("cd1", "CD 1")))
-            awaitUntil { runtime.browser?.currentFolderId == "cd1" }
-            assertEquals("CD 1", runtime.browser?.currentFolderName)
-            assertEquals("CD 1", runtime.browser?.audioFiles?.firstOrNull()?.folderPath)
+            awaitUntil { runtime.cloudBrowser.payload?.currentFolderId == "cd1" }
+            assertEquals("CD 1", runtime.cloudBrowser.payload?.currentFolderName)
+            assertEquals("CD 1", runtime.cloudBrowser.payload?.audioFiles?.firstOrNull()?.folderPath)
 
             runtime.enqueueCurrentFolderDownloadWithExporter { _, subpath, _, _ -> subpath }
             awaitUntil { runtime.downloadTransfers.any { it.path == "CD 1/01. Song.flac" } }
             runtime.browseTo("cd2", listOf(BreadcrumbItem.ROOT, BreadcrumbItem("cd2", "CD 2")))
-            awaitUntil { runtime.browser?.currentFolderId == "cd2" }
-            assertEquals("CD 2", runtime.browser?.currentFolderName)
+            awaitUntil { runtime.cloudBrowser.payload?.currentFolderId == "cd2" }
+            assertEquals("CD 2", runtime.cloudBrowser.payload?.currentFolderName)
             runtime.enqueueCurrentFolderDownloadWithExporter { _, subpath, _, _ -> subpath }
             awaitUntil { runtime.downloadTransfers.any { it.path == "CD 2/01. Song.flac" } }
             val queuedPaths = runtime.downloadTransfers.mapNotNull { it.path }.toSet()
@@ -1409,13 +1409,13 @@ class Cloud189ProtocolAndProxyTest {
                     override fun clearCookies() {}
                 }
             )
-            epochClient.exchangeRedirectForSession("https://m.cloud.189.cn/cb?paras=alice")
+            epochClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=alice")
             val aliceEpoch = epochClient.sessionEpoch
             assertTrue(epochClient.isAuthenticated)
             assertEquals("alice@example.invalid", epochClient.accountName)
 
             currentLogin.set("bob@example.invalid")
-            epochClient.exchangeRedirectForSession("https://m.cloud.189.cn/cb?paras=bob")
+            epochClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=bob")
             val bobEpoch = epochClient.sessionEpoch
             assertTrue(bobEpoch > aliceEpoch)
             assertEquals("bob@example.invalid", epochClient.accountName)
@@ -2333,7 +2333,7 @@ class Cloud189ProtocolAndProxyTest {
             override fun clearCookies() = Unit
         })
 
-        val s1 = client.exchangeRedirectForSession("https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=anon1")
+        val (s1, _) = client.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=anon1")
         assertNull(s1.activeSession.loginName)
 
         val staleRequest = async(Dispatchers.IO) {
@@ -2343,7 +2343,7 @@ class Cloud189ProtocolAndProxyTest {
 
         // Switch to a DIFFERENT anonymous account (also loginName == null) while staleRequest is in flight
         client.clearSessionImmediate()
-        val s2 = client.exchangeRedirectForSession("https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=anon2")
+        val (s2, _) = client.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=anon2")
         assertNull(s2.activeSession.loginName)
 
         allowFirstListReturn.complete(Unit)

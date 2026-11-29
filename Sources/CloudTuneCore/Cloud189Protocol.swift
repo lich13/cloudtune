@@ -123,12 +123,14 @@ package enum Cloud189Protocol {
             return f
         }
     }()
-    private static let trackPrefixSeparatorRegex = try! NSRegularExpression(
-        pattern: #"^(?:\d{1,2}-)?\d{1,3}\s*[._\-–—)]+\s*(.+)$"#
-    )
-    private static let trackPrefixZeroPaddedRegex = try! NSRegularExpression(
-        pattern: #"^(?:\d{1,2}-\d{1,3}|0\d{1,2})\s+(.+)$"#
-    )
+    private static let trackNumberPrefixRegexes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"^\d{1,2}\s*[-.]\s*\d{1,3}(?:\s*[.、\-–—_]\s*|\s+)"#),
+        try! NSRegularExpression(pattern: #"^\d{1,3}\s*[.、)]\s*"#),
+        try! NSRegularExpression(pattern: #"^\d{1,3}\s*[-–—]\s+"#),
+        try! NSRegularExpression(pattern: #"^\d{1,3}\s+[-–—]\s*"#),
+        try! NSRegularExpression(pattern: #"^\d{1,3}\s*[._\-–—)]+\s*(?=\D)"#),
+        try! NSRegularExpression(pattern: #"^0\d{1,2}(?:\s+|[-_]\s*)"#)
+    ]
     private static let qrPollDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -542,35 +544,53 @@ package enum Cloud189Protocol {
     }
 
     package static func cleanedDisplayTitle(fromFileName fileName: String) -> String {
-        let trimmed = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return fileName }
-        let stem: String
-        if let dotIndex = trimmed.lastIndex(of: "."),
-           dotIndex > trimmed.startIndex,
-           dotIndex < trimmed.index(before: trimmed.endIndex) {
-            let ext = trimmed[trimmed.index(after: dotIndex)...]
-            if !ext.contains("/") && !ext.contains("\\") {
-                stem = String(trimmed[..<dotIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
-            } else {
-                stem = trimmed
-            }
-        } else {
-            stem = trimmed
-        }
-        guard !stem.isEmpty else { return trimmed }
+        let trimmedInput = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedInput.isEmpty else { return "" }
 
-        for regex in [trackPrefixSeparatorRegex, trackPrefixZeroPaddedRegex] {
-            let nsRange = NSRange(stem.startIndex..<stem.endIndex, in: stem)
-            if let match = regex.firstMatch(in: stem, range: nsRange),
-               match.numberOfRanges > 1,
-               let groupRange = Range(match.range(at: 1), in: stem) {
-                let candidate = String(stem[groupRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let lastComponent: String = {
+            if let slashIdx = trimmedInput.lastIndex(where: { $0 == "/" || $0 == "\\" }) {
+                let tail = String(trimmedInput[trimmedInput.index(after: slashIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tail.isEmpty { return tail }
+            }
+            return trimmedInput
+        }()
+
+        let withoutExt: String = {
+            guard let dotIdx = lastComponent.lastIndex(of: "."),
+                  dotIdx > lastComponent.startIndex,
+                  dotIdx < lastComponent.index(before: lastComponent.endIndex) else {
+                return lastComponent
+            }
+            let ext = String(lastComponent[lastComponent.index(after: dotIdx)...])
+            let lowerExt = ext.lowercased()
+            let isLikelyExtension: Bool = {
+                if lowerExt == "3gp" || lowerExt == "3g2" { return true }
+                guard (2...5).contains(ext.count),
+                      let first = ext.unicodeScalars.first,
+                      CharacterSet.letters.contains(first),
+                      first.isASCII else {
+                    return false
+                }
+                return ext.unicodeScalars.allSatisfy { $0.isASCII && CharacterSet.alphanumerics.contains($0) }
+            }()
+            if isLikelyExtension {
+                let candidate = String(lastComponent[..<dotIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                return candidate.isEmpty ? lastComponent : candidate
+            }
+            return lastComponent
+        }()
+
+        let fullNSRange = NSRange(withoutExt.startIndex..<withoutExt.endIndex, in: withoutExt)
+        for regex in trackNumberPrefixRegexes {
+            if let match = regex.firstMatch(in: withoutExt, range: fullNSRange),
+               let prefixRange = Range(match.range, in: withoutExt) {
+                let candidate = String(withoutExt[prefixRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !candidate.isEmpty {
                     return candidate
                 }
             }
         }
-        return stem
+        return withoutExt
     }
 
     private static let sidecarImageExtensions: Set<String> = ["jpg", "jpeg", "png", "webp"]

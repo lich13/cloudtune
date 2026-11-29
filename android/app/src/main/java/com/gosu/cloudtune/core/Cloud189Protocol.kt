@@ -64,8 +64,14 @@ object Cloud189Protocol {
         DateTimeFormatter.ofPattern("EEE MMM ppd HH:mm:ss yyyy", Locale.US).withZone(ZoneOffset.UTC)
     )
 
-    private val trackPrefixSeparatorRegex = Regex("""^(?:\d{1,2}-)?\d{1,3}\s*[._\-–—)]+\s*(.+)$""")
-    private val trackPrefixZeroPaddedRegex = Regex("""^(?:\d{1,2}-\d{1,3}|0\d{1,2})\s+(.+)$""")
+    private val trackNumberPrefixRegexes = listOf(
+        Regex("""^\d{1,2}\s*[-.]\s*\d{1,3}(?:\s*[.、\-–—_]\s*|\s+)"""),
+        Regex("""^\d{1,3}\s*[.、)]\s*"""),
+        Regex("""^\d{1,3}\s*[-–—]\s+"""),
+        Regex("""^\d{1,3}\s+[-–—]\s*"""),
+        Regex("""^\d{1,3}\s*[._\-–—)]+\s*(?=\D)"""),
+        Regex("""^0\d{1,2}(?:\s+|[-_]\s*)""")
+    )
 
     private val qrPollDateFormatter = DateTimeFormatter
         .ofPattern("yyyy-MM-ddHH:mm:ss.SSS", Locale.US)
@@ -481,29 +487,35 @@ object Cloud189Protocol {
     }
 
     fun cleanedDisplayTitle(fileName: String): String {
-        val trimmed = fileName.trim()
-        if (trimmed.isEmpty()) return fileName
-        val dot = trimmed.lastIndexOf('.')
-        val stem = if (dot > 0 && dot < trimmed.lastIndex) {
-            val ext = trimmed.substring(dot + 1)
-            if (!ext.contains('/') && !ext.contains('\\')) {
-                trimmed.substring(0, dot).trim()
-            } else {
-                trimmed
-            }
+        val trimmedInput = fileName.trim()
+        if (trimmedInput.isEmpty()) return ""
+        val slashIdx = maxOf(trimmedInput.lastIndexOf('/'), trimmedInput.lastIndexOf('\\'))
+        val lastComp = if (slashIdx >= 0 && slashIdx < trimmedInput.lastIndex) {
+            trimmedInput.substring(slashIdx + 1).trim().ifEmpty { trimmedInput }
         } else {
-            trimmed
+            trimmedInput
         }
-        if (stem.isEmpty()) return trimmed
+        val dotIdx = lastComp.lastIndexOf('.')
+        val withoutExt = if (dotIdx > 0 && dotIdx < lastComp.lastIndex) {
+            val ext = lastComp.substring(dotIdx + 1)
+            val lowerExt = ext.lowercase(Locale.ROOT)
+            val isExt = lowerExt == "3gp" || lowerExt == "3g2" ||
+                (ext.length in 2..5 && ext[0].isLetter() && ext[0].code < 128 && ext.all { it.isLetterOrDigit() && it.code < 128 })
+            if (isExt) lastComp.substring(0, dotIdx).trim().ifEmpty { lastComp } else lastComp
+        } else {
+            lastComp
+        }
 
-        for (regex in listOf(trackPrefixSeparatorRegex, trackPrefixZeroPaddedRegex)) {
-            val match = regex.matchEntire(stem)
-            val candidate = match?.groupValues?.getOrNull(1)?.trim()
-            if (!candidate.isNullOrEmpty()) {
-                return candidate
+        for (pattern in trackNumberPrefixRegexes) {
+            val match = pattern.find(withoutExt)
+            if (match != null) {
+                val candidate = withoutExt.substring(match.range.last + 1).trim()
+                if (candidate.isNotEmpty()) {
+                    return candidate
+                }
             }
         }
-        return stem
+        return withoutExt
     }
 
     private val SIDECAR_IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")

@@ -162,15 +162,10 @@ package actor CacheStore {
     }
 
     @discardableResult
-    package func evictIfNeeded(limitBytes: UInt64, extraProtected: Set<String> = []) throws -> UInt64 {
+    package func pruneToLimit(limitBytes: UInt64, extraProtected: Set<String> = []) throws -> UInt64 {
         let usage = evictIfNeededInternal(limitBytes: limitBytes, extraProtected: extraProtected)
         try flushIndexNow()
         return usage
-    }
-
-    @discardableResult
-    package func pruneToLimit(limitBytes: UInt64, extraProtected: Set<String> = []) throws -> UInt64 {
-        try evictIfNeeded(limitBytes: limitBytes, extraProtected: extraProtected)
     }
 
     package func clearAll() throws {

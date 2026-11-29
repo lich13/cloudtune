@@ -242,24 +242,6 @@ package actor AccountScopedStore {
         )
     }
 
-    /// Exports a verified staged file into the user-selected folder using security-scoped bookmark + NSFileCoordinator.
-    package func exportStagedFile(
-        stagedFileURL: URL,
-        relativeSubpath: String,
-        explicitDirectoryURL: URL? = nil,
-        manifestBookmarkData: Data? = nil,
-        for accountId: String
-    ) async throws -> URL {
-        try await exportStagedParts(
-            partURLs: [stagedFileURL],
-            expectedTotalBytes: nil,
-            relativeSubpath: relativeSubpath,
-            explicitDirectoryURL: explicitDirectoryURL,
-            manifestBookmarkData: manifestBookmarkData,
-            for: accountId
-        )
-    }
-
     private func resolveExportDirectoryURL(
         explicitDirectoryURL: URL?,
         manifestBookmarkData: Data?,
@@ -498,13 +480,13 @@ package actor AccountScopedStore {
         } else if let legacyRoot {
             rawCandidates = [legacyRoot]
         } else {
-            var defaults: [URL] = [
-                rootDirectory,
-                URL(fileURLWithPath: "/Applications/CloudTune.app/Contents/MacOS/data", isDirectory: true)
-            ]
+            var defaults: [URL] = [rootDirectory]
+            #if os(macOS)
+            defaults.append(URL(fileURLWithPath: "/Applications/CloudTune.app/Contents/MacOS/data", isDirectory: true))
             if let appSupport = try? fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false) {
                 defaults.append(appSupport.appendingPathComponent("com.cloudtune.desktop", isDirectory: true))
             }
+            #endif
             rawCandidates = defaults
         }
 

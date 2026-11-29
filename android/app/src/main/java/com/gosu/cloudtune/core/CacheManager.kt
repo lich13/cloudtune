@@ -174,9 +174,6 @@ class CacheManager(
         usage
     }
 
-    fun evictIfNeeded(limitBytes: Long, extraProtected: Set<String> = emptySet()): Long =
-        pruneToLimit(limitBytes, extraProtected)
-
     fun clearAll() {
         synchronized(lock) {
             for ((trackId, entry) in entries.entries.toList()) {

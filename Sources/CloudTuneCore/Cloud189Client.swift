@@ -277,11 +277,6 @@ package actor Cloud189Client {
         await transport.importCookies(cookies)
     }
 
-    /// Cold-start session restoration: only sets `activeSession` AFTER network exchange succeeds.
-    package func restoreFromRefreshCredential(_ credential: PersistedRefreshCredential) async throws -> Cloud189Protocol.ParsedSessionPayload {
-        try await restoreSessionWithEpoch(credential).payload
-    }
-
     package func restoreSessionWithEpoch(
         _ credential: PersistedRefreshCredential
     ) async throws -> (payload: Cloud189Protocol.ParsedSessionPayload, epoch: UInt64) {
@@ -651,11 +646,6 @@ package actor Cloud189Client {
         case .waitingScan, .waitingConfirm:
             return parsed
         }
-    }
-
-    @discardableResult
-    package func exchangeRedirectForSession(redirectURL: String) async throws -> Cloud189Protocol.ParsedSessionPayload {
-        try await exchangeRedirectForSessionWithEpoch(redirectURL: redirectURL).payload
     }
 
     @discardableResult

@@ -229,18 +229,18 @@ struct CloudTuneCoreTests {
 
         // 6c) Playback fallback & global remote permit policy parity against protocol-vectors.json
         let fallbackBlock = try #require(root["playbackFallbackPolicy"] as? [String: Any])
-        let largeThreshold = UInt64(try #require(fallbackBlock["largeTrackThresholdBytes"] as? Int))
+        let streamCacheDownloadsFirst = try #require(fallbackBlock["streamCacheDownloadsBeforePlayback"] as? Bool)
         let maxRemotePermits = try #require(fallbackBlock["globalMaxRemotePermits"] as? Int)
         let sampleLargeBytes = UInt64(try #require(fallbackBlock["sampleLargeTrackBytes"] as? Int))
         let sampleSmallBytes = UInt64(try #require(fallbackBlock["sampleSmallTrackBytes"] as? Int))
 
-        #expect(PlaybackDecisionPolicy.largeTrackThresholdBytes == largeThreshold)
+        #expect(streamCacheDownloadsFirst == false)
         #expect(await GlobalTransferSemaphore().maxPermits == maxRemotePermits)
         #expect(PlaybackDecisionPolicy.shouldDownloadBeforePlayback(
             mode: .streamCache,
             sizeBytes: sampleLargeBytes,
             forceStreamProxy: false
-        ) == true)
+        ) == false)
         #expect(PlaybackDecisionPolicy.shouldDownloadBeforePlayback(
             mode: .streamCache,
             sizeBytes: sampleLargeBytes,
@@ -256,6 +256,11 @@ struct CloudTuneCoreTests {
             sizeBytes: sampleSmallBytes,
             forceStreamProxy: false
         ) == true)
+        #expect(PlaybackDecisionPolicy.shouldDownloadBeforePlayback(
+            mode: .downloadFirst,
+            sizeBytes: sampleLargeBytes,
+            forceStreamProxy: true
+        ) == false)
 
         // 7) Unified media extension classification & MIME mapping (including AIFF / AIF / DSF / DFF)
         for losslessName in ["Suite.aiff", "Track.AIF", "Master.dsf", "Studio.DFF", "Aria.flac", "Take.wav", "Album.alac", "Concert.ape"] {
@@ -415,11 +420,12 @@ struct CloudTuneCoreTests {
         #expect(remaining == 0)
     }
 
-    @Test("Playback policy: 16 MiB timeout bypass and immediate stop on unsupported local codec")
+    @Test("Playback policy: streamCache never pre-downloads full track; downloadFirst timeout bypass & immediate stop on unsupported local codec")
     func verifyPlaybackDecisionAndFailurePolicy() {
         let largeSize: UInt64 = 48 * 1024 * 1024
-        #expect(PlaybackDecisionPolicy.shouldDownloadBeforePlayback(mode: .streamCache, sizeBytes: largeSize, forceStreamProxy: false) == true)
-        #expect(PlaybackDecisionPolicy.shouldDownloadBeforePlayback(mode: .streamCache, sizeBytes: largeSize, forceStreamProxy: true) == false)
+        #expect(PlaybackDecisionPolicy.shouldDownloadBeforePlayback(mode: .streamCache, sizeBytes: largeSize, forceStreamProxy: false) == false)
+        #expect(PlaybackDecisionPolicy.shouldDownloadBeforePlayback(mode: .downloadFirst, sizeBytes: largeSize, forceStreamProxy: false) == true)
+        #expect(PlaybackDecisionPolicy.shouldDownloadBeforePlayback(mode: .downloadFirst, sizeBytes: largeSize, forceStreamProxy: true) == false)
 
         let timeoutFallback = PlaybackDecisionPolicy.classifyPlaybackFailure(
             fileName: "symphony.flac",

@@ -14,6 +14,7 @@ import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.annotation.OptIn
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.media3.common.AudioAttributes
@@ -22,7 +23,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.gosu.cloudtune.core.AccountSettings
@@ -43,6 +46,7 @@ import com.gosu.cloudtune.core.GlobalTransferLimiter
 import com.gosu.cloudtune.core.HttpUrlConnectionStreamOpener
 import com.gosu.cloudtune.core.LocalStreamServer
 import com.gosu.cloudtune.core.LoopMode
+import com.gosu.cloudtune.core.MediaCacheSession
 import com.gosu.cloudtune.core.ModuleTab
 import com.gosu.cloudtune.core.PlaybackDecisionPolicy
 import com.gosu.cloudtune.core.PlaybackFailureAction
@@ -62,6 +66,7 @@ import com.gosu.cloudtune.data.SafExporter
 import com.gosu.cloudtune.media.ArtworkPalette
 import com.gosu.cloudtune.media.ArtworkPaletteExtractor
 import com.gosu.cloudtune.media.AudioMetadataHelper
+import com.gosu.cloudtune.media.CloudTuneMediaDataSourceFactory
 import com.gosu.cloudtune.media.ExtractedAudioMetadata
 import com.gosu.cloudtune.media.LyricsDocument
 import com.gosu.cloudtune.media.LyricsParser
@@ -360,6 +365,7 @@ class CloudTuneAppRuntime(
     private var sidecarJob: Job? = null
     private var activeAudioSourceToken: String? = null
     private var activeVideoSourceToken: String? = null
+    private var activeExternalVideoSourceToken: String? = null
     internal var lastExternalVideoJob: Job? = null
     private var prefetchedTrackId: String? = null
     private var prefetchingTrackId: String? = null
@@ -1364,6 +1370,10 @@ class CloudTuneAppRuntime(
             activeAudioSourceToken = null
             streamServer?.revokeSource(token)
         }
+        activeExternalVideoSourceToken?.let { token ->
+            activeExternalVideoSourceToken = null
+            streamServer?.revokeSource(token)
+        }
         closeVideoPlayer()
         mediaController?.stop()
         mediaController?.clearMediaItems()
@@ -1781,13 +1791,18 @@ class CloudTuneAppRuntime(
                 val (cached, inFlightNow) = withContext(ioDispatcher) {
                     cm.setProtectedTrackIds(setOf(track.id))
                     val existing = cm.existingCachedFile(track.id)
+                    val destFile = cm.cacheFile(track.id, track.name)
                     val inFlight = if (existing == null && !forceStreamProxy) {
-                        transferEngine.hasInFlightCacheDownload(cm.cacheFile(track.id, track.name))
+                        transferEngine.hasInFlightCacheDownload(destFile)
                     } else {
                         false
                     }
+                    if (inFlight) {
+                        transferEngine.promoteInFlightCacheDownload(destFile)
+                    }
                     existing to inFlight
                 }
+                streamServer?.promoteSessionIfPresent(accountHash, track.id)
                 if (cached != null) {
                     val (usage, meta) = withContext(ioDispatcher) {
                         cm.usageBytes() to AudioMetadataHelper.extract(
@@ -1803,7 +1818,7 @@ class CloudTuneAppRuntime(
                     startControllerPlayback(track, fileUri, isLoopback = false, metadata = meta)
                     return@launch
                 }
-                val downloadFirst = (!forceStreamProxy && (coalesceInFlightPrefetch || inFlightNow)) ||
+                val downloadFirst = (!forceStreamProxy && streamServer == null && (coalesceInFlightPrefetch || inFlightNow)) ||
                     PlaybackDecisionPolicy.shouldDownloadBeforePlayback(
                         mode = effectiveMode,
                         sizeBytes = track.sizeBytes,
@@ -1844,9 +1859,10 @@ class CloudTuneAppRuntime(
                         cacheDestination = dest,
                         expectedSize = track.sizeBytes,
                         fileName = track.name,
-                        cacheLimitBytes = committedSettings.cacheLimitBytes
+                        cacheLimitBytes = committedSettings.cacheLimitBytes,
+                        cacheThreads = committedSettings.cacheThreads
                     )
-                    val playUrl = server?.registerSource(reg, cacheManager = cm) ?: remoteUrl
+                    val playUrl = server?.registerInProcessSource(reg, cacheManager = cm) ?: remoteUrl
                     val registeredToken = if (server != null) reg.token else null
                     if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != acctKey || cacheManager !== cm) {
                         registeredToken?.let { server?.revokeSource(it) }
@@ -2659,10 +2675,11 @@ class CloudTuneAppRuntime(
                             cacheDestination = dest,
                             expectedSize = video.sizeBytes,
                             fileName = video.name,
-                            cacheLimitBytes = committedSettings.cacheLimitBytes
+                            cacheLimitBytes = committedSettings.cacheLimitBytes,
+                            cacheThreads = committedSettings.cacheThreads
                         )
                         registeredToken = reg.token
-                        server.registerSource(reg, cacheManager = currentCm)
+                        server.registerInProcessSource(reg, cacheManager = currentCm)
                     } else {
                         remoteUrl
                     }
@@ -2694,6 +2711,20 @@ class CloudTuneAppRuntime(
         }
     }
 
+    internal fun resolveInProcessStream(
+        accountHash: String,
+        token: String
+    ): Triple<StreamSourceRegistration, CacheManager, MediaCacheSession>? {
+        val acct = activeAccountKey ?: return null
+        if (!isAuthenticated || Cloud189Protocol.accountBucketHash(acct) != accountHash) return null
+        return streamServer?.resolveInProcessSource(accountHash, token)
+    }
+
+    @OptIn(UnstableApi::class)
+    fun createMediaSourceFactory(context: Context): DefaultMediaSourceFactory =
+        DefaultMediaSourceFactory(CloudTuneMediaDataSourceFactory(context.applicationContext, this))
+
+    @OptIn(UnstableApi::class)
     private fun prepareRuntimeVideoPlayer(playUrl: String) {
         if (!enableLiveLoops) {
             isVideoPlaying = true
@@ -2706,6 +2737,7 @@ class CloudTuneAppRuntime(
                 .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
                 .build()
             ExoPlayer.Builder(ctx)
+                .setMediaSourceFactory(createMediaSourceFactory(ctx))
                 .setAudioAttributes(videoAttrs, true)
                 .setHandleAudioBecomingNoisy(true)
                 .build()
@@ -2797,7 +2829,8 @@ class CloudTuneAppRuntime(
                         cacheDestination = dest,
                         expectedSize = video.sizeBytes,
                         fileName = video.name,
-                        cacheLimitBytes = committedSettings.cacheLimitBytes
+                        cacheLimitBytes = committedSettings.cacheLimitBytes,
+                        cacheThreads = committedSettings.cacheThreads
                     )
                     registeredToken = reg.token
                     server.registerSource(reg, cacheManager = cm)
@@ -2805,6 +2838,11 @@ class CloudTuneAppRuntime(
                 if (!isActive || extGen != externalVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount) {
                     registeredToken?.let { server?.revokeSource(it) }
                     return@launch
+                }
+                val priorExternalToken = activeExternalVideoSourceToken
+                activeExternalVideoSourceToken = registeredToken
+                if (priorExternalToken != null && priorExternalToken != registeredToken) {
+                    server?.revokeSource(priorExternalToken)
                 }
                 pendingExternalVideoAction = PendingExternalVideoAction(video, loopbackUrl)
             } catch (ce: CancellationException) {
@@ -2834,14 +2872,41 @@ class CloudTuneAppRuntime(
             val assignedBusy = "正在缓存视频《${video.name}》..."
             busyLabel = assignedBusy
             try {
-                val localFile = transferEngine.downloadTrackToCache(
-                    track = video,
-                    cacheManager = cm,
-                    parallelThreads = committedSettings.downloadThreads,
-                    cacheLimitBytes = maxOf(committedSettings.cacheLimitBytes, video.sizeBytes),
-                    kind = "playback",
-                    accountHash = Cloud189Protocol.accountBucketHash(acct)
-                )
+                if (video.sizeBytes > 0L) {
+                    val usableBytes = withContext(ioDispatcher) { cm.cacheDir.usableSpace }
+                    val safetyReserve = 64L * 1024L * 1024L
+                    if (usableBytes > 0L && usableBytes < (video.sizeBytes + safetyReserve)) {
+                        setStatus("可用存储空间不足，无法下载完整视频文件。", StatusKind.ERROR)
+                        return@launch
+                    }
+                }
+                val accountHash = Cloud189Protocol.accountBucketHash(acct)
+                val isOversizedForMusicQuota = committedSettings.cacheLimitBytes > 0L &&
+                    video.sizeBytes > (committedSettings.cacheLimitBytes / 2L)
+                val localFile = if (isOversizedForMusicQuota) {
+                    val extDir = withContext(ioDispatcher) {
+                        File(cm.cacheDir, ".external-video").apply {
+                            deleteRecursively()
+                            mkdirs()
+                        }
+                    }
+                    val standaloneDest = File(extDir, "${video.id}-${Cloud189Protocol.sanitizeFileName(video.name)}")
+                    transferEngine.downloadTrackToStandaloneFile(
+                        track = video,
+                        destinationFile = standaloneDest,
+                        parallelThreads = committedSettings.downloadThreads,
+                        accountHash = accountHash
+                    )
+                } else {
+                    transferEngine.downloadTrackToCache(
+                        track = video,
+                        cacheManager = cm,
+                        parallelThreads = committedSettings.downloadThreads,
+                        cacheLimitBytes = committedSettings.cacheLimitBytes,
+                        kind = "playback",
+                        accountHash = accountHash
+                    )
+                }
                 if (extGen != externalVideoGeneration || !isAuthenticated || activeAccountKey != acct || cacheManager !== cm) {
                     return@launch
                 }
@@ -3262,14 +3327,38 @@ class CloudTuneAppRuntime(
                 if (!isActive || !isAuthenticated || authEpoch != expectedEpoch || playbackGeneration != expectedPlayGen || activeAccountKey != expectedAcct || cacheManager !== cm) {
                     return@launch
                 }
-                transferEngine.downloadTrackToCache(
-                    track = next,
-                    cacheManager = cm,
-                    parallelThreads = committedSettings.cacheThreads,
-                    cacheLimitBytes = committedSettings.cacheLimitBytes,
-                    kind = "prefetch",
-                    accountHash = accountHash
-                )
+                val server = streamServer
+                if (committedSettings.playbackMode == PlaybackMode.STREAM_CACHE &&
+                    server != null &&
+                    next.sizeBytes >= MediaCacheSession.MULTI_CONNECTION_THRESHOLD_BYTES
+                ) {
+                    val remoteUrl = cloudClient.resolveDownloadUrl(next.id)
+                    if (!isActive || !isAuthenticated || authEpoch != expectedEpoch || playbackGeneration != expectedPlayGen || activeAccountKey != expectedAcct || cacheManager !== cm) {
+                        return@launch
+                    }
+                    val dest = withContext(ioDispatcher) { cm.cacheFile(next.id, next.name) }
+                    val reg = StreamSourceRegistration(
+                        accountHash = accountHash,
+                        trackId = next.id,
+                        remoteUrl = remoteUrl,
+                        cacheDestination = dest,
+                        expectedSize = next.sizeBytes,
+                        fileName = next.name,
+                        cacheLimitBytes = committedSettings.cacheLimitBytes,
+                        cacheThreads = committedSettings.cacheThreads
+                    )
+                    val session = withContext(ioDispatcher) { server.obtainOrCreateSession(reg, cm) }
+                    session.startNextTrackPrefetch()
+                } else {
+                    transferEngine.downloadTrackToCache(
+                        track = next,
+                        cacheManager = cm,
+                        parallelThreads = committedSettings.cacheThreads,
+                        cacheLimitBytes = committedSettings.cacheLimitBytes,
+                        kind = "prefetch",
+                        accountHash = accountHash
+                    )
+                }
                 if (isActive && isAuthenticated && authEpoch == expectedEpoch && playbackGeneration == expectedPlayGen && activeAccountKey == expectedAcct && cacheManager === cm) {
                     prefetchedTrackId = next.id
                 }

@@ -822,6 +822,89 @@ class TransferEngine(
         }
     }
 
+    fun promoteInFlightCacheDownload(cacheFile: File) {
+        val cacheKey = cacheFile.canonicalPath
+        val statusIdToPromote = synchronized(cacheDownloadLock) {
+            inFlightCacheDownloads[cacheKey]?.statusId
+        } ?: return
+        limiter.promoteOwner(cacheKey, TransferPriority.ACTIVE_STREAM_WINDOW)
+        statuses.computeIfPresent(statusIdToPromote) { _, prev ->
+            if (prev.kind == "prefetch") prev.copy(kind = "playback") else prev
+        }
+        notifyActivityChanged(force = true)
+    }
+
+    suspend fun downloadTrackToStandaloneFile(
+        track: TrackSummary,
+        destinationFile: File,
+        parallelThreads: Int,
+        accountHash: String? = null
+    ): File = withContext(Dispatchers.IO) {
+        val statusId = "playback:${track.id}"
+        val ownerKey = "standalone:${destinationFile.canonicalPath}"
+        if (!accountHash.isNullOrEmpty()) {
+            statusAccountHashes[statusId] = accountHash
+        }
+        statuses[statusId] = TransferStatus(
+            id = statusId,
+            label = track.name,
+            kind = "playback",
+            state = "running",
+            bytesPerSecond = 0L,
+            transferredBytes = 0L,
+            totalBytes = track.sizeBytes.takeIf { it > 0L }
+        )
+        speedCounters[statusId] = TaskSpeedCounter(initialBytes = 0L, startNs = nanoClock())
+        notifyActivityChanged(force = true)
+
+        destinationFile.parentFile?.mkdirs()
+        val stagedFile = File(destinationFile.parentFile, ".${destinationFile.name}.${UUID.randomUUID()}.part")
+        try {
+            val remoteUrl = urlResolver(track.id)
+            val (probedFinalUrl, totalSize, supportsRange) = probeTarget(
+                trackId = track.id,
+                url = remoteUrl,
+                fallbackSize = track.sizeBytes,
+                priority = TransferPriority.ACTIVE_STREAM_WINDOW,
+                ownerKey = ownerKey
+            )
+            val workerCount = if (supportsRange && totalSize >= 524_288L) {
+                parallelThreads.coerceIn(1, AccountSettings.MAX_DOWNLOAD_THREADS)
+            } else {
+                1
+            }
+            if (totalSize > 0L) {
+                statuses.computeIfPresent(statusId) { _, prev -> prev.copy(totalBytes = totalSize) }
+            }
+            PositionedStagingFile(stagedFile, sidecarFile = null).use { staging ->
+                downloadWithDynamicLeases(
+                    taskId = statusId,
+                    trackId = track.id,
+                    initialUrl = probedFinalUrl,
+                    totalSize = totalSize,
+                    supportsRange = supportsRange,
+                    workerCount = workerCount,
+                    priority = TransferPriority.ACTIVE_STREAM_WINDOW,
+                    ownerKey = ownerKey,
+                    stagingFile = staging
+                )
+                ensureActive()
+                staging.syncAndClose(totalSize.takeIf { it > 0L })
+            }
+            if (!stagedFile.isFile || (totalSize > 0L && stagedFile.length() != totalSize)) {
+                throw CloudTuneException("独立视频文件长度不匹配：${stagedFile.length()} != $totalSize")
+            }
+            AtomicFileIO.replaceAtomically(stagedFile, destinationFile)
+            destinationFile
+        } finally {
+            speedCounters.remove(statusId)
+            statuses.remove(statusId)
+            statusAccountHashes.remove(statusId)
+            stagedFile.delete()
+            notifyActivityChanged(force = true)
+        }
+    }
+
     fun enqueueExportDownload(
         accountId: String,
         track: TrackSummary,
@@ -1252,7 +1335,7 @@ class TransferEngine(
             }
         }
         if (existingDeferred != null) {
-            return existingDeferred!!.await()
+            return existingDeferred.await()
         }
         val deferred = ownedDeferred!!
         try {

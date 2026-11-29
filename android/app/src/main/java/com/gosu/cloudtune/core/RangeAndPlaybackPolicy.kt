@@ -435,6 +435,13 @@ object RangeHeaderValidator {
             if (statusCode != 200 && statusCode != 206) {
                 throw CloudTuneException("上游流响应状态异常 (HTTP $statusCode)")
             }
+            val rawCr = contentRangeHeader?.trim().orEmpty()
+            if (statusCode == 206 && rawCr.isNotEmpty()) {
+                val cr = parseContentRange(rawCr)
+                if (cr == null || cr.start != 0L) {
+                    throw CloudTuneException("上游 206 Content-Range 起点与偏移 0 不匹配")
+                }
+            }
             return
         }
         if (statusCode != 206) {
@@ -495,7 +502,6 @@ sealed interface PlaybackFailureAction {
 }
 
 object PlaybackDecisionPolicy {
-    const val LARGE_TRACK_THRESHOLD_BYTES: Long = 16L * 1024L * 1024L
     const val MAX_RECOVERY_ATTEMPTS: Int = 6
 
     fun shouldDownloadBeforePlayback(
@@ -504,8 +510,7 @@ object PlaybackDecisionPolicy {
         forceStreamProxy: Boolean
     ): Boolean {
         if (forceStreamProxy) return false
-        if (mode == PlaybackMode.DOWNLOAD_FIRST) return true
-        return sizeBytes >= LARGE_TRACK_THRESHOLD_BYTES
+        return mode == PlaybackMode.DOWNLOAD_FIRST
     }
 
     fun classifyPlaybackFailure(

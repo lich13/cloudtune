@@ -224,7 +224,7 @@ package actor GlobalTransferSemaphore {
     }
 }
 
-package struct ByteInterval: Codable, Equatable, Sendable {
+package struct ByteInterval: Codable, Equatable, Hashable, Sendable {
     package var start: UInt64
     package var endExclusive: UInt64
 
@@ -499,6 +499,13 @@ package enum RangeHeaderValidator {
             guard statusCode == 200 || statusCode == 206 else {
                 throw CloudTuneError.httpStatus(statusCode, "上游流响应状态异常")
             }
+            if statusCode == 206,
+               let rawCR = contentRangeHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawCR.isEmpty {
+                guard let cr = parseContentRange(rawCR), cr.start == 0 else {
+                    throw CloudTuneError.protocolError("上游 206 Content-Range 起点与偏移 0 不匹配")
+                }
+            }
             return
         }
         guard statusCode == 206 else {
@@ -561,11 +568,10 @@ package enum PlaybackFailureAction: Equatable, Sendable {
 }
 
 package enum PlaybackDecisionPolicy {
-    package static let largeTrackThresholdBytes: UInt64 = 16 * 1024 * 1024
     package static let maxRecoveryAttempts: Int = 6
 
     /// Determines whether a track should be downloaded in full before playback starts.
-    /// `forceStreamProxy = true` (triggered by `download-timeout-fallback`) bypasses the 16 MiB guard once.
+    /// In `.streamCache`, tracks of ALL sizes stream immediately through `MediaCacheSession`.
     package static func shouldDownloadBeforePlayback(
         mode: PlaybackMode,
         sizeBytes: UInt64,
@@ -574,10 +580,7 @@ package enum PlaybackDecisionPolicy {
         if forceStreamProxy {
             return false
         }
-        if mode == .downloadFirst {
-            return true
-        }
-        return sizeBytes >= largeTrackThresholdBytes
+        return mode == .downloadFirst
     }
 
     package static func classifyPlaybackFailure(

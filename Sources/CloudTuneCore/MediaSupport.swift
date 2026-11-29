@@ -153,12 +153,20 @@ package enum AudioMetadataReader {
                 }
             }
 
-            let needsAssetMetadata = parsed.title == nil
+            let containerHeaderComplete = parsed.qualityBadge != nil
+                && parsed.durationSeconds != nil
+                && parsed.title != nil
+                && parsed.artist != nil
+                && parsed.album != nil
+                && parsed.artworkData != nil
+
+            let needsAssetMetadata = !containerHeaderComplete && (
+                parsed.title == nil
                 || parsed.artist == nil
                 || parsed.album == nil
                 || parsed.artworkData == nil
-                || parsed.embeddedLyrics == nil
                 || parsed.durationSeconds == nil
+            )
 
             if needsAssetMetadata {
                 let asset = AVURLAsset(url: fileURL)

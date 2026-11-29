@@ -119,7 +119,7 @@
     "mismatchedSuffixContentRange": "bytes 0-511/10000"
   },
   "playbackFallbackPolicy": {
-    "largeTrackThresholdBytes": 16777216,
+    "streamCacheDownloadsBeforePlayback": false,
     "globalMaxRemotePermits": 36,
     "urgentPlaybackPermits": 4,
     "sharedTransferPermits": 32,

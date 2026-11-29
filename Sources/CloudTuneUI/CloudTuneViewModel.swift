@@ -410,6 +410,7 @@ public final class CloudTuneViewModel {
     private var hasLoadedExternalLyricsForCurrentTrack: Bool = false
     private var activeAudioSourceToken: String?
     private var activeVideoSourceToken: String?
+    private var activeExternalVideoSourceToken: String?
     private var prefetchedTrackId: String?
     private var prefetchingTrackId: String?
     private var authGeneration: Int = 0
@@ -1518,6 +1519,7 @@ public final class CloudTuneViewModel {
         cancelPrefetchTask()
         activeAudioSourceToken = nil
         activeVideoSourceToken = nil
+        activeExternalVideoSourceToken = nil
         prefetchedTrackId = nil
         wasPlayingBeforeInterruption = false
         currentPlayerItem = nil
@@ -1982,8 +1984,14 @@ public final class CloudTuneViewModel {
             if forceStreamProxy && wasPrefetchingTarget {
                 cancelPrefetchTask()
             }
+            if hasInFlightDownload {
+                await transferEngine.promoteInFlightCacheDownload(for: destURL)
+            }
+            if let streamServer {
+                await streamServer.promoteSessionIfPresent(accountHash: accountHash, trackId: track.id)
+            }
 
-            let downloadFirst = (!forceStreamProxy && hasInFlightDownload)
+            let downloadFirst = (!forceStreamProxy && streamServer == nil && hasInFlightDownload)
                 || PlaybackDecisionPolicy.shouldDownloadBeforePlayback(
                     mode: effectiveMode,
                     sizeBytes: track.sizeBytes,
@@ -2040,7 +2048,8 @@ public final class CloudTuneViewModel {
                         cacheDestinationURL: destURL,
                         expectedSize: track.sizeBytes,
                         fileName: track.name,
-                        cacheLimitBytes: committedSettings.cacheLimitBytes
+                        cacheLimitBytes: committedSettings.cacheLimitBytes,
+                        cacheThreads: committedSettings.cacheThreads
                     )
                     playbackURL = await streamServer.registerSource(reg, cacheStore: capturedStore)
                     guard gen == playbackGeneration,
@@ -2113,6 +2122,8 @@ public final class CloudTuneViewModel {
         timeline.currentTime = resumeTime
 
         let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = isLoopback ? 12.0 : 0
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
         itemStatusObservation?.invalidate()
         itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
             let currentStatus = observedItem.status
@@ -3051,7 +3062,8 @@ public final class CloudTuneViewModel {
                     cacheDestinationURL: destURL,
                     expectedSize: video.sizeBytes,
                     fileName: video.name,
-                    cacheLimitBytes: committedSettings.cacheLimitBytes
+                    cacheLimitBytes: committedSettings.cacheLimitBytes,
+                    cacheThreads: committedSettings.cacheThreads
                 )
                 playbackURL = await streamServer.registerSource(reg, cacheStore: capturedStore)
                 registeredToken = reg.token
@@ -3147,7 +3159,8 @@ public final class CloudTuneViewModel {
                     cacheDestinationURL: destURL,
                     expectedSize: video.sizeBytes,
                     fileName: video.name,
-                    cacheLimitBytes: committedSettings.cacheLimitBytes
+                    cacheLimitBytes: committedSettings.cacheLimitBytes,
+                    cacheThreads: committedSettings.cacheThreads
                 )
                 loopbackStreamURL = await streamServer.registerSource(reg, cacheStore: capturedStore)
                 registeredToken = reg.token
@@ -3162,6 +3175,11 @@ public final class CloudTuneViewModel {
                     await streamServer?.revokeSource(token: token)
                 }
                 return nil
+            }
+            let priorExternalToken = activeExternalVideoSourceToken
+            activeExternalVideoSourceToken = registeredToken
+            if let priorExternalToken, priorExternalToken != registeredToken {
+                await streamServer?.revokeSource(token: priorExternalToken)
             }
             pendingExternalVideoChoice = PendingExternalVideoChoice(video: video, streamURL: loopbackStreamURL)
             return nil
@@ -3193,16 +3211,52 @@ public final class CloudTuneViewModel {
                 busyLabel = nil
             }
         }
+        let cacheDir = capturedStore.cacheDirectory
+        if video.sizeBytes > 0,
+           let resourceValues = try? cacheDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+            let freeBytes: UInt64?
+            if let imp = resourceValues.volumeAvailableCapacityForImportantUsage, imp > 0 {
+                freeBytes = UInt64(imp)
+            } else if let std = resourceValues.volumeAvailableCapacity, std > 0 {
+                freeBytes = UInt64(std)
+            } else {
+                freeBytes = nil
+            }
+            let safetyReserve: UInt64 = 64 * 1024 * 1024
+            if let freeBytes, freeBytes < (video.sizeBytes + safetyReserve) {
+                setStatus("可用磁盘空间不足，无法下载完整视频文件。", kind: .error)
+                return nil
+            }
+        }
         let accountHash = Cloud189Protocol.accountBucketHash(for: accountId)
+        let isOversizedForMusicQuota = committedSettings.cacheLimitBytes > 0
+            && video.sizeBytes > (committedSettings.cacheLimitBytes / 2)
         do {
-            let localURL = try await transferEngine.downloadTrackToCache(
-                track: video,
-                cacheStore: capturedStore,
-                parallelThreads: committedSettings.downloadThreads,
-                cacheLimitBytes: max(committedSettings.cacheLimitBytes, video.sizeBytes),
-                kind: "playback",
-                accountHash: accountHash
-            )
+            let localURL: URL
+            if isOversizedForMusicQuota {
+                let externalDir = cacheDir.appendingPathComponent(".external-video", isDirectory: true)
+                try? FileManager.default.removeItem(at: externalDir)
+                try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+                let standaloneDest = externalDir.appendingPathComponent(
+                    "\(video.id)-\(Cloud189Protocol.sanitizeFileName(video.name))",
+                    isDirectory: false
+                )
+                localURL = try await transferEngine.downloadTrackToStandaloneFile(
+                    track: video,
+                    destinationURL: standaloneDest,
+                    parallelThreads: committedSettings.downloadThreads,
+                    accountHash: accountHash
+                )
+            } else {
+                localURL = try await transferEngine.downloadTrackToCache(
+                    track: video,
+                    cacheStore: capturedStore,
+                    parallelThreads: committedSettings.downloadThreads,
+                    cacheLimitBytes: committedSettings.cacheLimitBytes,
+                    kind: "playback",
+                    accountHash: accountHash
+                )
+            }
             guard extGen == externalVideoGeneration,
                   isAuthenticated,
                   activeAccountKey == accountId,
@@ -3676,14 +3730,41 @@ public final class CloudTuneViewModel {
             return
         }
         do {
-            _ = try await self.transferEngine.downloadTrackToCache(
-                track: next,
-                cacheStore: capturedStore,
-                parallelThreads: cacheThreads,
-                cacheLimitBytes: cacheLimitBytes,
-                kind: "prefetch",
-                accountHash: accountHash
-            )
+            if self.committedSettings.playbackMode == .streamCache,
+               let streamServer = self.streamServer,
+               next.sizeBytes >= MediaCacheSession.multiConnectionThresholdBytes {
+                let remoteURL = try await self.cloudClient.resolveDownloadURL(fileId: next.id)
+                guard !Task.isCancelled,
+                      self.authGeneration == expectedAuthGen,
+                      self.playbackGeneration == expectedPlayGen,
+                      self.isAuthenticated,
+                      self.activeAccountKey == expectedAccount,
+                      self.cacheStore === capturedStore else {
+                    return
+                }
+                let destURL = await capturedStore.cacheFileURL(trackId: next.id, originalFileName: next.name)
+                let reg = StreamSourceRegistration(
+                    accountHash: accountHash,
+                    trackId: next.id,
+                    remoteURL: remoteURL,
+                    cacheDestinationURL: destURL,
+                    expectedSize: next.sizeBytes,
+                    fileName: next.name,
+                    cacheLimitBytes: cacheLimitBytes,
+                    cacheThreads: cacheThreads
+                )
+                let session = try await streamServer.obtainOrCreateSession(for: reg, cacheStore: capturedStore)
+                await session.startNextTrackPrefetch()
+            } else {
+                _ = try await self.transferEngine.downloadTrackToCache(
+                    track: next,
+                    cacheStore: capturedStore,
+                    parallelThreads: cacheThreads,
+                    cacheLimitBytes: cacheLimitBytes,
+                    kind: "prefetch",
+                    accountHash: accountHash
+                )
+            }
             guard !Task.isCancelled,
                   self.authGeneration == expectedAuthGen,
                   self.playbackGeneration == expectedPlayGen,

@@ -11,13 +11,20 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.FileDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -28,9 +35,11 @@ import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.gosu.cloudtune.MainActivity
 import com.gosu.cloudtune.R
 import com.gosu.cloudtune.core.Cloud189Protocol
+import com.gosu.cloudtune.core.MediaCacheSession
 import com.gosu.cloudtune.ui.CloudTuneAppRuntime
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
@@ -277,6 +286,85 @@ object AudioMetadataHelper {
         }
     }
 
+    private fun compressBitmapToCap(
+        bitmap: Bitmap,
+        maxBytes: Int,
+        primaryQuality: Int,
+        fallbackQuality: Int
+    ): ByteArray? {
+        if (bitmap.hasAlpha()) {
+            val pngOut = ByteArrayOutputStream()
+            if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, pngOut) && pngOut.size() in 1..maxBytes) {
+                return pngOut.toByteArray()
+            }
+        }
+        val jpegOut = ByteArrayOutputStream()
+        if (bitmap.compress(Bitmap.CompressFormat.JPEG, primaryQuality, jpegOut) && jpegOut.size() > 0) {
+            if (jpegOut.size() <= maxBytes) {
+                return jpegOut.toByteArray()
+            }
+            val smallerOut = ByteArrayOutputStream()
+            if (bitmap.compress(Bitmap.CompressFormat.JPEG, fallbackQuality, smallerOut) && smallerOut.size() > 0) {
+                return smallerOut.toByteArray()
+            }
+            return jpegOut.toByteArray()
+        }
+        return null
+    }
+
+    private fun compactArtworkPairSingleDecode(rawBytes: ByteArray?): Pair<ByteArray?, ByteArray?> {
+        if (rawBytes == null || rawBytes.isEmpty()) return null to null
+        return try {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
+            val outW = boundsOpts.outWidth
+            val outH = boundsOpts.outHeight
+            if (outW <= 0 || outH <= 0) {
+                val thumb = if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES) rawBytes else null
+                val hiRes = if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES) rawBytes else null
+                return thumb to hiRes
+            }
+            if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES && outW <= MAX_ARTWORK_DIMENSION_PX && outH <= MAX_ARTWORK_DIMENSION_PX) {
+                return rawBytes to rawBytes
+            }
+            val hiResBitmap = decodeSampledBitmap(rawBytes, MAX_HIRES_ARTWORK_DIMENSION_PX)
+                ?: return (if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES) rawBytes else null) to
+                    (if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES) rawBytes else null)
+            try {
+                val hiResBytes = if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES && outW <= MAX_HIRES_ARTWORK_DIMENSION_PX && outH <= MAX_HIRES_ARTWORK_DIMENSION_PX) {
+                    rawBytes
+                } else {
+                    compressBitmapToCap(hiResBitmap, MAX_HIRES_ARTWORK_BYTES, 88, 76)
+                        ?: (if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES) rawBytes else null)
+                }
+                val maxHiDim = maxOf(hiResBitmap.width, hiResBitmap.height)
+                val thumbBitmap = if (maxHiDim <= MAX_ARTWORK_DIMENSION_PX) {
+                    hiResBitmap
+                } else {
+                    val scale = MAX_ARTWORK_DIMENSION_PX.toFloat() / maxHiDim.toFloat()
+                    val tw = (hiResBitmap.width * scale).roundToInt().coerceIn(1, MAX_ARTWORK_DIMENSION_PX)
+                    val th = (hiResBitmap.height * scale).roundToInt().coerceIn(1, MAX_ARTWORK_DIMENSION_PX)
+                    Bitmap.createScaledBitmap(hiResBitmap, tw, th, true)
+                }
+                try {
+                    val thumbBytes = compressBitmapToCap(thumbBitmap, MAX_INLINE_ARTWORK_BYTES, 85, 70)
+                        ?: (if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES) rawBytes else null)
+                    thumbBytes to hiResBytes
+                } finally {
+                    if (thumbBitmap !== hiResBitmap) {
+                        thumbBitmap.recycle()
+                    }
+                }
+            } finally {
+                hiResBitmap.recycle()
+            }
+        } catch (_: Throwable) {
+            val thumb = if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES) rawBytes else null
+            val hiRes = if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES) rawBytes else null
+            thumb to hiRes
+        }
+    }
+
     fun parsePrefixBytes(bytes: ByteArray, fileName: String): ExtractedAudioMetadata =
         parsePrefixForStreaming(bytes, fileName).metadata
 
@@ -288,8 +376,7 @@ object AudioMetadataHelper {
         fallbackAlbum: String = "CloudTune"
     ): StreamingPrefixParseResult {
         val raw = parseRawBytes(bytes, fileName)
-        val compactThumb = compactArtworkBytes(raw.rawArtwork, MAX_ARTWORK_DIMENSION_PX)
-        val hiRes = compactHiResArtworkBytes(raw.rawArtwork, MAX_HIRES_ARTWORK_DIMENSION_PX)
+        val (compactThumb, hiRes) = compactArtworkPairSingleDecode(raw.rawArtwork)
         val hasArt = compactThumb != null || hiRes != null
         val hasUseful = hasArt ||
             raw.qualityBadge != null ||
@@ -364,11 +451,20 @@ object AudioMetadataHelper {
             }
         }
 
-        val needsRetriever = raw.title == null ||
-            raw.artist == null ||
-            raw.album == null ||
-            raw.rawArtwork == null ||
-            raw.durationSeconds == null
+        val containerHeaderComplete = raw.qualityBadge != null &&
+            raw.durationSeconds != null &&
+            raw.title != null &&
+            raw.artist != null &&
+            raw.album != null &&
+            raw.rawArtwork != null
+
+        val needsRetriever = !containerHeaderComplete && (
+            raw.title == null ||
+                raw.artist == null ||
+                raw.album == null ||
+                raw.rawArtwork == null ||
+                raw.durationSeconds == null
+            )
 
         if (needsRetriever) {
             val retriever = MediaMetadataRetriever()
@@ -403,8 +499,7 @@ object AudioMetadataHelper {
             }
         }
 
-        val compactArt = compactArtworkBytes(raw.rawArtwork, MAX_ARTWORK_DIMENSION_PX)
-        val hiResArt = compactHiResArtworkBytes(raw.rawArtwork, MAX_HIRES_ARTWORK_DIMENSION_PX)
+        val (compactArt, hiResArt) = compactArtworkPairSingleDecode(raw.rawArtwork)
         return ExtractedAudioMetadata(
             title = raw.title?.takeIf { it.isNotEmpty() } ?: resolvedFallbackTitle,
             artist = raw.artist?.takeIf { it.isNotEmpty() } ?: fallbackArtist,
@@ -1204,6 +1299,184 @@ object AudioMetadataHelper {
 }
 
 @OptIn(UnstableApi::class)
+class CloudTuneCacheDataSource(
+    private val runtime: CloudTuneAppRuntime
+) : BaseDataSource(true) {
+    private var currentUri: Uri? = null
+    private var activeSession: MediaCacheSession? = null
+    private var localFileRaf: RandomAccessFile? = null
+    private var cursorOffset: Long = 0L
+    private var endOffsetExclusive: Long? = null
+    private var opened: Boolean = false
+
+    override fun open(dataSpec: DataSpec): Long {
+        transferInitializing(dataSpec)
+        val uri = dataSpec.uri
+        if (uri.scheme != "cloudtune" || uri.host != "stream") {
+            throw IOException("不支持的流协议: ${uri.scheme}")
+        }
+        val segments = uri.pathSegments
+        if (segments.size < 2) {
+            throw IOException("无效的 cloudtune 流路径")
+        }
+        val accountHash = segments[0]
+        val token = segments[1]
+        val resolved = runtime.resolveInProcessStream(accountHash, token)
+            ?: throw IOException("媒体流令牌已失效或已切换账号")
+        val (reg, cm, session) = resolved
+        currentUri = uri
+
+        val cached = cm.existingCachedFile(reg.trackId)
+        if (cached != null && cached.isFile && cached.length() > 0L) {
+            val raf = RandomAccessFile(cached, "r")
+            val fileLen = raf.length()
+            if (dataSpec.position >= fileLen) {
+                raf.close()
+                throw IOException("读取偏移超出本地缓存长度")
+            }
+            raf.seek(dataSpec.position)
+            localFileRaf = raf
+            cursorOffset = dataSpec.position
+            val len = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                minOf(dataSpec.length, fileLen - dataSpec.position)
+            } else {
+                fileLen - dataSpec.position
+            }
+            endOffsetExclusive = dataSpec.position + len
+            opened = true
+            transferStarted(dataSpec)
+            return len
+        }
+
+        session.attachReader(dataSpec.position)
+        activeSession = session
+        try {
+            if (session.knownTotalSize == null || session.knownSupportsRange == null) {
+                session.ensureMetadataProbedBlocking()
+            }
+            if (dataSpec.position > 0L && session.knownSupportsRange == false) {
+                throw IOException("上游不支持非零偏移拖动")
+            }
+            val total = session.knownTotalSize ?: reg.expectedSize.takeIf { it > 0L }
+            if (total != null && dataSpec.position >= total) {
+                throw IOException("读取偏移超出媒体总长")
+            }
+            cursorOffset = dataSpec.position
+            val resolvedLen: Long = when {
+                dataSpec.length != C.LENGTH_UNSET.toLong() -> {
+                    if (total != null) minOf(dataSpec.length, total - dataSpec.position) else dataSpec.length
+                }
+                total != null -> total - dataSpec.position
+                else -> C.LENGTH_UNSET.toLong()
+            }
+            endOffsetExclusive = if (resolvedLen != C.LENGTH_UNSET.toLong()) {
+                dataSpec.position + resolvedLen
+            } else {
+                total
+            }
+            opened = true
+            transferStarted(dataSpec)
+            return resolvedLen
+        } catch (t: Throwable) {
+            activeSession = null
+            session.detachReader()
+            throw if (t is IOException) t else IOException(t.message ?: "打开流失败", t)
+        }
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        val endExcl = endOffsetExclusive
+        if (endExcl != null && cursorOffset >= endExcl) {
+            return C.RESULT_END_OF_INPUT
+        }
+        val maxToRead = if (endExcl != null) {
+            minOf(length.toLong(), endExcl - cursorOffset).toInt()
+        } else {
+            length
+        }
+
+        val raf = localFileRaf
+        if (raf != null) {
+            val n = raf.read(buffer, offset, maxToRead)
+            if (n < 0) return C.RESULT_END_OF_INPUT
+            cursorOffset += n.toLong()
+            bytesTransferred(n)
+            return n
+        }
+
+        val session = activeSession ?: throw IOException("流会话未打开")
+        val n = session.readThroughSessionBlocking(cursorOffset, buffer, offset, maxToRead, endExcl)
+        if (n < 0) return C.RESULT_END_OF_INPUT
+        cursorOffset += n.toLong()
+        bytesTransferred(n)
+        return n
+    }
+
+    override fun getUri(): Uri? = currentUri
+
+    override fun close() {
+        currentUri = null
+        val raf = localFileRaf
+        localFileRaf = null
+        val sess = activeSession
+        activeSession = null
+        try {
+            runCatching { raf?.close() }
+            sess?.detachReader()
+        } finally {
+            if (opened) {
+                opened = false
+                transferEnded()
+            }
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+class CloudTuneMediaDataSourceFactory(
+    context: Context,
+    private val runtime: CloudTuneAppRuntime
+) : DataSource.Factory {
+    private val defaultFactory = DefaultDataSource.Factory(context.applicationContext)
+
+    override fun createDataSource(): DataSource = object : DataSource {
+        private var activeDelegate: DataSource? = null
+
+        override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) {
+            // Listeners attached per delegate if needed
+        }
+
+        override fun open(dataSpec: DataSpec): Long {
+            val scheme = dataSpec.uri.scheme?.lowercase(Locale.US)
+            val delegate: DataSource = when (scheme) {
+                "cloudtune" -> CloudTuneCacheDataSource(runtime)
+                "file", null, "" -> FileDataSource()
+                else -> defaultFactory.createDataSource()
+            }
+            activeDelegate = delegate
+            return delegate.open(dataSpec)
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            val d = activeDelegate ?: throw IOException("DataSource not opened")
+            return d.read(buffer, offset, length)
+        }
+
+        override fun getUri(): Uri? = activeDelegate?.uri
+
+        override fun getResponseHeaders(): Map<String, List<String>> =
+            activeDelegate?.responseHeaders ?: emptyMap()
+
+        override fun close() {
+            val d = activeDelegate
+            activeDelegate = null
+            d?.close()
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
     private var exoPlayer: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
@@ -1212,6 +1485,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        val runtime = CloudTuneAppRuntime.getOrCreate(applicationContext)
         setMediaNotificationProvider(
             DefaultMediaNotificationProvider.Builder(applicationContext)
                 .build()
@@ -1225,6 +1499,7 @@ class PlaybackService : MediaSessionService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
         val rawPlayer = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(runtime.createMediaSourceFactory(applicationContext))
             .setAudioAttributes(audioAttrs, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
@@ -1313,7 +1588,6 @@ class PlaybackService : MediaSessionService() {
         mediaSession = MediaSession.Builder(this, forwardingPlayer)
             .setSessionActivity(sessionPendingIntent)
             .build()
-        val runtime = CloudTuneAppRuntime.getOrCreate(applicationContext)
         runtime.bindSkipBridge()
         runtime.bootstrap()
     }

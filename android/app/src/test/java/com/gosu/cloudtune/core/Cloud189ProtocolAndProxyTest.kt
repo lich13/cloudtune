@@ -212,13 +212,13 @@ class Cloud189ProtocolAndProxyTest {
 
         // 6b) Playback fallback policy & global remote permit cap vectors
         val fallbackPolicy = root.getJSONObject("playbackFallbackPolicy")
-        val expectedLargeThreshold = fallbackPolicy.getLong("largeTrackThresholdBytes")
+        val streamCacheDownloadsFirst = fallbackPolicy.getBoolean("streamCacheDownloadsBeforePlayback")
         val expectedMaxPermits = fallbackPolicy.getInt("globalMaxRemotePermits")
         val sampleLargeBytes = fallbackPolicy.getLong("sampleLargeTrackBytes")
         val sampleSmallBytes = fallbackPolicy.getLong("sampleSmallTrackBytes")
-        assertEquals(expectedLargeThreshold, PlaybackDecisionPolicy.LARGE_TRACK_THRESHOLD_BYTES)
+        assertFalse(streamCacheDownloadsFirst)
         assertEquals(expectedMaxPermits, GlobalTransferLimiter().maxPermits)
-        assertTrue(
+        assertFalse(
             PlaybackDecisionPolicy.shouldDownloadBeforePlayback(
                 mode = PlaybackMode.STREAM_CACHE,
                 sizeBytes = sampleLargeBytes,
@@ -244,6 +244,13 @@ class Cloud189ProtocolAndProxyTest {
                 mode = PlaybackMode.DOWNLOAD_FIRST,
                 sizeBytes = sampleSmallBytes,
                 forceStreamProxy = false
+            )
+        )
+        assertFalse(
+            PlaybackDecisionPolicy.shouldDownloadBeforePlayback(
+                mode = PlaybackMode.DOWNLOAD_FIRST,
+                sizeBytes = sampleLargeBytes,
+                forceStreamProxy = true
             )
         )
 
@@ -416,10 +423,11 @@ class Cloud189ProtocolAndProxyTest {
         assertTrue(limiter.peakObservedPermits in 1..8)
         assertEquals(0, limiter.activePermits)
 
-        // 2) 16 MiB timeout bypass + immediate stop on unsupported local codec
+        // 2) streamCache never pre-downloads full track; downloadFirst timeout bypass + immediate stop on unsupported local codec
         val largeBytes = 48L * 1024L * 1024L
-        assertTrue(PlaybackDecisionPolicy.shouldDownloadBeforePlayback(PlaybackMode.STREAM_CACHE, largeBytes, forceStreamProxy = false))
-        assertFalse(PlaybackDecisionPolicy.shouldDownloadBeforePlayback(PlaybackMode.STREAM_CACHE, largeBytes, forceStreamProxy = true))
+        assertFalse(PlaybackDecisionPolicy.shouldDownloadBeforePlayback(PlaybackMode.STREAM_CACHE, largeBytes, forceStreamProxy = false))
+        assertTrue(PlaybackDecisionPolicy.shouldDownloadBeforePlayback(PlaybackMode.DOWNLOAD_FIRST, largeBytes, forceStreamProxy = false))
+        assertFalse(PlaybackDecisionPolicy.shouldDownloadBeforePlayback(PlaybackMode.DOWNLOAD_FIRST, largeBytes, forceStreamProxy = true))
 
         val unsupported = PlaybackDecisionPolicy.classifyPlaybackFailure(
             fileName = "archive.ape",
@@ -1006,8 +1014,8 @@ class Cloud189ProtocolAndProxyTest {
             awaitUntil { runtime.currentTrackId == "q2" }
             assertEquals("q2", runtime.currentTrackId)
             assertTrue(
-                "Expected loopback URL, got ${runtime.lastPreparedPlaybackUrl}",
-                runtime.lastPreparedPlaybackUrl?.startsWith("http://127.0.0.1:${runtime.streamServer!!.port}/stream/") == true
+                "Expected in-process cloudtune stream URI, got ${runtime.lastPreparedPlaybackUrl}",
+                runtime.lastPreparedPlaybackUrl?.startsWith("cloudtune://stream/") == true
             )
 
             runtime.logout()

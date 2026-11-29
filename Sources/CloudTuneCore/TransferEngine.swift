@@ -982,6 +982,105 @@ package actor TransferEngine {
         return destination
     }
 
+    package func promoteInFlightCacheDownload(for cacheFileURL: URL) async {
+        let cacheKey = cacheFileURL.standardizedFileURL.path
+        if let inFlight = inFlightCacheDownloads[cacheKey] {
+            await semaphore.promoteOwner(cacheKey, to: .activeStreamWindow)
+            if var s = statuses[inFlight.statusId], s.kind == "prefetch" {
+                s.kind = "playback"
+                statuses[inFlight.statusId] = s
+                notifyActivityChanged(force: true)
+            }
+        }
+    }
+
+    package func downloadTrackToStandaloneFile(
+        track: TrackSummary,
+        destinationURL: URL,
+        parallelThreads: Int,
+        accountHash: String? = nil
+    ) async throws -> URL {
+        let statusId = "playback:\(track.id)"
+        let ownerKey = "standalone:\(destinationURL.standardizedFileURL.path)"
+        statuses[statusId] = TransferStatus(
+            id: statusId,
+            label: track.name,
+            kind: "playback",
+            state: "running",
+            bytesPerSecond: 0,
+            transferredBytes: 0,
+            totalBytes: track.sizeBytes > 0 ? track.sizeBytes : nil
+        )
+        if let accountHash, !accountHash.isEmpty {
+            statusAccountHashes[statusId] = accountHash
+        }
+        ensureSpeedTrackingStarted(for: statusId)
+        notifyActivityChanged(force: true)
+
+        let parentDir = destinationURL.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        let stagedFileURL = parentDir.appendingPathComponent(
+            ".\(destinationURL.lastPathComponent).\(UUID().uuidString.lowercased()).part",
+            isDirectory: false
+        )
+        defer {
+            clearSpeedTracking(for: statusId)
+            statuses.removeValue(forKey: statusId)
+            statusAccountHashes.removeValue(forKey: statusId)
+            try? fm.removeItem(at: stagedFileURL)
+            notifyActivityChanged(force: true)
+        }
+
+        let remoteURL = try await urlResolver(track.id)
+        let probe = try await probeTarget(
+            trackId: track.id,
+            url: remoteURL,
+            fallbackSize: track.sizeBytes,
+            priority: .activeStreamWindow,
+            ownerKey: ownerKey
+        )
+        let totalSize = probe.totalSize
+        let workerCount = (probe.supportsRange && totalSize >= 524_288)
+            ? min(max(1, parallelThreads), AccountSettings.maxDownloadThreads)
+            : 1
+        if totalSize > 0, var s = statuses[statusId] {
+            s.totalBytes = totalSize
+            statuses[statusId] = s
+        }
+
+        let stagingFile = try PositionedStagingFile(fileURL: stagedFileURL, intervalsSidecarURL: nil)
+        do {
+            try await downloadWithDynamicLeases(
+                taskId: statusId,
+                trackId: track.id,
+                initialURL: probe.finalURL,
+                totalSize: totalSize,
+                supportsRange: probe.supportsRange,
+                workerCount: workerCount,
+                priority: .activeStreamWindow,
+                ownerKey: ownerKey,
+                stagingFile: stagingFile
+            )
+            try Task.checkCancellation()
+            try stagingFile.syncAndClose(expectedTotalBytes: totalSize > 0 ? totalSize : nil)
+        } catch {
+            stagingFile.closeAndFlushSidecar(syncData: false)
+            throw error
+        }
+
+        let attrs = try fm.attributesOfItem(atPath: stagedFileURL.path)
+        let diskSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        if totalSize > 0 && diskSize != totalSize {
+            throw CloudTuneError.storageError("视频文件长度校验失败：实际 \(diskSize) 字节，预期 \(totalSize) 字节")
+        }
+        if fm.fileExists(atPath: destinationURL.path) {
+            _ = try fm.replaceItemAt(destinationURL, withItemAt: stagedFileURL)
+        } else {
+            try fm.moveItem(at: stagedFileURL, to: destinationURL)
+        }
+        return destinationURL
+    }
+
     /// Enqueues a batch of resumable export downloads (capturing bookmark once, writing `transfers.json` once, and emitting snapshot once).
     @discardableResult
     package func enqueueExportDownloads(

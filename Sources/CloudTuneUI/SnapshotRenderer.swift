@@ -4,7 +4,9 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import SwiftUI
-#if os(iOS)
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
 import UIKit
 #endif
 
@@ -17,6 +19,10 @@ public struct SnapshotPixelMetrics: Equatable, Sendable {
 
     public var isNonBlankAndLegible: Bool {
         width >= 300 && height >= 500 && luminanceStdDev > 0.035 && highContrastPixelCount > 1200
+    }
+
+    public var isCompactSurfaceLegible: Bool {
+        width >= 240 && height >= 80 && luminanceStdDev > 0.03 && highContrastPixelCount > 120
     }
 }
 
@@ -88,6 +94,25 @@ public enum SnapshotRenderer {
     }
 
     #if os(macOS)
+    private final class MenuBarSampleBackdropNSView: NSView {
+        let fillColor: NSColor
+
+        init(frame: NSRect, fillColor: NSColor) {
+            self.fillColor = fillColor
+            super.init(frame: frame)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            fillColor.setFill()
+            dirtyRect.fill()
+        }
+    }
+
     @MainActor
     public static func renderMacScenePNG(
         scene: SnapshotScene,
@@ -97,7 +122,20 @@ public enum SnapshotRenderer {
     ) throws -> Data {
         let vm = CloudTuneViewModel.fixture(scene: scene, fixture: fixture)
         vm.appearancePreference = isDark ? .dark : .light
-        let rootView = MacWorkspaceView(viewModel: vm)
+        return try renderMacCustomViewPNG(
+            MacWorkspaceView(viewModel: vm),
+            isDark: isDark,
+            size: size
+        )
+    }
+
+    @MainActor
+    public static func renderMacCustomViewPNG<V: View>(
+        _ view: V,
+        isDark: Bool,
+        size: CGSize
+    ) throws -> Data {
+        let rootView = view
             .environment(\.colorScheme, isDark ? .dark : .light)
             .frame(width: size.width, height: size.height)
 
@@ -111,6 +149,9 @@ public enum SnapshotRenderer {
             backing: .buffered,
             defer: false
         )
+        defer {
+            window.orderOut(nil)
+        }
         window.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         window.contentView = hosting
         hosting.layoutSubtreeIfNeeded()
@@ -123,6 +164,58 @@ public enum SnapshotRenderer {
         hosting.cacheDisplay(in: hosting.bounds, to: rep)
         guard let png = rep.representation(using: .png, properties: [:]) else {
             throw CloudTuneError.storageError("无法编码 macOS PNG")
+        }
+        return png
+    }
+
+    @MainActor
+    public static func renderMacStatusBarIconSamplePNG(
+        isPlaying: Bool,
+        isDarkMenuBar: Bool
+    ) throws -> Data {
+        let size = CGSize(width: 44, height: 26)
+        let bgColor = isDarkMenuBar
+            ? NSColor(srgbRed: 0x14 / 255.0, green: 0x16 / 255.0, blue: 0x19 / 255.0, alpha: 1.0)
+            : NSColor(srgbRed: 0xEF / 255.0, green: 0xF1 / 255.0, blue: 0xF5 / 255.0, alpha: 1.0)
+        let targetAppearance = NSAppearance(named: isDarkMenuBar ? .vibrantDark : .aqua)
+
+        let backdrop = MenuBarSampleBackdropNSView(
+            frame: NSRect(origin: .zero, size: size),
+            fillColor: bgColor
+        )
+        backdrop.appearance = targetAppearance
+
+        let button = NSButton(frame: backdrop.bounds)
+        button.isBordered = false
+        button.title = ""
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleNone
+        button.contentTintColor = .labelColor
+        button.image = MacMenuBarIconFactory.makeStatusBarTemplateImage(isPlaying: isPlaying)
+        button.appearance = targetAppearance
+        backdrop.addSubview(button)
+
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        defer {
+            window.orderOut(nil)
+        }
+        window.appearance = targetAppearance
+        window.contentView = backdrop
+        backdrop.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        backdrop.layoutSubtreeIfNeeded()
+
+        guard let rep = backdrop.bitmapImageRepForCachingDisplay(in: backdrop.bounds) else {
+            throw CloudTuneError.storageError("无法创建状态栏图标采样位图")
+        }
+        backdrop.cacheDisplay(in: backdrop.bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            throw CloudTuneError.storageError("无法编码状态栏图标采样 PNG")
         }
         return png
     }

@@ -128,6 +128,8 @@ package actor TransferEngine {
     private let semaphore: GlobalTransferSemaphore
     private let fetcher: UpstreamStreamFetcher
     private let urlResolver: @Sendable (String) async throws -> URL
+    private let urlRefresher: (@Sendable (String, URL?) async throws -> URL)?
+    private let edgeURLRecorder: (@Sendable (String, URL) async -> Void)?
     private let retryBaseDelayMs: Int
     private nonisolated let cancellationBag = ActiveTaskCancellationBag()
     private var statuses: [String: TransferStatus] = [:]
@@ -137,6 +139,8 @@ package actor TransferEngine {
     private var runningTasks: [String: Task<Void, Error>] = [:]
     private var runningTaskTokens: [String: UUID] = [:]
     private var inFlightCacheDownloads: [String: InFlightCacheDownload] = [:]
+    private var latestTrackURLs: [String: URL] = [:]
+    private var inFlightTrackRefreshes: [String: (failedURL: URL?, task: Task<URL, Error>)] = [:]
     private var speedSamples: [String: TaskSpeedSample] = [:]
     private var aggregateMonotonicBytes: UInt64 = 0
     private var aggregateLastSampleBytes: UInt64 = 0
@@ -151,12 +155,16 @@ package actor TransferEngine {
         fetcher: UpstreamStreamFetcher = URLSessionUpstreamStreamFetcher(),
         retryBaseDelayMs: Int = 250,
         onActivityChange: (@Sendable (TransferSnapshotPayload, Bool) -> Void)? = nil,
+        urlRefresher: (@Sendable (String, URL?) async throws -> URL)? = nil,
+        edgeURLRecorder: (@Sendable (String, URL) async -> Void)? = nil,
         urlResolver: @escaping @Sendable (String) async throws -> URL
     ) {
         self.semaphore = semaphore
         self.fetcher = fetcher
         self.retryBaseDelayMs = max(1, retryBaseDelayMs)
         self.onActivityChange = onActivityChange
+        self.urlRefresher = urlRefresher
+        self.edgeURLRecorder = edgeURLRecorder
         self.urlResolver = urlResolver
     }
 
@@ -420,6 +428,11 @@ package actor TransferEngine {
                 statusAccountHashes.removeValue(forKey: key)
             }
         }
+        for entry in inFlightTrackRefreshes.values {
+            entry.task.cancel()
+        }
+        inFlightTrackRefreshes.removeAll()
+        latestTrackURLs.removeAll()
         notifyActivityChanged(force: true)
     }
 
@@ -563,7 +576,7 @@ package actor TransferEngine {
         }
 
         let remoteURL = try await urlResolver(track.id)
-        let probe = try await probeTarget(url: remoteURL, fallbackSize: track.sizeBytes)
+        let probe = try await probeTarget(trackId: track.id, url: remoteURL, fallbackSize: track.sizeBytes)
         let totalSize = probe.totalSize
         let partCount = (probe.supportsRange && totalSize >= 1_048_576) ? min(max(1, parallelThreads), 8) : 1
 
@@ -824,7 +837,7 @@ package actor TransferEngine {
             try fm.createDirectory(at: partsDir, withIntermediateDirectories: true)
 
             let remoteURL = try await urlResolver(manifest.trackId)
-            let probe = try await probeTarget(url: remoteURL, fallbackSize: manifest.totalSize)
+            let probe = try await probeTarget(trackId: manifest.trackId, url: remoteURL, fallbackSize: manifest.totalSize)
             let totalSize = max(probe.totalSize, manifest.totalSize)
             let effectiveParts = (probe.supportsRange && totalSize >= 524_288) ? manifest.partCount : 1
 
@@ -924,20 +937,68 @@ package actor TransferEngine {
         }
     }
 
-    private func probeTarget(url: URL, fallbackSize: UInt64) async throws -> (finalURL: URL, totalSize: UInt64, supportsRange: Bool) {
-        try await semaphore.acquire()
-        defer { Task { await semaphore.release() } }
-        let opened = try await fetcher.openStream(url: url, rangeHeader: "bytes=0-0")
-        guard opened.statusCode == 200 || opened.statusCode == 206 else {
-            throw CloudTuneError.httpStatus(opened.statusCode, "探测媒体长度失败")
+    private func refreshTrackURL(trackId: String, failedURL: URL?) async throws -> URL {
+        if let cached = latestTrackURLs[trackId], cached != failedURL {
+            return cached
         }
-        let total = RangeHeaderValidator.extractFullAssetLength(
-            statusCode: opened.statusCode,
-            requestHadRange: opened.statusCode == 206,
-            contentRangeHeader: opened.headers["content-range"],
-            contentLengthHeader: opened.headers["content-length"]
-        ) ?? fallbackSize
-        return (url, max(total, fallbackSize), opened.statusCode == 206)
+        if let existing = inFlightTrackRefreshes[trackId], existing.failedURL == failedURL {
+            return try await existing.task.value
+        }
+        let refreshFn = urlRefresher
+        let resolveFn = urlResolver
+        let task = Task<URL, Error> {
+            if let refreshFn {
+                return try await refreshFn(trackId, failedURL)
+            }
+            return try await resolveFn(trackId)
+        }
+        inFlightTrackRefreshes[trackId] = (failedURL: failedURL, task: task)
+        do {
+            let fresh = try await task.value
+            if inFlightTrackRefreshes[trackId]?.failedURL == failedURL {
+                inFlightTrackRefreshes.removeValue(forKey: trackId)
+            }
+            latestTrackURLs[trackId] = fresh
+            return fresh
+        } catch {
+            if inFlightTrackRefreshes[trackId]?.failedURL == failedURL {
+                inFlightTrackRefreshes.removeValue(forKey: trackId)
+            }
+            throw error
+        }
+    }
+
+    private func probeTarget(trackId: String, url: URL, fallbackSize: UInt64) async throws -> (finalURL: URL, totalSize: UInt64, supportsRange: Bool) {
+        var candidateURL = url
+        for attempt in 0..<2 {
+            try await semaphore.acquire()
+            let opened: OpenedUpstreamStream
+            do {
+                opened = try await fetcher.openUpstream(url: candidateURL, rangeHeader: "bytes=0-0")
+                if opened.statusCode == 206, opened.headers["content-length"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
+                    for try await _ in opened.chunks {}
+                }
+                await semaphore.release()
+            } catch {
+                await semaphore.release()
+                throw error
+            }
+            if [403, 404, 410].contains(opened.statusCode), attempt == 0 {
+                candidateURL = try await refreshTrackURL(trackId: trackId, failedURL: candidateURL)
+                continue
+            }
+            guard opened.statusCode == 200 || opened.statusCode == 206 else {
+                throw CloudTuneError.httpStatus(opened.statusCode, "探测媒体长度失败")
+            }
+            let total = opened.totalSize ?? fallbackSize
+            let resolvedFinal = opened.finalURL
+            latestTrackURLs[trackId] = resolvedFinal
+            if resolvedFinal != candidateURL {
+                await edgeURLRecorder?(trackId, resolvedFinal)
+            }
+            return (resolvedFinal, max(total, fallbackSize), opened.supportsRange)
+        }
+        throw CloudTuneError.protocolError("探测媒体长度失败")
     }
 
     private func downloadParts(
@@ -1010,61 +1071,78 @@ package actor TransferEngine {
             var bytesThisAttempt: UInt64 = 0
 
             do {
+                var needsURLRefresh = false
+                let failedURLSnapshot = currentURL
                 try await semaphore.acquire()
                 do {
-                    let opened = try await fetcher.openStream(url: currentURL, rangeHeader: rangeSpec)
+                    let opened = try await fetcher.openUpstream(url: currentURL, rangeHeader: rangeSpec)
                     if [403, 404, 410].contains(opened.statusCode) {
-                        currentURL = try await urlResolver(trackId)
-                        throw CloudTuneError.httpStatus(opened.statusCode, "下载地址已刷新")
-                    }
-                    if reqStart > 0 {
-                        try RangeHeaderValidator.validateResumeResponse(
-                            expectedStartOffset: reqStart,
-                            statusCode: opened.statusCode,
-                            contentRangeHeader: opened.headers["content-range"]
-                        )
-                    } else if opened.statusCode != 200 && opened.statusCode != 206 {
-                        throw CloudTuneError.httpStatus(opened.statusCode, "分片响应异常")
-                    }
-
-                    if !fm.fileExists(atPath: partURL.path) || written == 0 {
-                        fm.createFile(atPath: partURL.path, contents: nil)
-                    }
-                    let fh = try FileHandle(forWritingTo: partURL)
-                    defer { try? fh.close() }
-                    try fh.seek(toOffset: written)
-
-                    var windowBytes: UInt64 = 0
-                    var windowStart = ContinuousClock.now
-                    for try await chunk in opened.chunks {
-                        try Task.checkCancellation()
-                        guard !chunk.isEmpty else { continue }
-                        let slice: Data
-                        if let expectedLen {
-                            let remaining = Int(expectedLen - written)
-                            if remaining <= 0 { break }
-                            slice = chunk.count > remaining ? chunk.prefix(remaining) : chunk
-                        } else {
-                            slice = chunk
+                        needsURLRefresh = true
+                    } else {
+                        if opened.finalURL != currentURL {
+                            currentURL = opened.finalURL
+                            latestTrackURLs[trackId] = opened.finalURL
+                            await edgeURLRecorder?(trackId, opened.finalURL)
                         }
-                        try fh.write(contentsOf: slice)
-                        let sliceLen = UInt64(slice.count)
-                        written += sliceLen
-                        bytesThisAttempt += sliceLen
-                        windowBytes += sliceLen
-                        if windowStart.duration(to: .now) >= .milliseconds(150) {
+                        if reqStart > 0 {
+                            try RangeHeaderValidator.validateResumeResponse(
+                                expectedStartOffset: reqStart,
+                                statusCode: opened.statusCode,
+                                contentRangeHeader: opened.headers["content-range"]
+                            )
+                        } else if opened.statusCode != 200 && opened.statusCode != 206 {
+                            throw CloudTuneError.httpStatus(opened.statusCode, "分片响应异常")
+                        }
+
+                        if !fm.fileExists(atPath: partURL.path) || written == 0 {
+                            fm.createFile(atPath: partURL.path, contents: nil)
+                        }
+                        let fh = try FileHandle(forWritingTo: partURL)
+                        defer { try? fh.close() }
+                        try fh.seek(toOffset: written)
+
+                        var windowBytes: UInt64 = 0
+                        var windowStart = ContinuousClock.now
+                        for try await chunk in opened.chunks {
+                            try Task.checkCancellation()
+                            guard !chunk.isEmpty else { continue }
+                            let slice: Data
+                            if let expectedLen {
+                                let remaining = Int(expectedLen - written)
+                                if remaining <= 0 { break }
+                                slice = chunk.count > remaining ? chunk.prefix(remaining) : chunk
+                            } else {
+                                slice = chunk
+                            }
+                            try fh.write(contentsOf: slice)
+                            let sliceLen = UInt64(slice.count)
+                            written += sliceLen
+                            bytesThisAttempt += sliceLen
+                            windowBytes += sliceLen
+                            if windowStart.duration(to: .now) >= .milliseconds(150) {
+                                recordProgressDelta(taskId: taskId, deltaBytes: windowBytes)
+                                windowBytes = 0
+                                windowStart = .now
+                            }
+                        }
+                        if windowBytes > 0 {
                             recordProgressDelta(taskId: taskId, deltaBytes: windowBytes)
-                            windowBytes = 0
-                            windowStart = .now
                         }
-                    }
-                    if windowBytes > 0 {
-                        recordProgressDelta(taskId: taskId, deltaBytes: windowBytes)
                     }
                     await semaphore.release()
                 } catch {
                     await semaphore.release()
                     throw error
+                }
+                if needsURLRefresh {
+                    // Permit has ALREADY been released above before awaiting single-flight refresh.
+                    let refreshed = try await refreshTrackURL(trackId: trackId, failedURL: failedURLSnapshot)
+                    currentURL = refreshed
+                    attempt += 1
+                    if attempt >= maxRetries {
+                        throw CloudTuneError.httpStatus(403, "下载地址刷新后仍不可用")
+                    }
+                    continue
                 }
                 if let expectedLen {
                     if written >= expectedLen {

@@ -452,7 +452,16 @@ public final class CloudTuneViewModel {
             }
         }
 
-        let engine = TransferEngine(semaphore: semaphore, fetcher: upstreamFetcher) { [cloudClient] trackId in
+        let engine = TransferEngine(
+            semaphore: semaphore,
+            fetcher: upstreamFetcher,
+            urlRefresher: { [cloudClient] trackId, failedURL in
+                try await cloudClient.refreshDownloadURL(fileId: trackId, failedURL: failedURL)
+            },
+            edgeURLRecorder: { [cloudClient] trackId, finalURL in
+                await cloudClient.recordResolvedEdgeURL(fileId: trackId, finalURL: finalURL)
+            }
+        ) { [cloudClient] trackId in
             try await cloudClient.resolveDownloadURL(fileId: trackId)
         }
         self.transferEngine = engine
@@ -471,8 +480,11 @@ public final class CloudTuneViewModel {
                     onWriteThroughCompleted: { accountHash, trackId, localURL in
                         await writeThroughRelay.forward(accountHash: accountHash, trackId: trackId, localURL: localURL)
                     },
-                    urlRefresher: { [cloudClient] trackId in
-                        try await cloudClient.resolveDownloadURL(fileId: trackId)
+                    urlRefresherWithFailedURL: { [cloudClient] trackId, failedURL in
+                        try await cloudClient.refreshDownloadURL(fileId: trackId, failedURL: failedURL)
+                    },
+                    onEdgeURLResolved: { [cloudClient] trackId, finalURL in
+                        await cloudClient.recordResolvedEdgeURL(fileId: trackId, finalURL: finalURL)
                     },
                     onEarlyMetadata: { accountHash, trackId, parsed in
                         await earlyMetadataRelay.forward(accountHash: accountHash, trackId: trackId, parsed: parsed)

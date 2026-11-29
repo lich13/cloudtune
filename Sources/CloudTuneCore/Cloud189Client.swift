@@ -206,8 +206,30 @@ package actor Cloud189Client {
         let encryUuid: String
     }
 
+    private struct ResolvedLinkKey: Hashable, Sendable {
+        let authCycleId: UInt64
+        let fileId: String
+    }
+
+    private struct ResolvedLinkEntry: Sendable {
+        var gatewayURL: URL
+        var edgeURL: URL?
+        var effectiveExpiresAtEpochSeconds: Double
+
+        var preferredURL: URL {
+            edgeURL ?? gatewayURL
+        }
+
+        func matches(_ url: URL) -> Bool {
+            gatewayURL == url || edgeURL == url
+        }
+    }
+
+    private static let maxCachedResolvedLinks = 512
+
     private let transport: CloudHTTPTransport
     private let sleepSeconds: @Sendable (Double) async throws -> Void
+    private let nowEpochSeconds: @Sendable () -> Double
     private var onCredentialRefreshed: (@Sendable (PersistedRefreshCredential, UInt64) async -> Void)?
     package private(set) var activeSession: ActiveCloudSession?
     package private(set) var persistedCredential: PersistedRefreshCredential?
@@ -215,15 +237,20 @@ package actor Cloud189Client {
     private var sessionEpoch: UInt64 = 0
     private var authCycleId: UInt64 = 0
     private var inFlightRenewal: (authCycle: UInt64, failedEpoch: UInt64, task: Task<Void, Error>)?
+    private var resolvedLinks: [ResolvedLinkKey: ResolvedLinkEntry] = [:]
+    private var resolvedLinkOrder: [ResolvedLinkKey] = []
+    private var inFlightLinkResolutions: [ResolvedLinkKey: Task<URL, Error>] = [:]
 
     package init(
         transport: CloudHTTPTransport = URLSessionCloudHTTPTransport(),
         sleepSeconds: @escaping @Sendable (Double) async throws -> Void = {
             try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000))
-        }
+        },
+        nowEpochSeconds: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 }
     ) {
         self.transport = transport
         self.sleepSeconds = sleepSeconds
+        self.nowEpochSeconds = nowEpochSeconds
     }
 
     package func setOnCredentialRefreshed(
@@ -250,6 +277,7 @@ package actor Cloud189Client {
         }
         sessionEpoch &+= 1
         authCycleId &+= 1
+        clearResolvedLinkState()
         inFlightRenewal?.task.cancel()
         inFlightRenewal = nil
         activeSession = nil
@@ -261,6 +289,7 @@ package actor Cloud189Client {
     package func invalidateInFlightAuth() {
         sessionEpoch &+= 1
         authCycleId &+= 1
+        clearResolvedLinkState()
         inFlightRenewal?.task.cancel()
         inFlightRenewal = nil
         pendingQr = nil
@@ -757,21 +786,127 @@ package actor Cloud189Client {
     }
 
     package func resolveDownloadURL(fileId: String) async throws -> URL {
-        let json = try await signedGetJSON(
-            path: "/getFileDownloadUrl.action",
-            query: [("fileId", fileId), ("dt", "3"), ("flag", "1")]
-        )
-        guard let raw = Cloud189Protocol.stringValue(json["fileDownloadUrl"]), !raw.isEmpty else {
-            throw CloudTuneError.protocolError("没有获取到文件下载地址")
+        guard activeSession != nil else {
+            throw CloudTuneError.unauthenticated
         }
-        var normalized = raw.replacingOccurrences(of: "&amp;", with: "&")
-        if normalized.hasPrefix("http://") {
-            normalized = "https://" + normalized.dropFirst("http://".count)
+        let key = ResolvedLinkKey(authCycleId: authCycleId, fileId: fileId)
+        let now = nowEpochSeconds()
+        if let cached = resolvedLinks[key], cached.effectiveExpiresAtEpochSeconds > now {
+            return cached.preferredURL
         }
-        guard let url = URL(string: normalized) else {
-            throw CloudTuneError.protocolError("文件下载地址格式无效")
+        return try await fetchDownloadURLSingleFlight(key: key)
+    }
+
+    package func refreshDownloadURL(fileId: String, failedURL: URL? = nil) async throws -> URL {
+        guard activeSession != nil else {
+            throw CloudTuneError.unauthenticated
         }
-        return url
+        let key = ResolvedLinkKey(authCycleId: authCycleId, fileId: fileId)
+        let now = nowEpochSeconds()
+        if let cached = resolvedLinks[key], cached.effectiveExpiresAtEpochSeconds > now {
+            if let failedURL, !cached.matches(failedURL) {
+                return cached.preferredURL
+            }
+            resolvedLinks.removeValue(forKey: key)
+        }
+        return try await fetchDownloadURLSingleFlight(key: key)
+    }
+
+    package func recordResolvedEdgeURL(fileId: String, finalURL: URL) {
+        guard activeSession != nil else { return }
+        let normalizedFinal = Cloud189Protocol.normalizeMediaStreamURL(finalURL)
+        let key = ResolvedLinkKey(authCycleId: authCycleId, fileId: fileId)
+        let now = nowEpochSeconds()
+        let expiry = Cloud189Protocol.parseLinkExpirationEpochSeconds(normalizedFinal) ?? (now + 300.0)
+        guard expiry > now else { return }
+        if var existing = resolvedLinks[key] {
+            existing.edgeURL = normalizedFinal
+            existing.effectiveExpiresAtEpochSeconds = expiry
+            storeResolvedLink(existing, for: key)
+        } else {
+            storeResolvedLink(
+                ResolvedLinkEntry(
+                    gatewayURL: normalizedFinal,
+                    edgeURL: normalizedFinal,
+                    effectiveExpiresAtEpochSeconds: expiry
+                ),
+                for: key
+            )
+        }
+    }
+
+    private func clearResolvedLinkState() {
+        for task in inFlightLinkResolutions.values {
+            task.cancel()
+        }
+        inFlightLinkResolutions.removeAll()
+        resolvedLinks.removeAll()
+        resolvedLinkOrder.removeAll()
+    }
+
+    private func storeResolvedLink(_ entry: ResolvedLinkEntry, for key: ResolvedLinkKey) {
+        if resolvedLinks[key] == nil {
+            resolvedLinkOrder.append(key)
+            if resolvedLinkOrder.count > Self.maxCachedResolvedLinks {
+                let overflow = resolvedLinkOrder.count - Self.maxCachedResolvedLinks
+                for oldKey in resolvedLinkOrder.prefix(overflow) {
+                    resolvedLinks.removeValue(forKey: oldKey)
+                }
+                resolvedLinkOrder.removeFirst(overflow)
+            }
+        }
+        resolvedLinks[key] = entry
+    }
+
+    private func fetchDownloadURLSingleFlight(key: ResolvedLinkKey) async throws -> URL {
+        if let existing = inFlightLinkResolutions[key] {
+            let resolved = try await existing.value
+            guard authCycleId == key.authCycleId, activeSession != nil else {
+                throw CancellationError()
+            }
+            return resolved
+        }
+        let task = Task<URL, Error> {
+            let json = try await self.signedGetJSON(
+                path: "/getFileDownloadUrl.action",
+                query: [("fileId", key.fileId), ("dt", "3"), ("flag", "1")]
+            )
+            guard self.authCycleId == key.authCycleId, self.activeSession != nil else {
+                throw CancellationError()
+            }
+            guard let raw = Cloud189Protocol.stringValue(json["fileDownloadUrl"]), !raw.isEmpty else {
+                throw CloudTuneError.protocolError("没有获取到文件下载地址")
+            }
+            guard let url = Cloud189Protocol.normalizeMediaStreamURL(raw) else {
+                throw CloudTuneError.protocolError("文件下载地址格式无效")
+            }
+            let now = self.nowEpochSeconds()
+            if let expiry = Cloud189Protocol.parseLinkExpirationEpochSeconds(url), expiry > now {
+                self.storeResolvedLink(
+                    ResolvedLinkEntry(
+                        gatewayURL: url,
+                        edgeURL: nil,
+                        effectiveExpiresAtEpochSeconds: expiry
+                    ),
+                    for: key
+                )
+            }
+            return url
+        }
+        inFlightLinkResolutions[key] = task
+        do {
+            let url = try await task.value
+            if inFlightLinkResolutions[key] == nil || authCycleId == key.authCycleId {
+                inFlightLinkResolutions.removeValue(forKey: key)
+            }
+            guard authCycleId == key.authCycleId, activeSession != nil else {
+                throw CancellationError()
+            }
+            return url
+        } catch {
+            inFlightLinkResolutions.removeValue(forKey: key)
+            throw error
+        }
     }
 
     private func scanRecursive(folderId: String, folderName: String, audioOnly: Bool) async throws -> [TrackSummary] {

@@ -491,6 +491,58 @@ package enum Cloud189Protocol {
         return max(0, parsedDate.timeIntervalSince(now))
     }
 
+    package static func isLoopbackHost(_ host: String?) -> Bool {
+        guard let raw = host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased(),
+              !raw.isEmpty else {
+            return false
+        }
+        return raw == "127.0.0.1" || raw == "localhost" || raw == "::1"
+    }
+
+    package static func normalizeMediaStreamURL(_ url: URL) -> URL {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        if comps.scheme?.lowercased() == "http", !isLoopbackHost(comps.host) {
+            comps.scheme = "https"
+            if comps.port == 80 {
+                comps.port = nil
+            }
+            return comps.url ?? url
+        }
+        return url
+    }
+
+    package static func normalizeMediaStreamURL(_ raw: String) -> URL? {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "&amp;", with: "&")
+        guard !cleaned.isEmpty, let parsed = URL(string: cleaned) else {
+            return nil
+        }
+        return normalizeMediaStreamURL(parsed)
+    }
+
+    package static func parseLinkExpirationEpochSeconds(
+        _ url: URL,
+        safetyMarginSeconds: Double = 60.0
+    ) -> Double? {
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let queryItems = comps.queryItems {
+            for item in queryItems {
+                let key = item.name.lowercased()
+                if key == "expire" || key == "expires",
+                   let rawVal = item.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   let numeric = Double(rawVal),
+                   numeric.isFinite,
+                   numeric > 0 {
+                    let seconds = numeric > 1_000_000_000_000 ? (numeric / 1000.0) : numeric
+                    return seconds - safetyMarginSeconds
+                }
+            }
+        }
+        return nil
+    }
+
     package static func isInvalidSessionKeyResponse(statusCode: Int, body: String) -> Bool {
         _ = statusCode
         let cleaned = normalizeBody(body)

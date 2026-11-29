@@ -96,8 +96,14 @@ class TransferEngine(
     private val opener: UpstreamStreamOpener = HttpUrlConnectionStreamOpener(),
     private val onActivityChangeInitial: ((TransferSnapshotPayload, Boolean) -> Unit)? = null,
     private val nanoClock: () -> Long = { System.nanoTime() },
+    private val urlRefresher: (suspend (String, String?) -> String)? = null,
+    private val edgeUrlRecorder: ((String, String) -> Unit)? = null,
     private val urlResolver: suspend (String) -> String
 ) {
+    private data class InFlightTrackRefresh(
+        val failedUrl: String?,
+        val deferred: kotlinx.coroutines.CompletableDeferred<String>
+    )
     private class InFlightCacheDownload(
         val workerId: UUID,
         val cacheKey: String,
@@ -361,6 +367,13 @@ class TransferEngine(
                 }
             }
         }
+        synchronized(trackRefreshLock) {
+            for (entry in inFlightTrackRefreshes.values) {
+                entry.deferred.cancel()
+            }
+            inFlightTrackRefreshes.clear()
+            latestTrackUrls.clear()
+        }
         notifyActivityChanged(force = true)
     }
 
@@ -475,9 +488,7 @@ class TransferEngine(
         speedCounters[statusId] = TaskSpeedCounter(initialBytes = 0L, startNs = nanoClock())
         try {
             val remoteUrl = urlResolver(track.id)
-            val probe = probeTarget(remoteUrl, track.sizeBytes)
-            val totalSize = probe.first
-            val supportsRange = probe.second
+            val (probedFinalUrl, totalSize, supportsRange) = probeTarget(track.id, remoteUrl, track.sizeBytes)
             val effectiveParts = if (supportsRange && totalSize >= 1_048_576L) parallelThreads.coerceIn(1, 8) else 1
             if (totalSize > 0L) {
                 statuses.computeIfPresent(statusId) { _, prev -> prev.copy(totalBytes = totalSize) }
@@ -485,7 +496,7 @@ class TransferEngine(
 
             partsDir.deleteRecursively()
             partsDir.mkdirs()
-            downloadParts(statusId, track.id, remoteUrl, totalSize, effectiveParts, partsDir)
+            downloadParts(statusId, track.id, probedFinalUrl, totalSize, effectiveParts, partsDir)
             ensureActive()
 
             if (effectiveParts == 1) {
@@ -743,7 +754,7 @@ class TransferEngine(
         val partsDir = File(stagingRootDir, "$safe.parts").apply { mkdirs() }
         try {
             val remoteUrl = urlResolver(manifest.trackId)
-            val (probedTotal, supportsRange) = probeTarget(remoteUrl, manifest.totalSize)
+            val (probedFinalUrl, probedTotal, supportsRange) = probeTarget(manifest.trackId, remoteUrl, manifest.totalSize)
             val totalSize = maxOf(probedTotal, manifest.totalSize)
             val effectiveParts = if (supportsRange && totalSize >= 524_288L) manifest.partCount else 1
 
@@ -760,7 +771,7 @@ class TransferEngine(
                 )
             }
 
-            downloadParts(id, manifest.trackId, remoteUrl, totalSize, effectiveParts, partsDir)
+            downloadParts(id, manifest.trackId, probedFinalUrl, totalSize, effectiveParts, partsDir)
             currentCoroutineContext().ensureActive()
 
             val orderedParts = (0 until effectiveParts.coerceAtLeast(1)).map { idx ->
@@ -829,28 +840,105 @@ class TransferEngine(
         }
     }
 
-    private suspend fun probeTarget(url: String, fallbackSize: Long): Pair<Long, Boolean> =
-        withContext(Dispatchers.IO) {
-            limiter.withPermit {
-                val opened = opener.open(url, "bytes=0-0")
-                try {
-                    if (opened.statusCode != 200 && opened.statusCode != 206) {
-                        throw CloudTuneException("探测媒体长度失败 (HTTP ${opened.statusCode})")
-                    }
-                    if (opened.statusCode == 206 && opened.headers["content-length"]?.trim() == "1") {
-                        runCatching { while (opened.bodyStream.read() >= 0) { /* drain 1-byte probe for keep-alive */ } }
-                    }
-                    val total = RangeHeaderValidator.extractFullAssetLength(
-                        statusCode = opened.statusCode,
-                        requestHadRange = opened.statusCode == 206,
-                        contentRangeHeader = opened.headers["content-range"],
-                        contentLengthHeader = opened.headers["content-length"]
-                    ) ?: fallbackSize
-                    maxOf(total, fallbackSize) to (opened.statusCode == 206)
-                } finally {
-                    runCatching { opened.bodyStream.close(); opened.onClose() }
+    private val trackRefreshLock = Any()
+    private val latestTrackUrls = HashMap<String, String>()
+    private val inFlightTrackRefreshes = HashMap<String, InFlightTrackRefresh>()
+
+    private suspend fun refreshTrackUrl(trackId: String, failedUrl: String?): String {
+        var existingDeferred: kotlinx.coroutines.CompletableDeferred<String>? = null
+        var ownedDeferred: kotlinx.coroutines.CompletableDeferred<String>? = null
+        synchronized(trackRefreshLock) {
+            val cached = latestTrackUrls[trackId]
+            if (!cached.isNullOrEmpty() && cached != failedUrl) {
+                return cached
+            }
+            val current = inFlightTrackRefreshes[trackId]
+            if (current != null && current.failedUrl == failedUrl) {
+                existingDeferred = current.deferred
+            } else {
+                val created = kotlinx.coroutines.CompletableDeferred<String>()
+                inFlightTrackRefreshes[trackId] = InFlightTrackRefresh(failedUrl, created)
+                ownedDeferred = created
+            }
+        }
+        if (existingDeferred != null) {
+            return existingDeferred!!.await()
+        }
+        val deferred = ownedDeferred!!
+        try {
+            val fresh = if (urlRefresher != null) {
+                urlRefresher.invoke(trackId, failedUrl)
+            } else {
+                urlResolver(trackId)
+            }
+            synchronized(trackRefreshLock) {
+                if (inFlightTrackRefreshes[trackId]?.deferred === deferred) {
+                    inFlightTrackRefreshes.remove(trackId)
+                }
+                latestTrackUrls[trackId] = fresh
+            }
+            deferred.complete(fresh)
+            return fresh
+        } catch (t: Throwable) {
+            synchronized(trackRefreshLock) {
+                if (inFlightTrackRefreshes[trackId]?.deferred === deferred) {
+                    inFlightTrackRefreshes.remove(trackId)
                 }
             }
+            deferred.completeExceptionally(t)
+            throw t
+        }
+    }
+
+    private suspend fun probeTarget(trackId: String, url: String, fallbackSize: Long): Triple<String, Long, Boolean> =
+        withContext(Dispatchers.IO) {
+            var candidateUrl = url
+            for (attempt in 0 until 2) {
+                var needsRefresh = false
+                val probeOutcome: Triple<String, Long, Boolean>? = limiter.withPermit {
+                    val opened = opener.open(candidateUrl, "bytes=0-0")
+                    try {
+                        if (opened.statusCode in listOf(403, 404, 410) && attempt == 0) {
+                            needsRefresh = true
+                            null
+                        } else {
+                            if (opened.statusCode != 200 && opened.statusCode != 206) {
+                                throw CloudTuneException("探测媒体长度失败 (HTTP ${opened.statusCode})")
+                            }
+                            if (opened.statusCode == 206 && opened.headers["content-length"]?.trim() == "1") {
+                                runCatching { while (opened.bodyStream.read() >= 0) { /* drain 1-byte probe for keep-alive */ } }
+                            }
+                            val total = opened.totalSize
+                                ?: RangeHeaderValidator.extractFullAssetLength(
+                                    statusCode = opened.statusCode,
+                                    requestHadRange = opened.statusCode == 206,
+                                    contentRangeHeader = opened.headers["content-range"],
+                                    contentLengthHeader = opened.headers["content-length"]
+                                )
+                                ?: fallbackSize
+                            val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() } ?: candidateUrl
+                            Triple(resolvedFinal, maxOf(total, fallbackSize), opened.supportsRange)
+                        }
+                    } finally {
+                        runCatching { opened.bodyStream.close(); opened.onClose() }
+                    }
+                }
+                if (needsRefresh) {
+                    candidateUrl = refreshTrackUrl(trackId, candidateUrl)
+                    continue
+                }
+                if (probeOutcome != null) {
+                    val finalUrl = probeOutcome.first
+                    synchronized(trackRefreshLock) {
+                        latestTrackUrls[trackId] = finalUrl
+                    }
+                    if (finalUrl != candidateUrl) {
+                        edgeUrlRecorder?.invoke(trackId, finalUrl)
+                    }
+                    return@withContext probeOutcome
+                }
+            }
+            throw CloudTuneException("探测媒体长度失败")
         }
 
     private suspend fun downloadParts(
@@ -896,55 +984,85 @@ class TransferEngine(
             ensureActive()
             if (expectedLen != null && written >= expectedLen) return@withContext
             val current = start + written
-            val rangeSpec = if (current == 0L && endInclusive == null) null else ParsedByteRange(current, endInclusive).headerValue
+            val sliceEnd = endInclusive?.let { minOf(it, current + BOUNDED_RANGE_SLICE_BYTES - 1L) }
+            val sliceExpectedLen = sliceEnd?.let { it - current + 1L }
+            val rangeSpec = if (current == 0L && sliceEnd == null) null else ParsedByteRange(current, sliceEnd).headerValue
+            var bytesThisSlice = 0L
 
             try {
+                var needsRefresh = false
+                val failedUrlSnapshot = currentUrl
                 limiter.withPermit {
                     val opened = opener.open(currentUrl, rangeSpec)
                     try {
                         if (opened.statusCode in listOf(403, 404, 410)) {
-                            currentUrl = urlResolver(trackId)
-                            throw CloudTuneException("下载地址已刷新")
-                        }
-                        if (current > 0L) {
-                            RangeHeaderValidator.validateResumeResponse(
-                                expectedStartOffset = current,
-                                statusCode = opened.statusCode,
-                                contentRangeHeader = opened.headers["content-range"]
-                            )
-                        } else if (opened.statusCode != 200 && opened.statusCode != 206) {
-                            throw CloudTuneException("分片请求失败 (HTTP ${opened.statusCode})")
-                        }
+                            needsRefresh = true
+                        } else {
+                            val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() }
+                            if (resolvedFinal != null && resolvedFinal != currentUrl) {
+                                currentUrl = resolvedFinal
+                                synchronized(trackRefreshLock) {
+                                    latestTrackUrls[trackId] = resolvedFinal
+                                }
+                                edgeUrlRecorder?.invoke(trackId, resolvedFinal)
+                            }
+                            if (current > 0L) {
+                                RangeHeaderValidator.validateResumeResponse(
+                                    expectedStartOffset = current,
+                                    statusCode = opened.statusCode,
+                                    contentRangeHeader = opened.headers["content-range"]
+                                )
+                            } else if (opened.statusCode != 200 && opened.statusCode != 206) {
+                                throw CloudTuneException("分片请求失败 (HTTP ${opened.statusCode})")
+                            }
 
-                        RandomAccessFile(partFile, "rw").use { raf ->
-                            raf.seek(written)
-                            val buf = ByteArray(65_536)
-                            while (true) {
-                                ensureActive()
-                                val n = opened.bodyStream.read(buf)
-                                if (n < 0) break
-                                if (n == 0) continue
-                                val toWrite = if (expectedLen != null) {
-                                    minOf(n.toLong(), expectedLen - written).toInt()
-                                } else n
-                                if (toWrite <= 0) break
-                                raf.write(buf, 0, toWrite)
-                                written += toWrite.toLong()
-                                recordProgressDelta(taskId, toWrite.toLong())
-                                // Only reset retry counter when > 0 bytes were actually read & written
-                                attempt = 0
-                                if (expectedLen != null && written >= expectedLen) {
-                                    break
+                            RandomAccessFile(partFile, "rw").use { raf ->
+                                raf.seek(written)
+                                val buf = ByteArray(131_072)
+                                while (true) {
+                                    ensureActive()
+                                    val n = opened.bodyStream.read(buf)
+                                    if (n < 0) break
+                                    if (n == 0) continue
+                                    val toWrite = if (sliceExpectedLen != null) {
+                                        minOf(n.toLong(), sliceExpectedLen - bytesThisSlice).toInt()
+                                    } else n
+                                    if (toWrite <= 0) break
+                                    raf.write(buf, 0, toWrite)
+                                    written += toWrite.toLong()
+                                    bytesThisSlice += toWrite.toLong()
+                                    recordProgressDelta(taskId, toWrite.toLong())
+                                    attempt = 0
+                                    if (sliceExpectedLen != null && bytesThisSlice >= sliceExpectedLen) {
+                                        break
+                                    }
                                 }
                             }
-                            raf.fd.sync()
                         }
                     } finally {
                         runCatching { opened.bodyStream.close(); opened.onClose() }
                     }
                 }
-                if (expectedLen == null || written >= expectedLen) return@withContext
-                // Premature EOF (-1) while current <= endInclusive: counts toward retry cap!
+                if (needsRefresh) {
+                    // Permit has ALREADY been released before awaiting single-flight URL refresh.
+                    currentUrl = refreshTrackUrl(trackId, failedUrlSnapshot)
+                    attempt += 1
+                    if (attempt > MAX_PART_RETRIES) {
+                        throw CloudTuneException("下载地址刷新后仍不可用 (HTTP 403)")
+                    }
+                    continue
+                }
+                if (expectedLen == null || written >= expectedLen) {
+                    RandomAccessFile(partFile, "rw").use { it.fd.sync() }
+                    return@withContext
+                }
+                if (sliceExpectedLen != null && bytesThisSlice >= sliceExpectedLen) {
+                    continue
+                }
+                if (bytesThisSlice > 0L) {
+                    attempt = 0
+                    continue
+                }
                 throw IOException("上游分片提前 EOF (已读 $written / $expectedLen 字节)")
             } catch (ce: CancellationException) {
                 throw ce
@@ -1054,6 +1172,7 @@ class TransferEngine(
     companion object {
         const val MAX_PART_RETRIES = 4
         const val MAX_CONCURRENT_EXPORT_JOBS = 4
+        private const val BOUNDED_RANGE_SLICE_BYTES = 2L * 1024L * 1024L
         private const val SPEED_SAMPLE_WINDOW_NS = 200_000_000L
     }
 }

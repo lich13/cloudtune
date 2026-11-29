@@ -45,11 +45,41 @@ data class StreamSourceRegistration(
     val cacheLimitBytes: Long
 )
 
+data class AssetVersionValidator(
+    val etag: String? = null,
+    val lastModified: String? = null
+) {
+    fun matches(other: AssetVersionValidator?): Boolean {
+        if (other == null) return true
+        if (!etag.isNullOrBlank() && !other.etag.isNullOrBlank()) {
+            return etag == other.etag
+        }
+        if (!lastModified.isNullOrBlank() && !other.lastModified.isNullOrBlank()) {
+            return lastModified == other.lastModified
+        }
+        return true
+    }
+
+    companion object {
+        fun fromHeaders(headers: Map<String, String>): AssetVersionValidator? {
+            val etag = Cloud189Protocol.headerValue(headers, "etag")
+            val lastMod = Cloud189Protocol.headerValue(headers, "last-modified")
+            if (etag == null && lastMod == null) return null
+            return AssetVersionValidator(etag = etag, lastModified = lastMod)
+        }
+    }
+}
+
 data class OpenedUpstreamStream(
     val statusCode: Int,
     val headers: Map<String, String>,
     val bodyStream: InputStream,
-    val onClose: () -> Unit = {}
+    val onClose: () -> Unit = {},
+    val finalUrl: String? = null,
+    val totalSize: Long? = null,
+    val supportsRange: Boolean = statusCode == 206 ||
+        Cloud189Protocol.headerValue(headers, "accept-ranges")?.lowercase(Locale.US) == "bytes",
+    val validator: AssetVersionValidator? = AssetVersionValidator.fromHeaders(headers)
 )
 
 fun interface UpstreamStreamOpener {
@@ -59,94 +89,160 @@ fun interface UpstreamStreamOpener {
 class HttpUrlConnectionStreamOpener : UpstreamStreamOpener {
     override suspend fun open(url: String, rangeHeader: String?): OpenedUpstreamStream =
         withContext(Dispatchers.IO) {
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                requestMethod = "GET"
-                connectTimeout = 20_000
-                readTimeout = 25_000
-                setRequestProperty("Accept", "*/*")
-                setRequestProperty("Referer", Cloud189Constants.REFERER)
-                setRequestProperty("User-Agent", Cloud189Constants.USER_AGENT)
-                if (rangeHeader != null) {
-                    setRequestProperty("Range", rangeHeader)
-                }
-            }
-            try {
-                val status = conn.responseCode
-                val headers = mutableMapOf<String, String>()
-                for ((k, v) in conn.headerFields) {
-                    if (k != null && !v.isNullOrEmpty()) {
-                        headers[k.lowercase(Locale.US)] = v.last()
+            var currentUrl = Cloud189Protocol.normalizeMediaStreamUrl(url)
+            var redirects = 0
+
+            while (redirects < MAX_STREAM_REDIRECTS) {
+                val currentUri = runCatching { java.net.URI(currentUrl) }.getOrNull()
+                val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    requestMethod = "GET"
+                    connectTimeout = 20_000
+                    readTimeout = 25_000
+                    useCaches = false
+                    setRequestProperty("Accept", "*/*")
+                    setRequestProperty("Accept-Encoding", "identity")
+                    setRequestProperty("Referer", Cloud189Constants.REFERER)
+                    setRequestProperty("User-Agent", Cloud189Constants.DESKTOP_BROWSER_USER_AGENT)
+                    if (rangeHeader != null) {
+                        setRequestProperty("Range", rangeHeader)
                     }
                 }
-                val contentLength = headers["content-length"]?.trim()?.toLongOrNull()
-                val rawStream: InputStream? = if (status in 200..299) {
-                    conn.inputStream
-                } else {
-                    conn.errorStream
-                }
-                val reachedEof = AtomicBoolean(rawStream == null || contentLength == 0L)
-                val stream: InputStream = if (rawStream != null) {
-                    BufferedInputStream(
-                        object : FilterInputStream(rawStream) {
-                            private var rawBytesRead = 0L
+                try {
+                    val status = conn.responseCode
+                    if (status in REDIRECT_STATUS_CODES) {
+                        val location = conn.getHeaderField("Location")?.trim()?.takeIf { it.isNotEmpty() }
+                        if (location != null) {
+                            val resolvedTarget = if (currentUri != null) {
+                                runCatching { currentUri.resolve(location).toString() }.getOrElse { location }
+                            } else {
+                                URL(URL(currentUrl), location).toString()
+                            }
+                            runCatching { conn.inputStream?.use { it.readBytes() } }
+                                .onFailure { runCatching { conn.disconnect() } }
+                            currentUrl = Cloud189Protocol.normalizeMediaStreamUrl(resolvedTarget)
+                            redirects += 1
+                            continue
+                        }
+                    }
 
-                            override fun read(): Int {
-                                return try {
-                                    val b = super.read()
-                                    if (b < 0) {
+                    val headers = mutableMapOf<String, String>()
+                    for ((k, v) in conn.headerFields) {
+                        if (k != null && !v.isNullOrEmpty()) {
+                            headers[k.lowercase(Locale.US)] = v.last()
+                        }
+                    }
+                    val resolvedFinalUrl = Cloud189Protocol.normalizeMediaStreamUrl(
+                        conn.url?.toString() ?: currentUrl
+                    )
+                    val contentLength = headers["content-length"]?.trim()?.toLongOrNull()
+                    val totalAssetSize = RangeHeaderValidator.extractFullAssetLength(
+                        statusCode = status,
+                        requestHadRange = rangeHeader != null || status == 206,
+                        contentRangeHeader = headers["content-range"],
+                        contentLengthHeader = headers["content-length"]
+                    )
+                    val rawStream: InputStream? = if (status in 200..299) {
+                        conn.inputStream
+                    } else {
+                        conn.errorStream
+                    }
+                    val reachedEof = AtomicBoolean(rawStream == null || contentLength == 0L)
+                    val rawBytesCounter = java.util.concurrent.atomic.AtomicLong(0L)
+                    val stream: InputStream = if (rawStream != null) {
+                        BufferedInputStream(
+                            object : FilterInputStream(rawStream) {
+                                override fun read(): Int {
+                                    return try {
+                                        val b = super.read()
+                                        if (b < 0) {
+                                            reachedEof.set(true)
+                                        } else {
+                                            val cur = rawBytesCounter.incrementAndGet()
+                                            if (contentLength != null && contentLength >= 0L && cur >= contentLength) {
+                                                reachedEof.set(true)
+                                            }
+                                        }
+                                        b
+                                    } catch (t: Throwable) {
+                                        runCatching { conn.disconnect() }
+                                        throw t
+                                    }
+                                }
+
+                                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                    return try {
+                                        val n = super.read(b, off, len)
+                                        if (n < 0) {
+                                            reachedEof.set(true)
+                                        } else if (n > 0) {
+                                            val cur = rawBytesCounter.addAndGet(n.toLong())
+                                            if (contentLength != null && contentLength >= 0L && cur >= contentLength) {
+                                                reachedEof.set(true)
+                                            }
+                                        }
+                                        n
+                                    } catch (t: Throwable) {
+                                        runCatching { conn.disconnect() }
+                                        throw t
+                                    }
+                                }
+                            },
+                            UPSTREAM_READ_BUFFER_BYTES
+                        )
+                    } else {
+                        ByteArrayInputStream(ByteArray(0))
+                    }
+                    return@withContext OpenedUpstreamStream(
+                        statusCode = status,
+                        headers = headers,
+                        bodyStream = stream,
+                        onClose = {
+                            if (!reachedEof.get()) {
+                                val remaining = if (contentLength != null && contentLength >= 0L) {
+                                    contentLength - rawBytesCounter.get()
+                                } else {
+                                    Long.MAX_VALUE
+                                }
+                                if (rawStream != null && remaining in 1L..SMALL_DRAIN_MAX_BYTES) {
+                                    val drained = runCatching {
+                                        val scratch = ByteArray(4096)
+                                        var left = remaining
+                                        while (left > 0L) {
+                                            val n = rawStream.read(scratch, 0, minOf(scratch.size.toLong(), left).toInt())
+                                            if (n < 0) break
+                                            if (n == 0) break
+                                            left -= n.toLong()
+                                        }
+                                        left <= 0L
+                                    }.getOrDefault(false)
+                                    if (drained) {
                                         reachedEof.set(true)
                                     } else {
-                                        rawBytesRead += 1L
-                                        if (contentLength != null && contentLength >= 0L && rawBytesRead >= contentLength) {
-                                            reachedEof.set(true)
-                                        }
+                                        runCatching { conn.disconnect() }
                                     }
-                                    b
-                                } catch (t: Throwable) {
+                                } else {
                                     runCatching { conn.disconnect() }
-                                    throw t
-                                }
-                            }
-
-                            override fun read(b: ByteArray, off: Int, len: Int): Int {
-                                return try {
-                                    val n = super.read(b, off, len)
-                                    if (n < 0) {
-                                        reachedEof.set(true)
-                                    } else if (n > 0) {
-                                        rawBytesRead += n.toLong()
-                                        if (contentLength != null && contentLength >= 0L && rawBytesRead >= contentLength) {
-                                            reachedEof.set(true)
-                                        }
-                                    }
-                                    n
-                                } catch (t: Throwable) {
-                                    runCatching { conn.disconnect() }
-                                    throw t
                                 }
                             }
                         },
-                        32_768
+                        finalUrl = resolvedFinalUrl,
+                        totalSize = totalAssetSize
                     )
-                } else {
-                    ByteArrayInputStream(ByteArray(0))
+                } catch (t: Throwable) {
+                    runCatching { conn.disconnect() }
+                    throw t
                 }
-                OpenedUpstreamStream(
-                    statusCode = status,
-                    headers = headers,
-                    bodyStream = stream,
-                    onClose = {
-                        if (!reachedEof.get()) {
-                            runCatching { conn.disconnect() }
-                        }
-                    }
-                )
-            } catch (t: Throwable) {
-                runCatching { conn.disconnect() }
-                throw t
             }
+            throw CloudTuneException("媒体流重定向次数过多")
         }
+
+    companion object {
+        private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
+        private const val MAX_STREAM_REDIRECTS = 6
+        private const val UPSTREAM_READ_BUFFER_BYTES = 131_072
+        private const val SMALL_DRAIN_MAX_BYTES = 32_768L
+    }
 }
 
 /**
@@ -159,6 +255,8 @@ class LocalStreamServer(
     private val onAccountStreamStatusUpdate: ((String, String, TransferStatus?) -> Unit)? = null,
     private val onWriteThroughCompleted: ((String, String, File) -> Unit)? = null,
     private val urlRefresher: (suspend (String) -> String)? = null,
+    private val urlRefresherWithFailedUrl: (suspend (String, String?) -> String)? = null,
+    private val onEdgeUrlResolved: ((String, String) -> Unit)? = null,
     private val maxRegisteredSources: Int = MAX_REGISTERED_SOURCES,
     private val onEarlyMetadata: ((String, String, ExtractedAudioMetadata) -> Unit)? = null
 ) : AutoCloseable {
@@ -466,15 +564,20 @@ class LocalStreamServer(
                     else -> null
                 }
 
-                limiter.withPermit {
-                    if (session.revoked.get()) return@withPermit
+                var holdsPermit = false
+                limiter.acquire()
+                holdsPermit = true
+                try {
+                    if (session.revoked.get()) return
                     var initialOpenRetries = 0
                     var opened: OpenedUpstreamStream? = null
                     while (opened == null) {
-                        if (session.revoked.get()) return@withPermit
+                        if (session.revoked.get()) return
                         try {
                             // If suffix Range fails before S is resolved, retry bytes=-N (never bytes=0-)
-                            opened = openWithRefreshIfNeeded(source, upstreamRange)
+                            opened = openWithRefreshIfNeeded(source, upstreamRange) { nextPermitState ->
+                                holdsPermit = nextPermitState
+                            }
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (_: Throwable) {
@@ -488,26 +591,26 @@ class LocalStreamServer(
                                     out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                                 }
                             }
-                            return@withPermit
+                            return
                         }
                     }
 
                     var currentUpstream: OpenedUpstreamStream = opened
                     session.activeUpstream = currentUpstream
                     try {
-                        if (session.revoked.get()) return@withPermit
+                        if (session.revoked.get()) return
                         if (currentUpstream.statusCode == 416 && !isHead) {
                             val crHdr = currentUpstream.headers["content-range"]?.let { "Content-Range: $it\r\n" }.orEmpty()
                             runCatching {
                                 out.write("HTTP/1.1 416 Range Not Satisfiable\r\n${crHdr}Content-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                             }
-                            return@withPermit
+                            return
                         }
                         if (currentUpstream.statusCode != 200 && currentUpstream.statusCode != 206) {
                             runCatching {
                                 out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                             }
-                            return@withPermit
+                            return
                         }
 
                         val mime = Cloud189Protocol.guessMimeType(source.fileName)
@@ -526,7 +629,7 @@ class LocalStreamServer(
                             if (fullLength != null) sb.append("Content-Length: $fullLength\r\n")
                             sb.append("\r\n")
                             runCatching { out.write(sb.toString().toByteArray()) }
-                            return@withPermit
+                            return
                         }
 
                         var resolvedStart: Long?
@@ -561,7 +664,7 @@ class LocalStreamServer(
                             runCatching {
                                 out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                             }
-                            return@withPermit
+                            return
                         }
 
                         val clHeader = currentUpstream.headers["content-length"]?.trim()?.toLongOrNull()
@@ -579,12 +682,12 @@ class LocalStreamServer(
                         }
                         currentUpstream.headers["content-range"]?.let { headerBuf.append("Content-Range: $it\r\n") }
                         headerBuf.append("\r\n")
-                        if (session.revoked.get()) return@withPermit
+                        if (session.revoked.get()) return
                         val wroteHeaders = runCatching {
                             out.write(headerBuf.toString().toByteArray())
                             out.flush()
                         }.isSuccess
-                        if (!wroteHeaders || session.revoked.get()) return@withPermit
+                        if (!wroteHeaders || session.revoked.get()) return
 
                         val eligibleForCache = !session.revoked.get() &&
                             RangeHeaderValidator.canWriteThroughToCache(clientRangeRaw) &&
@@ -820,8 +923,14 @@ class LocalStreamServer(
                                         expectedResumeStart = resumeOffset
                                     }
                                     runCatching { currentUpstream.bodyStream.close(); currentUpstream.onClose() }
+                                    if (!holdsPermit) {
+                                        limiter.acquire()
+                                        holdsPermit = true
+                                    }
                                     val nextOpened = try {
-                                        openWithRefreshIfNeeded(source, resumeRange)
+                                        openWithRefreshIfNeeded(source, resumeRange) { nextPermitState ->
+                                            holdsPermit = nextPermitState
+                                        }
                                     } catch (ce: CancellationException) {
                                         completedCleanly = false
                                         throw ce
@@ -927,6 +1036,10 @@ class LocalStreamServer(
                         session.activeUpstream = null
                         runCatching { currentUpstream.bodyStream.close(); currentUpstream.onClose() }
                     }
+                } finally {
+                    if (holdsPermit) {
+                        limiter.release()
+                    }
                 }
             } finally {
                 releaseSession(session.id)
@@ -936,14 +1049,37 @@ class LocalStreamServer(
 
     private suspend fun openWithRefreshIfNeeded(
         source: StreamSourceRegistration,
-        rangeHeader: String?
+        rangeHeader: String?,
+        onPermitStateChanged: (Boolean) -> Unit
     ): OpenedUpstreamStream {
         val initial = opener.open(source.remoteUrl, rangeHeader)
-        if (initial.statusCode in listOf(403, 404, 410) && urlRefresher != null) {
+        val hasRefresher = urlRefresherWithFailedUrl != null || urlRefresher != null
+        if (initial.statusCode in listOf(403, 404, 410) && hasRefresher) {
+            val failedUrl = source.remoteUrl
             runCatching { initial.bodyStream.close(); initial.onClose() }
-            val refreshed = urlRefresher.invoke(source.trackId)
+            // Release transfer permit BEFORE awaiting URL refresh to prevent multi-stream deadlock.
+            limiter.release()
+            onPermitStateChanged(false)
+            val refreshed = if (urlRefresherWithFailedUrl != null) {
+                urlRefresherWithFailedUrl.invoke(source.trackId, failedUrl)
+            } else {
+                urlRefresher!!.invoke(source.trackId)
+            }
+            limiter.acquire()
+            onPermitStateChanged(true)
             source.remoteUrl = refreshed
-            return opener.open(refreshed, rangeHeader)
+            val reopened = opener.open(refreshed, rangeHeader)
+            val resolvedFinal = reopened.finalUrl
+            if (reopened.statusCode in 200..299 && !resolvedFinal.isNullOrEmpty() && resolvedFinal != source.remoteUrl) {
+                source.remoteUrl = resolvedFinal
+                onEdgeUrlResolved?.invoke(source.trackId, resolvedFinal)
+            }
+            return reopened
+        }
+        val resolvedFinal = initial.finalUrl
+        if (initial.statusCode in 200..299 && !resolvedFinal.isNullOrEmpty() && resolvedFinal != source.remoteUrl) {
+            source.remoteUrl = resolvedFinal
+            onEdgeUrlResolved?.invoke(source.trackId, resolvedFinal)
         }
         return initial
     }

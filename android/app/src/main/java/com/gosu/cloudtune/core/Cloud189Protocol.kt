@@ -431,6 +431,50 @@ object Cloud189Protocol {
         return null
     }
 
+    fun isLoopbackHost(host: String?): Boolean {
+        val cleaned = host?.trim()?.trimStart('[')?.trimEnd(']')?.lowercase(Locale.US).orEmpty()
+        return cleaned == "127.0.0.1" || cleaned == "localhost" || cleaned == "::1"
+    }
+
+    fun normalizeMediaStreamUrl(rawUrl: String): String {
+        val cleaned = rawUrl.trim().replace("&amp;", "&")
+        if (cleaned.isEmpty()) return cleaned
+        val uri = runCatching { URI(cleaned) }.getOrNull() ?: return cleaned
+        val scheme = uri.scheme?.lowercase(Locale.US) ?: return cleaned
+        if (scheme == "http" && !isLoopbackHost(uri.host)) {
+            val port = if (uri.port == 80) -1 else uri.port
+            return runCatching {
+                URI("https", uri.userInfo, uri.host, port, uri.rawPath, uri.rawQuery, uri.rawFragment).toASCIIString()
+            }.getOrElse {
+                "https://" + cleaned.removePrefix("http://").removePrefix("HTTP://")
+            }
+        }
+        return cleaned
+    }
+
+    fun parseLinkExpirationEpochMillis(
+        rawUrl: String,
+        safetyMarginMillis: Long = 60_000L
+    ): Long? {
+        val rawQuery = runCatching { URI(rawUrl).rawQuery }.getOrNull()
+            ?: rawUrl.substringAfter('?', "").substringBefore('#')
+        if (rawQuery.isNotEmpty()) {
+            for (pair in rawQuery.split('&')) {
+                val eq = pair.indexOf('=')
+                if (eq <= 0) continue
+                val key = pair.substring(0, eq).trim().lowercase(Locale.US)
+                if (key == "expire" || key == "expires") {
+                    val value = pair.substring(eq + 1).trim().toLongOrNull()
+                    if (value != null && value > 0L) {
+                        val millis = if (value > 1_000_000_000_000L) value else value * 1000L
+                        return millis - safetyMarginMillis
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     fun isInvalidSessionKeyResponse(statusCode: Int, body: String): Boolean {
         @Suppress("UNUSED_PARAMETER")
         val unused = statusCode

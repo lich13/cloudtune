@@ -32,17 +32,100 @@ package struct StreamSourceRegistration: Sendable {
     }
 }
 
+package struct AssetVersionValidator: Codable, Equatable, Sendable {
+    package let etag: String?
+    package let lastModified: String?
+
+    package init(etag: String? = nil, lastModified: String? = nil) {
+        let trimmedEtag = etag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLastMod = lastModified?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.etag = (trimmedEtag?.isEmpty == false) ? trimmedEtag : nil
+        self.lastModified = (trimmedLastMod?.isEmpty == false) ? trimmedLastMod : nil
+    }
+
+    package static func from(headers: [String: String]) -> AssetVersionValidator? {
+        let etag = Cloud189Protocol.headerValue(in: headers, name: "etag")
+        let lastMod = Cloud189Protocol.headerValue(in: headers, name: "last-modified")
+        guard etag != nil || lastMod != nil else { return nil }
+        return AssetVersionValidator(etag: etag, lastModified: lastMod)
+    }
+
+    package func matches(_ other: AssetVersionValidator?) -> Bool {
+        guard let other else { return true }
+        if let e1 = etag, let e2 = other.etag {
+            return e1 == e2
+        }
+        if let m1 = lastModified, let m2 = other.lastModified {
+            return m1 == m2
+        }
+        return true
+    }
+}
+
+package struct OpenedUpstreamStream: Sendable {
+    package let statusCode: Int
+    package let headers: [String: String]
+    package let finalURL: URL
+    package let totalSize: UInt64?
+    package let supportsRange: Bool
+    package let validator: AssetVersionValidator?
+    package let chunks: AsyncThrowingStream<Data, Error>
+
+    package init(
+        statusCode: Int,
+        headers: [String: String],
+        finalURL: URL,
+        requestHadRange: Bool = false,
+        chunks: AsyncThrowingStream<Data, Error>
+    ) {
+        self.statusCode = statusCode
+        self.headers = headers
+        self.finalURL = finalURL
+        self.totalSize = RangeHeaderValidator.extractFullAssetLength(
+            statusCode: statusCode,
+            requestHadRange: requestHadRange || statusCode == 206,
+            contentRangeHeader: Cloud189Protocol.headerValue(in: headers, name: "content-range"),
+            contentLengthHeader: Cloud189Protocol.headerValue(in: headers, name: "content-length")
+        )
+        let acceptRanges = Cloud189Protocol.headerValue(in: headers, name: "accept-ranges")?.lowercased()
+        self.supportsRange = (statusCode == 206) || (acceptRanges == "bytes")
+        self.validator = AssetVersionValidator.from(headers: headers)
+        self.chunks = chunks
+    }
+}
+
+package struct UpstreamConnectionMetricsSnapshot: Equatable, Sendable {
+    package let reusedConnectionCount: Int
+    package let freshConnectionCount: Int
+}
+
 package protocol UpstreamStreamFetcher: Sendable {
     func openStream(url: URL, rangeHeader: String?) async throws -> (
         statusCode: Int,
         headers: [String: String],
         chunks: AsyncThrowingStream<Data, Error>
     )
+
+    func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream
+}
+
+extension UpstreamStreamFetcher {
+    package func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
+        let opened = try await openStream(url: url, rangeHeader: rangeHeader)
+        return OpenedUpstreamStream(
+            statusCode: opened.statusCode,
+            headers: opened.headers,
+            finalURL: url,
+            requestHadRange: rangeHeader != nil,
+            chunks: opened.chunks
+        )
+    }
 }
 
 private final class UpstreamTaskContext: @unchecked Sendable {
     private let lock = NSLock()
     private weak var task: URLSessionDataTask?
+    private let originalURL: URL
     private let highWaterMarkBytes: Int
     private let lowWaterMarkBytes: Int
 
@@ -56,20 +139,17 @@ private final class UpstreamTaskContext: @unchecked Sendable {
     private var headIndex: Int = 0
     private var queuedBytes: Int = 0
 
-    private var responseContinuation: CheckedContinuation<(Int, [String: String]), Error>?
+    private var responseContinuation: CheckedContinuation<(Int, [String: String], URL), Error>?
     private var chunkContinuation: CheckedContinuation<Data?, Error>?
 
-    init(task: URLSessionDataTask, highWaterMarkBytes: Int, lowWaterMarkBytes: Int) {
+    init(task: URLSessionDataTask, originalURL: URL, highWaterMarkBytes: Int, lowWaterMarkBytes: Int) {
         self.task = task
+        self.originalURL = originalURL
         self.highWaterMarkBytes = max(16 * 1024, highWaterMarkBytes)
         self.lowWaterMarkBytes = max(4 * 1024, min(lowWaterMarkBytes, self.highWaterMarkBytes / 2))
     }
 
-    var currentSuspendedState: Bool {
-        lock.withLock { isSuspended }
-    }
-
-    func startOrFailIfCancelled(continuation: CheckedContinuation<(Int, [String: String]), Error>) {
+    func startOrFailIfCancelled(continuation: CheckedContinuation<(Int, [String: String], URL), Error>) {
         let shouldStart = lock.withLock { () -> Bool in
             if isCancelled {
                 return false
@@ -87,7 +167,7 @@ private final class UpstreamTaskContext: @unchecked Sendable {
 
     func handleResponse(_ response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let http = response as? HTTPURLResponse else {
-            let pending = lock.withLock { () -> CheckedContinuation<(Int, [String: String]), Error>? in
+            let pending = lock.withLock { () -> CheckedContinuation<(Int, [String: String], URL), Error>? in
                 isFinished = true
                 let err = CloudTuneError.protocolError("非 HTTP 媒体流响应")
                 completionError = err
@@ -105,8 +185,9 @@ private final class UpstreamTaskContext: @unchecked Sendable {
         for (k, v) in http.allHeaderFields {
             headers[String(describing: k).lowercased()] = String(describing: v)
         }
+        let resolvedFinalURL = Cloud189Protocol.normalizeMediaStreamURL(http.url ?? originalURL)
 
-        let (allow, pending) = lock.withLock { () -> (Bool, CheckedContinuation<(Int, [String: String]), Error>?) in
+        let (allow, pending) = lock.withLock { () -> (Bool, CheckedContinuation<(Int, [String: String], URL), Error>?) in
             let cont = responseContinuation
             responseContinuation = nil
             if isCancelled {
@@ -116,7 +197,7 @@ private final class UpstreamTaskContext: @unchecked Sendable {
         }
         if allow {
             completionHandler(.allow)
-            pending?.resume(returning: (http.statusCode, headers))
+            pending?.resume(returning: (http.statusCode, headers, resolvedFinalURL))
         } else {
             completionHandler(.cancel)
             pending?.resume(throwing: CancellationError())
@@ -148,7 +229,7 @@ private final class UpstreamTaskContext: @unchecked Sendable {
     }
 
     func handleCompletion(error: Error?) {
-        var respCont: CheckedContinuation<(Int, [String: String]), Error>?
+        var respCont: CheckedContinuation<(Int, [String: String], URL), Error>?
         var chunkCont: CheckedContinuation<Data?, Error>?
         var shouldFailWithoutHeaders = false
 
@@ -236,7 +317,7 @@ private final class UpstreamTaskContext: @unchecked Sendable {
     }
 
     func cancel() {
-        var respCont: CheckedContinuation<(Int, [String: String]), Error>?
+        var respCont: CheckedContinuation<(Int, [String: String], URL), Error>?
         var chunkCont: CheckedContinuation<Data?, Error>?
 
         lock.withLock {
@@ -269,33 +350,39 @@ private final class UpstreamTaskContext: @unchecked Sendable {
 private final class UpstreamStreamLifetimeBox: @unchecked Sendable {
     private let taskID: Int
     private let context: UpstreamTaskContext
-    private unowned let multiplexer: UpstreamSessionMultiplexer
+    private unowned let shard: UpstreamSessionShard
 
-    init(taskID: Int, context: UpstreamTaskContext, multiplexer: UpstreamSessionMultiplexer) {
+    init(taskID: Int, context: UpstreamTaskContext, shard: UpstreamSessionShard) {
         self.taskID = taskID
         self.context = context
-        self.multiplexer = multiplexer
+        self.shard = shard
     }
 
     deinit {
-        multiplexer.cancelTask(id: taskID, fallbackContext: context)
+        shard.cancelTask(id: taskID, fallbackContext: context)
     }
 
     func nextChunk() async throws -> Data? {
         let id = taskID
         let ctx = context
-        let mux = multiplexer
+        let owner = shard
         return try await context.nextChunk {
-            mux.cancelTask(id: id, fallbackContext: ctx)
+            owner.cancelTask(id: id, fallbackContext: ctx)
         }
     }
 }
-private final class UpstreamSessionMultiplexer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    static let shared = UpstreamSessionMultiplexer()
 
+private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let shardIndex: Int
+    private unowned let pool: UpstreamSessionPool
     private let lock = NSLock()
     private var contextsByTaskID: [Int: UpstreamTaskContext] = [:]
     private var _session: URLSession?
+
+    init(shardIndex: Int, pool: UpstreamSessionPool) {
+        self.shardIndex = shardIndex
+        self.pool = pool
+    }
 
     private func ensureSessionLocked() -> URLSession {
         if let existing = _session {
@@ -306,33 +393,31 @@ private final class UpstreamSessionMultiplexer: NSObject, URLSessionDataDelegate
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
-        config.httpMaximumConnectionsPerHost = 16
+        config.httpMaximumConnectionsPerHost = 8
         config.timeoutIntervalForRequest = 30
         let delegateQueue = OperationQueue()
-        delegateQueue.name = "com.gosu.cloudtune.upstream.multiplexer"
+        delegateQueue.name = "com.gosu.cloudtune.upstream.shard.\(shardIndex)"
         delegateQueue.qualityOfService = .userInitiated
-        delegateQueue.maxConcurrentOperationCount = 4
+        delegateQueue.maxConcurrentOperationCount = OperationQueue.defaultMaxConcurrentOperationCount
         let created = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
         _session = created
         return created
     }
 
-    func openStream(
+    func openUpstream(
         url: URL,
         rangeHeader: String?,
         highWaterMarkBytes: Int,
         lowWaterMarkBytes: Int
-    ) async throws -> (
-        statusCode: Int,
-        headers: [String: String],
-        chunks: AsyncThrowingStream<Data, Error>
-    ) {
-        var req = URLRequest(url: url)
+    ) async throws -> OpenedUpstreamStream {
+        let normalizedInitial = Cloud189Protocol.normalizeMediaStreamURL(url)
+        var req = URLRequest(url: normalizedInitial)
         req.httpMethod = "GET"
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("*/*", forHTTPHeaderField: "Accept")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         req.setValue(Cloud189Constants.referer, forHTTPHeaderField: "Referer")
-        req.setValue(Cloud189Constants.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(Cloud189Constants.desktopBrowserUserAgent, forHTTPHeaderField: "User-Agent")
         if let rangeHeader {
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
         }
@@ -343,6 +428,7 @@ private final class UpstreamSessionMultiplexer: NSObject, URLSessionDataDelegate
             let id = dataTask.taskIdentifier
             let ctx = UpstreamTaskContext(
                 task: dataTask,
+                originalURL: normalizedInitial,
                 highWaterMarkBytes: highWaterMarkBytes,
                 lowWaterMarkBytes: lowWaterMarkBytes
             )
@@ -350,9 +436,9 @@ private final class UpstreamSessionMultiplexer: NSObject, URLSessionDataDelegate
             return (id, ctx)
         }
 
-        let (statusCode, headers): (Int, [String: String])
+        let (statusCode, headers, finalURL): (Int, [String: String], URL)
         do {
-            (statusCode, headers) = try await withTaskCancellationHandler {
+            (statusCode, headers, finalURL) = try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { cont in
                     context.startOrFailIfCancelled(continuation: cont)
                 }
@@ -364,11 +450,17 @@ private final class UpstreamSessionMultiplexer: NSObject, URLSessionDataDelegate
             throw error
         }
 
-        let lifetimeBox = UpstreamStreamLifetimeBox(taskID: taskID, context: context, multiplexer: self)
+        let lifetimeBox = UpstreamStreamLifetimeBox(taskID: taskID, context: context, shard: self)
         let stream = AsyncThrowingStream<Data, Error>(unfolding: {
             try await lifetimeBox.nextChunk()
         })
-        return (statusCode, headers, stream)
+        return OpenedUpstreamStream(
+            statusCode: statusCode,
+            headers: headers,
+            finalURL: finalURL,
+            requestHadRange: rangeHeader != nil,
+            chunks: stream
+        )
     }
 
     func cancelTask(id: Int, fallbackContext: UpstreamTaskContext? = nil) {
@@ -376,6 +468,37 @@ private final class UpstreamSessionMultiplexer: NSObject, URLSessionDataDelegate
             contextsByTaskID.removeValue(forKey: id)
         }
         (removed ?? fallbackContext)?.cancel()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let targetURL = request.url else {
+            completionHandler(nil)
+            return
+        }
+        var redirected = request
+        let normalizedTarget = Cloud189Protocol.normalizeMediaStreamURL(targetURL)
+        redirected.url = normalizedTarget
+        if let prevURL = response.url ?? task.originalRequest?.url,
+           !Cloud189Protocol.isSameOrigin(prevURL, normalizedTarget) {
+            for sensitiveHeader in ["SessionKey", "Signature", "Authorization", "Cookie", "Reqid", "lt"] {
+                redirected.setValue(nil, forHTTPHeaderField: sensitiveHeader)
+            }
+        }
+        redirected.setValue("*/*", forHTTPHeaderField: "Accept")
+        redirected.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        redirected.setValue(Cloud189Constants.referer, forHTTPHeaderField: "Referer")
+        redirected.setValue(Cloud189Constants.desktopBrowserUserAgent, forHTTPHeaderField: "User-Agent")
+        if let origRange = task.originalRequest?.value(forHTTPHeaderField: "Range"),
+           redirected.value(forHTTPHeaderField: "Range") == nil {
+            redirected.setValue(origRange, forHTTPHeaderField: "Range")
+        }
+        completionHandler(redirected)
     }
 
     func urlSession(
@@ -397,9 +520,68 @@ private final class UpstreamSessionMultiplexer: NSObject, URLSessionDataDelegate
         ctx?.handleData(data)
     }
 
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        pool.recordMetrics(metrics)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let ctx = lock.withLock { contextsByTaskID.removeValue(forKey: task.taskIdentifier) }
         ctx?.handleCompletion(error: error)
+    }
+}
+
+private final class UpstreamSessionPool: @unchecked Sendable {
+    static let shared = UpstreamSessionPool(shardCount: 8)
+
+    private let lock = NSLock()
+    private var nextShardCursor: UInt64 = 0
+    private var reusedConnections: Int = 0
+    private var freshConnections: Int = 0
+    private var shards: [UpstreamSessionShard] = []
+
+    init(shardCount: Int) {
+        let count = max(1, shardCount)
+        self.shards = (0..<count).map { idx in
+            UpstreamSessionShard(shardIndex: idx, pool: self)
+        }
+    }
+
+    func selectShard() -> UpstreamSessionShard {
+        lock.withLock {
+            let idx = Int(nextShardCursor % UInt64(shards.count))
+            nextShardCursor &+= 1
+            return shards[idx]
+        }
+    }
+
+    func recordMetrics(_ metrics: URLSessionTaskMetrics) {
+        var reusedDelta = 0
+        var freshDelta = 0
+        for tx in metrics.transactionMetrics where tx.resourceFetchType == .networkLoad {
+            if tx.isReusedConnection {
+                reusedDelta += 1
+            } else {
+                freshDelta += 1
+            }
+        }
+        guard reusedDelta > 0 || freshDelta > 0 else { return }
+        lock.withLock {
+            reusedConnections += reusedDelta
+            freshConnections += freshDelta
+        }
+    }
+
+    func metricsSnapshot() -> UpstreamConnectionMetricsSnapshot {
+        lock.withLock {
+            UpstreamConnectionMetricsSnapshot(
+                reusedConnectionCount: reusedConnections,
+                freshConnectionCount: freshConnections
+            )
+        }
     }
 }
 
@@ -408,11 +590,24 @@ package struct URLSessionUpstreamStreamFetcher: UpstreamStreamFetcher {
     package let lowWaterMarkBytes: Int
 
     package init(
-        highWaterMarkBytes: Int = 512 * 1024,
-        lowWaterMarkBytes: Int = 128 * 1024
+        highWaterMarkBytes: Int = 2 * 1024 * 1024,
+        lowWaterMarkBytes: Int = 512 * 1024
     ) {
         self.highWaterMarkBytes = highWaterMarkBytes
         self.lowWaterMarkBytes = lowWaterMarkBytes
+    }
+
+    package static func connectionMetricsSnapshot() -> UpstreamConnectionMetricsSnapshot {
+        UpstreamSessionPool.shared.metricsSnapshot()
+    }
+
+    package func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
+        try await UpstreamSessionPool.shared.selectShard().openUpstream(
+            url: url,
+            rangeHeader: rangeHeader,
+            highWaterMarkBytes: highWaterMarkBytes,
+            lowWaterMarkBytes: lowWaterMarkBytes
+        )
     }
 
     package func openStream(url: URL, rangeHeader: String?) async throws -> (
@@ -420,12 +615,8 @@ package struct URLSessionUpstreamStreamFetcher: UpstreamStreamFetcher {
         headers: [String: String],
         chunks: AsyncThrowingStream<Data, Error>
     ) {
-        try await UpstreamSessionMultiplexer.shared.openStream(
-            url: url,
-            rangeHeader: rangeHeader,
-            highWaterMarkBytes: highWaterMarkBytes,
-            lowWaterMarkBytes: lowWaterMarkBytes
-        )
+        let opened = try await openUpstream(url: url, rangeHeader: rangeHeader)
+        return (opened.statusCode, opened.headers, opened.chunks)
     }
 }
 
@@ -550,7 +741,8 @@ package actor StreamProxyServer {
     private nonisolated let acceptSource: DispatchSourceRead
     private nonisolated let semaphore: GlobalTransferSemaphore
     private nonisolated let fetcher: UpstreamStreamFetcher
-    private nonisolated let urlRefresher: (@Sendable (String) async throws -> URL)?
+    private nonisolated let urlRefresher: (@Sendable (String, URL?) async throws -> URL)?
+    private nonisolated let onEdgeURLResolved: (@Sendable (String, URL) async -> Void)?
     private nonisolated let onAccountStreamStatusUpdate: (@Sendable (String, String, TransferStatus?) async -> Void)?
     private nonisolated let onWriteThroughCompleted: (@Sendable (String, String, URL) async -> Void)?
     private nonisolated let onEarlyMetadata: (@Sendable (String, String, ParsedAudioMetadata) async -> Void)?
@@ -565,6 +757,8 @@ package actor StreamProxyServer {
         onAccountStreamStatusUpdate: (@Sendable (String, String, TransferStatus?) async -> Void)? = nil,
         onWriteThroughCompleted: (@Sendable (String, String, URL) async -> Void)? = nil,
         urlRefresher: (@Sendable (String) async throws -> URL)? = nil,
+        urlRefresherWithFailedURL: (@Sendable (String, URL?) async throws -> URL)? = nil,
+        onEdgeURLResolved: (@Sendable (String, URL) async -> Void)? = nil,
         onEarlyMetadata: (@Sendable (String, String, ParsedAudioMetadata) async -> Void)? = nil
     ) throws {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -607,7 +801,14 @@ package actor StreamProxyServer {
         self.fetcher = fetcher
         self.onAccountStreamStatusUpdate = onAccountStreamStatusUpdate
         self.onWriteThroughCompleted = onWriteThroughCompleted
-        self.urlRefresher = urlRefresher
+        if let urlRefresherWithFailedURL {
+            self.urlRefresher = urlRefresherWithFailedURL
+        } else if let urlRefresher {
+            self.urlRefresher = { trackId, _ in try await urlRefresher(trackId) }
+        } else {
+            self.urlRefresher = nil
+        }
+        self.onEdgeURLResolved = onEdgeURLResolved
         self.onEarlyMetadata = onEarlyMetadata
 
         let acceptQ = DispatchQueue(label: "com.gosu.cloudtune.proxy.accept.\(self.port)", qos: .userInitiated)
@@ -945,22 +1146,32 @@ package actor StreamProxyServer {
             upstreamInitialRange = nil
         }
 
+        var holdsPermit = false
         do {
             try await semaphore.acquire()
+            holdsPermit = true
         } catch {
             return
         }
-        defer { Task { await semaphore.release() } }
+        defer {
+            if holdsPermit {
+                Task { await semaphore.release() }
+            }
+        }
 
         guard !conn.isRevoked, !Task.isCancelled else { return }
 
         do {
             let maxRetries = 4
             var resumeAttempt = 0
-            var opened: (statusCode: Int, headers: [String: String], chunks: AsyncThrowingStream<Data, Error>)
+            var opened: OpenedUpstreamStream
             while true {
                 do {
-                    let candidate = try await openWithRefreshIfNeeded(source: &source, rangeHeader: upstreamInitialRange)
+                    let candidate = try await openWithRefreshIfNeeded(
+                        source: &source,
+                        rangeHeader: upstreamInitialRange,
+                        holdsPermit: &holdsPermit
+                    )
                     if candidate.statusCode >= 500 && resumeAttempt < maxRetries && !conn.isRevoked && !Task.isCancelled {
                         resumeAttempt += 1
                         continue
@@ -1307,7 +1518,11 @@ package actor StreamProxyServer {
                         break streamLoop
                     }
                     let resumeRange = ParsedByteRange(start: resumeStart, end: targetEnd).headerValue
-                    guard let nextOpened = try? await openWithRefreshIfNeeded(source: &source, rangeHeader: resumeRange) else {
+                    guard let nextOpened = try? await openWithRefreshIfNeeded(
+                        source: &source,
+                        rangeHeader: resumeRange,
+                        holdsPermit: &holdsPermit
+                    ) else {
                         streamCompletedCleanly = false
                         break streamLoop
                     }
@@ -1400,14 +1615,38 @@ package actor StreamProxyServer {
 
     private nonisolated func openWithRefreshIfNeeded(
         source: inout StreamSourceRegistration,
-        rangeHeader: String?
-    ) async throws -> (statusCode: Int, headers: [String: String], chunks: AsyncThrowingStream<Data, Error>) {
-        let initial = try await fetcher.openStream(url: source.remoteURL, rangeHeader: rangeHeader)
+        rangeHeader: String?,
+        holdsPermit: inout Bool
+    ) async throws -> OpenedUpstreamStream {
+        if !holdsPermit {
+            try await semaphore.acquire()
+            holdsPermit = true
+        }
+        let initial = try await fetcher.openUpstream(url: source.remoteURL, rangeHeader: rangeHeader)
         if [403, 404, 410].contains(initial.statusCode), let refresher = urlRefresher {
-            let newURL = try await refresher(source.trackId)
+            let failedURL = source.remoteURL
+            // Always release transfer permit BEFORE awaiting URL refresh to prevent multi-stream deadlock.
+            if holdsPermit {
+                await semaphore.release()
+                holdsPermit = false
+            }
+            let newURL = try await refresher(source.trackId, failedURL)
+            try await semaphore.acquire()
+            holdsPermit = true
             source.remoteURL = newURL
             await updateSourceURL(token: source.token, newURL: newURL)
-            return try await fetcher.openStream(url: newURL, rangeHeader: rangeHeader)
+            let reopened = try await fetcher.openUpstream(url: newURL, rangeHeader: rangeHeader)
+            if (200..<300).contains(reopened.statusCode), reopened.finalURL != source.remoteURL {
+                source.remoteURL = reopened.finalURL
+                await updateSourceURL(token: source.token, newURL: reopened.finalURL)
+                await onEdgeURLResolved?(source.trackId, reopened.finalURL)
+            }
+            return reopened
+        }
+        if (200..<300).contains(initial.statusCode), initial.finalURL != source.remoteURL {
+            source.remoteURL = initial.finalURL
+            await updateSourceURL(token: source.token, newURL: initial.finalURL)
+            await onEdgeURLResolved?(source.trackId, initial.finalURL)
         }
         return initial
     }

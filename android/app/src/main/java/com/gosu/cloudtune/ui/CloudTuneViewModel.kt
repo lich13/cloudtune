@@ -284,7 +284,15 @@ class CloudTuneAppRuntime(
 
     internal var retryBaseDelayMs: Long = 1500L
 
-    val transferEngine = TransferEngine(limiter = limiter) { trackId ->
+    val transferEngine = TransferEngine(
+        limiter = limiter,
+        urlRefresher = { trackId, failedUrl ->
+            cloudClient.refreshDownloadUrl(trackId, failedUrl)
+        },
+        edgeUrlRecorder = { trackId, finalUrl ->
+            cloudClient.recordResolvedEdgeUrl(trackId, finalUrl)
+        }
+    ) { trackId ->
         cloudClient.resolveDownloadUrl(trackId)
     }
 
@@ -301,8 +309,11 @@ class CloudTuneAppRuntime(
                         handleWriteThroughCompleted(accountHash, trackId, localFile)
                     }
                 },
-                urlRefresher = { trackId ->
-                    cloudClient.resolveDownloadUrl(trackId)
+                urlRefresherWithFailedUrl = { trackId, failedUrl ->
+                    cloudClient.refreshDownloadUrl(trackId, failedUrl)
+                },
+                onEdgeUrlResolved = { trackId, finalUrl ->
+                    cloudClient.recordResolvedEdgeUrl(trackId, finalUrl)
                 },
                 onEarlyMetadata = { accountHash, trackId, extracted ->
                     val capturedGen = playbackGeneration

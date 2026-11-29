@@ -244,6 +244,7 @@ data class ProgressiveRestoreResult(
 class Cloud189Client(
     private val transport: CloudHttpTransport = HttpUrlConnectionTransport(),
     private val sleepMillis: suspend (Long) -> Unit = { delay(it) },
+    private val nowEpochMillis: () -> Long = { System.currentTimeMillis() },
     @Volatile var onCredentialRefreshed: (suspend (PersistedRefreshCredential, Int) -> Unit)? = null
 ) {
     private data class PendingQrLogin(
@@ -260,6 +261,20 @@ class Cloud189Client(
         val deferred: CompletableDeferred<Unit>
     )
 
+    private data class ResolvedLinkKey(
+        val authCycleId: Long,
+        val fileId: String
+    )
+
+    private data class ResolvedLinkEntry(
+        val gatewayUrl: String,
+        val edgeUrl: String? = null,
+        val effectiveExpiresAtMillis: Long
+    ) {
+        val preferredUrl: String get() = edgeUrl ?: gatewayUrl
+        fun matches(url: String): Boolean = gatewayUrl == url || edgeUrl == url
+    }
+
     private val mutex = Mutex()
     private val sessionLock = Any()
     @Volatile var sessionEpoch: Int = 0
@@ -271,9 +286,23 @@ class Cloud189Client(
         private set
     private var pendingQr: PendingQrLogin? = null
     private var inFlightRenewal: InFlightRenewal? = null
+    private val resolvedLinks = object : LinkedHashMap<ResolvedLinkKey, ResolvedLinkEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ResolvedLinkKey, ResolvedLinkEntry>?): Boolean {
+            return size > 512
+        }
+    }
+    private val inFlightLinkResolutions = HashMap<ResolvedLinkKey, CompletableDeferred<String>>()
 
     val isAuthenticated: Boolean get() = activeSession != null
     val accountName: String? get() = activeSession?.loginName ?: persistedCredential?.accountName
+
+    private fun clearResolvedLinkStateLocked() {
+        for (deferred in inFlightLinkResolutions.values) {
+            deferred.cancel()
+        }
+        inFlightLinkResolutions.clear()
+        resolvedLinks.clear()
+    }
 
     fun clearSessionImmediate(expectedEpoch: Int? = null) {
         synchronized(sessionLock) {
@@ -282,6 +311,7 @@ class Cloud189Client(
             }
             sessionEpoch += 1
             authCycleId += 1L
+            clearResolvedLinkStateLocked()
             inFlightRenewal?.deferred?.cancel()
             inFlightRenewal = null
             activeSession = null
@@ -295,6 +325,7 @@ class Cloud189Client(
         synchronized(sessionLock) {
             sessionEpoch += 1
             authCycleId += 1L
+            clearResolvedLinkStateLocked()
             inFlightRenewal?.deferred?.cancel()
             inFlightRenewal = null
             pendingQr = null
@@ -767,14 +798,121 @@ class Cloud189Client(
         scanRecursive(folderId, folderName, audioOnly = false)
 
     suspend fun resolveDownloadUrl(fileId: String): String {
-        val json = signedGetJson(
-            path = "/getFileDownloadUrl.action",
-            query = listOf("fileId" to fileId, "dt" to "3", "flag" to "1")
-        )
-        val raw = Cloud189Protocol.optNonBlank(json, "fileDownloadUrl")
-            ?: throw CloudTuneException("没有获取到文件下载地址")
-        return raw.replace("&amp;", "&").let {
-            if (it.startsWith("http://")) "https://" + it.removePrefix("http://") else it
+        val key: ResolvedLinkKey
+        synchronized(sessionLock) {
+            if (activeSession == null) {
+                throw CloudTuneException("请先登录天翼云盘")
+            }
+            key = ResolvedLinkKey(authCycleId = authCycleId, fileId = fileId)
+            val now = nowEpochMillis()
+            val cached = resolvedLinks[key]
+            if (cached != null && cached.effectiveExpiresAtMillis > now) {
+                return cached.preferredUrl
+            }
+        }
+        return fetchDownloadUrlSingleFlight(key)
+    }
+
+    suspend fun refreshDownloadUrl(fileId: String, failedUrl: String? = null): String {
+        val key: ResolvedLinkKey
+        synchronized(sessionLock) {
+            if (activeSession == null) {
+                throw CloudTuneException("请先登录天翼云盘")
+            }
+            key = ResolvedLinkKey(authCycleId = authCycleId, fileId = fileId)
+            val now = nowEpochMillis()
+            val cached = resolvedLinks[key]
+            if (cached != null && cached.effectiveExpiresAtMillis > now) {
+                if (!failedUrl.isNullOrEmpty() && !cached.matches(failedUrl)) {
+                    return cached.preferredUrl
+                }
+                resolvedLinks.remove(key)
+            }
+        }
+        return fetchDownloadUrlSingleFlight(key)
+    }
+
+    fun recordResolvedEdgeUrl(fileId: String, finalUrl: String) {
+        val normalized = Cloud189Protocol.normalizeMediaStreamUrl(finalUrl)
+        if (normalized.isEmpty()) return
+        synchronized(sessionLock) {
+            if (activeSession == null) return
+            val key = ResolvedLinkKey(authCycleId = authCycleId, fileId = fileId)
+            val now = nowEpochMillis()
+            val expiry = Cloud189Protocol.parseLinkExpirationEpochMillis(normalized) ?: (now + 300_000L)
+            if (expiry <= now) return
+            val existing = resolvedLinks[key]
+            resolvedLinks[key] = if (existing != null) {
+                existing.copy(edgeUrl = normalized, effectiveExpiresAtMillis = expiry)
+            } else {
+                ResolvedLinkEntry(gatewayUrl = normalized, edgeUrl = normalized, effectiveExpiresAtMillis = expiry)
+            }
+        }
+    }
+
+    private suspend fun fetchDownloadUrlSingleFlight(key: ResolvedLinkKey): String {
+        var existingDeferred: CompletableDeferred<String>? = null
+        var ownedDeferred: CompletableDeferred<String>? = null
+        synchronized(sessionLock) {
+            if (authCycleId != key.authCycleId || activeSession == null) {
+                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+            }
+            val current = inFlightLinkResolutions[key]
+            if (current != null) {
+                existingDeferred = current
+            } else {
+                val created = CompletableDeferred<String>()
+                inFlightLinkResolutions[key] = created
+                ownedDeferred = created
+            }
+        }
+
+        if (existingDeferred != null) {
+            val resolved = existingDeferred!!.await()
+            synchronized(sessionLock) {
+                if (authCycleId != key.authCycleId || activeSession == null) {
+                    throw CloudTuneException("登录会话已变更，请重试")
+                }
+            }
+            return resolved
+        }
+
+        val deferred = ownedDeferred!!
+        try {
+            val json = signedGetJson(
+                path = "/getFileDownloadUrl.action",
+                query = listOf("fileId" to key.fileId, "dt" to "3", "flag" to "1")
+            )
+            val raw = Cloud189Protocol.optNonBlank(json, "fileDownloadUrl")
+                ?: throw CloudTuneException("没有获取到文件下载地址")
+            val normalized = Cloud189Protocol.normalizeMediaStreamUrl(raw)
+            synchronized(sessionLock) {
+                if (inFlightLinkResolutions[key] === deferred) {
+                    inFlightLinkResolutions.remove(key)
+                }
+                if (authCycleId != key.authCycleId || activeSession == null) {
+                    throw CloudTuneException("登录会话已变更，请重试")
+                }
+                val now = nowEpochMillis()
+                val expiry = Cloud189Protocol.parseLinkExpirationEpochMillis(normalized)
+                if (expiry != null && expiry > now) {
+                    resolvedLinks[key] = ResolvedLinkEntry(
+                        gatewayUrl = normalized,
+                        edgeUrl = null,
+                        effectiveExpiresAtMillis = expiry
+                    )
+                }
+            }
+            deferred.complete(normalized)
+            return normalized
+        } catch (t: Throwable) {
+            synchronized(sessionLock) {
+                if (inFlightLinkResolutions[key] === deferred) {
+                    inFlightLinkResolutions.remove(key)
+                }
+            }
+            deferred.completeExceptionally(t)
+            throw t
         }
     }
 

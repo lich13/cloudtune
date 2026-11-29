@@ -16,15 +16,23 @@ class GlobalTransferLimiter(val maxPermits: Int = 8) {
     val activePermits: Int get() = active.get()
     val peakObservedPermits: Int get() = peak.get()
 
-    suspend fun <T> withPermit(block: suspend () -> T): T {
+    suspend fun acquire() {
         semaphore.acquire()
         val nowActive = active.incrementAndGet()
         peak.updateAndGet { prev -> maxOf(prev, nowActive) }
+    }
+
+    fun release() {
+        active.decrementAndGet()
+        semaphore.release()
+    }
+
+    suspend fun <T> withPermit(block: suspend () -> T): T {
+        acquire()
         return try {
             block()
         } finally {
-            active.decrementAndGet()
-            semaphore.release()
+            release()
         }
     }
 }

@@ -4,6 +4,7 @@ import struct
 import tempfile
 import unittest
 import zipfile
+import zlib
 
 from verify_android import (
     ELFCLASS64,
@@ -13,8 +14,56 @@ from verify_android import (
     PT_LOAD,
     verify_apk_archive_and_manifest,
 )
+from verify_icons import (
+    PNG_SIGNATURE,
+    decode_png,
+    verify_ios_png,
+    verify_macos_icns,
+)
 from verify_ipa import verify_ipa
 from verify_native_privacy import verify_native_binary
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def make_png_Chunk(chunk_type: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(payload, zlib.crc32(chunk_type)) & 0xFFFFFFFF
+    return struct.pack(">I4s", len(payload), chunk_type) + payload + struct.pack(">I", crc)
+
+
+def encode_rgba_png(width: int, height: int, raw_scanlines: bytes, color_type: int = 6) -> bytes:
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    compressed = zlib.compress(raw_scanlines, level=1)
+    return (
+        PNG_SIGNATURE
+        + make_png_Chunk(b"IHDR", ihdr)
+        + make_png_Chunk(b"IDAT", compressed)
+        + make_png_Chunk(b"IEND", b"")
+    )
+
+
+def packbits_rle_zero_argb(width: int, height: int) -> bytes:
+    remaining = width * height * 4
+    out = bytearray(b"ARGB")
+    while remaining > 0:
+        run = min(remaining, 130)
+        if run >= 3:
+            out.append(run + 125)
+            out.append(0)
+            remaining -= run
+        else:
+            out.append(run - 1)
+            out.extend(b"\x00" * run)
+            remaining = 0
+    return bytes(out)
+
+
+def build_icns_container(chunks: list[tuple[bytes, bytes]]) -> bytes:
+    body = bytearray()
+    for tag, payload in chunks:
+        body.extend(struct.pack(">4sI", tag, 8 + len(payload)))
+        body.extend(payload)
+    return struct.pack(">4sI", b"icns", 8 + len(body)) + bytes(body)
 
 
 def make_elf64_so(p_align: int = 0x4000, machine: int = EM_AARCH64, extra_payload: bytes = b"") -> bytes:
@@ -127,6 +176,105 @@ class VerifierSuiteTests(unittest.TestCase):
                 badging,
                 good_xmltree + "  A: android:usesCleartextTraffic(0x010104ec)=(type 0x12)0xffffffff\n",
             )
+
+    def _write_temp_file(self, suffix: str, content: bytes) -> Path:
+        tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+        tmp.write(content)
+        tmp.close()
+        path = Path(tmp.name)
+        self.addCleanup(lambda: path.unlink(missing_ok=True))
+        return path
+
+    def test_png_decoder_handles_all_five_row_filters(self):
+        # 2x5 RGBA image exercising filters 0 (None), 1 (Sub), 2 (Up), 3 (Average), 4 (Paeth)
+        rows = [
+            bytearray([10, 20, 30, 255, 40, 50, 60, 255]),
+            bytearray([15, 35, 55, 255, 80, 90, 100, 255]),
+            bytearray([25, 45, 65, 255, 95, 110, 125, 255]),
+            bytearray([60, 80, 100, 255, 130, 150, 170, 255]),
+            bytearray([90, 120, 150, 255, 200, 210, 220, 255]),
+        ]
+
+        def paeth(a: int, b: int, c: int) -> int:
+            p = a + b - c
+            pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+            if pa <= pb and pa <= pc:
+                return a
+            return b if pb <= pc else c
+
+        encoded = bytearray()
+        prev = bytearray(8)
+        for ftype, row in enumerate(rows):
+            encoded.append(ftype)
+            for i in range(8):
+                a = row[i - 4] if i >= 4 else 0
+                b = prev[i]
+                c = prev[i - 4] if i >= 4 else 0
+                pred = (0, a, b, (a + b) >> 1, paeth(a, b, c))[ftype]
+                encoded.append((row[i] - pred) & 0xFF)
+            prev = row
+
+        decoded = decode_png(encode_rgba_png(2, 5, bytes(encoded)))
+        self.assertEqual((decoded.width, decoded.height), (2, 5))
+        self.assertEqual(decoded.rgba, b"".join(bytes(r) for r in rows))
+
+    def test_verify_icons_rejects_transparent_icns_png_and_argb_blocks(self):
+        transparent_128_png = encode_rgba_png(128, 128, b"\x00" + (b"\x00" * (128 * 4)) + (b"\x00" + b"\x00" * (128 * 4)) * 127)
+        transparent_16_argb = packbits_rle_zero_argb(16, 16)
+        transparent_32_argb = packbits_rle_zero_argb(32, 32)
+
+        bad_icns_argb_first = self._write_temp_file(
+            ".icns",
+            build_icns_container([
+                (b"ic04", transparent_16_argb),
+                (b"ic05", transparent_32_argb),
+                (b"ic07", transparent_128_png),
+            ]),
+        )
+        with self.assertRaisesRegex(ValueError, "ic04.*alpha ratio"):
+            verify_macos_icns(bad_icns_argb_first)
+
+        bad_icns_png_first = self._write_temp_file(
+            ".icns",
+            build_icns_container([
+                (b"ic07", transparent_128_png),
+                (b"ic04", transparent_16_argb),
+            ]),
+        )
+        with self.assertRaisesRegex(ValueError, "ic07.*alpha ratio"):
+            verify_macos_icns(bad_icns_png_first)
+
+    def test_verify_icons_rejects_corner_transparent_ios_1024_png(self):
+        width = height = 1024
+        # Build contrasting interior pixels with transparent 4 corners (simulating rounded mask bug)
+        top_bottom_row = bytearray(1 + width * 4)
+        top_bottom_row[0] = 0
+        for x in range(width):
+            alpha = 0 if (x == 0 or x == width - 1) else 255
+            val = 20 if x < 512 else 240
+            base = 1 + x * 4
+            top_bottom_row[base : base + 4] = bytes((val, val, val, alpha))
+
+        mid_row = bytearray(1 + width * 4)
+        mid_row[0] = 0
+        for x in range(width):
+            val = 20 if x < 512 else 240
+            base = 1 + x * 4
+            mid_row[base : base + 4] = bytes((val, val, val, 255))
+
+        raw = bytes(top_bottom_row) + bytes(mid_row) * (height - 2) + bytes(top_bottom_row)
+        bad_ios_png = self._write_temp_file(".png", encode_rgba_png(width, height, raw))
+        with self.assertRaisesRegex(ValueError, "100% opaque"):
+            verify_ios_png(bad_ios_png)
+
+    def test_verify_icons_accepts_repository_macos_icns_and_ios_png(self):
+        icns_blocks = verify_macos_icns(REPO_ROOT / "Packaging/macos/AppIcon.icns")
+        self.assertGreaterEqual(len(icns_blocks), 8)
+        self.assertIn("ic10", icns_blocks)
+        ios_img = verify_ios_png(
+            REPO_ROOT / "ios/CloudTuneIOS/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+        )
+        self.assertEqual((ios_img.width, ios_img.height), (1024, 1024))
 
 
 if __name__ == "__main__":

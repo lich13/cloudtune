@@ -4,7 +4,9 @@
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
+    <!-- Pure white cloud silhouette with transparent cutout beamed double eighth-note -->
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M4,10h2v4H4V10zM8,7h2v10H8V7zM12,4h2v16h-2V4zM16,7h2v10h-2V7zM20,10h2v4h-2V10z" />
+        android:fillType="evenOdd"
+        android:pathData="M5.8,20.0L18.2,20.0C20.8,20.0 22.6,18.2 22.6,15.6C22.6,13.3 21.0,11.5 18.8,11.1C18.1,6.9 14.5,3.8 10.2,3.8C6.6,3.8 3.6,6.1 2.6,9.5C1.2,10.5 0.8,12.2 1.1,14.2C1.4,17.5 3.4,20.0 5.8,20.0ZM10.4,9.2L16.4,8.0L16.4,15.4C16.4,16.5 15.4,17.4 14.2,17.4C13.1,17.4 12.2,16.6 12.2,15.7C12.2,14.7 13.1,14.0 14.2,14.0C14.5,14.0 14.7,14.0 14.9,14.1L14.9,10.0L11.8,10.6L11.8,16.4C11.8,17.5 10.8,18.4 9.6,18.4C8.5,18.4 7.6,17.6 7.6,16.7C7.6,15.7 8.5,15.0 9.6,15.0C9.9,15.0 10.2,15.0 10.4,15.1L10.4,9.2Z" />
 </vector>

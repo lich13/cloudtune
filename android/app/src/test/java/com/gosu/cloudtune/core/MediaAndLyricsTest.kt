@@ -1,0 +1,616 @@
+package com.gosu.cloudtune.core
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import com.gosu.cloudtune.media.ArtworkPalette
+import com.gosu.cloudtune.media.ArtworkPaletteExtractor
+import com.gosu.cloudtune.media.AudioMetadataHelper
+import com.gosu.cloudtune.media.ExtractedAudioMetadata
+import com.gosu.cloudtune.media.LyricsParser
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.charset.Charset
+import java.nio.file.Files
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35])
+class MediaAndLyricsTest {
+    private fun locateContractsFile(name: String): File {
+        var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        while (dir != null) {
+            val candidate = File(dir, "contracts/$name")
+            if (candidate.isFile) return candidate
+            dir = dir.parentFile
+        }
+        error("Could not locate contracts/$name")
+    }
+
+    private fun makeSolidPng(width: Int, height: Int, argb: Int): ByteArray {
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        Canvas(bmp).drawColor(argb)
+        val out = ByteArrayOutputStream()
+        assertTrue(bmp.compress(Bitmap.CompressFormat.PNG, 100, out))
+        bmp.recycle()
+        return out.toByteArray()
+    }
+
+    private fun ByteArrayOutputStream.writeU16BE(v: Int) {
+        write((v ushr 8) and 0xFF)
+        write(v and 0xFF)
+    }
+
+    private fun ByteArrayOutputStream.writeU16LE(v: Int) {
+        write(v and 0xFF)
+        write((v ushr 8) and 0xFF)
+    }
+
+    private fun ByteArrayOutputStream.writeU24BE(v: Int) {
+        write((v ushr 16) and 0xFF)
+        write((v ushr 8) and 0xFF)
+        write(v and 0xFF)
+    }
+
+    private fun ByteArrayOutputStream.writeU32BE(v: Long) {
+        write(((v ushr 24) and 0xFFL).toInt())
+        write(((v ushr 16) and 0xFFL).toInt())
+        write(((v ushr 8) and 0xFFL).toInt())
+        write((v and 0xFFL).toInt())
+    }
+
+    private fun ByteArrayOutputStream.writeU32LE(v: Long) {
+        write((v and 0xFFL).toInt())
+        write(((v ushr 8) and 0xFFL).toInt())
+        write(((v ushr 16) and 0xFFL).toInt())
+        write(((v ushr 24) and 0xFFL).toInt())
+    }
+
+    private fun ByteArrayOutputStream.writeSynchsafe32(v: Int) {
+        write((v ushr 21) and 0x7F)
+        write((v ushr 14) and 0x7F)
+        write((v ushr 7) and 0x7F)
+        write(v and 0x7F)
+    }
+
+    private fun makeSyntheticFlac(
+        sampleRate: Int,
+        channels: Int,
+        bitDepth: Int,
+        totalSamples: Long,
+        comments: List<Pair<String, String>>,
+        paddingBeforePicBytes: Int = 0,
+        picturePng: ByteArray?,
+        trailingAudioBytes: Int = 4096
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write("fLaC".toByteArray(Charsets.US_ASCII))
+
+        val si = ByteArray(34)
+        val chM1 = (channels - 1).coerceAtLeast(0) and 0x07
+        val bdM1 = (bitDepth - 1).coerceAtLeast(0) and 0x1F
+        si[10] = ((sampleRate ushr 12) and 0xFF).toByte()
+        si[11] = ((sampleRate ushr 4) and 0xFF).toByte()
+        si[12] = (((sampleRate and 0x0F) shl 4) or (chM1 shl 1) or ((bdM1 ushr 4) and 0x01)).toByte()
+        si[13] = (((bdM1 and 0x0F) shl 4) or ((totalSamples ushr 32) and 0x0FL).toInt()).toByte()
+        si[14] = ((totalSamples ushr 24) and 0xFFL).toByte()
+        si[15] = ((totalSamples ushr 16) and 0xFFL).toByte()
+        si[16] = ((totalSamples ushr 8) and 0xFFL).toByte()
+        si[17] = (totalSamples and 0xFFL).toByte()
+
+        val hasAfterSi = comments.isNotEmpty() || paddingBeforePicBytes > 0 || picturePng != null
+        out.write(if (hasAfterSi) 0x00 else 0x80)
+        out.writeU24BE(34)
+        out.write(si)
+
+        if (comments.isNotEmpty()) {
+            val vb = ByteArrayOutputStream()
+            val vendor = "CloudTuneAndroidTest".toByteArray(Charsets.UTF_8)
+            vb.writeU32LE(vendor.size.toLong())
+            vb.write(vendor)
+            vb.writeU32LE(comments.size.toLong())
+            for ((k, v) in comments) {
+                val entry = "$k=$v".toByteArray(Charsets.UTF_8)
+                vb.writeU32LE(entry.size.toLong())
+                vb.write(entry)
+            }
+            val vbBytes = vb.toByteArray()
+            val hasMore = paddingBeforePicBytes > 0 || picturePng != null
+            out.write((if (hasMore) 0x00 else 0x80) or 4)
+            out.writeU24BE(vbBytes.size)
+            out.write(vbBytes)
+        }
+
+        if (paddingBeforePicBytes > 0) {
+            val hasMore = picturePng != null
+            out.write((if (hasMore) 0x00 else 0x80) or 1)
+            out.writeU24BE(paddingBeforePicBytes)
+            out.write(ByteArray(paddingBeforePicBytes))
+        }
+
+        if (picturePng != null) {
+            val pic = ByteArrayOutputStream()
+            pic.writeU32BE(3L)
+            val mime = "image/png".toByteArray(Charsets.US_ASCII)
+            pic.writeU32BE(mime.size.toLong())
+            pic.write(mime)
+            val desc = "Front".toByteArray(Charsets.UTF_8)
+            pic.writeU32BE(desc.size.toLong())
+            pic.write(desc)
+            pic.writeU32BE(2000L)
+            pic.writeU32BE(1500L)
+            pic.writeU32BE(32L)
+            pic.writeU32BE(0L)
+            pic.writeU32BE(picturePng.size.toLong())
+            pic.write(picturePng)
+            val picBytes = pic.toByteArray()
+            out.write(0x80 or 6)
+            out.writeU24BE(picBytes.size)
+            out.write(picBytes)
+        }
+
+        if (trailingAudioBytes > 0) {
+            out.write(ByteArray(trailingAudioBytes) { 0x42 })
+        }
+        return out.toByteArray()
+    }
+
+    private fun utf16LeWithBom(s: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(0xFF)
+        out.write(0xFE)
+        out.write(s.toByteArray(Charsets.UTF_16LE))
+        return out.toByteArray()
+    }
+
+    private fun makeSyntheticId3v24Mp3(
+        title: String,
+        artist: String,
+        album: String,
+        lyrics: String,
+        artworkPng: ByteArray
+    ): ByteArray {
+        val frames = ByteArrayOutputStream()
+        fun addFrame(id: String, flag2: Int = 0, payload: ByteArray) {
+            frames.write(id.toByteArray(Charsets.US_ASCII))
+            frames.writeSynchsafe32(payload.size)
+            frames.write(0)
+            frames.write(flag2)
+            frames.write(payload)
+        }
+
+        addFrame("TIT2", payload = byteArrayOf(1) + utf16LeWithBom(title))
+        addFrame("TPE1", payload = byteArrayOf(1) + utf16LeWithBom(artist))
+        addFrame("TALB", payload = byteArrayOf(2) + album.toByteArray(Charsets.UTF_16BE))
+
+        val uslt = ByteArrayOutputStream()
+        uslt.write(1)
+        uslt.write("zho".toByteArray(Charsets.US_ASCII))
+        uslt.write(utf16LeWithBom("desc"))
+        uslt.write(0)
+        uslt.write(0)
+        uslt.write(utf16LeWithBom(lyrics))
+        addFrame("USLT", payload = uslt.toByteArray())
+
+        val apicRaw = ByteArrayOutputStream()
+        apicRaw.write(3)
+        apicRaw.write("image/png".toByteArray(Charsets.US_ASCII))
+        apicRaw.write(0)
+        apicRaw.write(3)
+        apicRaw.write("Cover".toByteArray(Charsets.UTF_8))
+        apicRaw.write(0)
+        apicRaw.write(artworkPng)
+
+        val apicUnsync = ByteArrayOutputStream()
+        for (b in apicRaw.toByteArray()) {
+            apicUnsync.write(b.toInt())
+            if ((b.toInt() and 0xFF) == 0xFF) apicUnsync.write(0)
+        }
+        addFrame("APIC", flag2 = 0x02, payload = apicUnsync.toByteArray())
+
+        val frameBytes = frames.toByteArray()
+        val mp3 = ByteArrayOutputStream()
+        mp3.write("ID3".toByteArray(Charsets.US_ASCII))
+        mp3.write(byteArrayOf(4, 0, 0))
+        mp3.writeSynchsafe32(frameBytes.size)
+        mp3.write(frameBytes)
+        mp3.write(byteArrayOf(0xFF.toByte(), 0xFB.toByte(), 0xE0.toByte(), 0x00))
+        mp3.write(ByteArray(512))
+        return mp3.toByteArray()
+    }
+
+    private fun makeSyntheticWav(
+        sampleRate: Long,
+        channels: Int,
+        bitDepth: Int,
+        durationSeconds: Int,
+        id3Title: String? = null
+    ): ByteArray {
+        val bytesPerSample = channels * (bitDepth / 8)
+        val byteRate = sampleRate * bytesPerSample
+        val dataChunkSize = byteRate * durationSeconds
+
+        val fmt = ByteArrayOutputStream()
+        fmt.write("fmt ".toByteArray(Charsets.US_ASCII))
+        fmt.writeU32LE(16L)
+        fmt.writeU16LE(1)
+        fmt.writeU16LE(channels)
+        fmt.writeU32LE(sampleRate)
+        fmt.writeU32LE(byteRate)
+        fmt.writeU16LE(bytesPerSample)
+        fmt.writeU16LE(bitDepth)
+
+        val id3Chunk = ByteArrayOutputStream()
+        if (id3Title != null) {
+            val tit2Payload = byteArrayOf(3) + id3Title.toByteArray(Charsets.UTF_8)
+            val id3 = ByteArrayOutputStream()
+            id3.write("ID3".toByteArray(Charsets.US_ASCII))
+            id3.write(byteArrayOf(3, 0, 0))
+            id3.writeSynchsafe32(10 + tit2Payload.size)
+            id3.write("TIT2".toByteArray(Charsets.US_ASCII))
+            id3.writeU32BE(tit2Payload.size.toLong())
+            id3.write(byteArrayOf(0, 0))
+            id3.write(tit2Payload)
+            val id3Bytes = id3.toByteArray()
+            id3Chunk.write("ID3 ".toByteArray(Charsets.US_ASCII))
+            id3Chunk.writeU32LE(id3Bytes.size.toLong())
+            id3Chunk.write(id3Bytes)
+            if (id3Bytes.size % 2 == 1) id3Chunk.write(0)
+        }
+
+        val riff = ByteArrayOutputStream()
+        riff.write("RIFF".toByteArray(Charsets.US_ASCII))
+        riff.writeU32LE(4L + fmt.size() + id3Chunk.size() + 8L + dataChunkSize)
+        riff.write("WAVE".toByteArray(Charsets.US_ASCII))
+        riff.write(fmt.toByteArray())
+        riff.write(id3Chunk.toByteArray())
+        riff.write("data".toByteArray(Charsets.US_ASCII))
+        riff.writeU32LE(dataChunkSize)
+        riff.write(ByteArray(1024))
+        return riff.toByteArray()
+    }
+
+    private fun makeMp4Atom(type: String, payload: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(8 + payload.size)
+        out.writeU32BE((8 + payload.size).toLong())
+        out.write(type.toByteArray(Charsets.US_ASCII))
+        out.write(payload)
+        return out.toByteArray()
+    }
+
+    private fun makeSyntheticM4a(
+        isAlac: Boolean,
+        sampleRate: Long,
+        bitDepth: Int,
+        title: String,
+        artist: String,
+        album: String,
+        lyrics: String,
+        artworkPng: ByteArray
+    ): ByteArray {
+        val ftyp = makeMp4Atom("ftyp", "M4A \u0000\u0000\u0000\u0000M4A mp42".toByteArray(Charsets.ISO_8859_1))
+
+        val mdhdPayload = ByteArrayOutputStream()
+        mdhdPayload.write(ByteArray(12))
+        mdhdPayload.writeU32BE(sampleRate)
+        mdhdPayload.writeU32BE(sampleRate * 200L)
+        mdhdPayload.write(ByteArray(4))
+        val mdhd = makeMp4Atom("mdhd", mdhdPayload.toByteArray())
+
+        val se = ByteArrayOutputStream()
+        se.write(ByteArray(6))
+        se.writeU16BE(1)
+        se.writeU16BE(0)
+        se.write(ByteArray(6))
+        se.writeU16BE(2)
+        se.writeU16BE(bitDepth)
+        se.writeU16BE(0)
+        se.writeU16BE(0)
+        se.writeU32BE(minOf(sampleRate, 65535L) shl 16)
+        if (isAlac) {
+            val cfg = ByteArrayOutputStream()
+            cfg.write(ByteArray(4))
+            cfg.writeU32BE(4096L)
+            cfg.write(0)
+            cfg.write(bitDepth)
+            cfg.write(byteArrayOf(40, 10, 14, 2))
+            cfg.writeU16BE(255)
+            cfg.writeU32BE(0L)
+            cfg.writeU32BE(0L)
+            cfg.writeU32BE(sampleRate)
+            se.write(makeMp4Atom("alac", cfg.toByteArray()))
+        }
+        val sampleEntry = makeMp4Atom(if (isAlac) "alac" else "mp4a", se.toByteArray())
+
+        val stsdPayload = ByteArrayOutputStream()
+        stsdPayload.write(ByteArray(4))
+        stsdPayload.writeU32BE(1L)
+        stsdPayload.write(sampleEntry)
+        val stsd = makeMp4Atom("stsd", stsdPayload.toByteArray())
+        val trak = makeMp4Atom("trak", makeMp4Atom("mdia", mdhd + makeMp4Atom("minf", makeMp4Atom("stbl", stsd))))
+
+        fun makeIlstItem(typeBytes: ByteArray, dataType: Long, value: ByteArray): ByteArray {
+            val dp = ByteArrayOutputStream()
+            dp.writeU32BE(dataType)
+            dp.writeU32BE(0L)
+            dp.write(value)
+            val dataAtom = makeMp4Atom("data", dp.toByteArray())
+            val item = ByteArrayOutputStream()
+            item.writeU32BE((8 + dataAtom.size).toLong())
+            item.write(typeBytes)
+            item.write(dataAtom)
+            return item.toByteArray()
+        }
+
+        val ilstPayload =
+            makeIlstItem(byteArrayOf(0xA9.toByte(), 0x6E, 0x61, 0x6D), 1L, title.toByteArray(Charsets.UTF_8)) +
+                makeIlstItem(byteArrayOf(0xA9.toByte(), 0x41, 0x52, 0x54), 1L, artist.toByteArray(Charsets.UTF_8)) +
+                makeIlstItem(byteArrayOf(0xA9.toByte(), 0x61, 0x6C, 0x62), 1L, album.toByteArray(Charsets.UTF_8)) +
+                makeIlstItem(byteArrayOf(0xA9.toByte(), 0x6C, 0x79, 0x72), 1L, lyrics.toByteArray(Charsets.UTF_8)) +
+                makeIlstItem(byteArrayOf(0x63, 0x6F, 0x76, 0x72), 14L, artworkPng)
+
+        val meta = makeMp4Atom("meta", ByteArray(4) + makeMp4Atom("ilst", ilstPayload))
+        val moov = makeMp4Atom("moov", trak + makeMp4Atom("udta", meta))
+        return ftyp + moov + makeMp4Atom("mdat", ByteArray(1024))
+    }
+
+    @Test
+    fun verifyBinaryPrefixTruncationDualArtworkResolutionAndRichExtract() {
+        assertEquals("Goldberg Variations, BWV 988 - Aria", AudioMetadataHelper.cleanedTrackTitle("01. Goldberg Variations, BWV 988 - Aria.flac"))
+        assertEquals("Waltz for Debby", AudioMetadataHelper.cleanedTrackTitle("02 - Waltz for Debby.mp3"))
+        assertEquals("Summer (Live)", AudioMetadataHelper.cleanedTrackTitle("1-03 Summer (Live).m4a"))
+        assertEquals("Clair de Lune, L. 75 No. 3", AudioMetadataHelper.cleanedTrackTitle("04. Clair de Lune, L. 75 No. 3.wav"))
+
+        for (len in listOf(0, 1, 3, 7, 15)) {
+            val tiny = AudioMetadataHelper.parsePrefixBytes(ByteArray(len) { 0xFF.toByte() }, "01. Tiny.flac")
+            assertEquals("Tiny", tiny.title)
+            assertNull(tiny.qualityBadge)
+        }
+
+        val largeCrimsonPng = makeSolidPng(2000, 1500, Color.rgb(214, 40, 40))
+        val flacBytes = makeSyntheticFlac(
+            sampleRate = 96_000,
+            channels = 2,
+            bitDepth = 24,
+            totalSamples = 96_000L * 245L,
+            comments = listOf(
+                "title" to "Waltz for Debby",
+                "albumartist" to "Bill Evans Trio",
+                "album" to "Sunday at the Village Vanguard",
+                "lyrics" to "[00:05.00]Opening piano phrase"
+            ),
+            picturePng = largeCrimsonPng
+        )
+
+        // 4 KB truncated prefix safely extracts STREAMINFO + VORBIS_COMMENT without crashing
+        val truncMeta = AudioMetadataHelper.parsePrefixBytes(flacBytes.copyOf(4096), "02. Waltz.flac")
+        assertEquals("24-bit / 96 kHz · FLAC", truncMeta.qualityBadge)
+        assertEquals("Waltz for Debby", truncMeta.title)
+        assertEquals("Bill Evans Trio", truncMeta.artist)
+        assertEquals("Sunday at the Village Vanguard", truncMeta.album)
+        assertEquals("[00:05.00]Opening piano phrase", truncMeta.embeddedLyrics)
+        assertTrue(abs((truncMeta.durationSeconds ?: 0.0) - 245.0) < 0.01)
+
+        // Full prefix extracts both 512px Binder-safe artworkBytes AND 1600px hiResArtworkBytes
+        val fullFlac = AudioMetadataHelper.parsePrefixBytes(flacBytes, "02. Waltz.flac")
+        val thumbBytes = requireNotNull(fullFlac.artworkBytes)
+        val hiResBytes = requireNotNull(fullFlac.hiResArtworkBytes)
+        assertTrue(thumbBytes.size <= AudioMetadataHelper.MAX_INLINE_ARTWORK_BYTES)
+        val thumbBmp = requireNotNull(BitmapFactory.decodeByteArray(thumbBytes, 0, thumbBytes.size))
+        val hiResBmp = requireNotNull(BitmapFactory.decodeByteArray(hiResBytes, 0, hiResBytes.size))
+        assertEquals(512, thumbBmp.width)
+        assertEquals(1600, hiResBmp.width)
+        assertEquals(1200, hiResBmp.height)
+        thumbBmp.recycle()
+        hiResBmp.recycle()
+
+        val cdFlac = makeSyntheticFlac(44_100, 2, 16, 44_100L * 60L, emptyList(), picturePng = null)
+        assertEquals("16-bit / 44.1 kHz · FLAC", AudioMetadataHelper.parsePrefixBytes(cdFlac, "cd.flac").qualityBadge)
+
+        // ID3v2.4 UTF-16 BOM + USLT + unsync APIC
+        val mp3Bytes = makeSyntheticId3v24Mp3(
+            title = "夜曲 Nocturne",
+            artist = "肖邦 / Rubinstein",
+            album = "浪漫主义钢琴集",
+            lyrics = "[00:10.00]月光下的琴声",
+            artworkPng = largeCrimsonPng
+        )
+        val mp3Meta = AudioMetadataHelper.parsePrefixBytes(mp3Bytes, "05. Nocturne.mp3")
+        assertEquals("夜曲 Nocturne", mp3Meta.title)
+        assertEquals("肖邦 / Rubinstein", mp3Meta.artist)
+        assertEquals("浪漫主义钢琴集", mp3Meta.album)
+        assertEquals("[00:10.00]月光下的琴声", mp3Meta.embeddedLyrics)
+        assertNotNull(mp3Meta.hiResArtworkBytes)
+        assertEquals("320 kbps · MP3", mp3Meta.qualityBadge)
+
+        // WAV & M4A (ALAC + AAC)
+        val wavBytes = makeSyntheticWav(96_000L, 2, 24, 312, id3Title = "Clair de Lune")
+        val wavMeta = AudioMetadataHelper.parsePrefixBytes(wavBytes, "04. Clair.wav")
+        assertEquals("24-bit / 96 kHz · WAV", wavMeta.qualityBadge)
+        assertEquals("Clair de Lune", wavMeta.title)
+        assertTrue(abs((wavMeta.durationSeconds ?: 0.0) - 312.0) < 0.01)
+
+        val alacBytes = makeSyntheticM4a(true, 48_000L, 24, "Summer", "久石让", "菊次郎的夏天", "[00:01.00]Breeze", largeCrimsonPng)
+        val alacMeta = AudioMetadataHelper.parsePrefixBytes(alacBytes, "03. Summer.m4a")
+        assertEquals("24-bit / 48 kHz · ALAC", alacMeta.qualityBadge)
+        assertEquals("Summer", alacMeta.title)
+        assertEquals("[00:01.00]Breeze", alacMeta.embeddedLyrics)
+
+        val aacBytes = makeSyntheticM4a(false, 48_000L, 16, "AAC", "Artist", "Album", "Plain", largeCrimsonPng)
+        assertEquals("AAC · M4A", AudioMetadataHelper.parsePrefixBytes(aacBytes, "aac.m4a").qualityBadge)
+
+        // Local file extract() combines pure binary + fallback cleanly
+        val tempDir = Files.createTempDirectory("cloudtune-media-kt").toFile()
+        try {
+            val flacFile = File(tempDir, "02. Waltz.flac").apply { writeBytes(flacBytes) }
+            val extracted = AudioMetadataHelper.extract(flacFile, fallbackTitle = "Fallback", fallbackAlbum = "FallbackAlbum")
+            assertEquals("Waltz for Debby", extracted.title)
+            assertEquals("24-bit / 96 kHz · FLAC", extracted.qualityBadge)
+            assertNotNull(extracted.hiResArtworkBytes)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyLocalStreamServerEarlyMetadataCallbackWithoutExtraQuota() {
+        val tempDir = Files.createTempDirectory("cloudtune-stream-early").toFile()
+        val coverPng = makeSolidPng(512, 512, Color.rgb(24, 120, 92))
+        val flacStream = makeSyntheticFlac(
+            sampleRate = 96_000,
+            channels = 2,
+            bitDepth = 24,
+            totalSamples = 96_000L * 180L,
+            comments = listOf("TITLE" to "Streamed Prelude", "ARTIST" to "Chamber Trio"),
+            paddingBeforePicBytes = 96 * 1024,
+            picturePng = coverPng,
+            trailingAudioBytes = 96 * 1024
+        )
+
+        val upstreamOpens = AtomicInteger(0)
+        val earlyEvents = Collections.synchronizedList(mutableListOf<Triple<String, String, ExtractedAudioMetadata>>())
+        val limiter = GlobalTransferLimiter(1)
+
+        val opener = UpstreamStreamOpener { _, rangeHeader ->
+            upstreamOpens.incrementAndGet()
+            if (rangeHeader == "bytes=0-1") {
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf("content-length" to "2", "content-range" to "bytes 0-1/${flacStream.size}"),
+                    bodyStream = ByteArrayInputStream(flacStream.copyOf(2))
+                )
+            } else {
+                OpenedUpstreamStream(
+                    statusCode = 200,
+                    headers = mapOf("content-length" to flacStream.size.toString()),
+                    bodyStream = ByteArrayInputStream(flacStream)
+                )
+            }
+        }
+
+        val server = LocalStreamServer(
+            limiter = limiter,
+            opener = opener,
+            onEarlyMetadata = { accountHash, trackId, meta ->
+                earlyEvents.add(Triple(accountHash, trackId, meta))
+            }
+        )
+        try {
+            val cacheManager = CacheManager(File(tempDir, "cache"))
+            val streamUrl = server.registerSource(
+                StreamSourceRegistration(
+                    accountHash = "acc_kt",
+                    trackId = "trk_kt_1",
+                    remoteUrl = "https://media.example.invalid/prelude.flac",
+                    cacheDestination = File(tempDir, "cache/trk_kt_1.flac"),
+                    expectedSize = flacStream.size.toLong(),
+                    fileName = "01. Prelude.flac",
+                    cacheLimitBytes = 64L * 1024L * 1024L
+                ),
+                cacheManager = cacheManager
+            )
+
+            // 1) 2-byte probe does NOT trigger onEarlyMetadata
+            val probeConn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                setRequestProperty("Range", "bytes=0-1")
+            }
+            assertEquals(206, probeConn.responseCode)
+            assertEquals(2, probeConn.inputStream.use { it.readBytes().size })
+            assertTrue(earlyEvents.isEmpty())
+
+            // 2) Full playback stream triggers stage-1 (specs/tags at >=64KB) and stage-2 (artwork) on 1 single connection
+            val fullConn = URL(streamUrl).openConnection() as HttpURLConnection
+            assertEquals(200, fullConn.responseCode)
+            val body = fullConn.inputStream.use { it.readBytes() }
+            assertEquals(flacStream.size, body.size)
+
+            assertEquals(2, earlyEvents.size)
+            assertEquals("acc_kt", earlyEvents[0].first)
+            assertEquals("trk_kt_1", earlyEvents[0].second)
+            assertEquals("24-bit / 96 kHz · FLAC", earlyEvents[0].third.qualityBadge)
+            assertEquals("Streamed Prelude", earlyEvents[0].third.title)
+            assertNull(earlyEvents[0].third.hiResArtworkBytes)
+
+            assertNotNull(earlyEvents[1].third.hiResArtworkBytes)
+            assertNotNull(earlyEvents[1].third.artworkBytes)
+            assertEquals(2, upstreamOpens.get())
+        } finally {
+            server.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyLyricsParserGb18030MultiTagOffsetBilingualPaletteAndFixture() {
+        val lrcRaw = """
+            [ti:菊次郎的夏天]
+            [ar:久石让]
+            [offset:+500]
+            [00:15.20][01:32.40]副歌主题回旋
+            [00:05.000]Opening piano motif
+            [00:05.004]开场钢琴动机
+            [00:42:50]Mid-phrase colon centiseconds
+            [01:02:03.25]Encore hour-format marker
+        """.trimIndent()
+
+        val gbBytes = lrcRaw.toByteArray(Charset.forName("GB18030"))
+        val doc = LyricsParser.parse(gbBytes)
+        assertTrue(doc.isSynchronized)
+        assertEquals(0.5, doc.offsetSeconds, 1e-6)
+        assertEquals(5, doc.lines.size)
+        assertEquals(4.5, doc.lines[0].startTimeSeconds ?: -1.0, 0.01)
+        assertEquals("Opening piano motif", doc.lines[0].primaryText)
+        assertEquals("开场钢琴动机", doc.lines[0].secondaryText)
+        assertEquals("副歌主题回旋", doc.lines[1].primaryText)
+        assertEquals(14.70, doc.lines[1].startTimeSeconds ?: -1.0, 0.01)
+        assertEquals(42.00, doc.lines[2].startTimeSeconds ?: -1.0, 0.01)
+        assertEquals(91.90, doc.lines[3].startTimeSeconds ?: -1.0, 0.01)
+        assertEquals(3722.75, doc.lines[4].startTimeSeconds ?: -1.0, 0.01)
+
+        assertNull(doc.activeLineIndex(1.0))
+        assertEquals(0, doc.activeLineIndex(4.43))
+        assertEquals(1, doc.activeLineIndex(20.0))
+        assertEquals(3, doc.activeLineIndex(92.0))
+
+        val plainDoc = LyricsParser.parse("第一行纯文本歌词\n第二行纯文本歌词")
+        assertFalse(plainDoc.isSynchronized)
+        assertEquals(2, plainDoc.lines.size)
+        assertNull(plainDoc.activeLineIndex(10.0))
+
+        assertEquals(ArtworkPalette.emeraldStudioDefault, ArtworkPaletteExtractor.extract(null))
+        val rubyPng = makeSolidPng(128, 128, Color.rgb(220, 38, 38))
+        val rubyPalette = ArtworkPaletteExtractor.extract(rubyPng)
+        assertTrue(rubyPalette.primary.r > rubyPalette.primary.g)
+        assertTrue(rubyPalette.primary.r > rubyPalette.primary.b)
+        assertTrue(rubyPalette.accent.r > rubyPalette.primary.r)
+
+        val fixture = RepresentativeFixture.fromJsonString(
+            locateContractsFile("representative-state.json").readText(Charsets.UTF_8)
+        )
+        assertEquals("24-bit / 96 kHz · FLAC", fixture.qualityBadge)
+        val fixtureLrc = requireNotNull(fixture.lyricsLrc)
+        val fixtureDoc = LyricsParser.parse(fixtureLrc)
+        assertTrue(fixtureDoc.isSynchronized)
+        assertEquals(10, fixtureDoc.lines.size)
+        val activeIdx = requireNotNull(fixtureDoc.activeLineIndex(fixture.currentTimeSeconds))
+        assertTrue(fixtureDoc.lines[activeIdx].primaryText.isNotEmpty())
+        assertNotNull(fixtureDoc.lines[activeIdx].secondaryText)
+    }
+}

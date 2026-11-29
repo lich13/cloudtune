@@ -177,7 +177,9 @@
     "durationSeconds": 416,
     "shuffle": true,
     "loopMode": "all",
-    "statusMessage": "边播边缓存《02. Waltz for Debby (Live at Village Vanguard).flac》"
+    "statusMessage": "边播边缓存《02. Waltz for Debby (Live at Village Vanguard).flac》",
+    "qualityBadge": "24-bit / 96 kHz · FLAC",
+    "lyricsLrc": "[ti:Waltz for Debby (Live at Village Vanguard)]\n[ar:Bill Evans Trio]\n[al:无损古典与爵士精选]\n[00:00.00]Village Vanguard, New York — June 25, 1961\n[00:00.00]纽约先锋村爵士俱乐部 · 1961 现场母带\n[00:18.50]Soft ivory chords drift across the quiet room\n[00:18.50]柔和的琴键和弦漫过静谧的俱乐部夜色\n[00:46.00]Three-quarter pulse sways in warm candlelight\n[00:46.00]三拍子华尔兹律动在暖色烛光里轻盈摇曳\n[01:18.00]Bass counterpoint whispers beneath the melody\n[01:18.00]低音提琴的对位线条在主旋律下低语呼吸\n[01:56.00]Sunlit carousel spins in a child's daydream\n[01:56.00]阳光下的旋转木马在童真梦境中缓缓流转\n[02:18.00]Brushwork shimmers like silver rain on cobblestone\n[02:18.00]鼓刷轻扫钹面如细雨落入暮色街巷\n[03:05.00]Improvised voicings bloom into mid-summer air\n[03:05.00]即兴延伸的和声在仲夏夜色里层层绽放\n[04:12.00]Interplay of piano, bass, and drums in full flight\n[04:12.00]钢琴、贝斯与爵士鼓交织出自由飞扬的对话\n[05:24.00]Returning to the gentle waltz theme once more\n[05:24.00]旋律再度回到温柔克制的华尔兹主题\n[06:30.00]Final resonance fades into warm applause\n[06:30.00]尾音余韵渐隐于现场温暖的掌声之中"
   },
   "transferSnapshot": {
     "totalSpeedBytesPerSecond": 12582912,

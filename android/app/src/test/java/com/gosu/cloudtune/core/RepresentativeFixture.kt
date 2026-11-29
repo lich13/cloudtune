@@ -42,7 +42,9 @@ data class RepresentativeFixture(
     val loopMode: LoopMode,
     val statusMessage: String,
     val transferSnapshot: TransferSnapshotPayload,
-    val errorBannerMessage: String
+    val errorBannerMessage: String,
+    val qualityBadge: String? = null,
+    val lyricsLrc: String? = null
 ) {
     companion object {
         fun fromJsonString(jsonText: String): RepresentativeFixture {
@@ -142,7 +144,9 @@ data class RepresentativeFixture(
                     totalSpeedBytesPerSecond = ts.getLong("totalSpeedBytesPerSecond"),
                     items = transfers
                 ),
-                errorBannerMessage = root.getJSONObject("errorBanner").getString("statusMessage")
+                errorBannerMessage = root.getJSONObject("errorBanner").getString("statusMessage"),
+                qualityBadge = np.optString("qualityBadge").takeIf { it.isNotEmpty() },
+                lyricsLrc = np.optString("lyricsLrc").takeIf { it.isNotEmpty() }
             )
         }
     }

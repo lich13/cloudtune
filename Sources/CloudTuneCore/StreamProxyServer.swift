@@ -548,6 +548,9 @@ package actor StreamProxyServer {
     private static let maxRegisteredSources = 128
     private static let localCacheSliceBytes = 64 * 1024
     private static let writeThroughBufferBytes = 256 * 1024
+    private static let earlyMetadataInitialThresholdBytes = 64 * 1024
+    private static let earlyMetadataStepBytes = 128 * 1024
+    private static let earlyMetadataMaxPrefixBytes = 1_572_864
 
     package nonisolated let port: UInt16
     private nonisolated let acceptQueue: DispatchQueue
@@ -558,6 +561,7 @@ package actor StreamProxyServer {
     private nonisolated let urlRefresher: (@Sendable (String) async throws -> URL)?
     private nonisolated let onAccountStreamStatusUpdate: (@Sendable (String, String, TransferStatus?) async -> Void)?
     private nonisolated let onWriteThroughCompleted: (@Sendable (String, String, URL) async -> Void)?
+    private nonisolated let onEarlyMetadata: (@Sendable (String, String, ParsedAudioMetadata) async -> Void)?
     private nonisolated let connectionRegistry = ConnectionRegistry()
     private var sourcesByToken: [String: StreamSourceRegistration] = [:]
     private var tokenInsertionOrder: [String] = []
@@ -568,7 +572,8 @@ package actor StreamProxyServer {
         fetcher: UpstreamStreamFetcher = URLSessionUpstreamStreamFetcher(),
         onAccountStreamStatusUpdate: (@Sendable (String, String, TransferStatus?) async -> Void)? = nil,
         onWriteThroughCompleted: (@Sendable (String, String, URL) async -> Void)? = nil,
-        urlRefresher: (@Sendable (String) async throws -> URL)? = nil
+        urlRefresher: (@Sendable (String) async throws -> URL)? = nil,
+        onEarlyMetadata: (@Sendable (String, String, ParsedAudioMetadata) async -> Void)? = nil
     ) throws {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -611,6 +616,7 @@ package actor StreamProxyServer {
         self.onAccountStreamStatusUpdate = onAccountStreamStatusUpdate
         self.onWriteThroughCompleted = onWriteThroughCompleted
         self.urlRefresher = urlRefresher
+        self.onEarlyMetadata = onEarlyMetadata
 
         let acceptQ = DispatchQueue(label: "com.gosu.cloudtune.proxy.accept.\(self.port)", qos: .userInitiated)
         let ioQ = DispatchQueue(label: "com.gosu.cloudtune.proxy.io.\(self.port)", qos: .userInitiated, attributes: .concurrent)
@@ -1112,6 +1118,22 @@ package actor StreamProxyServer {
             }
 
             let isTinyProbe = (resolvedStart == 0 && (resolvedEnd ?? UInt64.max) <= 1)
+            let shouldCollectEarlyMetadata = (
+                onEarlyMetadata != nil
+                    && resolvedStart == 0
+                    && !isTinyProbe
+                    && Cloud189Protocol.isAudioFile(source.fileName)
+            )
+            var earlyMetadataBuffer: Data? = shouldCollectEarlyMetadata ? Data() : nil
+            if shouldCollectEarlyMetadata {
+                earlyMetadataBuffer?.reserveCapacity(Self.earlyMetadataInitialThresholdBytes)
+            }
+            var didEmitInitialEarlyMetadata = false
+            var nextEarlyMetadataThreshold = Self.earlyMetadataInitialThresholdBytes
+            defer {
+                earlyMetadataBuffer = nil
+            }
+
             let streamTaskId = "stream:\(source.trackId)"
             let hasStatusCallback = onAccountStreamStatusUpdate != nil
             var didPublishStreamStatus = false
@@ -1126,6 +1148,55 @@ package actor StreamProxyServer {
             resumeAttempt = 0
             var windowBytes: UInt64 = 0
             var windowStart = ContinuousClock.now
+
+            func evaluateEarlyMetadataIfReady(forceFinal: Bool, currentSource: StreamSourceRegistration) async {
+                guard let earlyBuf = earlyMetadataBuffer,
+                      !earlyBuf.isEmpty,
+                      let onEarlyMetadata else { return }
+                let hitCap = earlyBuf.count >= Self.earlyMetadataMaxPrefixBytes
+                guard forceFinal || hitCap || earlyBuf.count >= nextEarlyMetadataThreshold else { return }
+
+                let parsed = AudioMetadataReader.parsePrefixData(earlyBuf, fileName: currentSource.fileName)
+                let hasArtwork = parsed.artworkData != nil
+                let hasUseful = hasArtwork
+                    || parsed.qualityBadge != nil
+                    || parsed.title != nil
+                    || parsed.artist != nil
+                    || parsed.album != nil
+                    || parsed.embeddedLyrics != nil
+
+                let isRegistered = await self.isSourceStillRegistered(token: currentSource.token, accountHash: currentSource.accountHash)
+                let stillAuthorized = !conn.isRevoked && !Task.isCancelled && isRegistered
+
+                if !didEmitInitialEarlyMetadata {
+                    if hasUseful {
+                        didEmitInitialEarlyMetadata = true
+                        if stillAuthorized {
+                            await onEarlyMetadata(currentSource.accountHash, currentSource.trackId, parsed)
+                        }
+                        if hasArtwork || hitCap || forceFinal {
+                            earlyMetadataBuffer = nil
+                        } else {
+                            nextEarlyMetadataThreshold = min(Self.earlyMetadataMaxPrefixBytes, earlyBuf.count + Self.earlyMetadataStepBytes)
+                        }
+                    } else if hitCap || forceFinal {
+                        earlyMetadataBuffer = nil
+                    } else {
+                        nextEarlyMetadataThreshold = min(Self.earlyMetadataMaxPrefixBytes, earlyBuf.count + Self.earlyMetadataStepBytes)
+                    }
+                } else {
+                    if hasArtwork {
+                        if stillAuthorized {
+                            await onEarlyMetadata(currentSource.accountHash, currentSource.trackId, parsed)
+                        }
+                        earlyMetadataBuffer = nil
+                    } else if hitCap || forceFinal {
+                        earlyMetadataBuffer = nil
+                    } else {
+                        nextEarlyMetadataThreshold = min(Self.earlyMetadataMaxPrefixBytes, earlyBuf.count + Self.earlyMetadataStepBytes)
+                    }
+                }
+            }
 
             streamLoop: while true {
                 var bytesThisAttempt: UInt64 = 0
@@ -1165,6 +1236,14 @@ package actor StreamProxyServer {
                         delivered += chunkLen
                         bytesThisAttempt += chunkLen
                         windowBytes += chunkLen
+                        if earlyMetadataBuffer != nil {
+                            let currentCount = earlyMetadataBuffer?.count ?? Self.earlyMetadataMaxPrefixBytes
+                            let spaceLeft = Self.earlyMetadataMaxPrefixBytes - currentCount
+                            if spaceLeft > 0 {
+                                earlyMetadataBuffer?.append(slice.count > spaceLeft ? slice.prefix(spaceLeft) : slice)
+                            }
+                            await evaluateEarlyMetadataIfReady(forceFinal: false, currentSource: source)
+                        }
                         if !isTinyProbe && hasStatusCallback && !conn.isRevoked {
                             let elapsed = windowStart.duration(to: .now)
                             if !didPublishStreamStatus || elapsed >= .milliseconds(300) {
@@ -1239,6 +1318,13 @@ package actor StreamProxyServer {
                         break streamLoop
                     }
                 }
+            }
+
+            if earlyMetadataBuffer != nil {
+                if !conn.isRevoked && !Task.isCancelled {
+                    await evaluateEarlyMetadataIfReady(forceFinal: true, currentSource: source)
+                }
+                earlyMetadataBuffer = nil
             }
 
             if eligibleForCache {

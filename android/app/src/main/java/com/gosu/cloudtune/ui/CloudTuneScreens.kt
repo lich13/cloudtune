@@ -15,6 +15,9 @@ import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -32,6 +35,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -55,6 +59,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -95,9 +100,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -133,6 +142,9 @@ import com.gosu.cloudtune.core.LoopMode
 import com.gosu.cloudtune.core.ModuleTab
 import com.gosu.cloudtune.core.PlaybackMode
 import com.gosu.cloudtune.core.TrackSummary
+import com.gosu.cloudtune.media.ArtworkPalette
+import com.gosu.cloudtune.media.ArtworkRGBColor
+import com.gosu.cloudtune.media.LyricsDocument
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 
@@ -385,8 +397,95 @@ private fun UncommittedDraftBadge(label: String = "未保存草稿") {
 }
 
 @Composable
+fun CloudTuneBrandMark(
+    size: Dp,
+    cornerRadius: Dp = size * 0.26f
+) {
+    val shape = RoundedCornerShape(cornerRadius)
+    val pineBackdrop = Brush.linearGradient(
+        colors = listOf(
+            Color(0xFF1F5848),
+            Color(0xFF143C31),
+            Color(0xFF0A201A)
+        )
+    )
+    Box(
+        modifier = Modifier
+            .size(size)
+            .shadow(elevation = 6.dp, shape = shape, clip = false)
+            .clip(shape)
+            .background(pineBackdrop)
+            .border(0.75.dp, Color(0xFF6BC4A6).copy(alpha = 0.38f), shape),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val minDim = this.size.minDimension
+            val center = Offset(this.size.width * 0.5f, this.size.height * 0.5f)
+            val discRadius = minDim * 0.43f
+            val grooveOuter = minDim * 0.36f
+            val grooveInner = minDim * 0.28f
+
+            drawCircle(
+                color = Color(0xFF071712).copy(alpha = 0.52f),
+                radius = discRadius,
+                center = center
+            )
+            drawCircle(
+                color = Color(0xFF6BC4A6).copy(alpha = 0.30f),
+                radius = discRadius,
+                center = center,
+                style = Stroke(width = 1.dp.toPx())
+            )
+            drawCircle(
+                color = Color(0xFF58A88F).copy(alpha = 0.20f),
+                radius = grooveOuter,
+                center = center,
+                style = Stroke(width = 0.75.dp.toPx())
+            )
+            drawCircle(
+                color = Color(0xFF58A88F).copy(alpha = 0.16f),
+                radius = grooveInner,
+                center = center,
+                style = Stroke(width = 0.75.dp.toPx())
+            )
+            val arcRectTopLeft = Offset(center.x - grooveOuter, center.y - grooveOuter)
+            val arcSize = Size(grooveOuter * 2f, grooveOuter * 2f)
+            drawArc(
+                color = Color(0xFFE8C27A).copy(alpha = 0.34f),
+                startAngle = 200f,
+                sweepAngle = 52f,
+                useCenter = false,
+                topLeft = arcRectTopLeft,
+                size = arcSize,
+                style = Stroke(width = 1.dp.toPx(), cap = StrokeCap.Round)
+            )
+            drawArc(
+                color = Color(0xFF6BC4A6).copy(alpha = 0.36f),
+                startAngle = 20f,
+                sweepAngle = 48f,
+                useCenter = false,
+                topLeft = arcRectTopLeft,
+                size = arcSize,
+                style = Stroke(width = 1.dp.toPx(), cap = StrokeCap.Round)
+            )
+        }
+        Icon(
+            imageVector = AppIcons.BrandCloudNote,
+            contentDescription = "CloudTune",
+            tint = Color(0xFFFAF7F0),
+            modifier = Modifier.size(size * 0.54f)
+        )
+    }
+}
+
+@Composable
 private fun LosslessTag(track: TrackSummary?) {
-    if (track == null || !track.isLosslessAudio) return
+    val explicitBadge = track?.qualityBadge?.trim()?.takeIf { it.isNotEmpty() }
+    val label = when {
+        explicitBadge != null -> track.fileExtensionUpper.ifEmpty { "HI-RES" }
+        track != null && track.isLosslessAudio -> track.fileExtensionUpper
+        else -> return
+    }
     val colors = LocalCloudTuneColors.current
     Box(
         modifier = Modifier
@@ -395,13 +494,44 @@ private fun LosslessTag(track: TrackSummary?) {
             .padding(horizontal = 7.dp, vertical = 2.dp)
     ) {
         Text(
-            text = track.fileExtensionUpper,
+            text = label,
             color = colors.accent,
             fontSize = 10.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             softWrap = false
+        )
+    }
+}
+
+@Composable
+private fun AudioQualityCapsule(
+    qualityBadge: String?,
+    track: TrackSummary?
+) {
+    val label = qualityBadge?.trim()?.takeIf { it.isNotEmpty() }
+        ?: track?.qualityBadge?.trim()?.takeIf { it.isNotEmpty() }
+        ?: track?.takeIf { it.isLosslessAudio }?.fileExtensionUpper
+        ?: return
+    val colors = LocalCloudTuneColors.current
+    Box(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(colors.accentSoft)
+            .border(0.5.dp, colors.rowActiveBorder, CircleShape)
+            .padding(horizontal = 9.dp, vertical = 3.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.tabularNums(),
+            color = colors.accent,
+            fontSize = 10.5.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -488,7 +618,14 @@ private fun InteractivePlayerSlider(
     val duration = durationProvider()
     val safeDuration = duration.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
     var scrubbingValue by remember { mutableStateOf<Float?>(null) }
+    var showRemainingTime by remember { mutableStateOf(true) }
     val shownSeconds = scrubbingValue?.toDouble() ?: currentTime.coerceIn(0.0, maxOf(0.0, safeDuration))
+    val rightClockText = if (showRemainingTime && safeDuration > 0.0) {
+        val remaining = (safeDuration - shownSeconds).coerceAtLeast(0.0)
+        "-${CloudTuneFormatters.formatClock(remaining)}"
+    } else {
+        CloudTuneFormatters.formatClock(safeDuration)
+    }
     val clockStyle = MaterialTheme.typography.labelSmall.tabularNums()
 
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -518,7 +655,8 @@ private fun InteractivePlayerSlider(
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 CloudTuneFormatters.formatClock(shownSeconds),
@@ -528,14 +666,27 @@ private fun InteractivePlayerSlider(
                 maxLines = 1,
                 softWrap = false
             )
-            Text(
-                CloudTuneFormatters.formatClock(safeDuration),
-                style = clockStyle,
-                color = colors.inkTertiary,
-                fontSize = 11.5.sp,
-                maxLines = 1,
-                softWrap = false
-            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(
+                        enabled = safeDuration > 0.0,
+                        onClickLabel = if (showRemainingTime) "切换显示总时长" else "切换显示剩余时间"
+                    ) {
+                        showRemainingTime = !showRemainingTime
+                    }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                contentAlignment = Alignment.CenterEnd
+            ) {
+                Text(
+                    rightClockText,
+                    style = clockStyle,
+                    color = colors.inkTertiary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
         }
     }
 }
@@ -590,7 +741,7 @@ private fun LoginStageScreen(runtime: CloudTuneAppRuntime) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    MineralArtworkCover(bitmap = null, seedText = "CloudTune", size = 56.dp, cornerRadius = 16.dp)
+                    CloudTuneBrandMark(size = 60.dp)
                     Spacer(Modifier.height(4.dp))
                     Text(
                         "CloudTune",
@@ -609,6 +760,17 @@ private fun LoginStageScreen(runtime: CloudTuneAppRuntime) {
 
             if (!(runtime.statusMessage ?: runtime.busyLabel).isNullOrBlank()) {
                 item(key = "login-banner", contentType = "banner") { StatusNoticeBanner(runtime) }
+            }
+
+            if (runtime.canRetryStoredSessionRestore) {
+                item(key = "login-retry-restore", contentType = "retry_restore") {
+                    NeutralOutlineButton(
+                        text = "重试恢复登录",
+                        isActive = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { runtime.retrySessionRestore() }
+                    )
+                }
             }
 
             item(key = "login-qr-card", contentType = "qr_card") {
@@ -1096,6 +1258,317 @@ private fun MiniPlayerBar(runtime: CloudTuneAppRuntime, modifier: Modifier = Mod
     }
 }
 
+private fun ArtworkRGBColor.toComposeColor(alpha: Float = 1f): Color = Color(
+    red = r.toFloat().coerceIn(0f, 1f),
+    green = g.toFloat().coerceIn(0f, 1f),
+    blue = b.toFloat().coerceIn(0f, 1f),
+    alpha = alpha.coerceIn(0f, 1f)
+)
+
+private fun blendColors(base: Color, tint: Color, ratio: Float): Color {
+    val t = ratio.coerceIn(0f, 1f)
+    val inv = 1f - t
+    return Color(
+        red = (base.red * inv + tint.red * t).coerceIn(0f, 1f),
+        green = (base.green * inv + tint.green * t).coerceIn(0f, 1f),
+        blue = (base.blue * inv + tint.blue * t).coerceIn(0f, 1f),
+        alpha = 1f
+    )
+}
+
+private fun nowPlayingAmbientBrush(palette: ArtworkPalette, colors: CloudTuneColors): Brush {
+    val primary = palette.primary.toComposeColor()
+    val secondary = palette.secondary.toComposeColor()
+    val accent = palette.accent.toComposeColor()
+    return if (colors.isDark) {
+        Brush.verticalGradient(
+            colors = listOf(
+                blendColors(Color(0xFF0E1317), primary, 0.42f),
+                blendColors(Color(0xFF13171C), secondary, 0.34f),
+                colors.surface
+            )
+        )
+    } else {
+        Brush.verticalGradient(
+            colors = listOf(
+                blendColors(Color(0xFFFAFCFE), accent, 0.14f),
+                blendColors(Color(0xFFF8FAFC), primary, 0.06f),
+                colors.surface
+            )
+        )
+    }
+}
+
+@Composable
+private fun NowPlayingHeroArtwork(
+    bitmap: android.graphics.Bitmap?,
+    seedText: String,
+    size: Dp,
+    cornerRadius: Dp,
+    isPlaying: Boolean,
+    pausedScale: Float = 0.90f,
+    playingElevation: Dp = 16.dp,
+    pausedElevation: Dp = 6.dp
+) {
+    val artworkScale by animateFloatAsState(
+        targetValue = if (isPlaying) 1f else pausedScale,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessLow
+        ),
+        label = "nowPlayingArtworkScale"
+    )
+    val shape = RoundedCornerShape(cornerRadius)
+    Box(
+        modifier = Modifier
+            .size(size)
+            .graphicsLayer {
+                scaleX = artworkScale
+                scaleY = artworkScale
+            }
+            .shadow(
+                elevation = if (isPlaying) playingElevation else pausedElevation,
+                shape = shape,
+                clip = false
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        MineralArtworkCover(
+            bitmap = bitmap,
+            seedText = seedText,
+            size = size,
+            cornerRadius = cornerRadius
+        )
+    }
+}
+
+@Composable
+private fun NowPlayingPaneSwitcher(
+    activeTab: NowPlayingPaneTab,
+    onSelectTab: (NowPlayingPaneTab) -> Unit
+) {
+    val colors = LocalCloudTuneColors.current
+    val outerShape = RoundedCornerShape(12.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(outerShape)
+            .background(colors.surfaceSecondary.copy(alpha = if (colors.isDark) 0.85f else 0.92f))
+            .border(0.5.dp, colors.separator, outerShape)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val tabs = listOf(
+            Triple(NowPlayingPaneTab.QUEUE, "待播队列", AppIcons.QueueList),
+            Triple(NowPlayingPaneTab.LYRICS, "同步歌词", AppIcons.Lyrics)
+        )
+        for ((tab, label, icon) in tabs) {
+            val selected = activeTab == tab
+            val segShape = RoundedCornerShape(9.dp)
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 36.dp)
+                    .clip(segShape)
+                    .background(if (selected) colors.surfaceElevated else Color.Transparent)
+                    .then(
+                        if (selected) Modifier.border(0.5.dp, colors.rowActiveBorder, segShape) else Modifier
+                    )
+                    .clickable { onSelectTab(tab) }
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (selected) colors.accent else colors.inkSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = label,
+                    color = if (selected) colors.accent else colors.inkSecondary,
+                    fontSize = 12.5.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncedLyricsSection(
+    lyricsDocument: LyricsDocument,
+    currentTime: Double,
+    isLoadingLyrics: Boolean,
+    enableLiveLoops: Boolean,
+    onSeekToLine: (Double) -> Unit,
+    compact: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val colors = LocalCloudTuneColors.current
+    if (isLoadingLyrics && lyricsDocument.lines.isEmpty()) {
+        Box(
+            modifier = modifier.padding(16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "正在载入同步歌词...",
+                color = colors.inkSecondary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+        return
+    }
+
+    if (lyricsDocument.lines.isEmpty()) {
+        Box(
+            modifier = modifier.padding(20.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = AppIcons.Lyrics,
+                    contentDescription = null,
+                    tint = colors.inkTertiary,
+                    modifier = Modifier.size(28.dp)
+                )
+                Text(
+                    text = "当前曲目暂无内嵌或同目录 .lrc 歌词",
+                    color = colors.inkSecondary,
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+        return
+    }
+
+    val activeIndex = lyricsDocument.activeLineIndex(currentTime)
+    val initialAnchor = (activeIndex ?: 0).let { (it - 1).coerceAtLeast(0) }
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialAnchor)
+
+    LaunchedEffect(activeIndex, lyricsDocument) {
+        if (activeIndex != null && activeIndex in lyricsDocument.lines.indices) {
+            val viewportH = listState.layoutInfo.viewportSize.height
+            val targetIdx = if (viewportH > 0) activeIndex else (activeIndex - 1).coerceAtLeast(0)
+            val scrollOffset = if (viewportH > 0) -(viewportH / 3) else 0
+            if (enableLiveLoops) {
+                runCatching { listState.animateScrollToItem(targetIdx, scrollOffset) }
+            } else {
+                runCatching { listState.scrollToItem(targetIdx, scrollOffset) }
+            }
+        }
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = modifier,
+        contentPadding = PaddingValues(top = 6.dp, bottom = 44.dp),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp)
+    ) {
+        itemsIndexed(
+            items = lyricsDocument.lines,
+            key = { _, line -> "lyric-line-${line.id}" },
+            contentType = { _, _ -> "lyric_line" }
+        ) { idx, line ->
+            val isSynced = lyricsDocument.isSynchronized
+            val isCurrent = isSynced && idx == activeIndex
+            val isPassed = isSynced && activeIndex != null && idx < activeIndex
+            val lineStart = line.startTimeSeconds
+            val rowShape = RoundedCornerShape(14.dp)
+
+            val primaryColor = when {
+                isCurrent -> colors.inkPrimary
+                !isSynced -> colors.inkPrimary.copy(alpha = 0.88f)
+                isPassed -> colors.inkSecondary.copy(alpha = 0.52f)
+                else -> colors.inkSecondary.copy(alpha = 0.78f)
+            }
+            val secondaryColor = when {
+                isCurrent -> colors.accent
+                isPassed -> colors.inkTertiary.copy(alpha = 0.52f)
+                else -> colors.inkTertiary.copy(alpha = 0.76f)
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(rowShape)
+                    .background(
+                        if (isCurrent) colors.rowActiveSurface else Color.Transparent
+                    )
+                    .then(
+                        if (isCurrent) Modifier.border(0.5.dp, colors.rowActiveBorder, rowShape) else Modifier
+                    )
+                    .clickable(enabled = lineStart != null) {
+                        if (lineStart != null) {
+                            onSeekToLine(lineStart)
+                        }
+                    }
+                    .padding(
+                        horizontal = if (compact) 12.dp else 14.dp,
+                        vertical = if (isCurrent) 10.dp else 7.dp
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (isCurrent) {
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .height(if (!line.secondaryText.isNullOrBlank()) 34.dp else 20.dp)
+                            .clip(CircleShape)
+                            .background(colors.accent)
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = line.primaryText,
+                        color = primaryColor,
+                        fontSize = if (isCurrent) {
+                            if (compact) 16.sp else 17.5.sp
+                        } else {
+                            if (compact) 14.sp else 15.sp
+                        },
+                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                        lineHeight = if (isCurrent) 23.sp else 20.sp
+                    )
+                    if (!line.secondaryText.isNullOrBlank()) {
+                        Text(
+                            text = line.secondaryText,
+                            color = secondaryColor,
+                            fontSize = if (isCurrent) 13.sp else 12.sp,
+                            fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                            lineHeight = 17.5.sp
+                        )
+                    }
+                }
+                if (lineStart != null && isCurrent) {
+                    Text(
+                        text = CloudTuneFormatters.formatClock(lineStart),
+                        style = MaterialTheme.typography.labelSmall.tabularNums(),
+                        color = colors.accent,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NowPlayingFullSheetContent(
     runtime: CloudTuneAppRuntime,
@@ -1104,6 +1577,10 @@ private fun NowPlayingFullSheetContent(
 ) {
     val colors = LocalCloudTuneColors.current
     val context = LocalContext.current
+    val config = LocalConfiguration.current
+    val screenHeightDp = config.screenHeightDp
+    val isShortLandscape = screenHeightDp < 620
+    val isCompactHeight = screenHeightDp < 820
     val track = runtime.currentTrack
     val title = runtime.nowPlayingTitle ?: track?.name ?: "未选择曲目"
     val artistLine = listOfNotNull(
@@ -1111,78 +1588,130 @@ private fun NowPlayingFullSheetContent(
         (runtime.nowPlayingAlbum ?: track?.folderPath)?.takeIf { it.isNotBlank() }
     ).joinToString(" · ").ifBlank { "CloudTune" }
     val safeInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
-    val listModifier = if (applySystemInsets) {
-        Modifier.fillMaxSize().windowInsetsPadding(safeInsets)
+    val ambientBrush = remember(runtime.artworkPalette, colors) {
+        nowPlayingAmbientBrush(runtime.artworkPalette, colors)
+    }
+    val rootModifier = if (applySystemInsets) {
+        Modifier
+            .fillMaxSize()
+            .background(ambientBrush)
+            .windowInsetsPadding(safeInsets)
     } else {
-        Modifier.fillMaxSize()
+        Modifier
+            .fillMaxSize()
+            .background(ambientBrush)
     }
     val canPlayPause = runtime.canTogglePlayback
 
-    LazyColumn(
-        modifier = listModifier,
-        contentPadding = PaddingValues(horizontal = 22.dp, vertical = 14.dp),
+    Column(
+        modifier = rootModifier.padding(horizontal = 20.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 10.dp else 13.dp)
     ) {
-        item(key = "np-top-bar", contentType = "top_bar") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = onCollapse,
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             ) {
-                IconButton(
-                    onClick = onCollapse,
-                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                ) {
-                    Icon(AppIcons.ChevronDown, contentDescription = "收起", tint = colors.inkPrimary)
-                }
-                Text(
-                    "正在播放",
-                    color = colors.inkSecondary,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.weight(1f)
-                )
-                IconButton(
-                    onClick = { openSystemAudioOutputSwitcher(context, runtime) },
-                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                ) {
-                    Icon(AppIcons.SpeakerWave, contentDescription = "音频输出设备", tint = colors.inkPrimary)
-                }
+                Icon(AppIcons.ChevronDown, contentDescription = "收起", tint = colors.inkPrimary)
+            }
+            Text(
+                "正在播放",
+                color = colors.inkSecondary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(
+                onClick = { openSystemAudioOutputSwitcher(context, runtime) },
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            ) {
+                Icon(AppIcons.SpeakerWave, contentDescription = "音频输出设备", tint = colors.inkPrimary)
             }
         }
 
-        item(key = "np-artwork", contentType = "artwork") {
-            MineralArtworkCover(
-                bitmap = runtime.nowPlayingArtwork,
-                seedText = title,
-                size = 216.dp,
-                cornerRadius = 24.dp
-            )
-        }
-
-        item(key = "np-meta", contentType = "metadata") {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+        if (isShortLandscape) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                NowPlayingHeroArtwork(
+                    bitmap = runtime.nowPlayingArtwork,
+                    seedText = title,
+                    size = 56.dp,
+                    cornerRadius = 14.dp,
+                    isPlaying = runtime.isPlaying,
+                    pausedScale = 0.92f,
+                    playingElevation = 8.dp,
+                    pausedElevation = 3.dp
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
                         text = title,
                         color = colors.inkPrimary,
-                        fontSize = 19.sp,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = artistLine,
+                            color = colors.inkSecondary,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        AudioQualityCapsule(runtime.nowPlayingQualityBadge, track)
+                    }
+                }
+            }
+        } else {
+            val heroSize = if (isCompactHeight) {
+                if (runtime.nowPlayingPaneTab == NowPlayingPaneTab.LYRICS) 136.dp else 164.dp
+            } else {
+                if (runtime.nowPlayingPaneTab == NowPlayingPaneTab.LYRICS) 184.dp else 208.dp
+            }
+            NowPlayingHeroArtwork(
+                bitmap = runtime.nowPlayingArtwork,
+                seedText = title,
+                size = heroSize,
+                cornerRadius = 24.dp,
+                isPlaying = runtime.isPlaying
+            )
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(
+                        text = title,
+                        color = colors.inkPrimary,
+                        fontSize = 18.5.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 2,
                         textAlign = TextAlign.Center,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
+                        overflow = TextOverflow.Ellipsis
                     )
-                    LosslessTag(track)
+                    AudioQualityCapsule(runtime.nowPlayingQualityBadge, track)
                 }
                 Text(
                     text = artistLine,
@@ -1194,129 +1723,158 @@ private fun NowPlayingFullSheetContent(
             }
         }
 
-        item(key = "np-slider", contentType = "slider") {
-            InteractivePlayerSlider(
-                currentTimeProvider = { runtime.currentTime },
-                durationProvider = { runtime.duration },
-                onScrubStateChanged = { runtime.isUserScrubbing = it },
-                onSeekCommitted = { runtime.seekTo(it) }
-            )
-        }
+        InteractivePlayerSlider(
+            currentTimeProvider = { runtime.currentTime },
+            durationProvider = { runtime.duration },
+            onScrubStateChanged = { runtime.isUserScrubbing = it },
+            onSeekCommitted = { runtime.seekTo(it) }
+        )
 
-        item(key = "np-controls", contentType = "controls") {
-            val loopContentDesc = when (runtime.loopMode) {
-                LoopMode.OFF -> "不循环"
-                LoopMode.ALL -> "列表循环"
-                LoopMode.ONE -> "单曲循环"
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
+        val loopContentDesc = when (runtime.loopMode) {
+            LoopMode.OFF -> "不循环"
+            LoopMode.ALL -> "列表循环"
+            LoopMode.ONE -> "单曲循环"
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = { runtime.toggleShuffle() },
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             ) {
-                IconButton(
-                    onClick = { runtime.toggleShuffle() },
-                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                ) {
-                    Icon(
-                        AppIcons.Shuffle,
-                        contentDescription = "随机播放",
-                        tint = if (runtime.shuffle) colors.accent else colors.inkTertiary
-                    )
-                }
-                IconButton(
-                    onClick = { runtime.playAdjacent(-1) },
-                    enabled = runtime.canSkipPrevious,
-                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                ) {
-                    Icon(
-                        AppIcons.SkipPrevious,
-                        contentDescription = "上一首",
-                        tint = if (runtime.canSkipPrevious) colors.inkPrimary else colors.inkTertiary.copy(alpha = 0.4f),
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(60.dp)
-                        .clip(CircleShape)
-                        .background(if (canPlayPause) colors.accent else colors.accent.copy(alpha = 0.4f))
-                        .clickable(enabled = canPlayPause) { runtime.togglePlayback() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        if (runtime.isPlaying) AppIcons.Pause else AppIcons.Play,
-                        contentDescription = if (runtime.isPlaying) "暂停" else "播放",
-                        tint = colors.accentForeground,
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
-                IconButton(
-                    onClick = { runtime.playAdjacent(1) },
-                    enabled = runtime.canSkipNext,
-                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                ) {
-                    Icon(
-                        AppIcons.SkipNext,
-                        contentDescription = "下一首",
-                        tint = if (runtime.canSkipNext) colors.inkPrimary else colors.inkTertiary.copy(alpha = 0.4f),
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
-                IconButton(
-                    onClick = { runtime.cycleLoopMode() },
-                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                ) {
-                    Icon(
-                        imageVector = if (runtime.loopMode == LoopMode.ONE) AppIcons.RepeatOne else AppIcons.Repeat,
-                        contentDescription = loopContentDesc,
-                        tint = if (runtime.loopMode != LoopMode.OFF) colors.accent else colors.inkTertiary
-                    )
-                }
-            }
-        }
-
-        item(key = "np-queue-divider", contentType = "divider") {
-            HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
-        }
-
-        item(key = "np-queue-header", contentType = "section_header") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "待播队列 (${runtime.upcomingTracks.size})",
-                    style = MaterialTheme.typography.titleSmall.tabularNums(),
-                    color = colors.inkPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.weight(1f)
+                Icon(
+                    AppIcons.Shuffle,
+                    contentDescription = "随机播放",
+                    tint = if (runtime.shuffle) colors.accent else colors.inkTertiary
                 )
-                if (runtime.upNextQueue.isNotEmpty()) {
-                    TextButton(onClick = { runtime.clearUpNextQueue() }) {
-                        Text("清空插播", color = colors.accent, fontSize = 12.5.sp, maxLines = 1, softWrap = false)
+            }
+            IconButton(
+                onClick = { runtime.playAdjacent(-1) },
+                enabled = runtime.canSkipPrevious,
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            ) {
+                Icon(
+                    AppIcons.SkipPrevious,
+                    contentDescription = "上一首",
+                    tint = if (runtime.canSkipPrevious) colors.inkPrimary else colors.inkTertiary.copy(alpha = 0.4f),
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(58.dp)
+                    .clip(CircleShape)
+                    .background(if (canPlayPause) colors.accent else colors.accent.copy(alpha = 0.4f))
+                    .clickable(enabled = canPlayPause) { runtime.togglePlayback() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    if (runtime.isPlaying) AppIcons.Pause else AppIcons.Play,
+                    contentDescription = if (runtime.isPlaying) "暂停" else "播放",
+                    tint = colors.accentForeground,
+                    modifier = Modifier.size(26.dp)
+                )
+            }
+            IconButton(
+                onClick = { runtime.playAdjacent(1) },
+                enabled = runtime.canSkipNext,
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            ) {
+                Icon(
+                    AppIcons.SkipNext,
+                    contentDescription = "下一首",
+                    tint = if (runtime.canSkipNext) colors.inkPrimary else colors.inkTertiary.copy(alpha = 0.4f),
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+            IconButton(
+                onClick = { runtime.cycleLoopMode() },
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            ) {
+                Icon(
+                    imageVector = if (runtime.loopMode == LoopMode.ONE) AppIcons.RepeatOne else AppIcons.Repeat,
+                    contentDescription = loopContentDesc,
+                    tint = if (runtime.loopMode != LoopMode.OFF) colors.accent else colors.inkTertiary
+                )
+            }
+        }
+
+        NowPlayingPaneSwitcher(
+            activeTab = runtime.nowPlayingPaneTab,
+            onSelectTab = { runtime.nowPlayingPaneTab = it }
+        )
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            when (runtime.nowPlayingPaneTab) {
+                NowPlayingPaneTab.QUEUE -> {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "待播队列 (${runtime.upcomingTracks.size})",
+                                style = MaterialTheme.typography.titleSmall.tabularNums(),
+                                color = colors.inkPrimary,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (runtime.upNextQueue.isNotEmpty()) {
+                                TextButton(onClick = { runtime.clearUpNextQueue() }) {
+                                    Text("清空插播", color = colors.accent, fontSize = 12.5.sp, maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+
+                        LazyColumn(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            contentPadding = PaddingValues(bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(
+                                items = runtime.upcomingTracks,
+                                key = { "sheet-q-${it.id}" },
+                                contentType = { "track_row" }
+                            ) { upcoming ->
+                                val isManualUpNext = runtime.upNextQueue.any { it.id == upcoming.id }
+                                TrackListRow(
+                                    track = upcoming,
+                                    isActive = false,
+                                    trailingLabel = if (isManualUpNext) "插播" else "待播",
+                                    onPlay = { runtime.playFromUpcomingQueue(upcoming) },
+                                    onPlayNext = if (isManualUpNext) ({ runtime.removeFromQueue(upcoming.id) }) else ({ runtime.playNext(upcoming) }),
+                                    playNextActionTitle = if (isManualUpNext) "移出插播" else "下一首"
+                                )
+                            }
+                        }
                     }
                 }
+                NowPlayingPaneTab.LYRICS -> {
+                    SyncedLyricsSection(
+                        lyricsDocument = runtime.lyricsDocument,
+                        currentTime = runtime.currentTime,
+                        isLoadingLyrics = runtime.isLoadingLyrics,
+                        enableLiveLoops = runtime.enableLiveLoops,
+                        onSeekToLine = { runtime.seekTo(it) },
+                        compact = false,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
-        }
-
-        items(
-            items = runtime.upcomingTracks,
-            key = { "sheet-q-${it.id}" },
-            contentType = { "track_row" }
-        ) { upcoming ->
-            val isManualUpNext = runtime.upNextQueue.any { it.id == upcoming.id }
-            TrackListRow(
-                track = upcoming,
-                isActive = false,
-                trailingLabel = if (isManualUpNext) "插播" else "待播",
-                onPlay = { runtime.playFromUpcomingQueue(upcoming) },
-                onPlayNext = if (isManualUpNext) ({ runtime.removeFromQueue(upcoming.id) }) else ({ runtime.playNext(upcoming) }),
-                playNextActionTitle = if (isManualUpNext) "移出插播" else "下一首"
-            )
         }
     }
 }
@@ -1335,10 +1893,15 @@ private fun TabletNowPlayingQueuePane(
         (runtime.nowPlayingAlbum ?: track?.folderPath)?.takeIf { it.isNotBlank() }
     ).joinToString(" · ").ifBlank { "选择左侧曲目即可播放" }
     val canPlayPause = runtime.canTogglePlayback
+    val ambientBrush = remember(runtime.artworkPalette, colors) {
+        nowPlayingAmbientBrush(runtime.artworkPalette, colors)
+    }
 
     Column(
-        modifier = modifier.padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        modifier = modifier
+            .background(ambientBrush)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(11.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1352,28 +1915,28 @@ private fun TabletNowPlayingQueuePane(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                MineralArtworkCover(
+                NowPlayingHeroArtwork(
                     bitmap = runtime.nowPlayingArtwork,
                     seedText = title,
                     size = 64.dp,
-                    cornerRadius = 14.dp
+                    cornerRadius = 14.dp,
+                    isPlaying = runtime.isPlaying,
+                    pausedScale = 0.92f,
+                    playingElevation = 8.dp,
+                    pausedElevation = 3.dp
                 )
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = title,
-                            color = colors.inkPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        LosslessTag(track)
-                    }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = title,
+                        color = colors.inkPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     Text(
                         text = subtitle,
                         color = colors.inkSecondary,
@@ -1381,6 +1944,7 @@ private fun TabletNowPlayingQueuePane(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    AudioQualityCapsule(runtime.nowPlayingQualityBadge, track)
                 }
             }
             IconButton(
@@ -1467,46 +2031,270 @@ private fun TabletNowPlayingQueuePane(
             }
         }
 
-        HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
+        NowPlayingPaneSwitcher(
+            activeTab = runtime.nowPlayingPaneTab,
+            onSelectTab = { runtime.nowPlayingPaneTab = it }
+        )
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
         ) {
-            Text(
-                "待播队列 (${runtime.upcomingTracks.size})",
-                style = MaterialTheme.typography.titleSmall.tabularNums(),
-                color = colors.inkPrimary,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier.weight(1f)
-            )
-            if (runtime.upNextQueue.isNotEmpty()) {
-                TextButton(onClick = { runtime.clearUpNextQueue() }) {
-                    Text("清空插播", color = colors.accent, fontSize = 12.sp, maxLines = 1, softWrap = false)
+            when (runtime.nowPlayingPaneTab) {
+                NowPlayingPaneTab.QUEUE -> {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "待播队列 (${runtime.upcomingTracks.size})",
+                                style = MaterialTheme.typography.titleSmall.tabularNums(),
+                                color = colors.inkPrimary,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (runtime.upNextQueue.isNotEmpty()) {
+                                TextButton(onClick = { runtime.clearUpNextQueue() }) {
+                                    Text("清空插播", color = colors.accent, fontSize = 12.sp, maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+
+                        LazyColumn(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(
+                                items = runtime.upcomingTracks,
+                                key = { "tab-q-${it.id}" },
+                                contentType = { "track_row" }
+                            ) { upcoming ->
+                                val isManual = runtime.upNextQueue.any { it.id == upcoming.id }
+                                TrackListRow(
+                                    track = upcoming,
+                                    isActive = false,
+                                    trailingLabel = if (isManual) "插播" else "待播",
+                                    onPlay = { runtime.playFromUpcomingQueue(upcoming) },
+                                    onPlayNext = if (isManual) ({ runtime.removeFromQueue(upcoming.id) }) else null,
+                                    playNextActionTitle = if (isManual) "移出" else null
+                                )
+                            }
+                        }
+                    }
+                }
+                NowPlayingPaneTab.LYRICS -> {
+                    SyncedLyricsSection(
+                        lyricsDocument = runtime.lyricsDocument,
+                        currentTime = runtime.currentTime,
+                        isLoadingLyrics = runtime.isLoadingLyrics,
+                        enableLiveLoops = runtime.enableLiveLoops,
+                        onSeekToLine = { runtime.seekTo(it) },
+                        compact = true,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             }
         }
+    }
+}
 
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+@Composable
+private fun LibraryViewModeCapsule(
+    mode: LibraryViewMode,
+    onModeSelected: (LibraryViewMode) -> Unit
+) {
+    val colors = LocalCloudTuneColors.current
+    val outerShape = RoundedCornerShape(12.dp)
+    Row(
+        modifier = Modifier
+            .clip(outerShape)
+            .background(colors.surfaceSecondary)
+            .border(0.5.dp, colors.separator, outerShape)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val options = listOf(
+            Triple(LibraryViewMode.LIST, "列表", AppIcons.TrackList),
+            Triple(LibraryViewMode.ALBUMS, "专辑", AppIcons.AlbumGrid)
+        )
+        for ((targetMode, label, icon) in options) {
+            val active = mode == targetMode
+            val itemShape = RoundedCornerShape(9.dp)
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 40.dp)
+                    .clip(itemShape)
+                    .background(if (active) colors.surfaceElevated else Color.Transparent)
+                    .then(if (active) Modifier.border(0.5.dp, colors.rowActiveBorder, itemShape) else Modifier)
+                    .clickable { onModeSelected(targetMode) }
+                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = if (active) colors.accent else colors.inkSecondary,
+                    modifier = Modifier.size(15.dp)
+                )
+                Text(
+                    text = label,
+                    color = if (active) colors.accent else colors.inkSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlbumSquareCover(
+    bitmap: android.graphics.Bitmap?,
+    seedText: String,
+    isActive: Boolean
+) {
+    val colors = LocalCloudTuneColors.current
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .clip(shape)
+            .border(0.5.dp, if (isActive) colors.rowActiveBorder else colors.separator, shape),
+        contentAlignment = Alignment.Center
+    ) {
+        if (bitmap != null) {
+            val img = remember(bitmap) { bitmap.asImageBitmap() }
+            Image(
+                bitmap = img,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            val bucket = (seedText.hashCode() and 0x7FFFFFFF) % 4
+            val tonePair = if (colors.isDark) {
+                when (bucket) {
+                    0 -> Color(0xFF223730) to Color(0xFF172526)
+                    1 -> Color(0xFF232F3A) to Color(0xFF171E28)
+                    2 -> Color(0xFF2C302D) to Color(0xFF1C2020)
+                    else -> Color(0xFF243433) to Color(0xFF182224)
+                }
+            } else {
+                when (bucket) {
+                    0 -> Color(0xFFDCEBE6) to Color(0xFFCCE0DA)
+                    1 -> Color(0xFFDDE5EE) to Color(0xFFCFD9E6)
+                    2 -> Color(0xFFE4E7E3) to Color(0xFFD6DBD5)
+                    else -> Color(0xFFD9E7E5) to Color(0xFFCADCD9)
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Brush.linearGradient(listOf(tonePair.first, tonePair.second))),
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val rOuter = this.size.minDimension * 0.34f
+                    val rInner = this.size.minDimension * 0.20f
+                    drawCircle(
+                        color = colors.accent.copy(alpha = if (colors.isDark) 0.34f else 0.24f),
+                        radius = rOuter,
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                    drawCircle(
+                        color = colors.accent.copy(alpha = if (colors.isDark) 0.22f else 0.16f),
+                        radius = rInner,
+                        style = Stroke(width = 1.dp.toPx())
+                    )
+                }
+                Icon(
+                    imageVector = AppIcons.Music,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(38.dp)
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(8.dp)
+                .size(28.dp)
+                .clip(CircleShape)
+                .background(colors.accent.copy(alpha = 0.92f)),
+            contentAlignment = Alignment.Center
         ) {
-            items(
-                items = runtime.upcomingTracks,
-                key = { "tab-q-${it.id}" },
-                contentType = { "track_row" }
-            ) { upcoming ->
-                val isManual = runtime.upNextQueue.any { it.id == upcoming.id }
-                TrackListRow(
-                    track = upcoming,
-                    isActive = false,
-                    trailingLabel = if (isManual) "插播" else "待播",
-                    onPlay = { runtime.playFromUpcomingQueue(upcoming) },
-                    onPlayNext = if (isManual) ({ runtime.removeFromQueue(upcoming.id) }) else null,
-                    playNextActionTitle = if (isManual) "移出" else null
+            Icon(
+                imageVector = AppIcons.Play,
+                contentDescription = null,
+                tint = colors.accentForeground,
+                modifier = Modifier.size(14.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun AlbumGridCard(
+    album: AlbumGroup,
+    isActive: Boolean,
+    artwork: android.graphics.Bitmap?,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val colors = LocalCloudTuneColors.current
+    val cardShape = RoundedCornerShape(15.dp)
+    Surface(
+        modifier = modifier
+            .clip(cardShape)
+            .clickable(onClickLabel = "播放专辑 ${album.title}", onClick = onClick),
+        shape = cardShape,
+        color = if (isActive) colors.rowActiveSurface else colors.surface,
+        border = BorderStroke(
+            width = if (isActive) 1.dp else 0.5.dp,
+            color = if (isActive) colors.rowActiveBorder else colors.separator
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            AlbumSquareCover(
+                bitmap = if (isActive) artwork else null,
+                seedText = album.title,
+                isActive = isActive
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = album.title,
+                    color = if (isActive) colors.accent else colors.inkPrimary,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = album.subtitle,
+                    style = MaterialTheme.typography.bodySmall.tabularNums(),
+                    color = colors.inkSecondary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -1518,6 +2306,13 @@ private fun TabletNowPlayingQueuePane(
 private fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
     val colors = LocalCloudTuneColors.current
     val context = LocalContext.current
+    val config = LocalConfiguration.current
+    val paneWidthDp = if (config.screenWidthDp >= 600) {
+        ((config.screenWidthDp - 80) * 0.62f).toInt() - 28
+    } else {
+        config.screenWidthDp - 28
+    }
+    val gridColumns = (paneWidthDp / 172).coerceIn(2, 5)
     var pendingTrack by remember { mutableStateOf<TrackSummary?>(null) }
 
     val safLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -1556,9 +2351,9 @@ private fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1f)
                 )
-                NeutralOutlineButton(
-                    text = "扫描曲库",
-                    onClick = { runtime.scanMusicLibrary() }
+                LibraryViewModeCapsule(
+                    mode = runtime.libraryViewMode,
+                    onModeSelected = { runtime.libraryViewMode = it }
                 )
             }
         }
@@ -1585,6 +2380,10 @@ private fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
                     onClick = { runtime.cycleLoopMode() }
                 )
                 NeutralOutlineButton(
+                    text = "扫描曲库",
+                    onClick = { runtime.scanMusicLibrary() }
+                )
+                NeutralOutlineButton(
                     text = "选择目录",
                     onClick = { runtime.activeModule = ModuleTab.CLOUD }
                 )
@@ -1605,6 +2404,34 @@ private fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
                     ) {
                         Text("当前曲库为空", color = colors.inkPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                         Text("前往「云盘」浏览您的音乐目录并点击「设为音乐库」即可自动扫描。", color = colors.inkSecondary, fontSize = 13.sp)
+                    }
+                }
+            }
+        } else if (runtime.libraryViewMode == LibraryViewMode.ALBUMS) {
+            val albumRows = runtime.visibleAlbumGroups.chunked(gridColumns)
+            itemsIndexed(
+                items = albumRows,
+                key = { rowIdx, row -> "album-row-$rowIdx-${row.first().id}" },
+                contentType = { _, _ -> "album_grid_row" }
+            ) { _, rowAlbums ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    for (album in rowAlbums) {
+                        val activeAlbum = runtime.currentTrackId != null &&
+                            album.tracks.any { it.id == runtime.currentTrackId }
+                        AlbumGridCard(
+                            album = album,
+                            isActive = activeAlbum,
+                            artwork = runtime.nowPlayingArtwork,
+                            modifier = Modifier.weight(1f),
+                            onClick = { runtime.playAlbum(album) }
+                        )
+                    }
+                    val missingSlots = gridColumns - rowAlbums.size
+                    repeat(missingSlots.coerceAtLeast(0)) {
+                        Spacer(modifier = Modifier.weight(1f))
                     }
                 }
             }
@@ -1764,7 +2591,7 @@ private fun CloudBrowserContent(runtime: CloudTuneAppRuntime) {
                     track = track,
                     isActive = track.id == runtime.currentTrackId,
                     trailingLabel = "试听",
-                    onPlay = { runtime.playTrack(track) },
+                    onPlay = { runtime.playTrackFromCloudFolder(track, audioFiles) },
                     onPlayNext = { runtime.playNext(track) },
                     playNextActionTitle = "下一首",
                     onDownload = { requestFileDownload(track) }
@@ -2564,7 +3391,7 @@ private fun TrackListRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = track.name,
+                        text = track.title?.takeIf { it.isNotBlank() } ?: track.name,
                         color = if (isActive) colors.accent else colors.inkPrimary,
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -2574,8 +3401,13 @@ private fun TrackListRow(
                     )
                     LosslessTag(track)
                 }
+                val rowSubtitle = listOfNotNull(
+                    track.displayArtist,
+                    track.folderPath.takeIf { it.isNotBlank() },
+                    CloudTuneFormatters.formatBytes(track.sizeBytes)
+                ).joinToString(" · ")
                 Text(
-                    text = "${track.folderPath} · ${CloudTuneFormatters.formatBytes(track.sizeBytes)}",
+                    text = rowSubtitle,
                     style = MaterialTheme.typography.bodySmall.tabularNums(),
                     color = colors.inkTertiary,
                     fontSize = 11.5.sp,

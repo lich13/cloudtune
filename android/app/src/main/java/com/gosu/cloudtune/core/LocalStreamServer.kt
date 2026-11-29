@@ -1,5 +1,7 @@
 package com.gosu.cloudtune.core
 
+import com.gosu.cloudtune.media.AudioMetadataHelper
+import com.gosu.cloudtune.media.ExtractedAudioMetadata
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
@@ -157,7 +159,8 @@ class LocalStreamServer(
     private val onAccountStreamStatusUpdate: ((String, String, TransferStatus?) -> Unit)? = null,
     private val onWriteThroughCompleted: ((String, String, File) -> Unit)? = null,
     private val urlRefresher: (suspend (String) -> String)? = null,
-    private val maxRegisteredSources: Int = MAX_REGISTERED_SOURCES
+    private val maxRegisteredSources: Int = MAX_REGISTERED_SOURCES,
+    private val onEarlyMetadata: ((String, String, ExtractedAudioMetadata) -> Unit)? = null
 ) : AutoCloseable {
     private class ActiveClientSession(
         val id: UUID = UUID.randomUUID(),
@@ -601,6 +604,71 @@ class LocalStreamServer(
 
                         val baseStartForStatus = resolvedStart ?: 0L
                         val isTinyProbe = (hasRangeHeader && requestedRange?.isSuffix != true && baseStartForStatus == 0L && (requestedRange?.end ?: Long.MAX_VALUE) <= 1L)
+                        val shouldCollectEarlyMetadata = (
+                            onEarlyMetadata != null &&
+                                baseStartForStatus == 0L &&
+                                !isTinyProbe &&
+                                Cloud189Protocol.isAudioFile(source.fileName)
+                            )
+                        var earlyMetadataBuffer: ByteArrayOutputStream? = if (shouldCollectEarlyMetadata) {
+                            ByteArrayOutputStream(EARLY_METADATA_INITIAL_THRESHOLD_BYTES)
+                        } else {
+                            null
+                        }
+                        var didEmitInitialEarlyMetadata = false
+                        var nextEarlyMetadataThreshold = EARLY_METADATA_INITIAL_THRESHOLD_BYTES
+
+                        fun evaluateEarlyMetadataIfReady(forceFinal: Boolean) {
+                            val earlyBuf = earlyMetadataBuffer ?: return
+                            val cb = onEarlyMetadata ?: return
+                            val curSize = earlyBuf.size()
+                            if (curSize <= 0) return
+                            val hitCap = curSize >= EARLY_METADATA_MAX_PREFIX_BYTES
+                            if (!forceFinal && !hitCap && curSize < nextEarlyMetadataThreshold) return
+
+                            val parsed = AudioMetadataHelper.parsePrefixForStreaming(earlyBuf.toByteArray(), source.fileName)
+                            val stillAuthorized = !session.revoked.get() &&
+                                isSourceStillRegistered(source.token, source.accountHash)
+
+                            if (!didEmitInitialEarlyMetadata) {
+                                if (parsed.hasExtractedMetadata) {
+                                    didEmitInitialEarlyMetadata = true
+                                    if (stillAuthorized) {
+                                        cb.invoke(source.accountHash, source.trackId, parsed.metadata)
+                                    }
+                                    if (parsed.hasArtwork || hitCap || forceFinal) {
+                                        earlyMetadataBuffer = null
+                                    } else {
+                                        nextEarlyMetadataThreshold = minOf(
+                                            EARLY_METADATA_MAX_PREFIX_BYTES,
+                                            curSize + EARLY_METADATA_STEP_BYTES
+                                        )
+                                    }
+                                } else if (hitCap || forceFinal) {
+                                    earlyMetadataBuffer = null
+                                } else {
+                                    nextEarlyMetadataThreshold = minOf(
+                                        EARLY_METADATA_MAX_PREFIX_BYTES,
+                                        curSize + EARLY_METADATA_STEP_BYTES
+                                    )
+                                }
+                            } else {
+                                if (parsed.hasArtwork) {
+                                    if (stillAuthorized) {
+                                        cb.invoke(source.accountHash, source.trackId, parsed.metadata)
+                                    }
+                                    earlyMetadataBuffer = null
+                                } else if (hitCap || forceFinal) {
+                                    earlyMetadataBuffer = null
+                                } else {
+                                    nextEarlyMetadataThreshold = minOf(
+                                        EARLY_METADATA_MAX_PREFIX_BYTES,
+                                        curSize + EARLY_METADATA_STEP_BYTES
+                                    )
+                                }
+                            }
+                        }
+
                         val streamTaskId = "stream:${source.trackId}"
                         val hasStatusCallback = onAccountStreamStatusUpdate != null
                         var didPublishStreamStatus = false
@@ -657,6 +725,14 @@ class LocalStreamServer(
                                         }
                                         delivered += toDeliver.toLong()
                                         windowBytes += toDeliver.toLong()
+                                        if (earlyMetadataBuffer != null) {
+                                            val curSize = earlyMetadataBuffer!!.size()
+                                            val spaceLeft = EARLY_METADATA_MAX_PREFIX_BYTES - curSize
+                                            if (spaceLeft > 0) {
+                                                earlyMetadataBuffer!!.write(buf, 0, minOf(toDeliver, spaceLeft))
+                                            }
+                                            evaluateEarlyMetadataIfReady(forceFinal = false)
+                                        }
                                         if (!isTinyProbe && hasStatusCallback && !session.revoked.get()) {
                                             val elapsedMs = (System.nanoTime() - windowStartNs) / 1_000_000L
                                             if (!didPublishStreamStatus || elapsedMs >= 300L) {
@@ -763,7 +839,14 @@ class LocalStreamServer(
                                     session.activeUpstream = nextOpened
                                 }
                             }
+                            if (earlyMetadataBuffer != null) {
+                                if (!session.revoked.get()) {
+                                    runCatching { evaluateEarlyMetadataIfReady(forceFinal = true) }
+                                }
+                                earlyMetadataBuffer = null
+                            }
                         } finally {
+                            earlyMetadataBuffer = null
                             if (didPublishStreamStatus) {
                                 publishStatus(streamTaskId, source.accountHash, null)
                             }
@@ -907,5 +990,8 @@ class LocalStreamServer(
         private const val MAX_HTTP_HEADER_BYTES = 16_384
         private const val LOCAL_CACHE_BUFFER_BYTES = 65_536
         private const val WRITE_THROUGH_BUFFER_BYTES = 131_072
+        private const val EARLY_METADATA_INITIAL_THRESHOLD_BYTES = 65_536
+        private const val EARLY_METADATA_STEP_BYTES = 131_072
+        private const val EARLY_METADATA_MAX_PREFIX_BYTES = 1_572_864
     }
 }

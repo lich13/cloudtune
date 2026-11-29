@@ -28,10 +28,6 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.EncodeHintType
-import com.google.zxing.qrcode.QRCodeWriter
-import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.gosu.cloudtune.MainActivity
 import com.gosu.cloudtune.R
 import com.gosu.cloudtune.core.Cloud189Protocol
@@ -1620,19 +1616,43 @@ object QrCodeHelper {
 
     /** Fixed `#13271F` modules on `#F6F1E8` warm light substrate across both light and dark themes. */
     fun generateQrBitmap(content: String, sizePx: Int = 512): Bitmap? {
-        if (content.isBlank()) return null
+        if (content.isBlank() || sizePx <= 0) return null
         return runCatching {
-            val hints = mapOf(
-                EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
-                EncodeHintType.CHARACTER_SET to "UTF-8",
-                EncodeHintType.MARGIN to 2
-            )
-            val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
-            val pixels = IntArray(sizePx * sizePx)
-            for (y in 0 until sizePx) {
-                val row = y * sizePx
-                for (x in 0 until sizePx) {
-                    pixels[row + x] = if (matrix.get(x, y)) QR_DARK_PINE else QR_WARM_LIGHT
+            val modules = QrByteEncoder.encodeUtf8(content)
+            val qrDim = modules.size
+            val quietZone = 2
+            val fullDim = qrDim + quietZone * 2
+            val pixels = IntArray(sizePx * sizePx) { QR_WARM_LIGHT }
+            val scale = sizePx / fullDim
+            if (scale >= 1) {
+                val renderedSize = fullDim * scale
+                val marginOffset = (sizePx - renderedSize) / 2
+                for (my in 0 until qrDim) {
+                    val rowModules = modules[my]
+                    val startY = marginOffset + (my + quietZone) * scale
+                    for (mx in 0 until qrDim) {
+                        if (!rowModules[mx]) continue
+                        val startX = marginOffset + (mx + quietZone) * scale
+                        for (dy in 0 until scale) {
+                            val rowBase = (startY + dy) * sizePx + startX
+                            for (dx in 0 until scale) {
+                                pixels[rowBase + dx] = QR_DARK_PINE
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (py in 0 until sizePx) {
+                    val my = (py * fullDim) / sizePx - quietZone
+                    if (my !in 0 until qrDim) continue
+                    val rowModules = modules[my]
+                    val rowBase = py * sizePx
+                    for (px in 0 until sizePx) {
+                        val mx = (px * fullDim) / sizePx - quietZone
+                        if (mx in 0 until qrDim && rowModules[mx]) {
+                            pixels[rowBase + px] = QR_DARK_PINE
+                        }
+                    }
                 }
             }
             Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888).apply {

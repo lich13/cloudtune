@@ -18,6 +18,94 @@ private func repoRootURL() -> URL {
         .deletingLastPathComponent()
 }
 
+/// Shared suspension gate replacing per-test duplicate continuation boilerplate across UI tests.
+private actor AsyncTestGate {
+    private var isOpen: Bool
+    private var hasEntered = false
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(initiallyOpen: Bool = false) {
+        self.isOpen = initiallyOpen
+    }
+
+    func reset(open: Bool = false) {
+        isOpen = open
+        hasEntered = false
+        let pendingEntered = enteredWaiters
+        enteredWaiters.removeAll()
+        for w in pendingEntered { w.resume() }
+        if open {
+            let pendingRelease = releaseWaiters
+            releaseWaiters.removeAll()
+            for w in pendingRelease { w.resume() }
+        }
+    }
+
+    func enterAndWaitIfClosed() async {
+        hasEntered = true
+        let pendingEntered = enteredWaiters
+        enteredWaiters.removeAll()
+        for w in pendingEntered { w.resume() }
+        if !isOpen {
+            await withCheckedContinuation { cont in
+                if isOpen {
+                    cont.resume()
+                } else {
+                    releaseWaiters.append(cont)
+                }
+            }
+        }
+    }
+
+    func waitUntilEntered() async {
+        if hasEntered { return }
+        await withCheckedContinuation { cont in
+            if hasEntered {
+                cont.resume()
+            } else {
+                enteredWaiters.append(cont)
+            }
+        }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = releaseWaiters
+        releaseWaiters.removeAll()
+        for w in pending { w.resume() }
+    }
+}
+
+/// Shared configurable `CloudHTTPTransport` actor replacing the 7 duplicate inline mock transport actors.
+private actor ConfigurableMockCloudTransport: CloudHTTPTransport {
+    private let handler: @Sendable (URLRequest) async throws -> CloudHTTPResponse
+
+    init(handler: @escaping @Sendable (URLRequest) async throws -> CloudHTTPResponse) {
+        self.handler = handler
+    }
+
+    func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
+        try await handler(request)
+    }
+
+    func importCookies(_ cookies: [HTTPCookie]) async {}
+    func clearCookies() async {}
+}
+
+private final class MutableTestState<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ initial: Value) {
+        self.value = initial
+    }
+
+    func withValue<R>(_ body: (inout Value) -> R) -> R {
+        lock.withLock { body(&value) }
+    }
+}
+
 @Suite("CloudTuneUI Draft Isolation & Offscreen Light/Dark Snapshot Verification")
 struct CloudTuneUITests {
     @Test("Settings draft edits stay isolated from committedSettings across module switches and validate on commit")
@@ -83,100 +171,57 @@ struct CloudTuneUITests {
         }
         try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
 
-        actor DynamicMockTransport: CloudHTTPTransport {
+        struct DynamicTransportState {
             var sessionIndex = 0
             var failDownloadUrlCalls = false
             var downloadUrlCallCount = 0
-            private var downloadUrlWaiters: [(id: UUID, target: Int, continuation: CheckedContinuation<Void, Never>)] = []
-
-            func setSessionIndex(_ idx: Int) { sessionIndex = idx }
-            func setFailDownloadUrl(_ fail: Bool) {
-                failDownloadUrlCalls = fail
-                downloadUrlCallCount = 0
+        }
+        let dynState = MutableTestState(DynamicTransportState())
+        let transport = ConfigurableMockCloudTransport { request in
+            let url = request.url!
+            let path = url.path
+            let query = url.query ?? ""
+            if path.contains("getSessionForPC.action") {
+                let idx = dynState.withValue { $0.sessionIndex }
+                let body = """
+                {"res_code":0,"accessToken":"at_\(idx)","refreshToken":"rt_unique_\(idx)","sessionKey":"sk_\(idx)","sessionSecret":"ss_\(idx)"}
+                """
+                return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
             }
-            func getDownloadUrlCalls() -> Int { downloadUrlCallCount }
-
-            private func notifyDownloadUrlWaiters() {
-                var remaining: [(id: UUID, target: Int, continuation: CheckedContinuation<Void, Never>)] = []
-                for waiter in downloadUrlWaiters {
-                    if downloadUrlCallCount >= waiter.target {
-                        waiter.continuation.resume()
-                    } else {
-                        remaining.append(waiter)
+            if path.contains("listFiles.action") {
+                if query.contains("folderId=cd1") {
+                    let b = #"{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"f-cd1-01","name":"01. Track.flac","size":4}]}}"#
+                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+                }
+                if query.contains("folderId=cd2") {
+                    let b = #"{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"f-cd2-01","name":"01. Track.flac","size":4}]}}"#
+                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+                }
+                let rootBody = #"{"res_code":0,"fileListAO":{"count":2,"folderList":[{"id":"cd1","name":"CD 1"},{"id":"cd2","name":"CD 2"}],"fileList":[]}}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(rootBody.utf8), finalURL: url)
+            }
+            if path.contains("getFileDownloadUrl.action") {
+                if query.contains("fileId=f-transient") {
+                    let shouldFail = dynState.withValue { s -> Bool in
+                        s.downloadUrlCallCount += 1
+                        return s.failDownloadUrlCalls
+                    }
+                    if shouldFail {
+                        throw URLError(.cannotFindHost)
                     }
                 }
-                downloadUrlWaiters = remaining
+                return CloudHTTPResponse(statusCode: 200, body: Data(#"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/t.flac"}"#.utf8), finalURL: url)
             }
-
-            private func removeWaiter(id: UUID) {
-                if let idx = downloadUrlWaiters.firstIndex(where: { $0.id == id }) {
-                    let waiter = downloadUrlWaiters.remove(at: idx)
-                    waiter.continuation.resume()
-                }
+            return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
+        }
+        func waitUntilDownloadUrlCalls(atLeast target: Int, timeout: Duration = .seconds(5)) async -> Bool {
+            let deadline = ContinuousClock.now + timeout
+            while dynState.withValue({ $0.downloadUrlCallCount }) < target && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
             }
-
-            func waitUntilDownloadUrlCalls(atLeast target: Int, timeout: Duration = .seconds(5)) async -> Bool {
-                if downloadUrlCallCount >= target {
-                    return true
-                }
-                let waiterID = UUID()
-                var timeoutTask: Task<Void, Never>?
-                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    if downloadUrlCallCount >= target {
-                        continuation.resume()
-                    } else {
-                        downloadUrlWaiters.append((id: waiterID, target: target, continuation: continuation))
-                        timeoutTask = Task {
-                            try? await Task.sleep(for: timeout)
-                            self.removeWaiter(id: waiterID)
-                        }
-                    }
-                }
-                timeoutTask?.cancel()
-                return downloadUrlCallCount >= target
-            }
-
-            func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
-                let url = request.url!
-                let path = url.path
-                let query = url.query ?? ""
-                if path.contains("getSessionForPC.action") {
-                    // Omit loginName to exercise anonymous account key separation
-                    let body = """
-                    {"res_code":0,"accessToken":"at_\(sessionIndex)","refreshToken":"rt_unique_\(sessionIndex)","sessionKey":"sk_\(sessionIndex)","sessionSecret":"ss_\(sessionIndex)"}
-                    """
-                    return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
-                }
-                if path.contains("listFiles.action") {
-                    if query.contains("folderId=cd1") {
-                        let b = #"{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"f-cd1-01","name":"01. Track.flac","size":4}]}}"#
-                        return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
-                    }
-                    if query.contains("folderId=cd2") {
-                        let b = #"{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"f-cd2-01","name":"01. Track.flac","size":4}]}}"#
-                        return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
-                    }
-                    let rootBody = #"{"res_code":0,"fileListAO":{"count":2,"folderList":[{"id":"cd1","name":"CD 1"},{"id":"cd2","name":"CD 2"}],"fileList":[]}}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(rootBody.utf8), finalURL: url)
-                }
-                if path.contains("getFileDownloadUrl.action") {
-                    if query.contains("fileId=f-transient") {
-                        downloadUrlCallCount += 1
-                        notifyDownloadUrlWaiters()
-                        if failDownloadUrlCalls {
-                            throw URLError(.cannotFindHost)
-                        }
-                    }
-                    return CloudHTTPResponse(statusCode: 200, body: Data(#"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/t.flac"}"#.utf8), finalURL: url)
-                }
-                return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
-            }
-
-            func importCookies(_ cookies: [HTTPCookie]) async {}
-            func clearCookies() async {}
+            return dynState.withValue { $0.downloadUrlCallCount >= target }
         }
 
-        let transport = DynamicMockTransport()
         let client = Cloud189Client(transport: transport)
         let store = try AccountScopedStore(rootDirectory: root)
         let isolatedKC = InMemoryKeychainBackend()
@@ -189,7 +234,7 @@ struct CloudTuneUITests {
         vm.retryBaseDelayMs = 5
 
         // 1) Two accounts that both omit loginName MUST NOT share storage bucket
-        await transport.setSessionIndex(1)
+        dynState.withValue { $0.sessionIndex = 1 }
         await vm.completeEmbeddedWebLogin(callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=1")!, cookies: [])
         #expect(vm.accountName == "天翼云盘用户")
         let key1 = try #require(vm.accountStorageKey)
@@ -197,7 +242,7 @@ struct CloudTuneUITests {
         try await store.saveLibrary([TrackSummary(id: "u1-song", name: "User1Only.flac", folderPath: "CD 1", sizeBytes: 100)], for: key1)
 
         await vm.logout()
-        await transport.setSessionIndex(2)
+        dynState.withValue { $0.sessionIndex = 2 }
         await vm.completeEmbeddedWebLogin(callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=2")!, cookies: [])
         #expect(vm.accountName == "天翼云盘用户")
         let key2 = try #require(vm.accountStorageKey)
@@ -223,10 +268,13 @@ struct CloudTuneUITests {
 
         // 3) Transient playback failure with resumeTime == 0 enforces maxRecoveryAttempts (1 initial + 6 retries = 7 total)
         await vm.updatePlaybackMode(.streamCache)
-        await transport.setFailDownloadUrl(true)
+        dynState.withValue {
+            $0.failDownloadUrlCalls = true
+            $0.downloadUrlCallCount = 0
+        }
         let smallTrack = TrackSummary(id: "f-transient", name: "Transient.mp3", folderPath: "CD 2", sizeBytes: 1024)
         await vm.playTrack(smallTrack)
-        #expect(await transport.getDownloadUrlCalls() == 1 + PlaybackDecisionPolicy.maxRecoveryAttempts)
+        #expect(dynState.withValue { $0.downloadUrlCallCount } == 1 + PlaybackDecisionPolicy.maxRecoveryAttempts)
         #expect(vm.statusMessage?.contains("已停止自动重试") == true)
 
         // 4) Manual logout or opening video in-app during retry backoff cancels stale retry
@@ -246,34 +294,43 @@ struct CloudTuneUITests {
         }
 
         vm.retryBaseDelayMs = 5_000
-        await transport.setFailDownloadUrl(true)
+        dynState.withValue {
+            $0.failDownloadUrlCalls = true
+            $0.downloadUrlCallCount = 0
+        }
         let videoInterruptTask = Task { @MainActor in
             await vm.playTrack(smallTrack)
         }
-        #expect(await transport.waitUntilDownloadUrlCalls(atLeast: 1))
+        #expect(await waitUntilDownloadUrlCalls(atLeast: 1))
         try await waitForRetryBackoffEntry()
         await vm.openVideoInApp(TrackSummary(id: "vid-1", name: "Concert.mp4", folderPath: "CD 2", sizeBytes: 4096))
         await videoInterruptTask.value
-        #expect(await transport.getDownloadUrlCalls() == 1)
+        #expect(dynState.withValue { $0.downloadUrlCallCount } == 1)
 
         // Network DNS failure on .ape track MUST NOT misclassify as unsupported local codec
-        await transport.setFailDownloadUrl(true)
+        dynState.withValue {
+            $0.failDownloadUrlCalls = true
+            $0.downloadUrlCallCount = 0
+        }
         vm.retryBaseDelayMs = 2
         let apeNetworkTrack = TrackSummary(id: "f-transient", name: "Concert.ape", folderPath: "CD 2", sizeBytes: 1024)
         await vm.playTrack(apeNetworkTrack)
-        #expect(await transport.getDownloadUrlCalls() == 1 + PlaybackDecisionPolicy.maxRecoveryAttempts)
+        #expect(dynState.withValue { $0.downloadUrlCallCount } == 1 + PlaybackDecisionPolicy.maxRecoveryAttempts)
         #expect(vm.statusMessage?.contains("已停止自动重试") == true)
 
         vm.retryBaseDelayMs = 5_000
-        await transport.setFailDownloadUrl(true)
+        dynState.withValue {
+            $0.failDownloadUrlCalls = true
+            $0.downloadUrlCallCount = 0
+        }
         let retryTask = Task { @MainActor in
             await vm.playTrack(smallTrack)
         }
-        #expect(await transport.waitUntilDownloadUrlCalls(atLeast: 1))
+        #expect(await waitUntilDownloadUrlCalls(atLeast: 1))
         try await waitForRetryBackoffEntry()
         await vm.logout()
         await retryTask.value
-        #expect(await transport.getDownloadUrlCalls() == 1)
+        #expect(dynState.withValue { $0.downloadUrlCallCount } == 1)
         vm.retryBaseDelayMs = 5
 
         // 5) Bootstrap must NOT overwrite an existing native Keychain credential with legacy Tauri settings.json
@@ -301,8 +358,8 @@ struct CloudTuneUITests {
             try? FileManager.default.removeItem(at: root)
         }
 
-        actor FolderMockTransport: CloudHTTPTransport {
-            func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
+        let makeFolderTransport = {
+            ConfigurableMockCloudTransport { request in
                 let url = request.url!
                 let path = url.path
                 let query = url.query ?? ""
@@ -328,14 +385,12 @@ struct CloudTuneUITests {
                 }
                 return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
             }
-            func importCookies(_ cookies: [HTTPCookie]) async {}
-            func clearCookies() async {}
         }
 
         let store = try AccountScopedStore(rootDirectory: root)
         let vmKeychain = InMemoryKeychainBackend()
         let vm = CloudTuneViewModel(
-            cloudClient: Cloud189Client(transport: FolderMockTransport()),
+            cloudClient: Cloud189Client(transport: makeFolderTransport()),
             accountStore: store,
             keychainBackend: vmKeychain,
             userDefaults: isolatedDefaults,
@@ -378,7 +433,7 @@ struct CloudTuneUITests {
         // 2b) When streamServer is unavailable (enableLiveObservers: false), external video choice MUST NOT leak raw https:// URL
         let freshStore = try AccountScopedStore(rootDirectory: root.appendingPathComponent("fresh-acct"))
         let noProxyVM = CloudTuneViewModel(
-            cloudClient: Cloud189Client(transport: FolderMockTransport()),
+            cloudClient: Cloud189Client(transport: makeFolderTransport()),
             accountStore: freshStore,
             keychainBackend: InMemoryKeychainBackend(),
             userDefaults: isolatedDefaults,
@@ -418,56 +473,20 @@ struct CloudTuneUITests {
         #expect(noProxyVM.isShowingSettingsSheet == false)
 
         // 2d) External video request & download completing after logout() MUST NOT mutate pendingExternalVideoChoice, shareFileURL, or leave busyLabel stuck
-        actor GatedVideoTransport: CloudHTTPTransport {
-            private var enteredContinuation: CheckedContinuation<Void, Never>?
-            private var releaseContinuation: CheckedContinuation<Void, Never>?
-            private var hasEntered = false
-            private var isReleased = false
-
-            func resetGate() {
-                hasEntered = false
-                isReleased = false
-                enteredContinuation = nil
-                releaseContinuation = nil
+        let videoGate = AsyncTestGate()
+        let gatedTransport = ConfigurableMockCloudTransport { request in
+            let url = request.url!
+            if url.path.contains("getSessionForPC.action") {
+                let body = #"{"res_code":0,"loginName":"race@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk","sessionSecret":"ss"}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
             }
-
-            func waitUntilEnteredDownloadURL() async {
-                if hasEntered { return }
-                await withCheckedContinuation { cont in
-                    enteredContinuation = cont
-                }
+            if url.path.contains("getFileDownloadUrl.action") {
+                await videoGate.enterAndWaitIfClosed()
+                let body = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/slow.mp4"}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
             }
-
-            func releaseDownloadURL() {
-                isReleased = true
-                releaseContinuation?.resume()
-                releaseContinuation = nil
-            }
-
-            func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
-                let url = request.url!
-                if url.path.contains("getSessionForPC.action") {
-                    let body = #"{"res_code":0,"loginName":"race@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk","sessionSecret":"ss"}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
-                }
-                if url.path.contains("getFileDownloadUrl.action") {
-                    hasEntered = true
-                    enteredContinuation?.resume()
-                    enteredContinuation = nil
-                    if !isReleased {
-                        await withCheckedContinuation { cont in
-                            releaseContinuation = cont
-                        }
-                    }
-                    let body = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/slow.mp4"}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
-                }
-                return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
-            }
-            func importCookies(_ cookies: [HTTPCookie]) async {}
-            func clearCookies() async {}
+            return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
         }
-        let gatedTransport = GatedVideoTransport()
         let raceVM = CloudTuneViewModel(
             cloudClient: Cloud189Client(transport: gatedTransport),
             accountStore: freshStore,
@@ -482,11 +501,11 @@ struct CloudTuneUITests {
         let inFlightExternalTask = Task { @MainActor in
             await raceVM.requestExternalVideoPlayback(concertVideo)
         }
-        await gatedTransport.waitUntilEnteredDownloadURL()
+        await videoGate.waitUntilEntered()
         #expect(raceVM.busyLabel != nil)
         await raceVM.logout()
         #expect(raceVM.busyLabel == nil)
-        await gatedTransport.releaseDownloadURL()
+        await videoGate.open()
         let lateExternalResult = await inFlightExternalTask.value
         #expect(lateExternalResult == nil)
         #expect(raceVM.pendingExternalVideoChoice == nil)
@@ -494,7 +513,7 @@ struct CloudTuneUITests {
         #expect(raceVM.busyLabel == nil)
 
         // Also test downloadVideoAndPrepareLocalFile racing against logout()
-        await gatedTransport.resetGate()
+        await videoGate.reset(open: false)
         await raceVM.completeEmbeddedWebLogin(
             callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=race2")!,
             cookies: []
@@ -503,11 +522,11 @@ struct CloudTuneUITests {
         let inFlightDownloadVideoTask = Task { @MainActor in
             await raceVM.downloadVideoAndPrepareLocalFile(smallUncachedVideo)
         }
-        await gatedTransport.waitUntilEnteredDownloadURL()
+        await videoGate.waitUntilEntered()
         #expect(raceVM.busyLabel != nil)
         await raceVM.logout()
         #expect(raceVM.busyLabel == nil)
-        await gatedTransport.releaseDownloadURL()
+        await videoGate.open()
         let lateDownloadResult = await inFlightDownloadVideoTask.value
         #expect(lateDownloadResult == nil)
         #expect(raceVM.shareFileURL == nil)
@@ -581,136 +600,46 @@ struct CloudTuneUITests {
 
         let videoFixtureBytes = Data(repeating: 0x5A, count: 64)
 
-        actor SequencedMockTransport: CloudHTTPTransport {
-            private var slowFolderEntered: CheckedContinuation<Void, Never>?
-            private var slowFolderRelease: CheckedContinuation<Void, Never>?
-            private var hasEnteredSlowFolder = false
-            private var isSlowFolderReleased = false
-            private var videoUrlEntered: CheckedContinuation<Void, Never>?
-            private var videoUrlRelease: CheckedContinuation<Void, Never>?
-            private var hasEnteredVideoUrl = false
-            private var isVideoUrlReleased = false
-            private var authEntered: CheckedContinuation<Void, Never>?
-            private var authRelease: CheckedContinuation<Void, Never>?
-            private var gateNextAuth = false
-            private var hasEnteredAuth = false
-            private var downloadUrlCount = 0
+        let slowFolderGate = AsyncTestGate()
+        let videoUrlGate = AsyncTestGate()
+        let authGate = AsyncTestGate(initiallyOpen: true)
+        let downloadUrlCountBox = MutableTestState(0)
 
-            func enableAuthGate() {
-                gateNextAuth = true
-                hasEnteredAuth = false
-                authEntered = nil
-                authRelease = nil
+        let transport = ConfigurableMockCloudTransport { request in
+            let url = request.url!
+            let path = url.path
+            let query = url.query ?? ""
+            if path.contains("getSessionForPC.action") {
+                await authGate.enterAndWaitIfClosed()
+                let b = #"{"res_code":0,"loginName":"r14@example.invalid","accessToken":"at","refreshToken":"rt_r14","sessionKey":"sk","sessionSecret":"ss"}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
             }
-
-            func waitUntilEnteredAuth() async {
-                if hasEnteredAuth { return }
-                await withCheckedContinuation { cont in authEntered = cont }
-            }
-
-            func releaseAuth() {
-                gateNextAuth = false
-                authRelease?.resume()
-                authRelease = nil
-            }
-
-            func resetVideoGate() {
-                hasEnteredVideoUrl = false
-                isVideoUrlReleased = false
-                videoUrlEntered = nil
-                videoUrlRelease = nil
-            }
-
-            func resetSlowFolderGate() {
-                hasEnteredSlowFolder = false
-                isSlowFolderReleased = false
-                slowFolderEntered = nil
-                slowFolderRelease = nil
-            }
-
-            func waitUntilEnteredSlowFolder() async {
-                if hasEnteredSlowFolder { return }
-                await withCheckedContinuation { cont in slowFolderEntered = cont }
-            }
-
-            func releaseSlowFolder() {
-                isSlowFolderReleased = true
-                slowFolderRelease?.resume()
-                slowFolderRelease = nil
-            }
-
-            func waitUntilEnteredVideoUrl() async {
-                if hasEnteredVideoUrl { return }
-                await withCheckedContinuation { cont in videoUrlEntered = cont }
-            }
-
-            func releaseVideoUrl() {
-                isVideoUrlReleased = true
-                videoUrlRelease?.resume()
-                videoUrlRelease = nil
-            }
-
-            func getDownloadUrlCount() -> Int { downloadUrlCount }
-            func clearDownloadUrlCount() { downloadUrlCount = 0 }
-
-            func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
-                let url = request.url!
-                let path = url.path
-                let query = url.query ?? ""
-                if path.contains("getSessionForPC.action") {
-                    if gateNextAuth {
-                        hasEnteredAuth = true
-                        authEntered?.resume()
-                        authEntered = nil
-                        if gateNextAuth {
-                            await withCheckedContinuation { cont in authRelease = cont }
-                        }
-                    }
-                    let b = #"{"res_code":0,"loginName":"r14@example.invalid","accessToken":"at","refreshToken":"rt_r14","sessionKey":"sk","sessionSecret":"ss"}"#
+            if path.contains("listFiles.action") {
+                if query.contains("folderId=slow-a") {
+                    await slowFolderGate.enterAndWaitIfClosed()
+                    let b = #"{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"a-1","name":"OldFolder.flac","size":1024}]}}"#
                     return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
                 }
-                if path.contains("listFiles.action") {
-                    if query.contains("folderId=slow-a") {
-                        hasEnteredSlowFolder = true
-                        slowFolderEntered?.resume()
-                        slowFolderEntered = nil
-                        if !isSlowFolderReleased {
-                            await withCheckedContinuation { cont in slowFolderRelease = cont }
-                        }
-                        let b = #"{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"a-1","name":"OldFolder.flac","size":1024}]}}"#
-                        return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
-                    }
-                    if query.contains("folderId=fast-b") {
-                        let b = #"{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"b-1","name":"NewFolder.flac","size":1024}]}}"#
-                        return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
-                    }
-                    let rootBody = #"{"res_code":0,"fileListAO":{"count":2,"folderList":[{"id":"slow-a","name":"SlowA"},{"id":"fast-b","name":"FastB"}],"fileList":[]}}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(rootBody.utf8), finalURL: url)
-                }
-                if path.contains("getFileDownloadUrl.action") {
-                    downloadUrlCount += 1
-                    if query.contains("fileId=vid-gated") || query.contains("fileId=vid-dl-gated") {
-                        hasEnteredVideoUrl = true
-                        videoUrlEntered?.resume()
-                        videoUrlEntered = nil
-                        if !isVideoUrlReleased {
-                            await withCheckedContinuation { cont in videoUrlRelease = cont }
-                        }
-                        if query.contains("fileId=vid-dl-gated") {
-                            throw CloudTuneError.protocolError("模拟视频缓存源波动")
-                        }
-                    }
-                    let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/stream.bin"}"#
+                if query.contains("folderId=fast-b") {
+                    let b = #"{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"b-1","name":"NewFolder.flac","size":1024}]}}"#
                     return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
                 }
-                return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
+                let rootBody = #"{"res_code":0,"fileListAO":{"count":2,"folderList":[{"id":"slow-a","name":"SlowA"},{"id":"fast-b","name":"FastB"}],"fileList":[]}}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(rootBody.utf8), finalURL: url)
             }
-
-            func importCookies(_ cookies: [HTTPCookie]) async {}
-            func clearCookies() async {}
+            if path.contains("getFileDownloadUrl.action") {
+                downloadUrlCountBox.withValue { $0 += 1 }
+                if query.contains("fileId=vid-gated") || query.contains("fileId=vid-dl-gated") {
+                    await videoUrlGate.enterAndWaitIfClosed()
+                    if query.contains("fileId=vid-dl-gated") {
+                        throw CloudTuneError.protocolError("模拟视频缓存源波动")
+                    }
+                }
+                let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/stream.bin"}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+            }
+            return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
         }
-
-        let transport = SequencedMockTransport()
         let store = try AccountScopedStore(rootDirectory: root)
         let preseedPaths = try await store.paths(for: "r14@example.invalid")
         let preseedCache = try CacheStore(cacheDirectory: preseedPaths.cacheDir, indexURL: preseedPaths.cacheIndexURL)
@@ -745,21 +674,21 @@ struct CloudTuneUITests {
         let slowBrowseTask = Task { @MainActor in
             await vm.browseTo(scope: .cloud, folderId: "slow-a", nextBreadcrumbs: [.root, BreadcrumbItem(id: "slow-a", name: "SlowA")])
         }
-        await transport.waitUntilEnteredSlowFolder()
+        await slowFolderGate.waitUntilEntered()
         await vm.browseTo(scope: .cloud, folderId: "fast-b", nextBreadcrumbs: [.root, BreadcrumbItem(id: "fast-b", name: "FastB")])
         #expect(vm.cloudBrowser.payload?.currentFolderId == "fast-b")
-        await transport.releaseSlowFolder()
+        await slowFolderGate.open()
         await slowBrowseTask.value
         #expect(vm.cloudBrowser.payload?.currentFolderId == "fast-b")
         #expect(vm.busyLabel == nil)
 
-        await transport.resetSlowFolderGate()
+        await slowFolderGate.reset(open: false)
         let logoutBrowseTask = Task { @MainActor in
             await vm.browseTo(scope: .video, folderId: "slow-a", nextBreadcrumbs: [.root, BreadcrumbItem(id: "slow-a", name: "SlowA")])
         }
-        await transport.waitUntilEnteredSlowFolder()
+        await slowFolderGate.waitUntilEntered()
         await vm.logout()
-        await transport.releaseSlowFolder()
+        await slowFolderGate.open()
         await logoutBrowseTask.value
         #expect(vm.videoBrowser.payload == nil)
         #expect(vm.busyLabel == nil)
@@ -811,11 +740,11 @@ struct CloudTuneUITests {
         #expect(diskSettings.downloadThreads == 14)
 
         // Issue 11: prepareLoopbackStream: false skips getFileDownloadUrl.action on iOS external video prompt
-        await transport.clearDownloadUrlCount()
+        downloadUrlCountBox.withValue { $0 = 0 }
         let iosVideo = TrackSummary(id: "vid-ios-prompt", name: "ConcertIOS.mp4", folderPath: "Videos", sizeBytes: 4096)
         let iosDirect = await vm.requestExternalVideoPlayback(iosVideo, prepareLoopbackStream: false)
         #expect(iosDirect == nil)
-        #expect(await transport.getDownloadUrlCount() == 0)
+        #expect(downloadUrlCountBox.withValue { $0 } == 0)
         #expect(vm.pendingExternalVideoChoice == PendingExternalVideoChoice(video: iosVideo, streamURL: nil))
         vm.pendingExternalVideoChoice = nil
 
@@ -824,14 +753,14 @@ struct CloudTuneUITests {
         let extTask = Task { @MainActor in
             await vm.requestExternalVideoPlayback(gatedVideo, prepareLoopbackStream: true)
         }
-        await transport.waitUntilEnteredVideoUrl()
+        await videoUrlGate.waitUntilEntered()
         await vm.playTrack(TrackSummary(id: "bg-song-1", name: "AutoAdvance.flac", folderPath: "Music", sizeBytes: 1024))
-        await transport.releaseVideoUrl()
+        await videoUrlGate.open()
         _ = await extTask.value
         #expect(vm.pendingExternalVideoChoice?.video.id == "vid-gated")
 
         // Issue 10b: downloadVideoAndPrepareLocalFile MUST ALSO stay active across background audio playTrack (incrementing playbackGeneration)
-        await transport.resetVideoGate()
+        await videoUrlGate.reset(open: false)
         let dlGatedVideo = TrackSummary(
             id: "vid-dl-gated",
             name: "GatedShow.mp4",
@@ -841,10 +770,10 @@ struct CloudTuneUITests {
         let dlVideoTask = Task { @MainActor in
             await vm.downloadVideoAndPrepareLocalFile(dlGatedVideo)
         }
-        await transport.waitUntilEnteredVideoUrl()
+        await videoUrlGate.waitUntilEntered()
         await vm.playTrack(TrackSummary(id: "bg-song-2", name: "AutoAdvance2.flac", folderPath: "Music", sizeBytes: 64))
         #expect(vm.currentTrackId == "bg-song-2")
-        await transport.releaseVideoUrl()
+        await videoUrlGate.open()
         _ = await dlVideoTask.value
         #expect(vm.statusMessage?.contains("模拟视频缓存源波动") == true)
 
@@ -860,15 +789,15 @@ struct CloudTuneUITests {
 
         // Conversely, openVideoInApp MUST invalidate in-flight external video preparation
         vm.pendingExternalVideoChoice = nil
-        await transport.resetVideoGate()
+        await videoUrlGate.reset(open: false)
         let cancelledByInAppTask = Task { @MainActor in
             await vm.requestExternalVideoPlayback(gatedVideo, prepareLoopbackStream: true)
         }
-        await transport.waitUntilEnteredVideoUrl()
+        await videoUrlGate.waitUntilEntered()
         let inAppTask = Task { @MainActor in
             await vm.openVideoInApp(TrackSummary(id: "vid-inapp", name: "InApp.mp4", folderPath: "Videos", sizeBytes: 64))
         }
-        await transport.releaseVideoUrl()
+        await videoUrlGate.open()
         _ = await cancelledByInAppTask.value
         await inAppTask.value
         #expect(vm.pendingExternalVideoChoice == nil)
@@ -925,16 +854,16 @@ struct CloudTuneUITests {
 
         // Auth generation guard: completeEmbeddedWebLogin suspended across logout() MUST NOT resurrect session
         await vm.logout()
-        await transport.enableAuthGate()
+        await authGate.reset(open: false)
         let racingLoginTask = Task { @MainActor in
             await vm.completeEmbeddedWebLogin(
                 callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=aborted")!,
                 cookies: []
             )
         }
-        await transport.waitUntilEnteredAuth()
+        await authGate.waitUntilEntered()
         await vm.logout()
-        await transport.releaseAuth()
+        await authGate.open()
         await racingLoginTask.value
         #expect(vm.isAuthenticated == false)
         #expect(vm.accountStorageKey == nil)
@@ -1073,62 +1002,35 @@ struct CloudTuneUITests {
             }
         }
 
-        actor CoalesceMockTransport: CloudHTTPTransport {
-            private(set) var resolveCallsByTrack: [String: Int] = [:]
-            private var enteredRefresh = false
-            private var refreshEnteredCont: CheckedContinuation<Void, Never>?
-            private var refreshReleaseCont: CheckedContinuation<Void, Never>?
-
-            func waitUntilEnteredRefresh() async {
-                if enteredRefresh { return }
-                await withCheckedContinuation { cont in refreshEnteredCont = cont }
-            }
-
-            func releaseRefresh() {
-                refreshReleaseCont?.resume()
-                refreshReleaseCont = nil
-            }
-
-            func resolveCount(for trackId: String) -> Int {
-                resolveCallsByTrack[trackId, default: 0]
-            }
-
-            func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
-                let url = request.url!
-                let query = url.query ?? ""
-                if url.path.contains("refreshToken.do") {
-                    enteredRefresh = true
-                    refreshEnteredCont?.resume()
-                    refreshEnteredCont = nil
-                    await withCheckedContinuation { cont in refreshReleaseCont = cont }
-                    let body = #"{"accessToken":"at_boot","refreshToken":"rt_boot_next"}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
-                }
-                if url.path.contains("getSessionForPC.action") {
-                    if query.contains("redirectURL=") {
-                        let body = #"{"res_code":0,"loginName":"fresh_web@example.invalid","accessToken":"at_web","refreshToken":"rt_web","sessionKey":"sk_web","sessionSecret":"ss_web"}"#
-                        return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
-                    }
-                    let body = #"{"res_code":0,"loginName":"stale_boot@example.invalid","accessToken":"at_boot","refreshToken":"rt_boot","sessionKey":"sk_boot","sessionSecret":"ss_boot"}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
-                }
-                if url.path.contains("getFileDownloadUrl.action") {
-                    if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                       let fid = comps.queryItems?.first(where: { $0.name == "fileId" })?.value {
-                        resolveCallsByTrack[fid, default: 0] += 1
-                    }
-                    let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/upcoming.flac"}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
-                }
-                return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
-            }
-
-            func importCookies(_ cookies: [HTTPCookie]) async {}
-            func clearCookies() async {}
-        }
-
         let gatedStream = GatedUpstreamStream(payload: mediaPayload)
-        let transport = CoalesceMockTransport()
+        let refreshGate = AsyncTestGate()
+        let resolveCallsState = MutableTestState<[String: Int]>([:])
+        let transport = ConfigurableMockCloudTransport { request in
+            let url = request.url!
+            let query = url.query ?? ""
+            if url.path.contains("refreshToken.do") {
+                await refreshGate.enterAndWaitIfClosed()
+                let body = #"{"accessToken":"at_boot","refreshToken":"rt_boot_next"}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
+            }
+            if url.path.contains("getSessionForPC.action") {
+                if query.contains("redirectURL=") {
+                    let body = #"{"res_code":0,"loginName":"fresh_web@example.invalid","accessToken":"at_web","refreshToken":"rt_web","sessionKey":"sk_web","sessionSecret":"ss_web"}"#
+                    return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
+                }
+                let body = #"{"res_code":0,"loginName":"stale_boot@example.invalid","accessToken":"at_boot","refreshToken":"rt_boot","sessionKey":"sk_boot","sessionSecret":"ss_boot"}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
+            }
+            if url.path.contains("getFileDownloadUrl.action") {
+                if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                   let fid = comps.queryItems?.first(where: { $0.name == "fileId" })?.value {
+                    resolveCallsState.withValue { $0[fid, default: 0] += 1 }
+                }
+                let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/upcoming.flac"}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+            }
+            return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
+        }
         let staleSeed = try #require(PersistedRefreshCredential(refreshToken: "rt_boot_seed", accountName: "stale_boot@example.invalid"))
         let keychain = InMemoryKeychainBackend(staleSeed)
         let store = try AccountScopedStore(rootDirectory: root)
@@ -1148,7 +1050,7 @@ struct CloudTuneUITests {
         let bootTask = Task { @MainActor in
             await vm.bootstrap()
         }
-        await transport.waitUntilEnteredRefresh()
+        await refreshGate.waitUntilEntered()
         await vm.completeEmbeddedWebLogin(
             callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=fresh")!,
             cookies: []
@@ -1156,7 +1058,7 @@ struct CloudTuneUITests {
         #expect(vm.isAuthenticated == true)
         #expect(vm.accountName == "fresh_web@example.invalid")
 
-        await transport.releaseRefresh()
+        await refreshGate.open()
         await bootTask.value
         #expect(vm.isAuthenticated == true)
         #expect(vm.accountName == "fresh_web@example.invalid")
@@ -1193,7 +1095,7 @@ struct CloudTuneUITests {
         await playUpcomingTask.value
 
         #expect(vm.currentTrackId == t2.id)
-        #expect(await transport.resolveCount(for: t2.id) == 1)
+        #expect(resolveCallsState.withValue { $0[t2.id, default: 0] } == 1)
         #expect(await gatedStream.probeCount == 1)
         #expect(await gatedStream.bodyStreamCount == 1)
         #expect(await gatedStream.cancelledBodyStreamCount == 0)
@@ -1294,51 +1196,30 @@ struct CloudTuneUITests {
             try? FileManager.default.removeItem(at: root)
         }
 
-        actor RapidSwitchTransport: CloudHTTPTransport {
-            private var holdUrls = false
-            private var waiters: [CheckedContinuation<Void, Never>] = []
-            private(set) var enteredCount = 0
-
-            func setHold(_ hold: Bool) {
-                holdUrls = hold
-                if !hold {
-                    let current = waiters
-                    waiters.removeAll()
-                    for w in current { w.resume() }
-                }
+        let rapidGate = AsyncTestGate(initiallyOpen: true)
+        let enteredCountState = MutableTestState<Int>(0)
+        let waitUntilEnteredAtLeast: @Sendable (Int) async -> Void = { target in
+            let deadline = ContinuousClock.now + .seconds(3)
+            while enteredCountState.withValue({ $0 }) < target && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(5))
             }
-
-            func waitUntilEntered(atLeast target: Int) async {
-                let deadline = ContinuousClock.now + .seconds(3)
-                while enteredCount < target && ContinuousClock.now < deadline {
-                    try? await Task.sleep(for: .milliseconds(5))
-                }
-            }
-
-            func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
-                let url = request.url!
-                if url.path.contains("getSessionForPC.action") {
-                    let b = #"{"res_code":0,"loginName":"rapid@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk","sessionSecret":"ss"}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
-                }
-                if url.path.contains("getFileDownloadUrl.action") {
-                    enteredCount += 1
-                    if holdUrls {
-                        await withCheckedContinuation { cont in waiters.append(cont) }
-                    }
-                    let fid = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-                        .queryItems?.first(where: { $0.name == "fileId" })?.value ?? "x"
-                    let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/\#(fid).flac"}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
-                }
-                return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
-            }
-
-            func importCookies(_ cookies: [HTTPCookie]) async {}
-            func clearCookies() async {}
         }
-
-        let transport = RapidSwitchTransport()
+        let transport = ConfigurableMockCloudTransport { request in
+            let url = request.url!
+            if url.path.contains("getSessionForPC.action") {
+                let b = #"{"res_code":0,"loginName":"rapid@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk","sessionSecret":"ss"}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+            }
+            if url.path.contains("getFileDownloadUrl.action") {
+                enteredCountState.withValue { $0 += 1 }
+                await rapidGate.enterAndWaitIfClosed()
+                let fid = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "fileId" })?.value ?? "x"
+                let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/\#(fid).flac"}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+            }
+            return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
+        }
         let store = try AccountScopedStore(rootDirectory: root)
         let liveVM = CloudTuneViewModel(
             cloudClient: Cloud189Client(transport: transport),
@@ -1360,12 +1241,12 @@ struct CloudTuneUITests {
         let r3 = TrackSummary(id: "r-3", name: "Rapid3.flac", folderPath: "Music", sizeBytes: 4096)
         liveVM.tracks = [r1, r2, r3]
 
-        await transport.setHold(true)
+        await rapidGate.reset(open: false)
         let switch1 = Task { @MainActor in await liveVM.playTrack(r1) }
         let switch2 = Task { @MainActor in await liveVM.playTrack(r2) }
         let switch3 = Task { @MainActor in await liveVM.playTrack(r3) }
-        await transport.waitUntilEntered(atLeast: 3)
-        await transport.setHold(false)
+        await waitUntilEnteredAtLeast(3)
+        await rapidGate.open()
         await switch1.value
         await switch2.value
         await switch3.value
@@ -1386,12 +1267,12 @@ struct CloudTuneUITests {
         #endif
 
         // Rapid playTrack burst raced concurrently with logout()
-        await transport.setHold(true)
+        await rapidGate.reset(open: false)
         let racePlayA = Task { @MainActor in await liveVM.playTrack(r1) }
         let racePlayB = Task { @MainActor in await liveVM.playTrack(r2) }
-        await transport.waitUntilEntered(atLeast: 5)
+        await waitUntilEnteredAtLeast(5)
         async let logoutOp: Void = liveVM.logout()
-        await transport.setHold(false)
+        await rapidGate.open()
         _ = await logoutOp
         await racePlayA.value
         await racePlayB.value
@@ -1756,27 +1637,21 @@ struct CloudTuneUITests {
         try (Data(wavHeader) + Data(repeating: 0, count: 512)).write(to: localSilentWavURL, options: .atomic)
         let localWavURLString = localSilentWavURL.absoluteString
 
-        actor FolderQueueMockTransport: CloudHTTPTransport {
-            let fileURLString: String
-            init(fileURLString: String) { self.fileURLString = fileURLString }
-            func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
-                let url = request.url ?? URL(string: "https://cloud.189.cn/")!
-                if url.path.contains("getSessionForPC.action") {
-                    let b = #"{"res_code":0,"loginName":"macv13@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk","sessionSecret":"ss"}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
-                }
-                if url.path.contains("getFileDownloadUrl.action") {
-                    let body = #"{"res_code":0,"fileDownloadUrl":"\#(fileURLString)"}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
-                }
-                return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
+        let folderTransport = ConfigurableMockCloudTransport { request in
+            let url = request.url ?? URL(string: "https://cloud.189.cn/")!
+            if url.path.contains("getSessionForPC.action") {
+                let b = #"{"res_code":0,"loginName":"macv13@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk","sessionSecret":"ss"}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
             }
-            func importCookies(_ cookies: [HTTPCookie]) async {}
-            func clearCookies() async {}
+            if url.path.contains("getFileDownloadUrl.action") {
+                let body = #"{"res_code":0,"fileDownloadUrl":"\#(localWavURLString)"}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
+            }
+            return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
         }
 
         let vm = CloudTuneViewModel(
-            cloudClient: Cloud189Client(transport: FolderQueueMockTransport(fileURLString: localWavURLString)),
+            cloudClient: Cloud189Client(transport: folderTransport),
             accountStore: isolatedStore,
             keychainBackend: InMemoryKeychainBackend(),
             userDefaults: isolatedDefaults,
@@ -1817,6 +1692,129 @@ struct CloudTuneUITests {
         await vm.playTrackFromCloudFolder(folderAudios[1], folderAudioFiles: folderAudios)
         #expect(vm.currentTrackId == folderAudios[1].id)
         #expect(vm.upNextQueue.map(\.id) == [folderAudios[2].id, folderAudios[3].id])
+    }
+
+    @Test("Slice 5: MacWorkspaceView 0 table re-sorts across 30 transfer ticks, ImageIO bucket downsampling, and activeLyricLineIndex stability")
+    @MainActor
+    func verifyMacLibrarySortZeroExecutionsDuringTransferTicksAndDownsampledArtwork() throws {
+        let fixture = try RepresentativeFixture.load(
+            from: repoRootURL().appendingPathComponent("contracts/representative-state.json")
+        )
+        let vm = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
+        vm.tracks = (0..<250).map { idx in
+            TrackSummary(
+                id: "sort-track-\(idx)",
+                name: String(format: "%03d - Sonata Movement.flac", 250 - idx),
+                folderPath: "Music/Album \(idx % 12)",
+                sizeBytes: UInt64(18 * 1024 * 1024),
+                title: String(format: "Sonata No. %03d", 250 - idx),
+                artist: "Artist \(idx % 17)",
+                album: "Album \(idx % 12)"
+            )
+        }
+
+        let hosting = NSHostingView(
+            rootView: MacWorkspaceView(viewModel: vm)
+                .frame(width: 1180, height: 760)
+        )
+        let window = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 1180, height: 760),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        defer { window.close() }
+
+        #expect(MacLibrarySortCache.sortExecutionCountForTesting >= 1)
+        MacLibrarySortCache.sortExecutionCountForTesting = 0
+
+        for tick in 1...30 {
+            let speed = UInt64(6_500_000 + tick * 42_000)
+            let item = TransferStatus(
+                id: "xfer-tick-1",
+                label: "Symphony.flac",
+                kind: "cache",
+                state: "running",
+                bytesPerSecond: speed,
+                transferredBytes: UInt64(tick * 524_288),
+                totalBytes: 32 * 1024 * 1024
+            )
+            vm.transferProgress.snapshot = TransferSnapshotPayload(
+                totalSpeedBytesPerSecond: speed,
+                items: [item]
+            )
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.004))
+        }
+        #expect(MacLibrarySortCache.sortExecutionCountForTesting == 0)
+
+        // ImageIO bucket downsampling: 1600x1600 PNG decodes into exact 64 / 96 / 256 / 768 cached pixel buckets
+        let rep = try #require(
+            NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: 1600,
+                pixelsHigh: 1600,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            )
+        )
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSColor.systemTeal.setFill()
+        NSRect(x: 0, y: 0, width: 1600, height: 1600).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        let largePNG = try #require(rep.representation(using: .png, properties: [:]))
+
+        #expect(DecodedImageCache.pixelBucket(forPointSize: 30, displayScale: 2.0) == 64)
+        #expect(DecodedImageCache.pixelBucket(forPointSize: 112, displayScale: 2.0) == 256)
+        #expect(DecodedImageCache.pixelBucket(forPointSize: 300, displayScale: 2.0) == 768)
+
+        for bucket in [64, DecodedImageCache.backdropPixelBucket, 256, 768] {
+            let rendered = DecodedImageCache.shared.image(for: largePNG, maxPixelSize: bucket)
+            #expect(rendered != nil)
+            let dims = try #require(DecodedImageCache.shared.cachedPixelDimensions(for: largePNG, maxPixelSize: bucket))
+            #expect(dims.width == bucket)
+            #expect(dims.height == bucket)
+        }
+
+        // PlaybackTimeline.activeLyricLineIndex only mutates when crossing lyric timestamps
+        let lyrics = LyricsParser.parse(data: Data("[00:00.00] Intro\n[00:10.00] Verse One\n[00:20.00] Chorus".utf8))
+        let timeline = PlaybackTimeline(currentTime: 1.0, duration: 60.0)
+        timeline.updateLyricsDocument(lyrics)
+        #expect(timeline.activeLyricLineIndex == 0)
+
+        var lyricInvalidations = 0
+        for step in 1...8 {
+            let fired = MutableTestState(false)
+            withObservationTracking {
+                _ = timeline.activeLyricLineIndex
+            } onChange: {
+                fired.withValue { $0 = true }
+            }
+            timeline.currentTime = 1.0 + Double(step) * 0.5 // stays in [0.0, 10.0)
+            if fired.withValue({ $0 }) { lyricInvalidations += 1 }
+        }
+        #expect(lyricInvalidations == 0)
+        #expect(timeline.activeLyricLineIndex == 0)
+
+        let crossedLineFired = MutableTestState(false)
+        withObservationTracking {
+            _ = timeline.activeLyricLineIndex
+        } onChange: {
+            crossedLineFired.withValue { $0 = true }
+        }
+        timeline.currentTime = 11.2
+        #expect(crossedLineFired.withValue { $0 } == true)
+        #expect(timeline.activeLyricLineIndex == 1)
     }
     #endif
 }

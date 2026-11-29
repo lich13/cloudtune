@@ -107,6 +107,15 @@ enum class LibraryViewMode {
     ALBUMS
 }
 
+enum class LibrarySortOption(val title: String) {
+    DEFAULT("默认顺序"),
+    TITLE_ASC("按曲名 A–Z"),
+    ARTIST_ASC("按歌手 A–Z"),
+    ALBUM_ASC("按专辑 A–Z"),
+    SIZE_DESC("按大小降序"),
+    MODIFIED_DESC("按时间最新")
+}
+
 enum class NowPlayingPaneTab {
     QUEUE,
     LYRICS
@@ -116,8 +125,12 @@ data class AlbumGroup(
     val id: String,
     val title: String,
     val subtitle: String,
-    val tracks: List<TrackSummary>
-)
+    val tracks: List<TrackSummary>,
+    val trackIds: Set<String> = tracks.mapTo(HashSet(tracks.size)) { it.id }
+) {
+    val leadTrack: TrackSummary get() = tracks.first()
+    fun containsTrack(trackId: String): Boolean = trackIds.contains(trackId)
+}
 
 data class PendingExternalVideoAction(
     val video: TrackSummary,
@@ -259,8 +272,19 @@ class CloudTuneAppRuntime(
         internal set
     var loopMode by mutableStateOf(LoopMode.ALL)
         internal set
-    var currentTime by mutableDoubleStateOf(0.0)
-        internal set
+    var librarySortOption by mutableStateOf(LibrarySortOption.DEFAULT)
+    private val _currentTimeState = mutableDoubleStateOf(0.0)
+    var isPastRestartThreshold by mutableStateOf(false)
+        private set
+    var currentTime: Double
+        get() = _currentTimeState.doubleValue
+        internal set(value) {
+            _currentTimeState.doubleValue = value
+            val crossed = value >= PlaybackQueueResolver.RESTART_THRESHOLD_SECONDS
+            if (isPastRestartThreshold != crossed) {
+                isPastRestartThreshold = crossed
+            }
+        }
     var duration by mutableDoubleStateOf(0.0)
         internal set
     var upNextQueue by mutableStateOf<List<TrackSummary>>(emptyList())
@@ -278,6 +302,10 @@ class CloudTuneAppRuntime(
     var activeVideoUrl by mutableStateOf<String?>(null)
         internal set
     var isVideoPlaying by mutableStateOf(false)
+        internal set
+    var videoWidth by mutableStateOf(0)
+        internal set
+    var videoHeight by mutableStateOf(0)
         internal set
     var videoPlayer by mutableStateOf<ExoPlayer?>(null)
         private set
@@ -363,6 +391,7 @@ class CloudTuneAppRuntime(
     private var scheduledPrefetchJob: Job? = null
     private var activePrefetchJob: Job? = null
     private var sidecarJob: Job? = null
+    private var debouncedLibrarySaveJob: Job? = null
     private var activeAudioSourceToken: String? = null
     private var activeVideoSourceToken: String? = null
     private var activeExternalVideoSourceToken: String? = null
@@ -475,18 +504,40 @@ class CloudTuneAppRuntime(
         }
     }
 
+    private val upNextTrackIds: Set<String> by derivedStateOf {
+        if (upNextQueue.isEmpty()) emptySet() else upNextQueue.mapTo(HashSet(upNextQueue.size)) { it.id }
+    }
+
+    fun isManualUpNext(trackId: String): Boolean = upNextTrackIds.contains(trackId)
+
     val visibleTracks: List<TrackSummary> by derivedStateOf {
-        val q = searchQuery.trim().lowercase(Locale.ROOT)
-        if (q.isEmpty()) {
+        val q = searchQuery.trim()
+        val filtered = if (q.isEmpty()) {
             tracks
         } else {
             tracks.filter {
-                it.name.lowercase(Locale.ROOT).contains(q) ||
-                    it.folderPath.lowercase(Locale.ROOT).contains(q) ||
-                    (it.title?.lowercase(Locale.ROOT)?.contains(q) == true) ||
-                    (it.artist?.lowercase(Locale.ROOT)?.contains(q) == true) ||
-                    (it.album?.lowercase(Locale.ROOT)?.contains(q) == true)
+                it.name.contains(q, ignoreCase = true) ||
+                    it.folderPath.contains(q, ignoreCase = true) ||
+                    (it.title?.contains(q, ignoreCase = true) == true) ||
+                    (it.artist?.contains(q, ignoreCase = true) == true) ||
+                    (it.album?.contains(q, ignoreCase = true) == true)
             }
+        }
+        when (librarySortOption) {
+            LibrarySortOption.DEFAULT -> filtered
+            LibrarySortOption.TITLE_ASC -> filtered.sortedWith(
+                compareBy(String.CASE_INSENSITIVE_ORDER) { it.displayTitle }
+            )
+            LibrarySortOption.ARTIST_ASC -> filtered.sortedWith(
+                compareBy<TrackSummary, String>(String.CASE_INSENSITIVE_ORDER) { it.displayArtist ?: "\uFFFF" }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.displayTitle }
+            )
+            LibrarySortOption.ALBUM_ASC -> filtered.sortedWith(
+                compareBy<TrackSummary, String>(String.CASE_INSENSITIVE_ORDER) { it.displayAlbum }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.displayTitle }
+            )
+            LibrarySortOption.SIZE_DESC -> filtered.sortedByDescending { it.sizeBytes }
+            LibrarySortOption.MODIFIED_DESC -> filtered.sortedByDescending { it.modifiedAt ?: "" }
         }
     }
 
@@ -536,6 +587,7 @@ class CloudTuneAppRuntime(
     }
 
     val upcomingTracks: List<TrackSummary> by derivedStateOf {
+        val unboundedLimit = maxOf(64, upNextQueue.size + tracks.size)
         PlaybackQueueResolver.upcomingPreview(
             currentTrack = currentTrack,
             libraryTracks = tracks,
@@ -543,7 +595,7 @@ class CloudTuneAppRuntime(
             shuffle = shuffle,
             shuffleOrderIds = shuffleOrderIds,
             loopMode = loopMode,
-            limit = 20,
+            limit = unboundedLimit,
             precomputedOrdered = orderedBaseTracks,
             orderedIndexById = trackIndexById
         )
@@ -563,6 +615,7 @@ class CloudTuneAppRuntime(
     }
 
     val canSkipPrevious: Boolean by derivedStateOf {
+        val effectiveTime = if (isPastRestartThreshold) PlaybackQueueResolver.RESTART_THRESHOLD_SECONDS else 0.0
         PlaybackQueueResolver.canSkipPrevious(
             currentTrack = currentTrack,
             libraryTracks = tracks,
@@ -571,7 +624,7 @@ class CloudTuneAppRuntime(
             loopMode = loopMode,
             precomputedOrdered = orderedBaseTracks,
             orderedIndexById = trackIndexById,
-            currentTimeSeconds = currentTime
+            currentTimeSeconds = effectiveTime
         )
     }
 
@@ -802,6 +855,59 @@ class CloudTuneAppRuntime(
         scope.launch {
             commitTransferThreadsDraftAsync()
         }
+    }
+
+    fun tryLeaveSettingsModule(targetModule: ModuleTab): Boolean {
+        if (activeModule != ModuleTab.SETTINGS || targetModule == ModuleTab.SETTINGS) {
+            activeModule = targetModule
+            return true
+        }
+        val cacheDirty = hasUncommittedCacheDraft
+        val threadsDirty = hasUncommittedThreadDrafts
+        if (!cacheDirty && !threadsDirty) {
+            settingsValidationError = null
+            activeModule = targetModule
+            return true
+        }
+        if (cacheDirty) {
+            val parsed = cacheLimitDraft.trim().toLongOrNull()
+            if (parsed == null || parsed < AccountSettings.MIN_CACHE_LIMIT_MB) {
+                val msg = "缓存上限至少设为 256 MB。"
+                settingsValidationError = msg
+                setStatus(msg, StatusKind.ERROR)
+                return false
+            }
+        }
+        if (threadsDirty) {
+            val dl = downloadThreadsDraft.trim().toIntOrNull()
+            if (dl == null || dl !in 1..AccountSettings.MAX_DOWNLOAD_THREADS) {
+                val msg = "下载线程范围是 1-${AccountSettings.MAX_DOWNLOAD_THREADS}"
+                settingsValidationError = msg
+                setStatus(msg, StatusKind.ERROR)
+                return false
+            }
+            val ct = cacheThreadsDraft.trim().toIntOrNull()
+            if (ct == null || ct !in 1..AccountSettings.MAX_CACHE_THREADS) {
+                val msg = "缓存线程范围是 1-${AccountSettings.MAX_CACHE_THREADS}"
+                settingsValidationError = msg
+                setStatus(msg, StatusKind.ERROR)
+                return false
+            }
+        }
+        settingsValidationError = null
+        scope.launch {
+            var ok = true
+            if (cacheDirty) {
+                ok = commitCacheLimitDraftAsync()
+            }
+            if (ok && threadsDirty) {
+                ok = commitTransferThreadsDraftAsync()
+            }
+            if (ok && activeModule == ModuleTab.SETTINGS) {
+                activeModule = targetModule
+            }
+        }
+        return true
     }
 
     fun updatePlaybackMode(mode: PlaybackMode) {
@@ -1392,8 +1498,11 @@ class CloudTuneAppRuntime(
         cloudBrowser = BrowserPaneState()
         videoBrowser = BrowserPaneState()
         tracks = emptyList()
+        debouncedLibrarySaveJob?.cancel()
+        debouncedLibrarySaveJob = null
         libraryMutationSeq += 1L
         libraryViewMode = LibraryViewMode.LIST
+        librarySortOption = LibrarySortOption.DEFAULT
         upNextQueue = emptyList()
         shuffleOrderIds = emptyList()
         activeTrack = null
@@ -2202,13 +2311,22 @@ class CloudTuneAppRuntime(
         val existingInLib = tracksById[trackId] ?: return
         val updatedInLib = mergeTrack(existingInLib)
         if (updatedInLib == existingInLib) return
-        val updatedList = tracks.map { if (it.id == trackId) updatedInLib else it }
+        val idx = trackIndexById[trackId]
+        val updatedList = if (idx != null && idx in tracks.indices && tracks[idx].id == trackId) {
+            ArrayList<TrackSummary>(tracks).apply { set(idx, updatedInLib) }
+        } else {
+            tracks.map { if (it.id == trackId) updatedInLib else it }
+        }
         tracks = updatedList
         libraryMutationSeq += 1L
         val mutationSeq = libraryMutationSeq
         val capturedEpoch = authEpoch
         val libMutex = libraryMutexFor(expectedAccount)
-        scope.launch {
+        debouncedLibrarySaveJob?.cancel()
+        debouncedLibrarySaveJob = scope.launch {
+            if (enableLiveLoops) {
+                delay(500L)
+            }
             runCatching {
                 libMutex.withLock {
                     if (
@@ -2217,6 +2335,7 @@ class CloudTuneAppRuntime(
                         activeAccountKey == expectedAccount &&
                         libraryMutationSeq == mutationSeq
                     ) {
+                        val snapshotToPersist = tracks
                         withContext(ioDispatcher) {
                             if (
                                 isAuthenticated &&
@@ -2224,7 +2343,7 @@ class CloudTuneAppRuntime(
                                 activeAccountKey == expectedAccount &&
                                 libraryMutationSeq == mutationSeq
                             ) {
-                                accountStore.saveLibrary(expectedAccount, updatedList)
+                                accountStore.saveLibrary(expectedAccount, snapshotToPersist)
                             }
                         }
                     }
@@ -2724,8 +2843,34 @@ class CloudTuneAppRuntime(
     fun createMediaSourceFactory(context: Context): DefaultMediaSourceFactory =
         DefaultMediaSourceFactory(CloudTuneMediaDataSourceFactory(context.applicationContext, this))
 
+    fun resolvedPipAspectRatio(): android.util.Rational {
+        val rawW = videoWidth.takeIf { it > 0 } ?: videoPlayer?.videoSize?.width?.takeIf { it > 0 } ?: 16
+        val rawH = videoHeight.takeIf { it > 0 } ?: videoPlayer?.videoSize?.height?.takeIf { it > 0 } ?: 9
+        val ratio = rawW.toDouble() / rawH.toDouble()
+        return when {
+            !ratio.isFinite() || ratio <= 0.0 -> android.util.Rational(16, 9)
+            ratio < 100.0 / 239.0 -> android.util.Rational(100, 239)
+            ratio > 239.0 / 100.0 -> android.util.Rational(239, 100)
+            else -> android.util.Rational(rawW, rawH)
+        }
+    }
+
+    fun toggleVideoPlayback() {
+        val p = videoPlayer ?: return
+        if (p.isPlaying) {
+            p.pause()
+        } else {
+            if (p.playbackState == Player.STATE_ENDED) {
+                p.seekTo(0L)
+            }
+            p.play()
+        }
+    }
+
     @OptIn(UnstableApi::class)
     private fun prepareRuntimeVideoPlayer(playUrl: String) {
+        videoWidth = 0
+        videoHeight = 0
         if (!enableLiveLoops) {
             isVideoPlaying = true
             return
@@ -2746,6 +2891,18 @@ class CloudTuneAppRuntime(
                         override fun onIsPlayingChanged(playing: Boolean) {
                             isVideoPlaying = playing
                         }
+
+                        override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                            if (videoSize.width > 0 && videoSize.height > 0) {
+                                val pixelRatio = if (videoSize.pixelWidthHeightRatio > 0f && videoSize.pixelWidthHeightRatio.isFinite()) {
+                                    videoSize.pixelWidthHeightRatio
+                                } else {
+                                    1f
+                                }
+                                videoWidth = (videoSize.width * pixelRatio).toInt().coerceAtLeast(1)
+                                videoHeight = videoSize.height
+                            }
+                        }
                     })
                     videoPlayer = created
                 }
@@ -2758,6 +2915,8 @@ class CloudTuneAppRuntime(
 
     fun closeVideoPlayer() {
         isVideoPlaying = false
+        videoWidth = 0
+        videoHeight = 0
         activeVideoUrl = null
         activeVideoTitle = null
         activeVideoTrack = null

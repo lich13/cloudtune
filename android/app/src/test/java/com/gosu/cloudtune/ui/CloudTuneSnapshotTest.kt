@@ -65,6 +65,49 @@ class CloudTuneSnapshotTest {
         error("Could not locate contracts/representative-state.json")
     }
 
+    private fun assertBitmapContrastAndLuminance(
+        bitmap: Bitmap,
+        label: String,
+        expectDark: Boolean,
+        minEdges: Int = 250,
+        maxDarkMean: Double = 0.40,
+        minLightMean: Double = 0.55
+    ) {
+        val widthPx = bitmap.width
+        val heightPx = bitmap.height
+        val pixels = IntArray(widthPx * heightPx)
+        bitmap.getPixels(pixels, 0, widthPx, 0, 0, widthPx, heightPx)
+        var count = 0
+        var sum = 0.0
+        var sumSq = 0.0
+        var edges = 0
+        for (y in 0 until heightPx step 2) {
+            val row = y * widthPx
+            var prev: Double? = null
+            for (x in 0 until widthPx step 2) {
+                val c = pixels[row + x]
+                val r = ((c shr 16) and 0xFF) / 255.0
+                val g = ((c shr 8) and 0xFF) / 255.0
+                val b = (c and 0xFF) / 255.0
+                val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                count += 1
+                sum += lum
+                sumSq += lum * lum
+                if (prev != null && abs(lum - prev) >= 0.20) edges += 1
+                prev = lum
+            }
+        }
+        val mean = sum / count
+        val stdDev = sqrt((sumSq / count - mean * mean).coerceAtLeast(0.0))
+        assertTrue("$label stdDev=$stdDev too flat", stdDev > 0.03)
+        assertTrue("$label edges=$edges too low", edges > minEdges)
+        if (expectDark) {
+            assertTrue("$label dark mean=$mean too bright", mean < maxDarkMean)
+        } else {
+            assertTrue("$label light mean=$mean too dark", mean > minLightMean)
+        }
+    }
+
     private fun renderAndAssertAllScenes(formFactor: String, widthPx: Int, heightPx: Int) {
         assumeTrue(System.getenv("CLOUDTUNE_RENDER_SNAPSHOTS") == "1")
         val fixture = locateFixture()
@@ -105,39 +148,12 @@ class CloudTuneSnapshotTest {
                     bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
                 }
                 assertTrue("PNG file must exist and be non-trivial", outFile.length() > 4096L)
-
-                // Analyze luminance & glyph contrast edges
-                val pixels = IntArray(widthPx * heightPx)
-                bitmap.getPixels(pixels, 0, widthPx, 0, 0, widthPx, heightPx)
-                var count = 0
-                var sum = 0.0
-                var sumSq = 0.0
-                var edges = 0
-                for (y in 0 until heightPx step 2) {
-                    val row = y * widthPx
-                    var prev: Double? = null
-                    for (x in 0 until widthPx step 2) {
-                        val c = pixels[row + x]
-                        val r = ((c shr 16) and 0xFF) / 255.0
-                        val g = ((c shr 8) and 0xFF) / 255.0
-                        val b = (c and 0xFF) / 255.0
-                        val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                        count += 1
-                        sum += lum
-                        sumSq += lum * lum
-                        if (prev != null && abs(lum - prev) >= 0.20) edges += 1
-                        prev = lum
-                    }
-                }
-                val mean = sum / count
-                val stdDev = sqrt((sumSq / count - mean * mean).coerceAtLeast(0.0))
-                assertTrue("$formFactor $themeFolder ${scene.fileStem} stdDev=$stdDev too flat", stdDev > 0.03)
-                assertTrue("$formFactor $themeFolder ${scene.fileStem} edges=$edges too low", edges > 250)
-                if (expectDark) {
-                    assertTrue("$formFactor dark ${scene.fileStem} mean=$mean too bright", mean < 0.40)
-                } else {
-                    assertTrue("$formFactor light ${scene.fileStem} mean=$mean too dark", mean > 0.55)
-                }
+                assertBitmapContrastAndLuminance(
+                    bitmap = bitmap,
+                    label = "$formFactor $themeFolder ${scene.fileStem}",
+                    expectDark = expectDark
+                )
+                bitmap.recycle()
 
                 controller.pause().stop().destroy()
             }
@@ -162,40 +178,6 @@ class CloudTuneSnapshotTest {
         val fixture = locateFixture()
         val widthPx = 360
         val heightPx = 780
-
-        fun assertBitmapContrast(bitmap: Bitmap, label: String, expectDark: Boolean) {
-            val pixels = IntArray(widthPx * heightPx)
-            bitmap.getPixels(pixels, 0, widthPx, 0, 0, widthPx, heightPx)
-            var count = 0
-            var sum = 0.0
-            var sumSq = 0.0
-            var edges = 0
-            for (y in 0 until heightPx step 2) {
-                val row = y * widthPx
-                var prev: Double? = null
-                for (x in 0 until widthPx step 2) {
-                    val c = pixels[row + x]
-                    val r = ((c shr 16) and 0xFF) / 255.0
-                    val g = ((c shr 8) and 0xFF) / 255.0
-                    val b = (c and 0xFF) / 255.0
-                    val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                    count += 1
-                    sum += lum
-                    sumSq += lum * lum
-                    if (prev != null && abs(lum - prev) >= 0.20) edges += 1
-                    prev = lum
-                }
-            }
-            val mean = sum / count
-            val stdDev = sqrt((sumSq / count - mean * mean).coerceAtLeast(0.0))
-            assertTrue("narrow360 $label stdDev=$stdDev too flat", stdDev > 0.03)
-            assertTrue("narrow360 $label edges=$edges too low", edges > 80)
-            if (expectDark) {
-                assertTrue("narrow360 dark $label mean=$mean too bright", mean < 0.42)
-            } else {
-                assertTrue("narrow360 light $label mean=$mean too dark", mean > 0.52)
-            }
-        }
 
         for ((themeName, themeMode, expectDark) in listOf(
             Triple("light", AppearanceMode.LIGHT, false),
@@ -242,7 +224,14 @@ class CloudTuneSnapshotTest {
 
                     val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
                     decor.draw(Canvas(bitmap))
-                    assertBitmapContrast(bitmap, "$themeName-${scene.fileStem}", expectDark)
+                    assertBitmapContrastAndLuminance(
+                        bitmap = bitmap,
+                        label = "narrow360 $themeName-${scene.fileStem}",
+                        expectDark = expectDark,
+                        minEdges = 80,
+                        maxDarkMean = 0.42,
+                        minLightMean = 0.52
+                    )
                     bitmap.recycle()
                 } finally {
                     controller.pause().stop().destroy()
@@ -1040,39 +1029,14 @@ class CloudTuneSnapshotTest {
                         assertTrue("PNG file must exist and be non-trivial", outFile.length() > 4096L)
                     }
 
-                    val pixels = IntArray(widthPx * heightPx)
-                    bitmap.getPixels(pixels, 0, widthPx, 0, 0, widthPx, heightPx)
-                    var count = 0
-                    var sum = 0.0
-                    var sumSq = 0.0
-                    var edges = 0
-                    for (y in 0 until heightPx step 2) {
-                        val row = y * widthPx
-                        var prev: Double? = null
-                        for (x in 0 until widthPx step 2) {
-                            val c = pixels[row + x]
-                            val r = ((c shr 16) and 0xFF) / 255.0
-                            val g = ((c shr 8) and 0xFF) / 255.0
-                            val b = (c and 0xFF) / 255.0
-                            val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                            count += 1
-                            sum += lum
-                            sumSq += lum * lum
-                            if (prev != null && abs(lum - prev) >= 0.20) edges += 1
-                            prev = lum
-                        }
-                    }
+                    assertBitmapContrastAndLuminance(
+                        bitmap = bitmap,
+                        label = "$formFactor $themeFolder ${variant.fileStem}",
+                        expectDark = expectDark,
+                        maxDarkMean = 0.35,
+                        minLightMean = 0.55
+                    )
                     bitmap.recycle()
-
-                    val mean = sum / count
-                    val stdDev = sqrt((sumSq / count - mean * mean).coerceAtLeast(0.0))
-                    assertTrue("$formFactor $themeFolder ${variant.fileStem} stdDev=$stdDev too flat", stdDev > 0.03)
-                    assertTrue("$formFactor $themeFolder ${variant.fileStem} edges=$edges too low", edges > 250)
-                    if (expectDark) {
-                        assertTrue("$formFactor dark ${variant.fileStem} mean=$mean too bright", mean < 0.35)
-                    } else {
-                        assertTrue("$formFactor light ${variant.fileStem} mean=$mean too dark", mean > 0.55)
-                    }
                 } finally {
                     controller.pause().stop().destroy()
                 }
@@ -1199,6 +1163,99 @@ class CloudTuneSnapshotTest {
             }
         } finally {
             tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-xxhdpi")
+    fun verifyPureKotlinQrRoundTripZeroSheetRecompositionSortAndPipRatio() {
+        // 1) Pure-Kotlin ISO/IEC 18004 QR encoder round-trip decoded via ZXing QRCodeReader across versions 2..15+ & UTF-8
+        val payloads = listOf(
+            "https://cloud.189.cn/t/short123",
+            "https://open.e.189.cn/api/logbox/oauth2/wap/qrcodeLogin.do?uuid=7d8e9a0b-1234-4c5d-8e9f-001122334455&appKey=cloud&clientType=10020&returnUrl=https%3A%2F%2Fcloud.189.cn",
+            "https://open.e.189.cn/api/logbox/oauth2/wap/qrcodeLogin.do?scene=天翼云盘无损音乐测试&token=" + "a1b2c3d4e5f6".repeat(28)
+        )
+        val reader = com.google.zxing.qrcode.QRCodeReader()
+        val decodeHints = mapOf(com.google.zxing.DecodeHintType.CHARACTER_SET to "UTF-8")
+        for (expectedText in payloads) {
+            val qrBmp = com.gosu.cloudtune.media.QrCodeHelper.generateQrBitmap(expectedText, 512)
+            org.junit.Assert.assertNotNull("QR bitmap must not be null", qrBmp)
+            val bmp = qrBmp!!
+            val px = IntArray(bmp.width * bmp.height)
+            bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+            val source = com.google.zxing.RGBLuminanceSource(bmp.width, bmp.height, px)
+            val binary = com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(source))
+            val decoded = reader.decode(binary, decodeHints)
+            assertEquals("QR round-trip decoded payload mismatch", expectedText, decoded.text)
+            bmp.recycle()
+        }
+
+        // 2) NowPlayingFullSheetContent must execute ZERO recompositions across 30 6.67Hz currentTime ticks
+        val fixture = locateFixture()
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            activity.enableEdgeToEdge()
+            val rt = CloudTuneAppRuntime.fixture(SnapshotScene.NOW_PLAYING, fixture, appearanceMode = AppearanceMode.DARK)
+            rt.nowPlayingPaneTab = NowPlayingPaneTab.LYRICS
+            rt.currentTime = 10.0
+            val vm = CloudTuneViewModel(runtime = rt)
+            activity.setContent {
+                CloudTuneRootApp(viewModel = vm)
+            }
+            val decor = activity.window.decorView
+            repeat(3) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                decor.measure(
+                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.EXACTLY)
+                )
+                decor.layout(0, 0, 1080, 2400)
+            }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            nowPlayingSheetRecomposeCountForTesting = 0
+            for (tick in 1..30) {
+                rt.currentTime = 10.0 + tick * 0.15
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                decor.measure(
+                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.EXACTLY)
+                )
+                decor.layout(0, 0, 1080, 2400)
+            }
+            assertEquals(
+                "NowPlayingFullSheetContent must not recompose during 30 currentTime ticks",
+                0,
+                nowPlayingSheetRecomposeCountForTesting
+            )
+
+            // 3) Settings dirty-draft leave guard, LibrarySortOption, and PiP aspect ratio clamping
+            rt.activeModule = com.gosu.cloudtune.core.ModuleTab.SETTINGS
+            rt.cacheLimitDraft = "64"
+            assertFalse("Invalid cache draft must block leaving settings", rt.tryLeaveSettingsModule(com.gosu.cloudtune.core.ModuleTab.MUSIC))
+            assertEquals(com.gosu.cloudtune.core.ModuleTab.SETTINGS, rt.activeModule)
+            assertTrue(!rt.settingsValidationError.isNullOrBlank())
+
+            rt.cacheLimitDraft = rt.committedSettings.cacheLimitMb.toString()
+            assertTrue(rt.tryLeaveSettingsModule(com.gosu.cloudtune.core.ModuleTab.MUSIC))
+            assertEquals(com.gosu.cloudtune.core.ModuleTab.MUSIC, rt.activeModule)
+
+            rt.librarySortOption = LibrarySortOption.SIZE_DESC
+            val sizes = rt.visibleTracks.map { it.sizeBytes }
+            assertEquals(sizes.sortedDescending(), sizes)
+
+            rt.videoWidth = 3840
+            rt.videoHeight = 800
+            assertEquals(android.util.Rational(239, 100), rt.resolvedPipAspectRatio())
+            rt.videoWidth = 400
+            rt.videoHeight = 2000
+            assertEquals(android.util.Rational(100, 239), rt.resolvedPipAspectRatio())
+            rt.videoWidth = 1920
+            rt.videoHeight = 1080
+            assertEquals(android.util.Rational(1920, 1080), rt.resolvedPipAspectRatio())
+        } finally {
+            controller.pause().stop().destroy()
         }
     }
 }

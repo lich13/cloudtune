@@ -29,6 +29,7 @@ package struct AlbumGroup: Identifiable, Equatable, Sendable {
     package let title: String
     package let subtitle: String
     package let tracks: [TrackSummary]
+    package let trackIds: Set<String>
     package var leadTrack: TrackSummary { tracks[0] }
 
     package init(id: String, title: String, subtitle: String, tracks: [TrackSummary]) {
@@ -36,7 +37,20 @@ package struct AlbumGroup: Identifiable, Equatable, Sendable {
         self.title = title
         self.subtitle = subtitle
         self.tracks = tracks
+        self.trackIds = Set(tracks.map(\.id))
     }
+
+    package func containsTrack(id: String) -> Bool {
+        trackIds.contains(id)
+    }
+}
+
+@MainActor
+@Observable
+package final class TransferProgressState {
+    package var snapshot: TransferSnapshotPayload = TransferSnapshotPayload()
+
+    package init() {}
 }
 
 package struct BrowserPaneState: Equatable, Sendable {
@@ -70,16 +84,38 @@ package final class PlaybackTimeline {
                 isPastRestartThreshold = crossed
                 onRestartThresholdCrossed?()
             }
+            if hasBoundLyricsDocument {
+                let nextIdx = boundLyrics.activeLineIndex(at: currentTime)
+                if nextIdx != activeLyricLineIndex {
+                    activeLyricLineIndex = nextIdx
+                }
+            }
         }
     }
     package var duration: Double = 0
     package private(set) var isPastRestartThreshold: Bool = false
+    package private(set) var activeLyricLineIndex: Int?
+    @ObservationIgnored private var boundLyrics: LyricsDocument = .empty
+    @ObservationIgnored private var hasBoundLyricsDocument: Bool = false
     @ObservationIgnored fileprivate var onRestartThresholdCrossed: (@MainActor () -> Void)?
 
     package init(currentTime: Double = 0, duration: Double = 0) {
         self.currentTime = currentTime
         self.duration = duration
         self.isPastRestartThreshold = currentTime >= PlaybackQueueResolver.restartThresholdSeconds
+    }
+
+    package func updateLyricsDocument(_ document: LyricsDocument) {
+        boundLyrics = document
+        hasBoundLyricsDocument = true
+        let nextIdx = document.activeLineIndex(at: currentTime)
+        if nextIdx != activeLyricLineIndex {
+            activeLyricLineIndex = nextIdx
+        }
+    }
+
+    package func hasBoundLyrics(matching document: LyricsDocument) -> Bool {
+        hasBoundLyricsDocument && boundLyrics == document
     }
 
     package func reset() {
@@ -208,6 +244,9 @@ public final class CloudTuneViewModel {
     package var inspectorTab: InspectorTab = .queue
     package var tracks: [TrackSummary] = [] {
         didSet {
+            if isInPlaceMetadataBackfill {
+                return
+            }
             rebuildTrackLookups()
             let idsChanged = tracks.count != oldValue.count
                 || zip(tracks, oldValue).contains(where: { $0.id != $1.id })
@@ -233,15 +272,23 @@ public final class CloudTuneViewModel {
         }
     }
     package private(set) var visibleTracks: [TrackSummary] = []
+    @ObservationIgnored package private(set) var visibleTracksGeneration: UInt64 = 0
     @ObservationIgnored package private(set) var tracksById: [String: TrackSummary] = [:]
     @ObservationIgnored package private(set) var trackIndexById: [String: Int] = [:]
     @ObservationIgnored private var orderedLibraryTracksCache: [TrackSummary] = []
     @ObservationIgnored private var orderedIndexByIdCache: [String: Int] = [:]
     @ObservationIgnored private var upNextTrackIdSet: Set<String> = []
     @ObservationIgnored private var lastNormalizedSearchQuery: String = ""
+    @ObservationIgnored private var isInPlaceMetadataBackfill: Bool = false
+    @ObservationIgnored private var cachedAlbumGroups: [AlbumGroup] = []
+    @ObservationIgnored private var cachedAlbumGroupsGen: UInt64 = .max
 
     package var visibleAlbumGroups: [AlbumGroup] {
+        _ = visibleTracks.count
         guard !visibleTracks.isEmpty else { return [] }
+        if cachedAlbumGroupsGen == visibleTracksGeneration {
+            return cachedAlbumGroups
+        }
         var orderedAlbumKeys: [String] = []
         var grouped: [String: [TrackSummary]] = [:]
         for track in visibleTracks {
@@ -253,12 +300,15 @@ public final class CloudTuneViewModel {
                 grouped[key]?.append(track)
             }
         }
-        return orderedAlbumKeys.compactMap { key in
+        let built: [AlbumGroup] = orderedAlbumKeys.compactMap { key in
             guard let items = grouped[key], !items.isEmpty else { return nil }
             let artistLabel = items.lazy.compactMap(\.displayArtist).first
             let subtitle = artistLabel ?? "\(items.count) 首曲目"
             return AlbumGroup(id: key, title: key, subtitle: subtitle, tracks: items)
         }
+        cachedAlbumGroups = built
+        cachedAlbumGroupsGen = visibleTracksGeneration
+        return built
     }
 
     // Isolated high-frequency playback clock
@@ -280,7 +330,11 @@ public final class CloudTuneViewModel {
         didSet { syncRemoteCommandAvailability() }
     }
     package var nowPlayingMetadata: NowPlayingMetadata?
-    package var lyricsDocument: LyricsDocument = .empty
+    package var lyricsDocument: LyricsDocument = .empty {
+        didSet {
+            timeline.updateLyricsDocument(lyricsDocument)
+        }
+    }
     package var isLoadingLyrics: Bool = false
     package var artworkPalette: ArtworkPalette = .emeraldStudioDefault
     package private(set) var recentlyPlayedTracks: [TrackSummary] = []
@@ -359,8 +413,12 @@ public final class CloudTuneViewModel {
     package var shareFileURL: URL?
     package var pendingExternalVideoChoice: PendingExternalVideoChoice?
 
-    // Transfers
-    package var transferSnapshot: TransferSnapshotPayload = TransferSnapshotPayload()
+    // Transfers (isolated @Observable state so workspace root views never subscribe to 5Hz speed ticks)
+    package let transferProgress = TransferProgressState()
+    package var transferSnapshot: TransferSnapshotPayload {
+        get { transferProgress.snapshot }
+        set { transferProgress.snapshot = newValue }
+    }
 
     // Runtime collaborators
     package let cloudClient: Cloud189Client
@@ -522,6 +580,7 @@ public final class CloudTuneViewModel {
             self.setStatus(startupWarning, kind: .error)
         }
         syncDraftsFromCommitted()
+        timeline.updateLyricsDocument(lyricsDocument)
 
         timeline.onRestartThresholdCrossed = { [weak self] in
             self?.syncRemoteCommandAvailability()
@@ -708,22 +767,24 @@ public final class CloudTuneViewModel {
     }
 
     private func recomputeVisibleTracks(force: Bool) {
-        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !force && trimmed == lastNormalizedSearchQuery {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedKey = trimmed.lowercased()
+        if !force && normalizedKey == lastNormalizedSearchQuery {
             return
         }
-        lastNormalizedSearchQuery = trimmed
+        lastNormalizedSearchQuery = normalizedKey
         if trimmed.isEmpty {
             visibleTracks = tracks
         } else {
             visibleTracks = tracks.filter {
-                $0.name.lowercased().contains(trimmed)
-                    || $0.folderPath.lowercased().contains(trimmed)
-                    || ($0.title?.lowercased().contains(trimmed) == true)
-                    || ($0.artist?.lowercased().contains(trimmed) == true)
-                    || ($0.album?.lowercased().contains(trimmed) == true)
+                $0.name.localizedStandardContains(trimmed)
+                    || $0.folderPath.localizedStandardContains(trimmed)
+                    || ($0.title?.localizedStandardContains(trimmed) == true)
+                    || ($0.artist?.localizedStandardContains(trimmed) == true)
+                    || ($0.album?.localizedStandardContains(trimmed) == true)
             }
         }
+        visibleTracksGeneration &+= 1
     }
 
     package func isManualUpNext(trackId: String) -> Bool {
@@ -751,6 +812,7 @@ public final class CloudTuneViewModel {
     package var upcomingTracks: [TrackSummary] {
         _ = tracks.count
         _ = shuffleOrderIds.count
+        let unboundedLimit = max(64, upNextQueue.count + tracks.count)
         return PlaybackQueueResolver.upcomingPreview(
             currentTrack: currentTrack,
             libraryTracks: tracks,
@@ -758,7 +820,7 @@ public final class CloudTuneViewModel {
             shuffle: shuffle,
             shuffleOrderIds: shuffleOrderIds,
             loopMode: loopMode,
-            limit: 20,
+            limit: unboundedLimit,
             orderedTracks: orderedLibraryTracksCache,
             orderedIndexById: orderedIndexByIdCache
         )
@@ -2455,7 +2517,23 @@ public final class CloudTuneViewModel {
             if let parsedDuration { item.durationSeconds = parsedDuration }
             if let parsedQuality { item.qualityBadge = parsedQuality }
             if item != tracks[idx] {
+                isInPlaceMetadataBackfill = true
                 tracks[idx] = item
+                isInPlaceMetadataBackfill = false
+                tracksById[trackId] = item
+                if let ordIdx = orderedIndexByIdCache[trackId],
+                   ordIdx < orderedLibraryTracksCache.count,
+                   orderedLibraryTracksCache[ordIdx].id == trackId {
+                    orderedLibraryTracksCache[ordIdx] = item
+                }
+                if lastNormalizedSearchQuery.isEmpty,
+                   idx < visibleTracks.count,
+                   visibleTracks[idx].id == trackId {
+                    visibleTracks[idx] = item
+                    visibleTracksGeneration &+= 1
+                } else {
+                    recomputeVisibleTracks(force: true)
+                }
                 scheduleThrottledLibrarySave(expectedAccount: expectedAccount, expectedAuthGen: authGeneration)
             }
         }

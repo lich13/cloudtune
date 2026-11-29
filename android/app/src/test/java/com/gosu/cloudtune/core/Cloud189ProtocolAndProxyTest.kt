@@ -2398,4 +2398,235 @@ class Cloud189ProtocolAndProxyTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun verifyUnifiedMediaCacheSessionRecoveryQuota403RefreshAnd200Fallback(): Unit = runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-slice5-cache-session").toFile()
+        try {
+            val cacheDir = File(tempRoot, "media-cache")
+            val cm1 = CacheManager(cacheDir)
+            val completedBytes = ByteArray(1_500_000) { ((it * 17 + 3) and 0xFF).toByte() }
+            val completedDest = cm1.cacheFile("track-completed", "done.flac").apply {
+                parentFile?.mkdirs()
+                writeBytes(completedBytes)
+            }
+            cm1.recordCompletedFile("track-completed", completedDest, completedBytes.size.toLong(), 64L * 1024 * 1024)
+
+            // 1) Corrupt cache-index.json rebuild MUST NEVER mistake incomplete .sessions/<trackId>/ for completed media
+            val partialDir = cm1.markSessionActive("track-partial", countsTowardQuota = true).apply { mkdirs() }
+            File(partialDir, "payload.part").writeBytes(ByteArray(65_536) { 0x42 })
+            File(partialDir, "session.json").writeText(
+                """{"trackId":"track-partial","totalSize":1500000,"countsTowardQuota":true,"intervals":[{"start":0,"endExclusive":65536}]}""",
+                Charsets.UTF_8
+            )
+            cm1.markSessionInactive("track-partial", 65_536L)
+            File(cacheDir, "cache-index.json").writeText("{corrupt-json!", Charsets.UTF_8)
+
+            val cm2 = CacheManager(cacheDir)
+            assertNull("Incomplete .sessions/ entry must never be promoted on index rebuild", cm2.existingCachedFile("track-partial"))
+            org.junit.Assert.assertNotNull("Completed cache file must survive index rebuild", cm2.existingCachedFile("track-completed"))
+
+            // 2) Out-of-order range writes + truncated/short payload.part crash recovery -> byte-exact promotion
+            val fullAsset = ByteArray(1_600_000) { ((it * 29 + 11) and 0xFF).toByte() }
+            val limiter = GlobalTransferLimiter(4)
+            val crashReg = StreamSourceRegistration(
+                accountHash = "acctCrash",
+                trackId = "track-crash-recover",
+                remoteUrl = "https://cdn.example.invalid/crash.flac",
+                cacheDestination = cm2.cacheFile("track-crash-recover", "crash.flac"),
+                expectedSize = fullAsset.size.toLong(),
+                fileName = "crash.flac",
+                cacheLimitBytes = 64L * 1024 * 1024,
+                cacheThreads = 4
+            )
+
+            // Seed out-of-order intervals [1_048_576, 1_400_000) and [0, 262_144) on disk, then truncate payload.part to 1_150_000
+            val crashSessDir = cm2.markSessionActive("track-crash-recover", countsTowardQuota = true).apply { mkdirs() }
+            cm2.markSessionInactive("track-crash-recover", 0L)
+            java.io.RandomAccessFile(File(crashSessDir, "payload.part"), "rw").use { raf ->
+                raf.seek(1_048_576L)
+                raf.write(fullAsset, 1_048_576, 351_424)
+                raf.seek(0L)
+                raf.write(fullAsset, 0, 262_144)
+                // Simulate sudden power loss leaving file shorter than session.json's [1_048_576, 1_400_000)
+                raf.setLength(1_150_000L)
+            }
+            File(crashSessDir, "session.json").writeText(
+                """{"trackId":"track-crash-recover","fileName":"crash.flac","totalSize":${fullAsset.size},"supportsRange":true,"countsTowardQuota":true,"isOversizedBlockPool":false,"intervals":[{"start":0,"endExclusive":262144},{"start":1048576,"endExclusive":1400000}]}""",
+                Charsets.UTF_8
+            )
+
+            val openerRange: UpstreamStreamOpener = { url, rangeHdr ->
+                if (url.contains("expired")) {
+                    OpenedUpstreamStream(statusCode = 403, headers = emptyMap(), bodyStream = ByteArrayInputStream(ByteArray(0)))
+                } else if (url.contains("no-range")) {
+                    OpenedUpstreamStream(
+                        statusCode = 200,
+                        headers = mapOf("content-length" to fullAsset.size.toString()),
+                        bodyStream = ByteArrayInputStream(fullAsset),
+                        totalSize = fullAsset.size.toLong(),
+                        supportsRange = false
+                    )
+                } else {
+                    val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                    val resolved = parsed?.resolve(fullAsset.size.toLong()) ?: (0L to (fullAsset.size.toLong() - 1L))
+                    val slice = fullAsset.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                    OpenedUpstreamStream(
+                        statusCode = 206,
+                        headers = mapOf(
+                            "content-range" to "bytes ${resolved.first}-${resolved.second}/${fullAsset.size}",
+                            "content-length" to slice.size.toString(),
+                            "etag" to "\"v1\""
+                        ),
+                        bodyStream = ByteArrayInputStream(slice),
+                        totalSize = fullAsset.size.toLong(),
+                        supportsRange = true,
+                        validator = AssetVersionValidator(etag = "\"v1\"", lastModified = null)
+                    )
+                }
+            }
+
+            val refreshCount = AtomicInteger(0)
+            LocalStreamServer(
+                limiter = limiter,
+                opener = openerRange,
+                urlRefresherWithFailedUrl = { _, failed ->
+                    if (failed?.contains("expired") == true) {
+                        val c = refreshCount.incrementAndGet()
+                        delay(40L) // Hold refresh so all concurrent slices pile onto single-flight without permit deadlock
+                        "https://cdn.example.invalid/fresh-$c.flac"
+                    } else {
+                        "https://cdn.example.invalid/fresh.flac"
+                    }
+                }
+            ).use { server ->
+                val recoveredSession = MediaCacheSession(crashReg, cm2, limiter, openerRange)
+                val clamped = recoveredSession.currentCoveredIntervals()
+                assertTrue(clamped.contains(0L, 262_144L))
+                assertTrue(clamped.contains(1_048_576L, 1_150_000L))
+                assertFalse("Truncated tail beyond disk length must be discarded", clamped.contains(1_150_000L, 1_400_000L))
+                recoveredSession.close()
+
+                val crashStreamUrl = server.registerSource(crashReg, cm2)
+                val crashRead = URL(crashStreamUrl).openStream().use { it.readBytes() }
+                assertArrayEquals(fullAsset, crashRead)
+                awaitUntil { cm2.existingCachedFile("track-crash-recover") != null }
+                assertArrayEquals(fullAsset, cm2.existingCachedFile("track-crash-recover")!!.readBytes())
+
+                // 3) All concurrent slices hitting 403 simultaneously -> zero permit deadlock + single-flight refreshCount == 1
+                val saturatedLimiter = GlobalTransferLimiter(2)
+                LocalStreamServer(
+                    limiter = saturatedLimiter,
+                    opener = openerRange,
+                    urlRefresherWithFailedUrl = { _, _ ->
+                        refreshCount.incrementAndGet()
+                        delay(50L)
+                        "https://cdn.example.invalid/refreshed-ok.flac"
+                    }
+                ).use { server403 ->
+                    refreshCount.set(0)
+                    val reg403 = StreamSourceRegistration(
+                        accountHash = "acct403",
+                        trackId = "track-all-403",
+                        remoteUrl = "https://cdn.example.invalid/expired.flac",
+                        cacheDestination = cm2.cacheFile("track-all-403", "all403.flac"),
+                        expectedSize = fullAsset.size.toLong(),
+                        fileName = "all403.flac",
+                        cacheLimitBytes = 64L * 1024 * 1024,
+                        cacheThreads = 6
+                    )
+                    val url403 = server403.registerSource(reg403, cm2)
+                    val bytes403 = withTimeout(5_000L) {
+                        URL(url403).openStream().use { it.readBytes() }
+                    }
+                    assertArrayEquals(fullAsset, bytes403)
+                    assertEquals("Concurrent 403 slices must coalesce into 1 refresh", 1, refreshCount.get())
+                }
+
+                // 4) Upstream ignoring Range and returning 200 OK falls back to sequential streaming & 1.0x promotion
+                val reg200 = StreamSourceRegistration(
+                    accountHash = "acct200",
+                    trackId = "track-200-fallback",
+                    remoteUrl = "https://cdn.example.invalid/no-range.flac",
+                    cacheDestination = cm2.cacheFile("track-200-fallback", "fallback.flac"),
+                    expectedSize = fullAsset.size.toLong(),
+                    fileName = "fallback.flac",
+                    cacheLimitBytes = 64L * 1024 * 1024,
+                    cacheThreads = 4
+                )
+                val url200 = server.registerSource(reg200, cm2)
+                val bytes200 = URL(url200).openStream().use { it.readBytes() }
+                assertArrayEquals(fullAsset, bytes200)
+                awaitUntil { cm2.existingCachedFile("track-200-fallback") != null }
+                assertArrayEquals(fullAsset, cm2.existingCachedFile("track-200-fallback")!!.readBytes())
+            }
+
+            // 5) Unified quota ledger evicts inactive .sessions/ BEFORE completed LRU music, and oversized video uses <= 8 4MiB blocks
+            val quotaDir = File(tempRoot, "quota-cache")
+            val qcm = CacheManager(quotaDir)
+            val quotaLimit = 12L * 1024 * 1024 // 12 MiB
+            val musicFile = qcm.cacheFile("music-keep", "keep.flac").apply {
+                parentFile?.mkdirs()
+                writeBytes(ByteArray(5 * 1024 * 1024) { 0x11 })
+            }
+            qcm.recordCompletedFile("music-keep", musicFile, musicFile.length(), quotaLimit)
+
+            val abandonedDir = qcm.markSessionActive("abandoned-session", countsTowardQuota = true).apply { mkdirs() }
+            File(abandonedDir, "payload.part").writeBytes(ByteArray(5 * 1024 * 1024) { 0x22 })
+            qcm.markSessionInactive("abandoned-session", 5L * 1024 * 1024)
+
+            val okReserve = qcm.reserveSessionBytes("active-music", 4L * 1024 * 1024, quotaLimit, countsTowardQuota = true)
+            assertTrue(okReserve <= quotaLimit)
+            assertFalse("Inactive .sessions/ must be evicted first", abandonedDir.exists())
+            org.junit.Assert.assertNotNull("Completed LRU music file must survive when inactive session eviction suffices", qcm.existingCachedFile("music-keep"))
+            qcm.markSessionInactive("active-music", 0L)
+
+            val bigVideoSize = 40L * 1024 * 1024 // 40 MiB > 12 MiB / 2 -> 4 MiB block pool!
+            val videoOpener: UpstreamStreamOpener = { _, rangeHdr ->
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)!!
+                val resolved = parsed.resolve(bigVideoSize)!!
+                val len = (resolved.second - resolved.first + 1L).toInt()
+                val chunk = ByteArray(len) { (((resolved.first + it) * 13) and 0xFF).toByte() }
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "content-range" to "bytes ${resolved.first}-${resolved.second}/$bigVideoSize",
+                        "content-length" to len.toString()
+                    ),
+                    bodyStream = ByteArrayInputStream(chunk),
+                    totalSize = bigVideoSize,
+                    supportsRange = true
+                )
+            }
+            val videoReg = StreamSourceRegistration(
+                accountHash = "acctVid",
+                trackId = "oversized-video",
+                remoteUrl = "https://cdn.example.invalid/concert.mp4",
+                cacheDestination = qcm.cacheFile("oversized-video", "concert.mp4"),
+                expectedSize = bigVideoSize,
+                fileName = "concert.mp4",
+                cacheLimitBytes = quotaLimit,
+                cacheThreads = 4
+            )
+            MediaCacheSession(videoReg, qcm, limiter, videoOpener).use { vidSession ->
+                vidSession.attachReader(0L)
+                val readBuf = ByteArray(131_072)
+                // Read across 10 distinct 4 MiB blocks to force sliding eviction while keeping <= 8 resident blocks
+                for (blk in 0 until 10) {
+                    val off = blk * (4L * 1024 * 1024)
+                    val n = vidSession.readThroughSession(off, readBuf, 0, readBuf.size, off + readBuf.size)
+                    assertTrue(n > 0)
+                    assertEquals((((off) * 13) and 0xFF).toByte(), readBuf[0])
+                }
+                assertTrue(
+                    "Oversized video block pool must cap resident blocks at <= 8 (got ${vidSession.residentOversizedBlockCount})",
+                    vidSession.residentOversizedBlockCount <= MediaCacheSession.OVERSIZED_MAX_RESIDENT_BLOCKS
+                )
+                vidSession.detachReader()
+            }
+            org.junit.Assert.assertNotNull("Oversized streaming video must NOT evict completed music cache", qcm.existingCachedFile("music-keep"))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

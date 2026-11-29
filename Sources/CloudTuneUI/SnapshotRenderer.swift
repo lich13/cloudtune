@@ -225,12 +225,14 @@ public enum SnapshotRenderer {
         scene: SnapshotScene,
         fixture: RepresentativeFixture,
         isDark: Bool,
-        isIPad: Bool
+        isIPad: Bool,
+        expectsPresentedModalOverride: Bool? = nil,
+        configure: ((CloudTuneViewModel) -> Void)? = nil
     ) throws -> Data {
         let size = isIPad ? CGSize(width: 1194, height: 834) : CGSize(width: 393, height: 852)
         let style: UIUserInterfaceStyle = isDark ? .dark : .light
         let sizeClass: UIUserInterfaceSizeClass = isIPad ? .regular : .compact
-        IOSTabBarAppearance.apply()
+        IOSTabBarAppearance.applyIfNeeded()
 
         let previousAnimationsEnabled = UIView.areAnimationsEnabled
         UIView.setAnimationsEnabled(false)
@@ -240,6 +242,7 @@ public enum SnapshotRenderer {
 
         let vm = CloudTuneViewModel.fixture(scene: scene, fixture: fixture)
         vm.appearancePreference = isDark ? .dark : .light
+        configure?(vm)
         let rootView = IOSRootView(viewModel: vm)
             .environment(\.colorScheme, isDark ? .dark : .light)
             .environment(\.horizontalSizeClass, isIPad ? .regular : .compact)
@@ -284,7 +287,8 @@ public enum SnapshotRenderer {
         controller.view.setNeedsLayout()
         controller.view.layoutIfNeeded()
 
-        let expectsPresentedSheet = (scene == .nowPlaying) || (isIPad && scene == .settings)
+        let expectsPresentedSheet = expectsPresentedModalOverride
+            ?? ((scene == .nowPlaying) || (isIPad && scene == .settings))
         let pumpDeadline = Date().addingTimeInterval(expectsPresentedSheet ? 0.50 : 0.10)
         while Date() < pumpDeadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))

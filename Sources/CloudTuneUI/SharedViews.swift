@@ -1,6 +1,7 @@
 import AVKit
 import CloudTuneCore
 import CryptoKit
+import ImageIO
 import SwiftUI
 #if os(macOS)
 import AppKit
@@ -8,57 +9,133 @@ import AppKit
 import UIKit
 #endif
 
-private final class DecodedImageCache: @unchecked Sendable {
-    static let shared = DecodedImageCache()
+package final class DecodedImageCache: @unchecked Sendable {
+    package static let shared = DecodedImageCache()
+    package static let maxMemoryBytes = 64 * 1024 * 1024
+    package static let backdropPixelBucket = 96
 
     #if os(macOS)
     private let cache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
-        c.countLimit = 96
+        c.countLimit = 128
+        c.totalCostLimit = DecodedImageCache.maxMemoryBytes
         return c
     }()
     #elseif os(iOS)
     private let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 96
+        c.countLimit = 128
+        c.totalCostLimit = DecodedImageCache.maxMemoryBytes
         return c
     }()
     #endif
 
-    func image(for data: Data) -> Image? {
-        guard !data.isEmpty else { return nil }
-        let digest = SHA256.hash(data: data)
+    package static func pixelBucket(forPointSize pointSize: CGFloat, displayScale: CGFloat) -> Int {
+        let requestedPx = max(1, Int(ceil(pointSize * max(1.0, displayScale))))
+        if requestedPx <= 64 { return 64 }
+        if requestedPx <= 256 { return 256 }
+        return 768
+    }
+
+    private static func hexString(for digest: SHA256Digest) -> String {
         var hex = ""
-        hex.reserveCapacity(72)
+        hex.reserveCapacity(64)
         for byte in digest {
             let hi = Int(byte >> 4)
             let lo = Int(byte & 0x0F)
             hex.append(Character(UnicodeScalar(hi < 10 ? 48 + hi : 87 + hi)!))
             hex.append(Character(UnicodeScalar(lo < 10 ? 48 + lo : 87 + lo)!))
         }
-        let key = "\(data.count):\(hex)" as NSString
+        return hex
+    }
+
+    package func image(
+        for data: Data,
+        digest: SHA256Digest? = nil,
+        maxPixelSize: Int?
+    ) -> Image? {
+        guard !data.isEmpty else { return nil }
+        let resolvedDigest = digest ?? SHA256.hash(data: data)
+        let hex = Self.hexString(for: resolvedDigest)
+        let bucketTag = maxPixelSize ?? 0
+        let key = "\(data.count):\(hex):\(bucketTag)" as NSString
+
         #if os(macOS)
         if let cached = cache.object(forKey: key) {
             return Image(nsImage: cached)
         }
-        guard let decoded = NSImage(data: data) else { return nil }
-        cache.setObject(decoded, forKey: key, cost: data.count)
-        return Image(nsImage: decoded)
         #elseif os(iOS)
         if let cached = cache.object(forKey: key) {
             return Image(uiImage: cached)
         }
-        guard let decoded = UIImage(data: data) else { return nil }
-        cache.setObject(decoded, forKey: key, cost: data.count)
+        #endif
+
+        let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, srcOptions as CFDictionary) else {
+            return nil
+        }
+        let cgImage: CGImage?
+        if let bucket = maxPixelSize, bucket > 0 {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: bucket
+            ]
+            cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+        } else {
+            let fullOptions: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
+            cgImage = CGImageSourceCreateImageAtIndex(source, 0, fullOptions as CFDictionary)
+        }
+        guard let cgImage else { return nil }
+        let byteCost = max(1, cgImage.width * cgImage.height * 4)
+
+        #if os(macOS)
+        let decoded = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        cache.setObject(decoded, forKey: key, cost: byteCost)
+        return Image(nsImage: decoded)
+        #elseif os(iOS)
+        let decoded = UIImage(cgImage: cgImage)
+        cache.setObject(decoded, forKey: key, cost: byteCost)
         return Image(uiImage: decoded)
+        #else
+        return nil
+        #endif
+    }
+
+    package func cachedPixelDimensions(
+        for data: Data,
+        digest: SHA256Digest? = nil,
+        maxPixelSize: Int?
+    ) -> (width: Int, height: Int)? {
+        guard !data.isEmpty else { return nil }
+        let resolvedDigest = digest ?? SHA256.hash(data: data)
+        let hex = Self.hexString(for: resolvedDigest)
+        let key = "\(data.count):\(hex):\(maxPixelSize ?? 0)" as NSString
+        #if os(macOS)
+        guard let cached = cache.object(forKey: key),
+              let cg = cached.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return nil
+        }
+        return (cg.width, cg.height)
+        #elseif os(iOS)
+        guard let cached = cache.object(forKey: key),
+              let cg = cached.cgImage else {
+            return nil
+        }
+        return (cg.width, cg.height)
         #else
         return nil
         #endif
     }
 }
 
-private func decodePlatformImage(_ data: Data) -> Image? {
-    DecodedImageCache.shared.image(for: data)
+private func decodePlatformImage(
+    _ data: Data,
+    digest: SHA256Digest? = nil,
+    maxPixelSize: Int?
+) -> Image? {
+    DecodedImageCache.shared.image(for: data, digest: digest, maxPixelSize: maxPixelSize)
 }
 
 package struct InteractiveSurfaceButtonStyle: ButtonStyle {
@@ -184,7 +261,7 @@ package struct CloudTuneBrandMarkView: View {
         self.cornerRadius = cornerRadius ?? (size * 0.24)
     }
 
-    private static let unitEmblemPath: Path = buildUnitCloudDoubleNoteEmblem()
+    private static let unitEmblemPath: Path = Path(CloudTuneEmblemGeometry.buildUnitCGPath())
 
     package var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -293,185 +370,28 @@ package struct CloudTuneBrandMarkView: View {
         )
         .accessibilityHidden(true)
     }
-
-    private static func buildUnitCloudDoubleNoteEmblem() -> Path {
-        let artScale = 1.18
-        let transform = CGAffineTransform(scaleX: 1.0 / 1024.0, y: 1.0 / 1024.0)
-            .translatedBy(x: 512.0, y: 512.0)
-            .scaledBy(x: artScale, y: artScale)
-            .translatedBy(x: -504.0, y: -506.0)
-
-        let cgPath = CGMutablePath()
-        func mapPt(_ x: Double, _ y: Double) -> CGPoint {
-            CGPoint(x: x, y: y).applying(transform)
-        }
-        func moveTo(_ x: Double, _ y: Double) {
-            cgPath.move(to: mapPt(x, y))
-        }
-        func lineTo(_ x: Double, _ y: Double) {
-            cgPath.addLine(to: mapPt(x, y))
-        }
-        func cubicTo(_ c1x: Double, _ c1y: Double, _ c2x: Double, _ c2y: Double, _ x: Double, _ y: Double) {
-            cgPath.addCurve(to: mapPt(x, y), control1: mapPt(c1x, c1y), control2: mapPt(c2x, c2y))
-        }
-        func appendEllipticalArc(
-            cx: Double,
-            cy: Double,
-            rx: Double,
-            ry: Double,
-            phi: Double = 0.0,
-            startAngle: Double,
-            sweepAngle: Double
-        ) {
-            let segments = max(1, Int(ceil(abs(sweepAngle) / (.pi / 2.0))))
-            let step = sweepAngle / Double(segments)
-            let k = (4.0 / 3.0) * tan(step / 4.0)
-            let cp = cos(phi), sp = sin(phi)
-            func pt(_ t: Double) -> (Double, Double) {
-                let ct = cos(t), st = sin(t)
-                return (cx + rx * cp * ct - ry * sp * st, cy + rx * sp * ct + ry * cp * st)
-            }
-            func deriv(_ t: Double) -> (Double, Double) {
-                let ct = cos(t), st = sin(t)
-                return (-rx * cp * st - ry * sp * ct, -rx * sp * st + ry * cp * ct)
-            }
-            for i in 0..<segments {
-                let a = startAngle + Double(i) * step
-                let b = a + step
-                let p0 = pt(a), d0 = deriv(a)
-                let p1 = pt(b), d1 = deriv(b)
-                cubicTo(p0.0 + k * d0.0, p0.1 + k * d0.1, p1.0 - k * d1.0, p1.1 - k * d1.1, p1.0, p1.1)
-            }
-        }
-        func appendRoundedCorner(
-            from prev: (Double, Double),
-            corner: (Double, Double),
-            toward next: (Double, Double),
-            radius: Double
-        ) {
-            let v1x = prev.0 - corner.0, v1y = prev.1 - corner.1
-            let v2x = next.0 - corner.0, v2y = next.1 - corner.1
-            let len1 = hypot(v1x, v1y), len2 = hypot(v2x, v2y)
-            let u1x = v1x / len1, u1y = v1y / len1
-            let u2x = v2x / len2, u2y = v2y / len2
-            let dotVal = max(-1.0, min(1.0, u1x * u2x + u1y * u2y))
-            let halfAngle = acos(dotVal) * 0.5
-            let tanDist = radius / tan(halfAngle)
-            let t1x = corner.0 + tanDist * u1x, t1y = corner.1 + tanDist * u1y
-            let t2x = corner.0 + tanDist * u2x, t2y = corner.1 + tanDist * u2y
-            let bx = u1x + u2x, by = u1y + u2y
-            let blen = hypot(bx, by)
-            let centerDist = radius / sin(halfAngle)
-            let cx = corner.0 + centerDist * (bx / blen)
-            let cy = corner.1 + centerDist * (by / blen)
-            let a1 = atan2(t1y - cy, t1x - cx)
-            let a2 = atan2(t2y - cy, t2x - cx)
-            let sweep = atan2(sin(a2 - a1), cos(a2 - a1))
-            lineTo(t1x, t1y)
-            appendEllipticalArc(cx: cx, cy: cy, rx: radius, ry: radius, startAngle: a1, sweepAngle: sweep)
-        }
-
-        let c1 = (x: 350.0, y: 522.0, r: 64.0)
-        let c2 = (x: 436.0, y: 476.0, r: 86.0)
-        let stem1L = 518.0, stem1R = 564.0
-        let stem2L = 676.0, stem2R = 722.0
-        let floorY = 586.0
-        let floorFilletR = 20.0
-
-        let dx12 = c2.x - c1.x, dy12 = c2.y - c1.y
-        let d12 = hypot(dx12, dy12)
-        let a12 = (c1.r * c1.r - c2.r * c2.r + d12 * d12) / (2.0 * d12)
-        let h12 = sqrt(c1.r * c1.r - a12 * a12)
-        let p0x = c1.x + (a12 / d12) * dx12, p0y = c1.y + (a12 / d12) * dy12
-        let interX = p0x + h12 * (dy12 / d12)
-        let interY = p0y - h12 * (dx12 / d12)
-
-        var c1End = atan2(interY - c1.y, interX - c1.x)
-        if c1End < .pi / 2.0 { c1End += 2.0 * .pi }
-        let c1Sweep = c1End - (.pi / 2.0)
-
-        let shoulderR = 24.0
-        let sfx = stem1L - shoulderR
-        let sfDy = sqrt((c2.r + shoulderR) * (c2.r + shoulderR) - (sfx - c2.x) * (sfx - c2.x))
-        let sfy = c2.y - sfDy
-
-        var c2Start = atan2(interY - c2.y, interX - c2.x)
-        if c2Start < 0 { c2Start += 2.0 * .pi }
-        var c2End = atan2(sfy - c2.y, sfx - c2.x)
-        if c2End < c2Start { c2End += 2.0 * .pi }
-        let c2Sweep = c2End - c2Start
-        let sfStart = atan2(c2.y - sfy, c2.x - sfx)
-
-        moveTo(stem1L - floorFilletR, floorY)
-        lineTo(c1.x, floorY)
-        appendEllipticalArc(cx: c1.x, cy: c1.y, rx: c1.r, ry: c1.r, startAngle: .pi / 2.0, sweepAngle: c1Sweep)
-        appendEllipticalArc(cx: c2.x, cy: c2.y, rx: c2.r, ry: c2.r, startAngle: c2Start, sweepAngle: c2Sweep)
-        appendEllipticalArc(cx: sfx, cy: sfy, rx: shoulderR, ry: shoulderR, startAngle: sfStart, sweepAngle: -sfStart)
-
-        let beamTopL = (stem1L, 322.0)
-        let beamTopR = (stem2R, 286.0)
-        let beamSlope = (beamTopR.1 - beamTopL.1) / (beamTopR.0 - beamTopL.0)
-        let beamThickness = 58.0
-        let beamInnerL = (stem1R, beamTopL.1 + beamSlope * (stem1R - beamTopL.0) + beamThickness)
-        let beamInnerR = (stem2L, beamTopL.1 + beamSlope * (stem2L - beamTopL.0) + beamThickness)
-
-        appendRoundedCorner(from: (stem1L, sfy), corner: beamTopL, toward: beamTopR, radius: 22.0)
-        appendRoundedCorner(from: beamTopL, corner: beamTopR, toward: (stem2R, 636.0), radius: 22.0)
-
-        let rx = 60.0, ry = 43.0, phi = -20.0 * .pi / 180.0
-        let cp = cos(phi), sp = sin(phi)
-        let ax = rx * cp, bx = -ry * sp
-        let ay = rx * sp, by = ry * cp
-        let tRight = atan2(bx, ax)
-        let xMaxRel = hypot(ax, bx)
-        let yAtRightRel = ay * cos(tRight) + by * sin(tRight)
-        let stemW = stem2R - stem2L
-        let deltaT = acos((xMaxRel - stemW) / xMaxRel)
-        let tInner = tRight + (2.0 * .pi - deltaT)
-
-        let cy2 = 646.0
-        let cx2 = stem2R - xMaxRel
-        lineTo(stem2R, cy2 + yAtRightRel)
-        appendEllipticalArc(cx: cx2, cy: cy2, rx: rx, ry: ry, phi: phi, startAngle: tRight, sweepAngle: tInner - tRight)
-
-        let head2InnerY = cy2 + ay * cos(tInner) + by * sin(tInner)
-        appendRoundedCorner(from: (stem2L, head2InnerY), corner: beamInnerR, toward: beamInnerL, radius: 14.0)
-        appendRoundedCorner(from: beamInnerR, corner: beamInnerL, toward: (stem1R, 672.0), radius: 14.0)
-
-        let cy1 = 682.0
-        let cx1 = stem1R - xMaxRel
-        lineTo(stem1R, cy1 + yAtRightRel)
-        appendEllipticalArc(cx: cx1, cy: cy1, rx: rx, ry: ry, phi: phi, startAngle: tRight, sweepAngle: tInner - tRight)
-
-        lineTo(stem1L, floorY + floorFilletR)
-        appendEllipticalArc(
-            cx: stem1L - floorFilletR,
-            cy: floorY + floorFilletR,
-            rx: floorFilletR,
-            ry: floorFilletR,
-            startAngle: 0.0,
-            sweepAngle: -.pi / 2.0
-        )
-        cgPath.closeSubpath()
-        return Path(cgPath)
-    }
 }
 
 package struct ArtworkView: View {
     package let artworkData: Data?
+    package let artworkDigest: SHA256Digest?
     package let seedText: String
     package let size: CGFloat
     package let cornerRadius: CGFloat
     package let palette: CloudTunePalette
 
+    @Environment(\.displayScale) private var displayScale
+
     package init(
         artworkData: Data?,
+        artworkDigest: SHA256Digest? = nil,
         seedText: String,
         size: CGFloat,
         cornerRadius: CGFloat = 10,
         palette: CloudTunePalette
     ) {
         self.artworkData = artworkData
+        self.artworkDigest = artworkDigest
         self.seedText = seedText
         self.size = size
         self.cornerRadius = cornerRadius
@@ -504,7 +424,8 @@ package struct ArtworkView: View {
 
     package var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if let artworkData, let decoded = decodePlatformImage(artworkData) {
+        let bucket = DecodedImageCache.pixelBucket(forPointSize: size, displayScale: displayScale)
+        if let artworkData, let decoded = decodePlatformImage(artworkData, digest: artworkDigest, maxPixelSize: bucket) {
             decoded
                 .resizable()
                 .scaledToFill()
@@ -534,6 +455,7 @@ package struct ArtworkView: View {
 
 package struct ElevatedArtworkView: View {
     package let artworkData: Data?
+    package let artworkDigest: SHA256Digest?
     package let seedText: String
     package let size: CGFloat
     package let cornerRadius: CGFloat
@@ -545,6 +467,7 @@ package struct ElevatedArtworkView: View {
 
     package init(
         artworkData: Data?,
+        artworkDigest: SHA256Digest? = nil,
         seedText: String,
         size: CGFloat,
         cornerRadius: CGFloat = 16,
@@ -553,6 +476,7 @@ package struct ElevatedArtworkView: View {
         palette: CloudTunePalette
     ) {
         self.artworkData = artworkData
+        self.artworkDigest = artworkDigest
         self.seedText = seedText
         self.size = size
         self.cornerRadius = cornerRadius
@@ -570,6 +494,7 @@ package struct ElevatedArtworkView: View {
         )
         ArtworkView(
             artworkData: artworkData,
+            artworkDigest: artworkDigest,
             seedText: seedText,
             size: size,
             cornerRadius: cornerRadius,
@@ -595,17 +520,20 @@ package struct ElevatedArtworkView: View {
 
 package struct FluidArtworkBackdropView: View {
     package let artworkData: Data?
+    package let artworkDigest: SHA256Digest?
     package let artworkPalette: ArtworkPalette
     package let palette: CloudTunePalette
     package let forceDarkTheater: Bool
 
     package init(
         artworkData: Data? = nil,
+        artworkDigest: SHA256Digest? = nil,
         artworkPalette: ArtworkPalette = .emeraldStudioDefault,
         palette: CloudTunePalette,
         forceDarkTheater: Bool = false
     ) {
         self.artworkData = artworkData
+        self.artworkDigest = artworkDigest
         self.artworkPalette = artworkPalette
         self.palette = palette
         self.forceDarkTheater = forceDarkTheater
@@ -648,7 +576,12 @@ package struct FluidArtworkBackdropView: View {
                         endPoint: .bottomTrailing
                     )
 
-                    if let artworkData, let decoded = decodePlatformImage(artworkData) {
+                    if let artworkData,
+                       let decoded = decodePlatformImage(
+                           artworkData,
+                           digest: artworkDigest,
+                           maxPixelSize: DecodedImageCache.backdropPixelBucket
+                       ) {
                         decoded
                             .resizable()
                             .scaledToFill()
@@ -683,7 +616,12 @@ package struct FluidArtworkBackdropView: View {
                 } else {
                     Color(red: 0xF6 / 255.0, green: 0xF8 / 255.0, blue: 0xFA / 255.0)
 
-                    if let artworkData, let decoded = decodePlatformImage(artworkData) {
+                    if let artworkData,
+                       let decoded = decodePlatformImage(
+                           artworkData,
+                           digest: artworkDigest,
+                           maxPixelSize: DecodedImageCache.backdropPixelBucket
+                       ) {
                         decoded
                             .resizable()
                             .scaledToFill()
@@ -724,47 +662,38 @@ package struct FluidArtworkBackdropView: View {
     }
 }
 
-package struct LosslessBadge: View {
-    package let track: TrackSummary
-    package let palette: CloudTunePalette
-
-    package init(track: TrackSummary, palette: CloudTunePalette) {
-        self.track = track
-        self.palette = palette
-    }
-
-    package var body: some View {
-        if track.isLosslessAudio {
-            let label = track.fileExtensionUpper
-            Text(label)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(palette.accent)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(
-                    Capsule()
-                        .fill(palette.accentSoft)
-                )
-        }
-    }
-}
-
 package struct QualitySpecBadge: View {
     package let qualityBadge: String?
     package let track: TrackSummary?
+    package let compact: Bool
     package let palette: CloudTunePalette
 
     package init(
         qualityBadge: String? = nil,
         track: TrackSummary? = nil,
+        compact: Bool = false,
         palette: CloudTunePalette
     ) {
         self.qualityBadge = qualityBadge
         self.track = track
+        self.compact = compact
         self.palette = palette
     }
 
     private var resolvedLabel: String? {
+        if compact {
+            if let track, track.isLosslessAudio {
+                let ext = track.fileExtensionUpper
+                if !ext.isEmpty { return ext }
+            }
+            if let badge = qualityBadge?.trimmedNilIfEmpty {
+                let tail = badge.split(separator: "·").last.map {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                return (tail?.isEmpty == false) ? tail : badge
+            }
+            return nil
+        }
         if let badge = qualityBadge?.trimmedNilIfEmpty {
             return badge
         }
@@ -930,6 +859,7 @@ package struct InteractiveScrubSlider: View {
 
 package enum ScrubberLayoutStyle: Sendable {
     case macHorizontal
+    case compactStrip
     case iosStacked(fontSize: CGFloat)
 }
 
@@ -1023,6 +953,16 @@ package struct NowPlayingScrubberView: View {
                 }
                 .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 4))
             }
+
+        case .compactStrip:
+            InteractiveScrubSlider(
+                value: displayedSeconds,
+                total: timeline.duration,
+                palette: palette,
+                touchHeight: 20,
+                onPreviewChange: handlePreviewChange,
+                onSeek: commitSeek
+            )
 
         case let .iosStacked(fontSize):
             VStack(spacing: 2) {
@@ -1131,7 +1071,9 @@ package struct SyncedLyricsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(24)
         } else {
-            let activeIdx = document.activeLineIndex(at: timeline.currentTime)
+            let activeIdx: Int? = timeline.hasBoundLyrics(matching: document)
+                ? timeline.activeLyricLineIndex
+                : document.activeLineIndex(at: timeline.currentTime)
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 6 * fontScale) {
@@ -1144,9 +1086,15 @@ package struct SyncedLyricsView: View {
                     .padding(.horizontal, 12)
                 }
                 .onAppear {
+                    if !timeline.hasBoundLyrics(matching: document) {
+                        timeline.updateLyricsDocument(document)
+                    }
                     if document.isSynchronized, let activeIdx {
                         proxy.scrollTo(activeIdx, anchor: .center)
                     }
+                }
+                .onChange(of: document) { _, nextDoc in
+                    timeline.updateLyricsDocument(nextDoc)
                 }
                 .onChange(of: activeIdx) { _, nextIdx in
                     guard document.isSynchronized, let nextIdx else { return }
@@ -1217,6 +1165,258 @@ package struct SyncedLyricsView: View {
         } else {
             content
         }
+    }
+}
+
+package enum QueueSurfaceStyle: Sendable {
+    case macInspector
+    case macCompactDrawer
+    case macTheater
+    case iosPadInspector
+    case iosFullPlayer
+}
+
+package struct UpcomingQueueListView: View {
+    @Bindable package var viewModel: CloudTuneViewModel
+    package let palette: CloudTunePalette
+    package let style: QueueSurfaceStyle
+    package let showRecentlyPlayed: Bool
+    package let embedInScrollView: Bool
+
+    package init(
+        viewModel: CloudTuneViewModel,
+        palette: CloudTunePalette,
+        style: QueueSurfaceStyle,
+        showRecentlyPlayed: Bool = false,
+        embedInScrollView: Bool = true
+    ) {
+        self.viewModel = viewModel
+        self.palette = palette
+        self.style = style
+        self.showRecentlyPlayed = showRecentlyPlayed
+        self.embedInScrollView = embedInScrollView
+    }
+
+    package var body: some View {
+        let upcoming = viewModel.upcomingTracks
+        if upcoming.isEmpty && (!showRecentlyPlayed || viewModel.recentlyPlayedTracks.isEmpty) {
+            emptyState
+        } else if embedInScrollView {
+            ScrollView(.vertical, showsIndicators: style != .macTheater) {
+                rowsStack(upcoming: upcoming)
+                    .padding(scrollContentPadding)
+            }
+        } else {
+            rowsStack(upcoming: upcoming)
+        }
+    }
+
+    private var scrollContentPadding: EdgeInsets {
+        switch style {
+        case .macCompactDrawer:
+            return EdgeInsets(top: 10, leading: 10, bottom: 10, trailing: 10)
+        case .macTheater:
+            return EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0)
+        default:
+            return EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
+        }
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        switch style {
+        case .iosFullPlayer:
+            Text("待播队列暂无更多曲目")
+                .font(.system(size: 13))
+                .foregroundStyle(palette.inkTertiary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 20)
+        default:
+            VStack(spacing: 8) {
+                Image(systemName: "music.note.list")
+                    .font(.system(size: 22, weight: .light))
+                    .foregroundStyle(palette.inkTertiary)
+                Text("待播队列为空")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.inkSecondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.vertical, 20)
+        }
+    }
+
+    @ViewBuilder
+    private func rowsStack(upcoming: [TrackSummary]) -> some View {
+        let rowSpacing: CGFloat = switch style {
+        case .macCompactDrawer: 5
+        case .macTheater, .iosFullPlayer: 8
+        default: 6
+        }
+        if upcoming.count > 60 {
+            LazyVStack(alignment: .leading, spacing: rowSpacing) {
+                rowsContent(upcoming: upcoming)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: rowSpacing) {
+                rowsContent(upcoming: upcoming)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func rowsContent(upcoming: [TrackSummary]) -> some View {
+        ForEach(upcoming) { item in
+            queueRow(item: item)
+        }
+
+        if showRecentlyPlayed && !viewModel.recentlyPlayedTracks.isEmpty {
+            Text(style == .macTheater ? "最近播放" : "最近播放 (\(viewModel.recentlyPlayedTracks.count))")
+                .font(.system(size: style == .macTheater ? 13.5 : 12, weight: style == .macTheater ? .bold : .semibold).monospacedDigit())
+                .foregroundStyle(palette.inkSecondary)
+                .padding(.top, style == .macTheater ? 12 : 8)
+
+            ForEach(viewModel.recentlyPlayedTracks) { item in
+                recentRow(item: item)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func queueRow(item: TrackSummary) -> some View {
+        let isManual = viewModel.isManualUpNext(trackId: item.id)
+        let isTheater = style == .macTheater
+        let isIOS = style == .iosPadInspector || style == .iosFullPlayer
+        let artworkSize: CGFloat = switch style {
+        case .macTheater: 40
+        case .iosFullPlayer: 34
+        case .macCompactDrawer: 28
+        default: 30
+        }
+        let titleSize: CGFloat = style == .macTheater ? 14 : (style == .iosFullPlayer ? 13 : 12.5)
+        let subtitleSize: CGFloat = style == .macTheater ? 12 : (style == .iosFullPlayer ? 11.5 : 11)
+        let baseSubtitle = isIOS ? item.folderPath : item.displayAlbum
+        let prefix = (style == .macCompactDrawer || isIOS) ? "插播 · " : "手动插播 · "
+        let subtitle = isManual ? "\(prefix)\(baseSubtitle)" : baseSubtitle
+        let cornerRadius: CGFloat = style == .macTheater ? 12 : (style == .iosFullPlayer ? 11 : 8)
+        let rowFill: Color = switch style {
+        case .macTheater: Color.white.opacity(0.06)
+        case .macCompactDrawer: palette.surfacePrimary
+        case .iosPadInspector: palette.surfaceSecondary
+        case .iosFullPlayer: palette.surfacePrimary.opacity(palette.isDark ? 0.46 : 0.72)
+        case .macInspector: palette.surfaceSecondary.opacity(0.75)
+        }
+        let hoverColor: Color? = isIOS ? nil : (isTheater ? Color.white.opacity(0.08) : palette.rowHoverSurface)
+
+        HStack(spacing: isTheater || style == .iosFullPlayer ? 10 : 8) {
+            Button {
+                Task { await viewModel.playFromUpcomingQueue(item) }
+            } label: {
+                HStack(spacing: isTheater ? 12 : (style == .iosFullPlayer ? 10 : 8)) {
+                    ArtworkView(
+                        artworkData: nil,
+                        seedText: item.displayTitle,
+                        size: artworkSize,
+                        cornerRadius: isTheater ? 8 : (style == .iosFullPlayer ? 7 : 6),
+                        palette: palette
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.displayTitle)
+                            .font(.system(size: titleSize, weight: isTheater ? .semibold : .medium))
+                            .foregroundStyle(palette.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(isIOS ? .middle : .tail)
+                        Text(subtitle)
+                            .font(.system(size: subtitleSize))
+                            .foregroundStyle(isManual ? palette.accent : (isTheater ? palette.inkSecondary : palette.inkTertiary))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if isTheater || style == .iosFullPlayer {
+                        QualitySpecBadge(qualityBadge: item.qualityBadge, track: item, palette: palette)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: hoverColor, cornerRadius: cornerRadius - 2, pressScale: 0.992))
+
+            if isManual {
+                Button {
+                    viewModel.removeFromQueue(trackId: item.id)
+                } label: {
+                    if style == .iosFullPlayer {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(palette.inkTertiary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    } else {
+                        Image(systemName: "xmark")
+                            .font(.system(size: isTheater ? 11.5 : 10.5, weight: .semibold))
+                            .foregroundStyle(isTheater ? palette.inkSecondary : palette.inkTertiary)
+                            .frame(width: isTheater ? 28 : 24, height: isTheater ? 28 : 24)
+                            .background {
+                                if isTheater {
+                                    Circle().fill(Color.white.opacity(0.08))
+                                }
+                            }
+                            .contentShape(Rectangle())
+                    }
+                }
+                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: hoverColor, cornerRadius: isTheater ? 14 : 6))
+                .accessibilityLabel("移除待播")
+            }
+        }
+        .padding(.horizontal, isTheater ? 12 : (style == .iosFullPlayer ? 10 : 8))
+        .padding(.vertical, isTheater || style == .iosFullPlayer ? 8 : (style == .macCompactDrawer ? 5 : 6))
+        .background(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(rowFill)
+        )
+        .overlay {
+            if style == .iosFullPlayer {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(palette.cardBorder, lineWidth: 0.75)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func recentRow(item: TrackSummary) -> some View {
+        let isTheater = style == .macTheater
+        let hoverColor: Color? = isTheater ? Color.white.opacity(0.08) : palette.rowHoverSurface
+        Button {
+            Task { await viewModel.playTrack(item) }
+        } label: {
+            HStack(spacing: isTheater ? 12 : 8) {
+                ArtworkView(
+                    artworkData: nil,
+                    seedText: item.displayTitle,
+                    size: isTheater ? 34 : 28,
+                    cornerRadius: isTheater ? 7 : 6,
+                    palette: palette
+                )
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(item.displayTitle)
+                        .font(.system(size: isTheater ? 13 : 12, weight: .medium))
+                        .foregroundStyle(isTheater ? palette.inkPrimary.opacity(0.88) : palette.inkPrimary)
+                        .lineLimit(1)
+                    Text(item.displayAlbum)
+                        .font(.system(size: isTheater ? 11.5 : 10.5))
+                        .foregroundStyle(palette.inkTertiary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, isTheater ? 12 : 8)
+            .padding(.vertical, isTheater ? 7 : 5)
+            .background(
+                RoundedRectangle(cornerRadius: isTheater ? 10 : 8, style: .continuous)
+                    .fill(isTheater ? Color.white.opacity(0.04) : palette.surfaceSecondary.opacity(0.45))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: hoverColor, cornerRadius: isTheater ? 10 : 8, pressScale: 0.992))
     }
 }
 
@@ -1661,7 +1861,7 @@ package struct QrCodeArtworkView: View {
     }
 
     package var body: some View {
-        if let pngData, let image = decodePlatformImage(pngData) {
+        if let pngData, let image = decodePlatformImage(pngData, maxPixelSize: nil) {
             VStack(spacing: 10) {
                 image
                     .interpolation(.none)

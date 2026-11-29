@@ -2385,6 +2385,294 @@ struct CloudTuneCoreTests {
         #expect(try Data(contentsOf: exportDir2.appendingPathComponent("Recovered.flac")) == Data(repeating: 0x22, count: 32))
     }
 
+    @Test("MediaCacheSession isolates .sessions on corrupt index rebuild, clamps short crash writes, refreshes 403 single-flight without permit deadlock, falls back on 200 OK, and enforces unified quota & 4MiB oversized block pool")
+    func verifyUnifiedMediaCacheSessionRecoveryQuota403RefreshAnd200Fallback() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cloudtune-slice5-core-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let cacheDir = root.appendingPathComponent("media-cache", isDirectory: true)
+        let store1 = try CacheStore(cacheDirectory: cacheDir)
+        let completedPayload = Data((0..<1_500_000).map { UInt8(($0 * 17 + 3) & 0xFF) })
+        let completedURL = await store1.cacheFileURL(trackId: "track-completed", originalFileName: "done.flac")
+        try completedPayload.write(to: completedURL, options: .atomic)
+        _ = try await store1.recordCompletedFile(
+            trackId: "track-completed",
+            fileURL: completedURL,
+            sizeBytes: UInt64(completedPayload.count),
+            limitBytes: 64 * 1024 * 1024
+        )
+
+        // 1) Corrupt index.json rebuild MUST NEVER promote incomplete .sessions/<trackId>/ into completed cache entries
+        let partialDir = await store1.markSessionActive(trackId: "track-partial", countsTowardQuota: true)
+        try FileManager.default.createDirectory(at: partialDir, withIntermediateDirectories: true)
+        try Data(repeating: 0x42, count: 65_536).write(to: partialDir.appendingPathComponent("payload.part"), options: .atomic)
+        try Data(#"{"schemaVersion":1,"trackId":"track-partial","fileName":"p.flac","totalSize":1500000,"lastAccessedMs":1,"countsTowardQuota":true,"isOversizedBlockPool":false,"intervals":[{"start":0,"endExclusive":65536}]}"#.utf8)
+            .write(to: partialDir.appendingPathComponent("session.json"), options: .atomic)
+        await store1.markSessionInactive(trackId: "track-partial", allocatedBytes: 65_536)
+        try Data("{corrupt-index!".utf8).write(to: cacheDir.appendingPathComponent("index.json"), options: .atomic)
+
+        let store2 = try CacheStore(cacheDirectory: cacheDir)
+        #expect(await store2.existingCachedFile(trackId: "track-partial") == nil)
+        #expect(await store2.existingCachedFile(trackId: "track-completed") != nil)
+
+        // 2) Out-of-order range writes + truncated/short payload.part crash recovery -> byte-exact promotion
+        let fullAsset = Data((0..<1_600_000).map { UInt8(($0 * 29 + 11) & 0xFF) })
+        let crashSessDir = await store2.markSessionActive(trackId: "track-crash-recover", countsTowardQuota: true)
+        try FileManager.default.createDirectory(at: crashSessDir, withIntermediateDirectories: true)
+        let crashPayloadURL = crashSessDir.appendingPathComponent("payload.part")
+        FileManager.default.createFile(atPath: crashPayloadURL.path, contents: nil)
+        do {
+            let fh = try FileHandle(forUpdating: crashPayloadURL)
+            try fh.seek(toOffset: 1_048_576)
+            try fh.write(contentsOf: fullAsset.subdata(in: 1_048_576..<1_400_000))
+            try fh.seek(toOffset: 0)
+            try fh.write(contentsOf: fullAsset.subdata(in: 0..<262_144))
+            // Simulate power-loss short write leaving disk file shorter than session.json's [1_048_576, 1_400_000)
+            try fh.truncate(atOffset: 1_150_000)
+            try fh.close()
+        }
+        var savedIntervals = DisjointByteIntervals()
+        savedIntervals.insert(start: 0, endExclusive: 262_144)
+        savedIntervals.insert(start: 1_048_576, endExclusive: 1_400_000)
+        let savedMeta = MediaCacheSessionMetadata(
+            trackId: "track-crash-recover",
+            fileName: "crash.flac",
+            totalSize: UInt64(fullAsset.count),
+            supportsRange: true,
+            validator: AssetVersionValidator(etag: "\"v1\"", lastModified: nil),
+            lastAccessedMs: 1000,
+            countsTowardQuota: true,
+            isOversizedBlockPool: false,
+            intervals: savedIntervals
+        )
+        try JSONEncoder().encode(savedMeta).write(to: crashSessDir.appendingPathComponent("session.json"), options: .atomic)
+        await store2.markSessionInactive(trackId: "track-crash-recover", allocatedBytes: 0)
+
+        let fetcher = MockUpstreamFetcher { url, rangeHdr in
+            let s = url.absoluteString
+            if s.contains("expired") {
+                return (403, [:], AsyncThrowingStream { $0.finish() })
+            }
+            if s.contains("no-range") {
+                return (
+                    200,
+                    ["content-length": "\(fullAsset.count)"],
+                    AsyncThrowingStream { cont in
+                        cont.yield(fullAsset)
+                        cont.finish()
+                    }
+                )
+            }
+            let parsed = rangeHdr.flatMap { RangeHeaderValidator.parseRequestRange($0) }
+            let resolved = parsed?.resolve(totalLength: UInt64(fullAsset.count))
+                ?? (start: 0, end: UInt64(fullAsset.count - 1))
+            let slice = fullAsset.subdata(in: Int(resolved.start)..<(Int(resolved.end) + 1))
+            return (
+                206,
+                [
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/\(fullAsset.count)",
+                    "content-length": "\(slice.count)",
+                    "etag": "\"v1\""
+                ],
+                AsyncThrowingStream { cont in
+                    cont.yield(slice)
+                    cont.finish()
+                }
+            )
+        }
+
+        let crashDest = await store2.cacheFileURL(trackId: "track-crash-recover", originalFileName: "crash.flac")
+        let crashReg = StreamSourceRegistration(
+            accountHash: "acctCrash",
+            trackId: "track-crash-recover",
+            remoteURL: URL(string: "https://cdn.example.invalid/crash.flac")!,
+            cacheDestinationURL: crashDest,
+            expectedSize: UInt64(fullAsset.count),
+            fileName: "crash.flac",
+            cacheLimitBytes: 64 * 1024 * 1024,
+            cacheThreads: 4
+        )
+        let sem = GlobalTransferSemaphore(maxPermits: 4)
+        let inspectSession = try await MediaCacheSession(
+            registration: crashReg,
+            cacheStore: store2,
+            semaphore: sem,
+            fetcher: fetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        let clamped = inspectSession.currentCoveredIntervals
+        #expect(clamped.contains(start: 0, endExclusive: 262_144))
+        #expect(clamped.contains(start: 1_048_576, endExclusive: 1_150_000))
+        #expect(!clamped.contains(start: 1_150_000, endExclusive: 1_400_000))
+        inspectSession.revokeAndCancelAll()
+
+        let proxy = try StreamProxyServer(semaphore: sem, fetcher: fetcher)
+        defer {
+            Task {
+                await proxy.revokeAllSources(forAccountHash: "acctCrash")
+                await proxy.revokeAllSources(forAccountHash: "acct200")
+            }
+        }
+        let crashURL = await proxy.registerSource(crashReg, cacheStore: store2)
+        let (crashBytes, crashResp) = try await URLSession.shared.data(from: crashURL)
+        #expect((crashResp as? HTTPURLResponse)?.statusCode == 200)
+        #expect(crashBytes == fullAsset)
+        let promoteDeadline = ContinuousClock.now + .seconds(3)
+        while await store2.existingCachedFile(trackId: "track-crash-recover") == nil && ContinuousClock.now < promoteDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let promotedCrashURL = try #require(await store2.existingCachedFile(trackId: "track-crash-recover"))
+        #expect(try Data(contentsOf: promotedCrashURL) == fullAsset)
+
+        // 3) Concurrent slices hitting 403 under saturated permits -> 0 permit deadlock + single-flight refreshCount == 1
+        final class RefreshCountBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            func increment() { lock.withLock { count += 1 } }
+            func get() -> Int { lock.withLock { count } }
+        }
+        let refreshCounter = RefreshCountBox()
+        let tightSem = GlobalTransferSemaphore(maxPermits: 2)
+        let proxy403 = try StreamProxyServer(
+            semaphore: tightSem,
+            fetcher: fetcher,
+            urlRefresherWithFailedURL: { _, _ in
+                refreshCounter.increment()
+                try await Task.sleep(for: .milliseconds(50))
+                return URL(string: "https://cdn.example.invalid/refreshed.flac")!
+            }
+        )
+        defer { Task { await proxy403.revokeAllSources(forAccountHash: "acct403") } }
+        let reg403 = StreamSourceRegistration(
+            accountHash: "acct403",
+            trackId: "track-all-403",
+            remoteURL: URL(string: "https://cdn.example.invalid/expired.flac")!,
+            cacheDestinationURL: await store2.cacheFileURL(trackId: "track-all-403", originalFileName: "all403.flac"),
+            expectedSize: UInt64(fullAsset.count),
+            fileName: "all403.flac",
+            cacheLimitBytes: 64 * 1024 * 1024,
+            cacheThreads: 6
+        )
+        let url403 = await proxy403.registerSource(reg403, cacheStore: store2)
+        let (bytes403, resp403) = try await URLSession.shared.data(from: url403)
+        #expect((resp403 as? HTTPURLResponse)?.statusCode == 200)
+        #expect(bytes403 == fullAsset)
+        #expect(refreshCounter.get() == 1)
+
+        // 4) Upstream ignoring Range and returning 200 OK falls back to sequential streaming & 1.0x promotion
+        let reg200 = StreamSourceRegistration(
+            accountHash: "acct200",
+            trackId: "track-200-fallback",
+            remoteURL: URL(string: "https://cdn.example.invalid/no-range.flac")!,
+            cacheDestinationURL: await store2.cacheFileURL(trackId: "track-200-fallback", originalFileName: "fallback.flac"),
+            expectedSize: UInt64(fullAsset.count),
+            fileName: "fallback.flac",
+            cacheLimitBytes: 64 * 1024 * 1024,
+            cacheThreads: 4
+        )
+        let url200 = await proxy.registerSource(reg200, cacheStore: store2)
+        let (bytes200, resp200) = try await URLSession.shared.data(from: url200)
+        #expect((resp200 as? HTTPURLResponse)?.statusCode == 200)
+        #expect(bytes200 == fullAsset)
+        let fbDeadline = ContinuousClock.now + .seconds(3)
+        while await store2.existingCachedFile(trackId: "track-200-fallback") == nil && ContinuousClock.now < fbDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let promoted200URL = try #require(await store2.existingCachedFile(trackId: "track-200-fallback"))
+        #expect(try Data(contentsOf: promoted200URL) == fullAsset)
+
+        // 5) Unified quota ledger evicts inactive .sessions/ BEFORE completed LRU music, and oversized video uses <= 8 4MiB blocks
+        let quotaDir = root.appendingPathComponent("quota-cache", isDirectory: true)
+        let quotaStore = try CacheStore(cacheDirectory: quotaDir)
+        let quotaLimit: UInt64 = 12 * 1024 * 1024
+        let keepURL = await quotaStore.cacheFileURL(trackId: "music-keep", originalFileName: "keep.flac")
+        try Data(repeating: 0x11, count: 5 * 1024 * 1024).write(to: keepURL, options: .atomic)
+        _ = try await quotaStore.recordCompletedFile(
+            trackId: "music-keep",
+            fileURL: keepURL,
+            sizeBytes: 5 * 1024 * 1024,
+            limitBytes: quotaLimit
+        )
+        let abandonedDir = await quotaStore.markSessionActive(trackId: "abandoned-session", countsTowardQuota: true)
+        try FileManager.default.createDirectory(at: abandonedDir, withIntermediateDirectories: true)
+        try Data(repeating: 0x22, count: 5 * 1024 * 1024).write(to: abandonedDir.appendingPathComponent("payload.part"), options: .atomic)
+        await quotaStore.markSessionInactive(trackId: "abandoned-session", allocatedBytes: 5 * 1024 * 1024)
+
+        let postReserveUsage = await quotaStore.reserveSessionBytes(
+            trackId: "active-music",
+            allocatedBytes: 4 * 1024 * 1024,
+            limitBytes: quotaLimit,
+            countsTowardQuota: true
+        )
+        #expect(postReserveUsage <= quotaLimit)
+        #expect(!FileManager.default.fileExists(atPath: abandonedDir.path))
+        #expect(await quotaStore.existingCachedFile(trackId: "music-keep") != nil)
+        await quotaStore.markSessionInactive(trackId: "active-music", allocatedBytes: 0)
+
+        let bigVideoSize: UInt64 = 40 * 1024 * 1024 // 40 MiB > 12 MiB / 2 -> 4 MiB sliding block pool
+        let videoFetcher = MockUpstreamFetcher { _, rangeHdr in
+            let parsed = try #require(RangeHeaderValidator.parseRequestRange(rangeHdr))
+            let resolved = try #require(parsed.resolve(totalLength: bigVideoSize))
+            let len = Int(resolved.end - resolved.start + 1)
+            var chunk = Data(count: len)
+            chunk.withUnsafeMutableBytes { raw in
+                guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                for i in 0..<len {
+                    ptr[i] = UInt8(((resolved.start + UInt64(i)) * 13) & 0xFF)
+                }
+            }
+            return (
+                206,
+                [
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/\(bigVideoSize)",
+                    "content-length": "\(len)"
+                ],
+                AsyncThrowingStream { cont in
+                    cont.yield(chunk)
+                    cont.finish()
+                }
+            )
+        }
+        let videoReg = StreamSourceRegistration(
+            accountHash: "acctVid",
+            trackId: "oversized-video",
+            remoteURL: URL(string: "https://cdn.example.invalid/concert.mp4")!,
+            cacheDestinationURL: await quotaStore.cacheFileURL(trackId: "oversized-video", originalFileName: "concert.mp4"),
+            expectedSize: bigVideoSize,
+            fileName: "concert.mp4",
+            cacheLimitBytes: quotaLimit,
+            cacheThreads: 4
+        )
+        let vidSession = try await MediaCacheSession(
+            registration: videoReg,
+            cacheStore: quotaStore,
+            semaphore: sem,
+            fetcher: videoFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        vidSession.attachReader(initialOffset: 0)
+        for blk in 0..<10 {
+            let off = UInt64(blk) * (4 * 1024 * 1024)
+            let data = try await vidSession.readThroughSession(at: off, maxLength: 131_072, windowCapEnd: off + 131_072)
+            #expect(!data.isEmpty)
+            #expect(data[0] == UInt8((off * 13) & 0xFF))
+        }
+        #expect(vidSession.residentOversizedBlockCount <= MediaCacheSession.oversizedMaxResidentBlocks)
+        vidSession.detachReader()
+        vidSession.revokeAndCancelAll()
+        #expect(await quotaStore.existingCachedFile(trackId: "music-keep") != nil)
+    }
+
     private static func makeSyntheticPNGData(width: Int, height: Int, includeAlpha: Bool) throws -> Data {
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo: UInt32 = includeAlpha

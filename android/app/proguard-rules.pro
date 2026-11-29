@@ -3,4 +3,3 @@
 -keepattributes SourceFile,LineNumberTable
 
 -keep class com.gosu.cloudtune.media.PlaybackService { public <init>(); }
--dontwarn com.google.zxing.**

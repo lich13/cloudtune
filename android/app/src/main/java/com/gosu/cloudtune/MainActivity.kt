@@ -66,8 +66,9 @@ class MainActivity : ComponentActivity() {
 
     fun enterVideoPipMode(): Boolean {
         return runCatching {
+            val ratio = runtimeRef?.resolvedPipAspectRatio() ?: Rational(16, 9)
             val params = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(16, 9))
+                .setAspectRatio(ratio)
                 .build()
             enterPictureInPictureMode(params)
         }.getOrDefault(false)

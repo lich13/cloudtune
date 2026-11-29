@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 package struct MediaCacheSessionMetadata: Codable, Sendable {
-    package var schemaVersion: Int = 1
+    package var schemaVersion: Int
     package var trackId: String
     package var fileName: String
     package var totalSize: UInt64?
@@ -12,6 +12,30 @@ package struct MediaCacheSessionMetadata: Codable, Sendable {
     package var countsTowardQuota: Bool
     package var isOversizedBlockPool: Bool
     package var intervals: DisjointByteIntervals
+
+    package init(
+        schemaVersion: Int = 1,
+        trackId: String,
+        fileName: String,
+        totalSize: UInt64?,
+        supportsRange: Bool?,
+        validator: AssetVersionValidator?,
+        lastAccessedMs: Int64,
+        countsTowardQuota: Bool,
+        isOversizedBlockPool: Bool,
+        intervals: DisjointByteIntervals
+    ) {
+        self.schemaVersion = schemaVersion
+        self.trackId = trackId
+        self.fileName = fileName
+        self.totalSize = totalSize
+        self.supportsRange = supportsRange
+        self.validator = validator
+        self.lastAccessedMs = lastAccessedMs
+        self.countsTowardQuota = countsTowardQuota
+        self.isOversizedBlockPool = isOversizedBlockPool
+        self.intervals = intervals
+    }
 }
 
 package enum MediaCacheReadHeadOutcome: Sendable {

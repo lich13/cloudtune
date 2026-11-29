@@ -4,6 +4,38 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+#if !CLOUDTUNE_ICON_GEN_LINKED
+let scriptFileURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+let repoRootURL = scriptFileURL.deletingLastPathComponent().deletingLastPathComponent()
+let emblemSourceURL = repoRootURL.appendingPathComponent("Sources/CloudTuneCore/CloudTuneEmblemGeometry.swift")
+let tempBuildDir = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cloudtune-gen-icons-\(ProcessInfo.processInfo.globallyUniqueString)", isDirectory: true)
+try FileManager.default.createDirectory(at: tempBuildDir, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: tempBuildDir) }
+
+let tempMainURL = tempBuildDir.appendingPathComponent("main.swift")
+try FileManager.default.createSymbolicLink(at: tempMainURL, withDestinationURL: scriptFileURL)
+let tempBinURL = tempBuildDir.appendingPathComponent("generate_icons_bin")
+
+let compileProc = Process()
+compileProc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+compileProc.arguments = [
+    "swiftc", "-O", "-DCLOUDTUNE_ICON_GEN_LINKED",
+    tempMainURL.path, emblemSourceURL.path,
+    "-o", tempBinURL.path
+]
+try compileProc.run()
+compileProc.waitUntilExit()
+guard compileProc.terminationStatus == 0 else { exit(compileProc.terminationStatus) }
+
+let runProc = Process()
+runProc.executableURL = tempBinURL
+runProc.arguments = ["--repo-root", repoRootURL.path] + Array(CommandLine.arguments.dropFirst())
+try runProc.run()
+runProc.waitUntilExit()
+exit(runProc.terminationStatus)
+#else
+
 // MARK: - Deterministic Path Builder (Shared between CoreGraphics & SVG)
 
 struct PathStream {
@@ -146,102 +178,12 @@ func buildSquirclePath(rect: CGRect, radius: Double) -> PathStream {
 // Cloud × Beamed Double Eighth-Note (♫) unified emblem in 1024×1024 space
 func buildCloudDoubleNoteEmblem(transform: CGAffineTransform = .identity) -> PathStream {
     var p = PathStream(transform: transform)
-
-    // Cloud parameters: left puff C1((350, 522), r=64) + main dome C2((436, 476), r=86)
-    // Cloud flat floor at y = 586; Stem 1 x in [518, 564], Stem 2 x in [676, 722]
-    let c1 = (x: 350.0, y: 522.0, r: 64.0)
-    let c2 = (x: 436.0, y: 476.0, r: 86.0)
-    let stem1L = 518.0, stem1R = 564.0
-    let stem2L = 676.0, stem2R = 722.0
-    let floorY = 586.0
-    let floorFilletR = 20.0
-
-    // Exact upper-left intersection of C1 and C2
-    let dx12 = c2.x - c1.x, dy12 = c2.y - c1.y
-    let d12 = hypot(dx12, dy12)
-    let a12 = (c1.r * c1.r - c2.r * c2.r + d12 * d12) / (2.0 * d12)
-    let h12 = sqrt(c1.r * c1.r - a12 * a12)
-    let p0x = c1.x + (a12 / d12) * dx12, p0y = c1.y + (a12 / d12) * dy12
-    let interX = p0x + h12 * (dy12 / d12) // dy12 < 0 -> shifts left
-    let interY = p0y - h12 * (dx12 / d12) // dx12 > 0 -> shifts up
-
-    var c1End = atan2(interY - c1.y, interX - c1.x)
-    if c1End < .pi / 2.0 { c1End += 2.0 * .pi }
-    let c1Sweep = c1End - (.pi / 2.0)
-
-    // Exact concave shoulder fillet (r=24) externally tangent to C2 and tangent to x = stem1L
-    let shoulderR = 24.0
-    let sfx = stem1L - shoulderR
-    let sfDy = sqrt((c2.r + shoulderR) * (c2.r + shoulderR) - (sfx - c2.x) * (sfx - c2.x))
-    let sfy = c2.y - sfDy
-
-    var c2Start = atan2(interY - c2.y, interX - c2.x)
-    if c2Start < 0 { c2Start += 2.0 * .pi }
-    var c2End = atan2(sfy - c2.y, sfx - c2.x)
-    if c2End < c2Start { c2End += 2.0 * .pi }
-    let c2Sweep = c2End - c2Start
-
-    let sfStart = atan2(c2.y - sfy, c2.x - sfx) // points from fillet center toward C2 (> 0)
-
-    // 1. Cloud floor -> Left puff C1 -> Upper dome C2 -> Shoulder concave fillet into Stem 1
-    p.moveTo(stem1L - floorFilletR, floorY)
-    p.lineTo(c1.x, floorY)
-    p.appendEllipticalArc(cx: c1.x, cy: c1.y, rx: c1.r, ry: c1.r, startAngle: .pi / 2.0, sweepAngle: c1Sweep)
-    p.appendEllipticalArc(cx: c2.x, cy: c2.y, rx: c2.r, ry: c2.r, startAngle: c2Start, sweepAngle: c2Sweep)
-    p.appendEllipticalArc(cx: sfx, cy: sfy, rx: shoulderR, ry: shoulderR, startAngle: sfStart, sweepAngle: -sfStart)
-
-    // 2. Slanted top beam: outer top line from (stem1L, 322) to (stem2R, 286), thickness 58
-    let beamTopL = (stem1L, 322.0)
-    let beamTopR = (stem2R, 286.0)
-    let beamSlope = (beamTopR.1 - beamTopL.1) / (beamTopR.0 - beamTopL.0)
-    let beamThickness = 58.0
-    let beamInnerL = (stem1R, beamTopL.1 + beamSlope * (stem1R - beamTopL.0) + beamThickness)
-    let beamInnerR = (stem2L, beamTopL.1 + beamSlope * (stem2L - beamTopL.0) + beamThickness)
-
-    p.appendRoundedCorner(from: (stem1L, sfy), corner: beamTopL, toward: beamTopR, radius: 22.0)
-    p.appendRoundedCorner(from: beamTopL, corner: beamTopR, toward: (stem2R, 636.0), radius: 22.0)
-
-    // 3. Tilted oval note-head helper (rx=60, ry=43, phi=-20 deg)
-    let rx = 60.0, ry = 43.0, phi = -20.0 * .pi / 180.0
-    let cp = cos(phi), sp = sin(phi)
-    let ax = rx * cp, bx = -ry * sp
-    let ay = rx * sp, by = ry * cp
-    let tRight = atan2(bx, ax)
-    let xMaxRel = hypot(ax, bx)
-    let yAtRightRel = ay * cos(tRight) + by * sin(tRight)
-    // Inner stem edge at x = xRight - 46 -> X_rel = xMaxRel - 46
-    let stemW = stem2R - stem2L
-    let deltaT = acos((xMaxRel - stemW) / xMaxRel)
-    let tInner = tRight + (2.0 * .pi - deltaT) // clockwise sweep around bottom & left up to inner stem
-
-    // 4. Right note head (Head 2)
-    let cy2 = 646.0
-    let cx2 = stem2R - xMaxRel
-    p.lineTo(stem2R, cy2 + yAtRightRel)
-    p.appendEllipticalArc(cx: cx2, cy: cy2, rx: rx, ry: ry, phi: phi, startAngle: tRight, sweepAngle: tInner - tRight)
-
-    // 5. Up inner Stem 2 -> Under-beam window -> Down right Stem 1
-    let head2InnerY = cy2 + ay * cos(tInner) + by * sin(tInner)
-    p.appendRoundedCorner(from: (stem2L, head2InnerY), corner: beamInnerR, toward: beamInnerL, radius: 14.0)
-    p.appendRoundedCorner(from: beamInnerR, corner: beamInnerL, toward: (stem1R, 672.0), radius: 14.0)
-
-    // 6. Left note head (Head 1) -> Stem 1 neck -> Fillet back to cloud floor
-    let cy1 = 682.0
-    let cx1 = stem1R - xMaxRel
-    p.lineTo(stem1R, cy1 + yAtRightRel)
-    p.appendEllipticalArc(cx: cx1, cy: cy1, rx: rx, ry: ry, phi: phi, startAngle: tRight, sweepAngle: tInner - tRight)
-
-    p.lineTo(stem1L, floorY + floorFilletR)
-    p.appendEllipticalArc(
-        cx: stem1L - floorFilletR,
-        cy: floorY + floorFilletR,
-        rx: floorFilletR,
-        ry: floorFilletR,
-        startAngle: 0.0,
-        sweepAngle: -.pi / 2.0
+    CloudTuneEmblemGeometry.emitEmblem(
+        moveTo: { x, y in p.moveTo(x, y) },
+        lineTo: { x, y in p.lineTo(x, y) },
+        cubicTo: { c1x, c1y, c2x, c2y, x, y in p.cubicTo(c1x, c1y, c2x, c2y, x, y) },
+        close: { p.close() }
     )
-    p.close()
-
     return p
 }
 
@@ -625,16 +567,27 @@ func buildPureSVG() -> String {
 
 // MARK: - Main Pipeline
 
-let rootDir = URL(fileURLWithPath: #filePath)
-    .deletingLastPathComponent()
-    .deletingLastPathComponent()
+let args = Array(CommandLine.arguments.dropFirst())
+if args.contains("--verify-only") {
+    let previewSVG = buildPureSVG()
+    let previewImg = renderIconImage(pixelSize: 64, variant: .macOS)
+    guard previewSVG.contains("<svg"), previewImg.width == 64, previewImg.height == 64 else {
+        fatalError("Icon generator self-verification failed")
+    }
+    exit(0)
+}
+let rootDir: URL = {
+    if let idx = args.firstIndex(of: "--repo-root"), idx + 1 < args.count {
+        return URL(fileURLWithPath: args[idx + 1]).standardizedFileURL
+    }
+    return URL(fileURLWithPath: FileManager.default.currentDirectoryPath).standardizedFileURL
+}()
 
 let svgURL = rootDir.appendingPathComponent("Packaging/Assets/app-icon.svg")
 let icnsURL = rootDir.appendingPathComponent("Packaging/macos/AppIcon.icns")
 let iosPNGURL = rootDir.appendingPathComponent("ios/CloudTuneIOS/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png")
 
 var dumpIconsetDir: URL?
-let args = Array(CommandLine.arguments.dropFirst())
 if let idx = args.firstIndex(of: "--dump-iconset"), idx + 1 < args.count {
     dumpIconsetDir = URL(fileURLWithPath: args[idx + 1])
 }
@@ -690,3 +643,4 @@ print("Generated CloudTune Emerald Studio icons:")
 print("  SVG : \(svgURL.path)")
 print("  macOS: \(icnsURL.path)")
 print("  iOS : \(iosPNGURL.path)")
+#endif

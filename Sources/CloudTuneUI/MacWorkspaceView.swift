@@ -54,6 +54,135 @@ private extension TrackSummary {
     var modifiedSortKey: String {
         modifiedAt ?? ""
     }
+
+    var artistSortKey: String {
+        displayArtist ?? ""
+    }
+}
+
+@MainActor
+package final class MacLibrarySortCache {
+    package static var sortExecutionCountForTesting: Int = 0
+
+    private var cachedGeneration: UInt64 = .max
+    private var cachedSortOrder: [KeyPathComparator<TrackSummary>] = []
+    private var cachedRows: [TrackSummary] = []
+
+    package init() {}
+
+    func resolve(
+        tracks: [TrackSummary],
+        generation: UInt64,
+        sortOrder: [KeyPathComparator<TrackSummary>]
+    ) -> [TrackSummary] {
+        guard !tracks.isEmpty else { return [] }
+        if cachedGeneration == generation && cachedSortOrder == sortOrder {
+            return cachedRows
+        }
+        Self.sortExecutionCountForTesting &+= 1
+        let sorted = tracks.sorted(using: sortOrder)
+        cachedGeneration = generation
+        cachedSortOrder = sortOrder
+        cachedRows = sorted
+        return sorted
+    }
+}
+
+private struct SidebarTransferCountBadge: View {
+    let progress: TransferProgressState
+    let palette: CloudTunePalette
+
+    var body: some View {
+        let count = progress.snapshot.items.count
+        if count > 0 {
+            Text("\(count)")
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(palette.accent)
+        }
+    }
+}
+
+private struct TransfersHeaderSubtitleView: View {
+    let progress: TransferProgressState
+    let exportFolderName: String?
+    let palette: CloudTunePalette
+
+    var body: some View {
+        Text("实时速率 \(CloudTuneFormatters.formatBytes(progress.snapshot.totalSpeedBytesPerSecond))/s · 导出目录 \(exportFolderName ?? "未指定")")
+            .font(.system(size: 12).monospacedDigit())
+            .foregroundStyle(palette.inkTertiary)
+            .lineLimit(1)
+    }
+}
+
+private struct MacTransfersWorkspacePaneView: View {
+    @Bindable var viewModel: CloudTuneViewModel
+    let progress: TransferProgressState
+    let palette: CloudTunePalette
+    let onPickDirectoryAndResume: (String) -> Void
+
+    var body: some View {
+        let items = progress.snapshot.items
+        let downloads = items.filter { $0.kind == "download" }
+        let streamCaches = items.filter { $0.kind != "download" }
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if items.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "arrow.up.arrow.down.circle")
+                            .font(.system(size: 32, weight: .light))
+                            .foregroundStyle(palette.inkTertiary)
+                        Text("当前没有传输任务")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(palette.inkPrimary)
+                        Text("从「曲库」右键导出，或在「云盘」点击整夹下载后在此查看实时分片进度。")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.inkTertiary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 48)
+                } else {
+                    if !downloads.isEmpty {
+                        Text("导出下载 (\(downloads.count))")
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(palette.inkTertiary)
+                        VStack(spacing: 8) {
+                            ForEach(downloads) { item in
+                                TransferRowCardView(
+                                    item: item,
+                                    palette: palette,
+                                    onPause: { Task { await viewModel.pauseTransfer(item.id) } },
+                                    onResume: { Task { await viewModel.resumeTransfer(item.id) } },
+                                    onPickDirectoryAndResume: { onPickDirectoryAndResume(item.id) },
+                                    onDelete: { Task { await viewModel.deleteTransfer(item.id) } }
+                                )
+                            }
+                        }
+                    }
+
+                    if !streamCaches.isEmpty {
+                        Text("流式写穿与预取缓存 (\(streamCaches.count))")
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(palette.inkTertiary)
+                            .padding(.top, 6)
+                        VStack(spacing: 8) {
+                            ForEach(streamCaches) { item in
+                                TransferRowCardView(
+                                    item: item,
+                                    palette: palette,
+                                    onPause: {},
+                                    onResume: {},
+                                    onDelete: {}
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(18)
+        }
+    }
 }
 
 package struct MacWorkspaceView: View {
@@ -63,8 +192,11 @@ package struct MacWorkspaceView: View {
     @State private var selectedTrackIDs: Set<TrackSummary.ID> = []
     @State private var expandedAlbumID: String?
     @State private var sortOrder: [KeyPathComparator<TrackSummary>] = [
-        .init(\.name, order: .forward)
+        .init(\.displayTitle, order: .forward)
     ]
+    @State private var sortCache = MacLibrarySortCache()
+    @State private var scrollToTrackTrigger: Int = 0
+    @State private var pendingScrollTrackId: TrackSummary.ID?
     @FocusState private var isSearchFocused: Bool
 
     package init(viewModel: CloudTuneViewModel) {
@@ -80,7 +212,11 @@ package struct MacWorkspaceView: View {
     }
 
     private var sortedVisibleTracks: [TrackSummary] {
-        viewModel.visibleTracks.sorted(using: sortOrder)
+        sortCache.resolve(
+            tracks: viewModel.visibleTracks,
+            generation: viewModel.visibleTracksGeneration,
+            sortOrder: sortOrder
+        )
     }
 
     private var sidebarModules: [ModuleTab] {
@@ -164,6 +300,8 @@ package struct MacWorkspaceView: View {
                 viewModel.searchQuery = ""
             }
             selectedTrackIDs = [curId]
+            pendingScrollTrackId = curId
+            scrollToTrackTrigger &+= 1
         }
         .sheet(isPresented: $viewModel.isShowingWebLoginSheet) {
             TianyiWebLoginSheet(viewModel: viewModel)
@@ -278,8 +416,22 @@ package struct MacWorkspaceView: View {
                             }
                         }
                         if viewModel.canRetryStoredSessionRestore {
-                            SecondaryActionButton("重试恢复登录", systemImage: "arrow.clockwise", palette: palette) {
+                            SecondaryActionButton(
+                                "重试恢复登录",
+                                systemImage: "arrow.clockwise",
+                                palette: palette,
+                                isDisabled: viewModel.isBootstrapping || viewModel.busyLabel != nil
+                            ) {
                                 Task { await viewModel.retrySessionRestore() }
+                            }
+                        } else if viewModel.credentialIssue != nil {
+                            SecondaryActionButton(
+                                "重试读取钥匙串",
+                                systemImage: "key.fill",
+                                palette: palette,
+                                isDisabled: viewModel.isBootstrapping || viewModel.busyLabel != nil
+                            ) {
+                                Task { await viewModel.bootstrap(userInitiatedKeychainRetry: true) }
                             }
                         }
                     }
@@ -398,10 +550,8 @@ package struct MacWorkspaceView: View {
                             Text("\(viewModel.tracks.count)")
                                 .font(.system(size: 11, weight: .medium).monospacedDigit())
                                 .foregroundStyle(palette.inkTertiary)
-                        } else if tab == .transfers && !viewModel.transferSnapshot.items.isEmpty {
-                            Text("\(viewModel.transferSnapshot.items.count)")
-                                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                .foregroundStyle(palette.accent)
+                        } else if tab == .transfers {
+                            SidebarTransferCountBadge(progress: viewModel.transferProgress, palette: palette)
                         }
                     }
                     .padding(.horizontal, 10)
@@ -482,20 +632,29 @@ package struct MacWorkspaceView: View {
                 Text(effectiveTitle)
                     .font(.system(size: 18, weight: .bold))
                     .foregroundStyle(palette.inkPrimary)
-                let subtitle: String = switch viewModel.activeModule {
+                switch viewModel.activeModule {
                 case .music, .settings:
-                    "\(viewModel.committedSettings.musicFolder?.name ?? "尚未设置音乐目录") · 共 \(viewModel.visibleTracks.count) 首 · 缓存 \(CloudTuneFormatters.formatBytes(viewModel.cacheUsageBytes))"
+                    Text("\(viewModel.committedSettings.musicFolder?.name ?? "尚未设置音乐目录") · 共 \(viewModel.visibleTracks.count) 首 · 缓存 \(CloudTuneFormatters.formatBytes(viewModel.cacheUsageBytes))")
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(palette.inkTertiary)
+                        .lineLimit(1)
                 case .video:
-                    "\(viewModel.videoBrowser.payload?.currentFolderName ?? Cloud189Constants.rootFolderName) · \(viewModel.videoBrowser.payload?.videoFiles.count ?? 0) 个视频"
+                    Text("\(viewModel.videoBrowser.payload?.currentFolderName ?? Cloud189Constants.rootFolderName) · \(viewModel.videoBrowser.payload?.videoFiles.count ?? 0) 个视频")
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(palette.inkTertiary)
+                        .lineLimit(1)
                 case .cloud:
-                    "\(viewModel.cloudBrowser.payload?.currentFolderName ?? Cloud189Constants.rootFolderName) · \(viewModel.cloudBrowser.payload?.folders.count ?? 0) 个文件夹 · \(viewModel.downloadableBrowserFiles.count) 个文件"
+                    Text("\(viewModel.cloudBrowser.payload?.currentFolderName ?? Cloud189Constants.rootFolderName) · \(viewModel.cloudBrowser.payload?.folders.count ?? 0) 个文件夹 · \(viewModel.downloadableBrowserFiles.count) 个文件")
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(palette.inkTertiary)
+                        .lineLimit(1)
                 case .transfers:
-                    "实时速率 \(CloudTuneFormatters.formatBytes(viewModel.transferSnapshot.totalSpeedBytesPerSecond))/s · 导出目录 \(viewModel.committedSettings.exportFolderDisplayName ?? "未指定")"
+                    TransfersHeaderSubtitleView(
+                        progress: viewModel.transferProgress,
+                        exportFolderName: viewModel.committedSettings.exportFolderDisplayName,
+                        palette: palette
+                    )
                 }
-                Text(subtitle)
-                    .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(palette.inkTertiary)
-                    .lineLimit(1)
             }
 
             Spacer(minLength: 12)
@@ -711,42 +870,53 @@ package struct MacWorkspaceView: View {
         } else if viewModel.libraryViewMode == .albums {
             albumsGridPane(palette: palette)
         } else {
-            Table(rows, selection: $selectedTrackIDs, sortOrder: $sortOrder) {
-                TableColumn("曲目", value: \.name) { track in
-                    let isCurrent = track.id == viewModel.currentTrackId
-                    HStack(spacing: 10) {
-                        ArtworkView(
-                            artworkData: isCurrent ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                            seedText: track.displayTitle,
-                            size: 28,
-                            cornerRadius: 6,
-                            palette: palette
-                        )
-                        if isCurrent {
-                            Image(systemName: viewModel.isPlaying ? "speaker.wave.2.fill" : "pause.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.accent)
+            ScrollViewReader { tableProxy in
+                Table(rows, selection: $selectedTrackIDs, sortOrder: $sortOrder) {
+                    TableColumn("曲目", value: \.displayTitle) { track in
+                        let isCurrent = track.id == viewModel.currentTrackId
+                        HStack(spacing: 10) {
+                            ArtworkView(
+                                artworkData: isCurrent ? viewModel.nowPlayingMetadata?.artworkData : nil,
+                                artworkDigest: isCurrent ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
+                                seedText: track.displayTitle,
+                                size: 28,
+                                cornerRadius: 6,
+                                palette: palette
+                            )
+                            if isCurrent {
+                                Image(systemName: viewModel.isPlaying ? "speaker.wave.2.fill" : "pause.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.accent)
+                            }
+                            Text(track.displayTitle)
+                                .font(.system(size: 13, weight: isCurrent ? .semibold : .regular))
+                                .foregroundStyle(isCurrent ? palette.accent : palette.inkPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            QualitySpecBadge(qualityBadge: track.qualityBadge, track: track, palette: palette)
+                            Spacer(minLength: 4)
                         }
-                        Text(track.displayTitle)
-                            .font(.system(size: 13, weight: isCurrent ? .semibold : .regular))
-                            .foregroundStyle(isCurrent ? palette.accent : palette.inkPrimary)
+                        .padding(.vertical, 2)
+                    }
+                    .width(min: 220, ideal: 340)
+
+                    TableColumn("歌手", value: \.artistSortKey) { track in
+                        Text(track.displayArtist ?? "—")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.inkSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .width(min: 100, ideal: 150, max: 220)
+
+                    TableColumn("所属目录", value: \.folderPath) { track in
+                        Text(track.folderPath)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.inkSecondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        QualitySpecBadge(qualityBadge: track.qualityBadge, track: track, palette: palette)
-                        Spacer(minLength: 4)
                     }
-                    .padding(.vertical, 2)
-                }
-                .width(min: 280, ideal: 420)
-
-                TableColumn("所属目录", value: \.folderPath) { track in
-                    Text(track.folderPath)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(palette.inkSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .width(min: 160, ideal: 240)
+                    .width(min: 120, ideal: 190)
 
                 TableColumn("大小", value: \.sizeBytes) { track in
                     Text(CloudTuneFormatters.formatBytes(track.sizeBytes))
@@ -832,6 +1002,21 @@ package struct MacWorkspaceView: View {
                     Task { await viewModel.playTrack(found) }
                 }
             }
+                .onAppear {
+                    if let target = pendingScrollTrackId {
+                        pendingScrollTrackId = nil
+                        tableProxy.scrollTo(target, anchor: .center)
+                    }
+                }
+                .onChange(of: scrollToTrackTrigger) { _, _ in
+                    if let target = pendingScrollTrackId {
+                        pendingScrollTrackId = nil
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            tableProxy.scrollTo(target, anchor: .center)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -850,7 +1035,7 @@ package struct MacWorkspaceView: View {
                     spacing: 20
                 ) {
                     ForEach(albums) { album in
-                        let isCurrentAlbum = album.tracks.contains { $0.id == viewModel.currentTrackId }
+                        let isCurrentAlbum = viewModel.currentTrackId.map { album.containsTrack(id: $0) } ?? false
                         MacAlbumGridCard(
                             album: album,
                             artworkData: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkData : nil,
@@ -1175,69 +1360,19 @@ package struct MacWorkspaceView: View {
 
     @ViewBuilder
     private func transfersWorkspacePane(palette: CloudTunePalette) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                if viewModel.transferSnapshot.items.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "arrow.up.arrow.down.circle")
-                            .font(.system(size: 32, weight: .light))
-                            .foregroundStyle(palette.inkTertiary)
-                        Text("当前没有传输任务")
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundStyle(palette.inkPrimary)
-                        Text("从「曲库」右键导出，或在「云盘」点击整夹下载后在此查看实时分片进度。")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(palette.inkTertiary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 48)
-                } else {
-                    if !viewModel.downloadTransfers.isEmpty {
-                        Text("导出下载 (\(viewModel.downloadTransfers.count))")
-                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(palette.inkTertiary)
-                        VStack(spacing: 8) {
-                            ForEach(viewModel.downloadTransfers) { item in
-                                TransferRowCardView(
-                                    item: item,
-                                    palette: palette,
-                                    onPause: { Task { await viewModel.pauseTransfer(item.id) } },
-                                    onResume: { Task { await viewModel.resumeTransfer(item.id) } },
-                                    onPickDirectoryAndResume: {
-                                        Task {
-                                            if let dir = await pickDirectoryViaOpenPanel(),
-                                               await viewModel.saveExportDirectoryBookmark(dir) {
-                                                await viewModel.resumeTransfer(item.id, explicitDirectoryURL: dir)
-                                            }
-                                        }
-                                    },
-                                    onDelete: { Task { await viewModel.deleteTransfer(item.id) } }
-                                )
-                            }
-                        }
-                    }
-
-                    if !viewModel.activeStreamAndCacheTransfers.isEmpty {
-                        Text("流式写穿与预取缓存 (\(viewModel.activeStreamAndCacheTransfers.count))")
-                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(palette.inkTertiary)
-                            .padding(.top, 6)
-                        VStack(spacing: 8) {
-                            ForEach(viewModel.activeStreamAndCacheTransfers) { item in
-                                TransferRowCardView(
-                                    item: item,
-                                    palette: palette,
-                                    onPause: {},
-                                    onResume: {},
-                                    onDelete: {}
-                                )
-                            }
-                        }
+        MacTransfersWorkspacePaneView(
+            viewModel: viewModel,
+            progress: viewModel.transferProgress,
+            palette: palette,
+            onPickDirectoryAndResume: { taskId in
+                Task {
+                    if let dir = await pickDirectoryViaOpenPanel(),
+                       await viewModel.saveExportDirectoryBookmark(dir) {
+                        await viewModel.resumeTransfer(taskId, explicitDirectoryURL: dir)
                     }
                 }
             }
-            .padding(18)
-        }
+        )
     }
 
     @ViewBuilder
@@ -1373,6 +1508,7 @@ package struct MacWorkspaceView: View {
                     VStack(spacing: 10) {
                         ArtworkView(
                             artworkData: viewModel.nowPlayingMetadata?.artworkData,
+                            artworkDigest: viewModel.nowPlayingMetadata?.artworkDigest,
                             seedText: title,
                             size: 168,
                             cornerRadius: 15,
@@ -1402,6 +1538,7 @@ package struct MacWorkspaceView: View {
                     HStack(spacing: 10) {
                         ArtworkView(
                             artworkData: viewModel.nowPlayingMetadata?.artworkData,
+                            artworkDigest: viewModel.nowPlayingMetadata?.artworkDigest,
                             seedText: title,
                             size: 44,
                             cornerRadius: 9,
@@ -1462,103 +1599,12 @@ package struct MacWorkspaceView: View {
                     }
                 }
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(viewModel.upcomingTracks) { item in
-                            let isManual = viewModel.isManualUpNext(trackId: item.id)
-                            HStack(spacing: 8) {
-                                Button {
-                                    Task { await viewModel.playFromUpcomingQueue(item) }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        ArtworkView(
-                                            artworkData: nil,
-                                            seedText: item.displayTitle,
-                                            size: 30,
-                                            cornerRadius: 6,
-                                            palette: palette
-                                        )
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(item.displayTitle)
-                                                .font(.system(size: 12.5, weight: .medium))
-                                                .foregroundStyle(palette.inkPrimary)
-                                                .lineLimit(1)
-                                                .truncationMode(.tail)
-                                            Text(isManual ? "手动插播 · \(item.displayAlbum)" : item.displayAlbum)
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(isManual ? palette.accent : palette.inkTertiary)
-                                                .lineLimit(1)
-                                        }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 6, pressScale: 0.992))
-
-                                if isManual {
-                                    Button {
-                                        viewModel.removeFromQueue(trackId: item.id)
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 10.5, weight: .semibold))
-                                            .foregroundStyle(palette.inkTertiary)
-                                            .frame(width: 24, height: 24)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 6))
-                                }
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(palette.surfaceSecondary.opacity(0.75))
-                            )
-                        }
-
-                        if !viewModel.recentlyPlayedTracks.isEmpty {
-                            Text("最近播放 (\(viewModel.recentlyPlayedTracks.count))")
-                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(palette.inkSecondary)
-                                .padding(.top, 8)
-
-                            ForEach(viewModel.recentlyPlayedTracks) { item in
-                                Button {
-                                    Task { await viewModel.playTrack(item) }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        ArtworkView(
-                                            artworkData: nil,
-                                            seedText: item.displayTitle,
-                                            size: 28,
-                                            cornerRadius: 6,
-                                            palette: palette
-                                        )
-                                        VStack(alignment: .leading, spacing: 1.5) {
-                                            Text(item.displayTitle)
-                                                .font(.system(size: 12, weight: .medium))
-                                                .foregroundStyle(palette.inkPrimary)
-                                                .lineLimit(1)
-                                            Text(item.displayAlbum)
-                                                .font(.system(size: 10.5))
-                                                .foregroundStyle(palette.inkTertiary)
-                                                .lineLimit(1)
-                                        }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .fill(palette.surfaceSecondary.opacity(0.45))
-                                    )
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 8, pressScale: 0.992))
-                            }
-                        }
-                    }
-                }
+                UpcomingQueueListView(
+                    viewModel: viewModel,
+                    palette: palette,
+                    style: .macInspector,
+                    showRecentlyPlayed: true
+                )
             }
         }
         .padding(14)

@@ -61,6 +61,7 @@ package struct MacFullScreenPlayerView: View {
             ZStack {
                 FluidArtworkBackdropView(
                     artworkData: viewModel.nowPlayingMetadata?.artworkData,
+                    artworkDigest: viewModel.nowPlayingMetadata?.artworkDigest,
                     artworkPalette: viewModel.artworkPalette,
                     palette: palette,
                     forceDarkTheater: true
@@ -280,6 +281,7 @@ package struct MacFullScreenPlayerView: View {
             VStack(spacing: 20) {
                 ElevatedArtworkView(
                     artworkData: viewModel.nowPlayingMetadata?.artworkData,
+                    artworkDigest: viewModel.nowPlayingMetadata?.artworkDigest,
                     seedText: title,
                     size: artworkSide,
                     cornerRadius: 24,
@@ -355,6 +357,7 @@ package struct MacFullScreenPlayerView: View {
 
             ElevatedArtworkView(
                 artworkData: viewModel.nowPlayingMetadata?.artworkData,
+                artworkDigest: viewModel.nowPlayingMetadata?.artworkDigest,
                 seedText: title,
                 size: artworkSide,
                 cornerRadius: 26,
@@ -517,103 +520,12 @@ package struct MacFullScreenPlayerView: View {
                 }
             }
 
-            ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(viewModel.upcomingTracks) { item in
-                        let isManual = viewModel.isManualUpNext(trackId: item.id)
-                        HStack(spacing: 10) {
-                            Button {
-                                Task { await viewModel.playFromUpcomingQueue(item) }
-                            } label: {
-                                HStack(spacing: 12) {
-                                    ArtworkView(
-                                        artworkData: nil,
-                                        seedText: item.displayTitle,
-                                        size: 40,
-                                        cornerRadius: 8,
-                                        palette: palette
-                                    )
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.displayTitle)
-                                            .font(.system(size: 14, weight: .semibold))
-                                            .foregroundStyle(palette.inkPrimary)
-                                            .lineLimit(1)
-                                        Text(isManual ? "手动插播 · \(item.displayAlbum)" : item.displayAlbum)
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(isManual ? palette.accent : palette.inkSecondary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer(minLength: 6)
-                                    QualitySpecBadge(qualityBadge: item.qualityBadge, track: item, palette: palette)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.08), cornerRadius: 10))
-
-                            if isManual {
-                                theaterIconButton(
-                                    systemImage: "xmark",
-                                    help: "移除插播",
-                                    size: 28,
-                                    fontSize: 11.5,
-                                    palette: palette
-                                ) {
-                                    viewModel.removeFromQueue(trackId: item.id)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(Color.white.opacity(0.06))
-                        )
-                    }
-
-                    if !viewModel.recentlyPlayedTracks.isEmpty {
-                        Text("最近播放")
-                            .font(.system(size: 13.5, weight: .bold))
-                            .foregroundStyle(palette.inkSecondary)
-                            .padding(.top, 12)
-
-                        ForEach(viewModel.recentlyPlayedTracks) { item in
-                            Button {
-                                Task { await viewModel.playTrack(item) }
-                            } label: {
-                                HStack(spacing: 12) {
-                                    ArtworkView(
-                                        artworkData: nil,
-                                        seedText: item.displayTitle,
-                                        size: 34,
-                                        cornerRadius: 7,
-                                        palette: palette
-                                    )
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.displayTitle)
-                                            .font(.system(size: 13, weight: .medium))
-                                            .foregroundStyle(palette.inkPrimary.opacity(0.88))
-                                            .lineLimit(1)
-                                        Text(item.displayAlbum)
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(palette.inkTertiary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(Color.white.opacity(0.04))
-                                )
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.08), cornerRadius: 10))
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
-            }
+            UpcomingQueueListView(
+                viewModel: viewModel,
+                palette: palette,
+                style: .macTheater,
+                showRecentlyPlayed: true
+            )
         }
         .padding(20)
         .background(

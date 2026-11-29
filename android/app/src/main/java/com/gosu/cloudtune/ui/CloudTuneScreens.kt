@@ -6,7 +6,9 @@ import android.content.Intent
 import android.media.MediaRouter2
 import android.os.Build
 import android.provider.Settings
+import android.view.SurfaceView
 import android.webkit.CookieManager
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -65,6 +67,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -91,8 +95,10 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -130,7 +136,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.PlayerView
 import com.gosu.cloudtune.core.AppearanceMode
 import com.gosu.cloudtune.core.BreadcrumbItem
 import com.gosu.cloudtune.core.BrowserPaneState
@@ -147,6 +152,9 @@ import com.gosu.cloudtune.media.ArtworkRGBColor
 import com.gosu.cloudtune.media.LyricsDocument
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+
+internal var nowPlayingSheetRecomposeCountForTesting: Int = 0
 
 private val PhonePrimaryTabs = listOf(ModuleTab.MUSIC, ModuleTab.VIDEO, ModuleTab.CLOUD, ModuleTab.TRANSFERS)
 
@@ -347,19 +355,24 @@ private fun NeutralOutlineButton(
     text: String,
     modifier: Modifier = Modifier,
     isActive: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     val colors = LocalCloudTuneColors.current
     val bg = if (isActive) colors.rowActiveSurface else colors.surfaceSecondary
     val border = if (isActive) colors.rowActiveBorder else colors.separator
-    val fg = if (isActive) colors.accent else colors.inkPrimary
+    val fg = when {
+        !enabled -> colors.inkTertiary.copy(alpha = 0.5f)
+        isActive -> colors.accent
+        else -> colors.inkPrimary
+    }
     Box(
         modifier = modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(bg)
             .border(1.dp, border, RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -479,54 +492,35 @@ fun CloudTuneBrandMark(
 }
 
 @Composable
-private fun LosslessTag(track: TrackSummary?) {
-    val explicitBadge = track?.qualityBadge?.trim()?.takeIf { it.isNotEmpty() }
-    val label = when {
-        explicitBadge != null -> track.fileExtensionUpper.ifEmpty { "HI-RES" }
-        track != null && track.isLosslessAudio -> track.fileExtensionUpper
-        else -> return
-    }
-    val colors = LocalCloudTuneColors.current
-    Box(
-        modifier = Modifier
-            .clip(CircleShape)
-            .background(colors.accentSoft)
-            .padding(horizontal = 7.dp, vertical = 2.dp)
-    ) {
-        Text(
-            text = label,
-            color = colors.accent,
-            fontSize = 10.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            softWrap = false
-        )
-    }
-}
-
-@Composable
 private fun AudioQualityCapsule(
     qualityBadge: String?,
-    track: TrackSummary?
+    track: TrackSummary?,
+    compact: Boolean = false
 ) {
-    val label = qualityBadge?.trim()?.takeIf { it.isNotEmpty() }
-        ?: track?.qualityBadge?.trim()?.takeIf { it.isNotEmpty() }
-        ?: track?.takeIf { it.isLosslessAudio }?.fileExtensionUpper
-        ?: return
+    val label = if (compact) {
+        track?.takeIf { it.isLosslessAudio }?.fileExtensionUpper
+            ?: qualityBadge?.substringAfterLast('·')?.trim()?.takeIf { it.isNotEmpty() }
+    } else {
+        qualityBadge?.trim()?.takeIf { it.isNotEmpty() }
+            ?: track?.qualityBadge?.trim()?.takeIf { it.isNotEmpty() }
+            ?: track?.takeIf { it.isLosslessAudio }?.fileExtensionUpper
+    } ?: return
     val colors = LocalCloudTuneColors.current
     Box(
         modifier = Modifier
             .clip(CircleShape)
             .background(colors.accentSoft)
             .border(0.5.dp, colors.rowActiveBorder, CircleShape)
-            .padding(horizontal = 9.dp, vertical = 3.dp)
+            .padding(
+                horizontal = if (compact) 7.dp else 9.dp,
+                vertical = if (compact) 2.dp else 3.dp
+            )
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall.tabularNums(),
             color = colors.accent,
-            fontSize = 10.5.sp,
+            fontSize = if (compact) 10.sp else 10.5.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
@@ -540,69 +534,81 @@ private fun AudioQualityCapsule(
 private fun MineralArtworkCover(
     bitmap: android.graphics.Bitmap?,
     seedText: String,
-    size: Dp,
+    size: Dp = 44.dp,
     cornerRadius: Dp = 12.dp,
-    isVideo: Boolean = false
+    isVideo: Boolean = false,
+    fillAspectSquare: Boolean = false,
+    isActiveBorder: Boolean = false,
+    overlay: (@Composable androidx.compose.foundation.layout.BoxScope.() -> Unit)? = null
 ) {
     val colors = LocalCloudTuneColors.current
     val shape = RoundedCornerShape(cornerRadius)
-    if (bitmap != null) {
-        val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
-        Image(
-            bitmap = imageBitmap,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .size(size)
-                .clip(shape)
-                .border(0.5.dp, colors.separator, shape)
-        )
+    val borderColor = if (isActiveBorder) colors.rowActiveBorder else colors.separator
+    val boxSizingModifier = if (fillAspectSquare) {
+        Modifier.fillMaxWidth().aspectRatio(1f)
     } else {
-        val bucket = (seedText.hashCode() and 0x7FFFFFFF) % 4
-        val tonePair = if (colors.isDark) {
-            when (bucket) {
-                0 -> Color(0xFF223730) to Color(0xFF172526)
-                1 -> Color(0xFF232F3A) to Color(0xFF171E28)
-                2 -> Color(0xFF2C302D) to Color(0xFF1C2020)
-                else -> Color(0xFF243433) to Color(0xFF182224)
-            }
-        } else {
-            when (bucket) {
-                0 -> Color(0xFFDCEBE6) to Color(0xFFCCE0DA)
-                1 -> Color(0xFFDDE5EE) to Color(0xFFCFD9E6)
-                2 -> Color(0xFFE4E7E3) to Color(0xFFD6DBD5)
-                else -> Color(0xFFD9E7E5) to Color(0xFFCADCD9)
-            }
+        Modifier.size(size)
+    }
+    val bucket = (seedText.hashCode() and 0x7FFFFFFF) % 4
+    val tonePair = if (colors.isDark) {
+        when (bucket) {
+            0 -> Color(0xFF223730) to Color(0xFF172526)
+            1 -> Color(0xFF232F3A) to Color(0xFF171E28)
+            2 -> Color(0xFF2C302D) to Color(0xFF1C2020)
+            else -> Color(0xFF243433) to Color(0xFF182224)
         }
-        Box(
-            modifier = Modifier
-                .size(size)
-                .clip(shape)
-                .background(Brush.linearGradient(listOf(tonePair.first, tonePair.second)))
-                .border(0.5.dp, colors.separator, shape),
-            contentAlignment = Alignment.Center
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val rOuter = this.size.minDimension * 0.32f
-                val rInner = this.size.minDimension * 0.19f
-                drawCircle(
-                    color = colors.accent.copy(alpha = if (colors.isDark) 0.34f else 0.24f),
-                    radius = rOuter,
-                    style = Stroke(width = 2.dp.toPx())
-                )
-                drawCircle(
-                    color = colors.accent.copy(alpha = if (colors.isDark) 0.22f else 0.16f),
-                    radius = rInner,
-                    style = Stroke(width = 1.dp.toPx())
-                )
-            }
-            Icon(
-                imageVector = if (isVideo) AppIcons.Video else AppIcons.Music,
+    } else {
+        when (bucket) {
+            0 -> Color(0xFFDCEBE6) to Color(0xFFCCE0DA)
+            1 -> Color(0xFFDDE5EE) to Color(0xFFCFD9E6)
+            2 -> Color(0xFFE4E7E3) to Color(0xFFD6DBD5)
+            else -> Color(0xFFD9E7E5) to Color(0xFFCADCD9)
+        }
+    }
+    Box(
+        modifier = boxSizingModifier
+            .clip(shape)
+            .border(0.5.dp, borderColor, shape),
+        contentAlignment = Alignment.Center
+    ) {
+        if (bitmap != null) {
+            val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
+            Image(
+                bitmap = imageBitmap,
                 contentDescription = null,
-                tint = colors.accent,
-                modifier = Modifier.size(size * 0.36f)
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
             )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Brush.linearGradient(listOf(tonePair.first, tonePair.second))),
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val rOuter = this.size.minDimension * 0.33f
+                    val rInner = this.size.minDimension * 0.19f
+                    drawCircle(
+                        color = colors.accent.copy(alpha = if (colors.isDark) 0.34f else 0.24f),
+                        radius = rOuter,
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                    drawCircle(
+                        color = colors.accent.copy(alpha = if (colors.isDark) 0.22f else 0.16f),
+                        radius = rInner,
+                        style = Stroke(width = 1.dp.toPx())
+                    )
+                }
+                Icon(
+                    imageVector = if (isVideo) AppIcons.Video else AppIcons.Music,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(if (fillAspectSquare) 38.dp else (size * 0.36f))
+                )
+            }
         }
+        overlay?.invoke(this)
     }
 }
 
@@ -668,6 +674,7 @@ private fun InteractivePlayerSlider(
             )
             Box(
                 modifier = Modifier
+                    .sizeIn(minWidth = 48.dp, minHeight = 36.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .clickable(
                         enabled = safeDuration > 0.0,
@@ -869,7 +876,7 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
                 settingsBackProgress = event.progress
             }
             settingsBackProgress = 0f
-            runtime.activeModule = ModuleTab.MUSIC
+            runtime.tryLeaveSettingsModule(ModuleTab.MUSIC)
         } catch (_: CancellationException) {
             settingsBackProgress = 0f
         }
@@ -894,7 +901,7 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
                 ) {
                     if (runtime.activeModule == ModuleTab.SETTINGS) {
                         IconButton(
-                            onClick = { runtime.activeModule = ModuleTab.MUSIC },
+                            onClick = { runtime.tryLeaveSettingsModule(ModuleTab.MUSIC) },
                             modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         ) {
                             Icon(AppIcons.ArrowBack, contentDescription = "返回", tint = colors.inkPrimary)
@@ -973,7 +980,7 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
                         }
                         NavigationBarItem(
                             selected = runtime.activeModule == tab,
-                            onClick = { runtime.activeModule = tab },
+                            onClick = { runtime.tryLeaveSettingsModule(tab) },
                             icon = { Icon(icon, contentDescription = tab.title) },
                             label = {
                                 Text(
@@ -1040,7 +1047,7 @@ private fun TabletWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
                 }
                 NavigationRailItem(
                     selected = runtime.activeModule == tab,
-                    onClick = { runtime.activeModule = tab },
+                    onClick = { runtime.tryLeaveSettingsModule(tab) },
                     icon = { Icon(icon, contentDescription = tab.title) },
                     label = {
                         Text(
@@ -1195,7 +1202,7 @@ private fun MiniPlayerBar(runtime: CloudTuneAppRuntime, modifier: Modifier = Mod
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
-                        LosslessTag(track)
+                        AudioQualityCapsule(runtime.nowPlayingQualityBadge, track, compact = true)
                     }
                     Text(
                         text = subtitle,
@@ -1402,7 +1409,7 @@ private fun NowPlayingPaneSwitcher(
 @Composable
 private fun SyncedLyricsSection(
     lyricsDocument: LyricsDocument,
-    currentTime: Double,
+    currentTimeProvider: () -> Double,
     isLoadingLyrics: Boolean,
     enableLiveLoops: Boolean,
     onSeekToLine: (Double) -> Unit,
@@ -1451,7 +1458,10 @@ private fun SyncedLyricsSection(
         return
     }
 
-    val activeIndex = lyricsDocument.activeLineIndex(currentTime)
+    val activeIndexState by remember(lyricsDocument, currentTimeProvider) {
+        derivedStateOf { lyricsDocument.activeLineIndex(currentTimeProvider()) }
+    }
+    val activeIndex = activeIndexState
     val initialAnchor = (activeIndex ?: 0).let { (it - 1).coerceAtLeast(0) }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialAnchor)
 
@@ -1568,6 +1578,70 @@ private fun SyncedLyricsSection(
     }
 }
 
+@Composable
+private fun UpcomingQueuePaneContent(
+    runtime: CloudTuneAppRuntime,
+    keyPrefix: String,
+    compact: Boolean
+) {
+    val colors = LocalCloudTuneColors.current
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "待播队列 (${runtime.upcomingTracks.size})",
+                style = MaterialTheme.typography.titleSmall.tabularNums(),
+                color = colors.inkPrimary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.weight(1f)
+            )
+            if (runtime.upNextQueue.isNotEmpty()) {
+                TextButton(onClick = { runtime.clearUpNextQueue() }) {
+                    Text(
+                        "清空插播",
+                        color = colors.accent,
+                        fontSize = if (compact) 12.sp else 12.5.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = if (compact) PaddingValues(0.dp) else PaddingValues(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp)
+        ) {
+            items(
+                items = runtime.upcomingTracks,
+                key = { "$keyPrefix-${it.id}" },
+                contentType = { "track_row" }
+            ) { upcoming ->
+                val isManual = runtime.isManualUpNext(upcoming.id)
+                TrackListRow(
+                    track = upcoming,
+                    isActive = false,
+                    trailingLabel = if (isManual) "插播" else "待播",
+                    onPlay = { runtime.playFromUpcomingQueue(upcoming) },
+                    onPlayNext = if (isManual) ({ runtime.removeFromQueue(upcoming.id) }) else if (!compact) ({ runtime.playNext(upcoming) }) else null,
+                    playNextActionTitle = if (isManual) (if (compact) "移出" else "移出插播") else if (!compact) "下一首" else null
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NowPlayingFullSheetContent(
@@ -1575,6 +1649,9 @@ private fun NowPlayingFullSheetContent(
     applySystemInsets: Boolean = true,
     onCollapse: () -> Unit
 ) {
+    SideEffect {
+        nowPlayingSheetRecomposeCountForTesting += 1
+    }
     val colors = LocalCloudTuneColors.current
     val context = LocalContext.current
     val config = LocalConfiguration.current
@@ -1813,60 +1890,16 @@ private fun NowPlayingFullSheetContent(
         ) {
             when (runtime.nowPlayingPaneTab) {
                 NowPlayingPaneTab.QUEUE -> {
-                    Column(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                "待播队列 (${runtime.upcomingTracks.size})",
-                                style = MaterialTheme.typography.titleSmall.tabularNums(),
-                                color = colors.inkPrimary,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (runtime.upNextQueue.isNotEmpty()) {
-                                TextButton(onClick = { runtime.clearUpNextQueue() }) {
-                                    Text("清空插播", color = colors.accent, fontSize = 12.5.sp, maxLines = 1, softWrap = false)
-                                }
-                            }
-                        }
-
-                        LazyColumn(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth(),
-                            contentPadding = PaddingValues(bottom = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            items(
-                                items = runtime.upcomingTracks,
-                                key = { "sheet-q-${it.id}" },
-                                contentType = { "track_row" }
-                            ) { upcoming ->
-                                val isManualUpNext = runtime.upNextQueue.any { it.id == upcoming.id }
-                                TrackListRow(
-                                    track = upcoming,
-                                    isActive = false,
-                                    trailingLabel = if (isManualUpNext) "插播" else "待播",
-                                    onPlay = { runtime.playFromUpcomingQueue(upcoming) },
-                                    onPlayNext = if (isManualUpNext) ({ runtime.removeFromQueue(upcoming.id) }) else ({ runtime.playNext(upcoming) }),
-                                    playNextActionTitle = if (isManualUpNext) "移出插播" else "下一首"
-                                )
-                            }
-                        }
-                    }
+                    UpcomingQueuePaneContent(
+                        runtime = runtime,
+                        keyPrefix = "sheet-q",
+                        compact = false
+                    )
                 }
                 NowPlayingPaneTab.LYRICS -> {
                     SyncedLyricsSection(
                         lyricsDocument = runtime.lyricsDocument,
-                        currentTime = runtime.currentTime,
+                        currentTimeProvider = { runtime.currentTime },
                         isLoadingLyrics = runtime.isLoadingLyrics,
                         enableLiveLoops = runtime.enableLiveLoops,
                         onSeekToLine = { runtime.seekTo(it) },
@@ -2043,59 +2076,16 @@ private fun TabletNowPlayingQueuePane(
         ) {
             when (runtime.nowPlayingPaneTab) {
                 NowPlayingPaneTab.QUEUE -> {
-                    Column(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                "待播队列 (${runtime.upcomingTracks.size})",
-                                style = MaterialTheme.typography.titleSmall.tabularNums(),
-                                color = colors.inkPrimary,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (runtime.upNextQueue.isNotEmpty()) {
-                                TextButton(onClick = { runtime.clearUpNextQueue() }) {
-                                    Text("清空插播", color = colors.accent, fontSize = 12.sp, maxLines = 1, softWrap = false)
-                                }
-                            }
-                        }
-
-                        LazyColumn(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            items(
-                                items = runtime.upcomingTracks,
-                                key = { "tab-q-${it.id}" },
-                                contentType = { "track_row" }
-                            ) { upcoming ->
-                                val isManual = runtime.upNextQueue.any { it.id == upcoming.id }
-                                TrackListRow(
-                                    track = upcoming,
-                                    isActive = false,
-                                    trailingLabel = if (isManual) "插播" else "待播",
-                                    onPlay = { runtime.playFromUpcomingQueue(upcoming) },
-                                    onPlayNext = if (isManual) ({ runtime.removeFromQueue(upcoming.id) }) else null,
-                                    playNextActionTitle = if (isManual) "移出" else null
-                                )
-                            }
-                        }
-                    }
+                    UpcomingQueuePaneContent(
+                        runtime = runtime,
+                        keyPrefix = "tab-q",
+                        compact = true
+                    )
                 }
                 NowPlayingPaneTab.LYRICS -> {
                     SyncedLyricsSection(
                         lyricsDocument = runtime.lyricsDocument,
-                        currentTime = runtime.currentTime,
+                        currentTimeProvider = { runtime.currentTime },
                         isLoadingLyrics = runtime.isLoadingLyrics,
                         enableLiveLoops = runtime.enableLiveLoops,
                         onSeekToLine = { runtime.seekTo(it) },
@@ -2162,107 +2152,20 @@ private fun LibraryViewModeCapsule(
 }
 
 @Composable
-private fun AlbumSquareCover(
-    bitmap: android.graphics.Bitmap?,
-    seedText: String,
-    isActive: Boolean
-) {
-    val colors = LocalCloudTuneColors.current
-    val shape = RoundedCornerShape(12.dp)
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(1f)
-            .clip(shape)
-            .border(0.5.dp, if (isActive) colors.rowActiveBorder else colors.separator, shape),
-        contentAlignment = Alignment.Center
-    ) {
-        if (bitmap != null) {
-            val img = remember(bitmap) { bitmap.asImageBitmap() }
-            Image(
-                bitmap = img,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
-            val bucket = (seedText.hashCode() and 0x7FFFFFFF) % 4
-            val tonePair = if (colors.isDark) {
-                when (bucket) {
-                    0 -> Color(0xFF223730) to Color(0xFF172526)
-                    1 -> Color(0xFF232F3A) to Color(0xFF171E28)
-                    2 -> Color(0xFF2C302D) to Color(0xFF1C2020)
-                    else -> Color(0xFF243433) to Color(0xFF182224)
-                }
-            } else {
-                when (bucket) {
-                    0 -> Color(0xFFDCEBE6) to Color(0xFFCCE0DA)
-                    1 -> Color(0xFFDDE5EE) to Color(0xFFCFD9E6)
-                    2 -> Color(0xFFE4E7E3) to Color(0xFFD6DBD5)
-                    else -> Color(0xFFD9E7E5) to Color(0xFFCADCD9)
-                }
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Brush.linearGradient(listOf(tonePair.first, tonePair.second))),
-                contentAlignment = Alignment.Center
-            ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val rOuter = this.size.minDimension * 0.34f
-                    val rInner = this.size.minDimension * 0.20f
-                    drawCircle(
-                        color = colors.accent.copy(alpha = if (colors.isDark) 0.34f else 0.24f),
-                        radius = rOuter,
-                        style = Stroke(width = 2.dp.toPx())
-                    )
-                    drawCircle(
-                        color = colors.accent.copy(alpha = if (colors.isDark) 0.22f else 0.16f),
-                        radius = rInner,
-                        style = Stroke(width = 1.dp.toPx())
-                    )
-                }
-                Icon(
-                    imageVector = AppIcons.Music,
-                    contentDescription = null,
-                    tint = colors.accent,
-                    modifier = Modifier.size(38.dp)
-                )
-            }
-        }
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(8.dp)
-                .size(28.dp)
-                .clip(CircleShape)
-                .background(colors.accent.copy(alpha = 0.92f)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = AppIcons.Play,
-                contentDescription = null,
-                tint = colors.accentForeground,
-                modifier = Modifier.size(14.dp)
-            )
-        }
-    }
-}
-
-@Composable
 private fun AlbumGridCard(
     album: AlbumGroup,
     isActive: Boolean,
     artwork: android.graphics.Bitmap?,
     modifier: Modifier = Modifier,
-    onClick: () -> Unit
+    onPlayNow: () -> Unit,
+    onOpenDetail: () -> Unit
 ) {
     val colors = LocalCloudTuneColors.current
     val cardShape = RoundedCornerShape(15.dp)
     Surface(
         modifier = modifier
             .clip(cardShape)
-            .clickable(onClickLabel = "播放专辑 ${album.title}", onClick = onClick),
+            .clickable(onClickLabel = "查看专辑 ${album.title}", onClick = onOpenDetail),
         shape = cardShape,
         color = if (isActive) colors.rowActiveSurface else colors.surface,
         border = BorderStroke(
@@ -2274,10 +2177,38 @@ private fun AlbumGridCard(
             modifier = Modifier.padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            AlbumSquareCover(
+            MineralArtworkCover(
                 bitmap = if (isActive) artwork else null,
                 seedText = album.title,
-                isActive = isActive
+                cornerRadius = 12.dp,
+                fillAspectSquare = true,
+                isActiveBorder = isActive,
+                overlay = {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .clickable(onClickLabel = "播放专辑 ${album.title}", onClick = onPlayNow),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(colors.accent.copy(alpha = 0.92f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.Play,
+                                contentDescription = null,
+                                tint = colors.accentForeground,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
             )
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
@@ -2301,6 +2232,107 @@ private fun AlbumGridCard(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun AlbumDetailBottomSheet(
+    runtime: CloudTuneAppRuntime,
+    album: AlbumGroup,
+    onDismiss: () -> Unit,
+    onDownloadTrack: (TrackSummary) -> Unit
+) {
+    val colors = LocalCloudTuneColors.current
+    val isActiveAlbum = runtime.currentTrackId?.let { album.containsTrack(it) } == true
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                MineralArtworkCover(
+                    bitmap = if (isActiveAlbum) runtime.nowPlayingArtwork else null,
+                    seedText = album.title,
+                    size = 76.dp,
+                    cornerRadius = 14.dp,
+                    isActiveBorder = isActiveAlbum
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = album.title,
+                        color = colors.inkPrimary,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = album.subtitle,
+                        style = MaterialTheme.typography.bodySmall.tabularNums(),
+                        color = colors.inkSecondary,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    AudioQualityCapsule(album.leadTrack.qualityBadge, album.leadTrack, compact = true)
+                }
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                PineActionButton("按序播放全部") {
+                    runtime.playAlbum(album)
+                }
+                NeutralOutlineButton("全部加入待播") {
+                    album.tracks.forEach { runtime.appendToQueue(it) }
+                }
+                NeutralOutlineButton("关闭", onClick = onDismiss)
+            }
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp),
+                contentPadding = PaddingValues(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(
+                    items = album.tracks,
+                    key = { "album-detail-${it.id}" },
+                    contentType = { "track_row" }
+                ) { track ->
+                    TrackListRow(
+                        track = track,
+                        isActive = track.id == runtime.currentTrackId,
+                        onPlay = {
+                            runtime.playTrackFromCloudFolder(track, album.tracks)
+                        },
+                        onPlayNext = { runtime.playNext(track) },
+                        playNextActionTitle = "下一首",
+                        onDownload = { onDownloadTrack(track) }
+                    )
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
@@ -2314,6 +2346,8 @@ private fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
     }
     val gridColumns = (paneWidthDp / 172).coerceIn(2, 5)
     var pendingTrack by remember { mutableStateOf<TrackSummary?>(null) }
+    var selectedAlbum by remember { mutableStateOf<AlbumGroup?>(null) }
+    var isSortMenuExpanded by remember { mutableStateOf(false) }
 
     val safLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         val queued = pendingTrack
@@ -2387,6 +2421,39 @@ private fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
                     text = "选择目录",
                     onClick = { runtime.activeModule = ModuleTab.CLOUD }
                 )
+                if (runtime.libraryViewMode == LibraryViewMode.LIST) {
+                    Box {
+                        NeutralOutlineButton(
+                            text = if (runtime.librarySortOption == LibrarySortOption.DEFAULT) {
+                                "排序"
+                            } else {
+                                runtime.librarySortOption.title
+                            },
+                            isActive = runtime.librarySortOption != LibrarySortOption.DEFAULT,
+                            onClick = { isSortMenuExpanded = true }
+                        )
+                        DropdownMenu(
+                            expanded = isSortMenuExpanded,
+                            onDismissRequest = { isSortMenuExpanded = false }
+                        ) {
+                            LibrarySortOption.entries.forEach { option ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = option.title,
+                                            fontWeight = if (runtime.librarySortOption == option) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (runtime.librarySortOption == option) colors.accent else colors.inkPrimary
+                                        )
+                                    },
+                                    onClick = {
+                                        runtime.librarySortOption = option
+                                        isSortMenuExpanded = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2419,14 +2486,14 @@ private fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     for (album in rowAlbums) {
-                        val activeAlbum = runtime.currentTrackId != null &&
-                            album.tracks.any { it.id == runtime.currentTrackId }
+                        val activeAlbum = runtime.currentTrackId?.let { album.containsTrack(it) } == true
                         AlbumGridCard(
                             album = album,
                             isActive = activeAlbum,
                             artwork = runtime.nowPlayingArtwork,
                             modifier = Modifier.weight(1f),
-                            onClick = { runtime.playAlbum(album) }
+                            onPlayNow = { runtime.playAlbum(album) },
+                            onOpenDetail = { selectedAlbum = album }
                         )
                     }
                     val missingSlots = gridColumns - rowAlbums.size
@@ -2459,6 +2526,22 @@ private fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
                 )
             }
         }
+    }
+
+    selectedAlbum?.let { album ->
+        AlbumDetailBottomSheet(
+            runtime = runtime,
+            album = album,
+            onDismiss = { selectedAlbum = null },
+            onDownloadTrack = { track ->
+                if (runtime.committedSettings.exportTreeUri.isNullOrBlank()) {
+                    pendingTrack = track
+                    safLauncher.launch(null)
+                } else {
+                    runtime.enqueueDownload(context, track)
+                }
+            }
+        )
     }
 }
 
@@ -2990,8 +3073,17 @@ private fun SettingsWorkspaceContent(runtime: CloudTuneAppRuntime) {
     val numericKeyboardOptions = remember {
         KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done)
     }
-    val numericKeyboardActions = remember(focusManager) {
-        KeyboardActions(onDone = { focusManager.clearFocus() })
+    val cacheKeyboardActions = remember(focusManager, runtime) {
+        KeyboardActions(onDone = {
+            focusManager.clearFocus()
+            runtime.commitCacheLimitDraft()
+        })
+    }
+    val threadsKeyboardActions = remember(focusManager, runtime) {
+        KeyboardActions(onDone = {
+            focusManager.clearFocus()
+            runtime.commitTransferThreadsDraft()
+        })
     }
     val numericInputStyle = LocalTextStyle.current.tabularNums()
 
@@ -3114,7 +3206,7 @@ private fun SettingsWorkspaceContent(runtime: CloudTuneAppRuntime) {
                             singleLine = true,
                             textStyle = numericInputStyle,
                             keyboardOptions = numericKeyboardOptions,
-                            keyboardActions = numericKeyboardActions,
+                            keyboardActions = cacheKeyboardActions,
                             modifier = Modifier.weight(1f)
                         )
                         if (cacheDraftDirty) {
@@ -3142,7 +3234,7 @@ private fun SettingsWorkspaceContent(runtime: CloudTuneAppRuntime) {
                                     singleLine = true,
                                     textStyle = numericInputStyle,
                                     keyboardOptions = numericKeyboardOptions,
-                                    keyboardActions = numericKeyboardActions,
+                                    keyboardActions = threadsKeyboardActions,
                                     modifier = Modifier.weight(1f)
                                 )
                                 OutlinedTextField(
@@ -3152,7 +3244,7 @@ private fun SettingsWorkspaceContent(runtime: CloudTuneAppRuntime) {
                                     singleLine = true,
                                     textStyle = numericInputStyle,
                                     keyboardOptions = numericKeyboardOptions,
-                                    keyboardActions = numericKeyboardActions,
+                                    keyboardActions = threadsKeyboardActions,
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -3186,7 +3278,7 @@ private fun SettingsWorkspaceContent(runtime: CloudTuneAppRuntime) {
                                 singleLine = true,
                                 textStyle = numericInputStyle,
                                 keyboardOptions = numericKeyboardOptions,
-                                keyboardActions = numericKeyboardActions,
+                                keyboardActions = threadsKeyboardActions,
                                 modifier = Modifier.weight(1f)
                             )
                             OutlinedTextField(
@@ -3196,7 +3288,7 @@ private fun SettingsWorkspaceContent(runtime: CloudTuneAppRuntime) {
                                 singleLine = true,
                                 textStyle = numericInputStyle,
                                 keyboardOptions = numericKeyboardOptions,
-                                keyboardActions = numericKeyboardActions,
+                                keyboardActions = threadsKeyboardActions,
                                 modifier = Modifier.weight(1f)
                             )
                             if (threadsDraftDirty) {
@@ -3399,7 +3491,7 @@ private fun TrackListRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
-                    LosslessTag(track)
+                    AudioQualityCapsule(track.qualityBadge, track, compact = true)
                 }
                 val rowSubtitle = listOfNotNull(
                     track.displayArtist,
@@ -3455,6 +3547,8 @@ private fun TianyiOfficialWebLoginDialog(runtime: CloudTuneAppRuntime) {
     var readyToLoad by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var canGoBackState by remember { mutableStateOf(false) }
+    var webLoadError by remember { mutableStateOf<String?>(null) }
+    var isSubmittingCallback by remember { mutableStateOf(false) }
 
     LaunchedEffect(runtime) {
         runtime.cookieCleanupDeferred?.await()
@@ -3462,13 +3556,13 @@ private fun TianyiOfficialWebLoginDialog(runtime: CloudTuneAppRuntime) {
     }
 
     Dialog(
-        onDismissRequest = { runtime.isShowingWebLoginDialog = false },
+        onDismissRequest = { if (!isSubmittingCallback) runtime.isShowingWebLoginDialog = false },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false
         )
     ) {
-        BackHandler(enabled = canGoBackState) {
+        BackHandler(enabled = canGoBackState && !isSubmittingCallback) {
             val wv = webViewRef
             if (wv != null && wv.canGoBack()) {
                 wv.goBack()
@@ -3493,7 +3587,7 @@ private fun TianyiOfficialWebLoginDialog(runtime: CloudTuneAppRuntime) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "天翼云盘官方登录",
+                        if (isSubmittingCallback) "正在验证登录凭据…" else "天翼云盘官方登录",
                         color = colors.inkPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
@@ -3501,73 +3595,137 @@ private fun TianyiOfficialWebLoginDialog(runtime: CloudTuneAppRuntime) {
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    NeutralOutlineButton("扫码登录") {
+                    if (webLoadError != null) {
+                        NeutralOutlineButton("重试", enabled = !isSubmittingCallback) {
+                            webLoadError = null
+                            webViewRef?.loadUrl(
+                                Cloud189Protocol.webLoginEntryUrl(),
+                                mapOf("Referer" to Cloud189Constants.REFERER)
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    NeutralOutlineButton("扫码登录", enabled = !isSubmittingCallback) {
                         runtime.isShowingWebLoginDialog = false
                         runtime.beginQrLogin()
                     }
                     Spacer(Modifier.width(8.dp))
-                    NeutralOutlineButton("关闭") { runtime.isShowingWebLoginDialog = false }
+                    NeutralOutlineButton("关闭", enabled = !isSubmittingCallback) {
+                        runtime.isShowingWebLoginDialog = false
+                    }
                 }
                 HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
                 if (readyToLoad) {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            val cookieMgr = CookieManager.getInstance()
-                            WebView(ctx).apply {
-                                webViewRef = this
-                                settings.javaScriptEnabled = true
-                                settings.domStorageEnabled = true
-                                webViewClient = object : WebViewClient() {
-                                    private var intercepted = false
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                val cookieMgr = CookieManager.getInstance()
+                                WebView(ctx).apply {
+                                    webViewRef = this
+                                    settings.javaScriptEnabled = true
+                                    settings.domStorageEnabled = true
+                                    webViewClient = object : WebViewClient() {
+                                        private var intercepted = false
 
-                                    override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
-                                        super.doUpdateVisitedHistory(view, url, isReload)
-                                        canGoBackState = view?.canGoBack() == true
-                                    }
-
-                                    override fun onPageFinished(view: WebView?, url: String?) {
-                                        super.onPageFinished(view, url)
-                                        canGoBackState = view?.canGoBack() == true
-                                    }
-
-                                    override fun shouldOverrideUrlLoading(
-                                        view: WebView?,
-                                        request: WebResourceRequest?
-                                    ): Boolean {
-                                        val url = request?.url?.toString() ?: return false
-                                        if (request.isForMainFrame && !intercepted && Cloud189Protocol.isInterceptableWebLoginCallback(url)) {
-                                            intercepted = true
-                                            runCatching { cookieMgr.flush() }
-                                            val cookiesByOrigin = mapOf(
-                                                "https://open.e.189.cn" to cookieMgr.getCookie("https://open.e.189.cn"),
-                                                "https://cloud.189.cn" to cookieMgr.getCookie("https://cloud.189.cn"),
-                                                "https://api.cloud.189.cn" to cookieMgr.getCookie("https://api.cloud.189.cn"),
-                                                "https://m.cloud.189.cn" to cookieMgr.getCookie("https://m.cloud.189.cn")
-                                            )
-                                            runtime.completeEmbeddedWebLogin(url, cookiesByOrigin)
-                                            return true
+                                        override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                            super.doUpdateVisitedHistory(view, url, isReload)
+                                            canGoBackState = view?.canGoBack() == true
                                         }
-                                        return false
+
+                                        override fun onPageFinished(view: WebView?, url: String?) {
+                                            super.onPageFinished(view, url)
+                                            canGoBackState = view?.canGoBack() == true
+                                        }
+
+                                        override fun onReceivedError(
+                                            view: WebView?,
+                                            request: WebResourceRequest?,
+                                            error: WebResourceError?
+                                        ) {
+                                            super.onReceivedError(view, request, error)
+                                            if (request?.isForMainFrame == true && !intercepted) {
+                                                webLoadError = "登录页面加载失败，请检查网络连接后重试。"
+                                            }
+                                        }
+
+                                        override fun shouldOverrideUrlLoading(
+                                            view: WebView?,
+                                            request: WebResourceRequest?
+                                        ): Boolean {
+                                            val url = request?.url?.toString() ?: return false
+                                            if (request.isForMainFrame && !intercepted && Cloud189Protocol.isInterceptableWebLoginCallback(url)) {
+                                                intercepted = true
+                                                isSubmittingCallback = true
+                                                webLoadError = null
+                                                runCatching { cookieMgr.flush() }
+                                                val cookiesByOrigin = mapOf(
+                                                    "https://open.e.189.cn" to cookieMgr.getCookie("https://open.e.189.cn"),
+                                                    "https://cloud.189.cn" to cookieMgr.getCookie("https://cloud.189.cn"),
+                                                    "https://api.cloud.189.cn" to cookieMgr.getCookie("https://api.cloud.189.cn"),
+                                                    "https://m.cloud.189.cn" to cookieMgr.getCookie("https://m.cloud.189.cn")
+                                                )
+                                                runtime.completeEmbeddedWebLogin(url, cookiesByOrigin)
+                                                return true
+                                            }
+                                            return false
+                                        }
+                                    }
+                                    loadUrl(
+                                        Cloud189Protocol.webLoginEntryUrl(),
+                                        mapOf("Referer" to Cloud189Constants.REFERER)
+                                    )
+                                }
+                            },
+                            onRelease = { webView ->
+                                if (webViewRef === webView) {
+                                    webViewRef = null
+                                }
+                                canGoBackState = false
+                                runCatching {
+                                    webView.stopLoading()
+                                    webView.destroy()
+                                }
+                            }
+                        )
+
+                        webLoadError?.let { errText ->
+                            Surface(
+                                modifier = Modifier.fillMaxSize(),
+                                color = colors.canvas
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    Text(
+                                        text = "登录页加载失败",
+                                        color = colors.inkPrimary,
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(
+                                        text = errText,
+                                        color = colors.inkSecondary,
+                                        fontSize = 13.sp,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Spacer(Modifier.height(16.dp))
+                                    PineActionButton("重新加载") {
+                                        webLoadError = null
+                                        webViewRef?.loadUrl(
+                                            Cloud189Protocol.webLoginEntryUrl(),
+                                            mapOf("Referer" to Cloud189Constants.REFERER)
+                                        )
                                     }
                                 }
-                                loadUrl(
-                                    Cloud189Protocol.webLoginEntryUrl(),
-                                    mapOf("Referer" to Cloud189Constants.REFERER)
-                                )
-                            }
-                        },
-                        onRelease = { webView ->
-                            if (webViewRef === webView) {
-                                webViewRef = null
-                            }
-                            canGoBackState = false
-                            runCatching {
-                                webView.stopLoading()
-                                webView.destroy()
                             }
                         }
-                    )
+                    }
                 }
             }
         }
@@ -3582,8 +3740,41 @@ private fun InAppVideoOverlay(
     onRequestPip: () -> Unit
 ) {
     val colors = LocalCloudTuneColors.current
+    var showControls by remember { mutableStateOf(true) }
+    var isScrubbingVideo by remember { mutableStateOf(false) }
+    var videoPositionSec by remember { mutableDoubleStateOf(0.0) }
+    var videoDurationSec by remember { mutableDoubleStateOf(0.0) }
+    val surfaceBinding = remember {
+        object {
+            var attachedPlayer: androidx.media3.exoplayer.ExoPlayer? = null
+        }
+    }
+
     BackHandler(enabled = !isInPipMode) {
         runtime.closeVideoPlayer()
+    }
+
+    LaunchedEffect(runtime.videoPlayer, runtime.isVideoPlaying, showControls, isInPipMode) {
+        if (isInPipMode || !showControls) return@LaunchedEffect
+        while (true) {
+            val p = runtime.videoPlayer
+            if (p != null) {
+                if (!isScrubbingVideo) {
+                    videoPositionSec = (p.currentPosition.coerceAtLeast(0L)).toDouble() / 1000.0
+                }
+                val durMs = p.duration
+                if (durMs > 0L) {
+                    videoDurationSec = durMs.toDouble() / 1000.0
+                }
+            }
+            delay(200L)
+        }
+    }
+
+    val aspectRatio = remember(runtime.videoWidth, runtime.videoHeight) {
+        val w = runtime.videoWidth
+        val h = runtime.videoHeight
+        if (w > 0 && h > 0) (w.toFloat() / h.toFloat()).coerceIn(0.25f, 4.0f) else (16f / 9f)
     }
 
     Surface(modifier = Modifier.fillMaxSize(), color = Color.Black) {
@@ -3616,21 +3807,112 @@ private fun InAppVideoOverlay(
                     NeutralOutlineButton("关闭") { runtime.closeVideoPlayer() }
                 }
             }
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        player = runtime.videoPlayer
-                        useController = !isInPipMode
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clickable(enabled = !isInPipMode) { showControls = !showControls },
+                contentAlignment = Alignment.Center
+            ) {
+                AndroidView(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(aspectRatio, matchHeightConstraintsFirst = false),
+                    factory = { ctx ->
+                        SurfaceView(ctx).apply {
+                            keepScreenOn = true
+                            surfaceBinding.attachedPlayer = runtime.videoPlayer
+                            runtime.videoPlayer?.setVideoSurfaceView(this)
+                        }
+                    },
+                    update = { surfaceView ->
+                        val nextPlayer = runtime.videoPlayer
+                        if (surfaceBinding.attachedPlayer !== nextPlayer) {
+                            surfaceBinding.attachedPlayer?.clearVideoSurfaceView(surfaceView)
+                            surfaceBinding.attachedPlayer = nextPlayer
+                            nextPlayer?.setVideoSurfaceView(surfaceView)
+                        }
+                    },
+                    onRelease = { surfaceView ->
+                        surfaceBinding.attachedPlayer?.clearVideoSurfaceView(surfaceView)
+                        surfaceBinding.attachedPlayer = null
                     }
-                },
-                update = { view ->
-                    if (view.player !== runtime.videoPlayer) {
-                        view.player = runtime.videoPlayer
+                )
+
+                if (!isInPipMode && showControls) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))
+                                )
+                            )
+                            .windowInsetsPadding(WindowInsets.navigationBars)
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        InteractivePlayerSlider(
+                            currentTimeProvider = { videoPositionSec },
+                            durationProvider = { videoDurationSec },
+                            onScrubStateChanged = { isScrubbingVideo = it },
+                            onSeekCommitted = { sec ->
+                                val targetMs = (sec * 1000.0).toLong().coerceAtLeast(0L)
+                                videoPositionSec = sec
+                                runtime.videoPlayer?.seekTo(targetMs)
+                            }
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    val p = runtime.videoPlayer ?: return@TextButton
+                                    val target = (p.currentPosition - 10_000L).coerceAtLeast(0L)
+                                    p.seekTo(target)
+                                    videoPositionSec = target.toDouble() / 1000.0
+                                },
+                                modifier = Modifier.sizeIn(minWidth = 56.dp, minHeight = 44.dp)
+                            ) {
+                                Text("-10s", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Spacer(Modifier.width(16.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.accent)
+                                    .clickable { runtime.toggleVideoPlayback() },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (runtime.isVideoPlaying) AppIcons.Pause else AppIcons.Play,
+                                    contentDescription = if (runtime.isVideoPlaying) "暂停" else "播放",
+                                    tint = colors.accentForeground,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(16.dp))
+                            TextButton(
+                                onClick = {
+                                    val p = runtime.videoPlayer ?: return@TextButton
+                                    val dur = p.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+                                    val target = (p.currentPosition + 10_000L).coerceAtMost(dur)
+                                    p.seekTo(target)
+                                    videoPositionSec = target.toDouble() / 1000.0
+                                },
+                                modifier = Modifier.sizeIn(minWidth = 56.dp, minHeight = 44.dp)
+                            ) {
+                                Text("+10s", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                     }
-                    view.useController = !isInPipMode
                 }
-            )
+            }
         }
     }
 }

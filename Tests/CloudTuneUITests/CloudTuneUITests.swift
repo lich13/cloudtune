@@ -6,6 +6,7 @@ import SwiftUI
 import Testing
 #if os(macOS)
 import AppKit
+import ImageIO
 import WebKit
 #endif
 
@@ -1440,6 +1441,118 @@ struct CloudTuneUITests {
             #expect(lightMetrics.meanLuminance > 0.65, "Light snapshot \(scene.rawValue) should have warm light luminance")
             #expect(darkMetrics.meanLuminance < 0.35, "Dark snapshot \(scene.rawValue) should have pine-night dark luminance")
         }
+
+        // Verify v1.3 macOS Mini Player, Album Grid / Album Stage + Synced Lyrics, and Immersive Full-Screen Player surfaces
+        for isDark in [false, true] {
+            let folder = isDark ? "dark" : "light"
+            let mode: AppearanceMode = isDark ? .dark : .light
+
+            // 10-mini-player-square.png (300×300)
+            let squareVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
+            squareVM.appearancePreference = mode
+            squareVM.isShowingMiniPlayer = true
+            let squarePNG = try SnapshotRenderer.renderMacCustomViewPNG(
+                MacMiniPlayerView(
+                    viewModel: squareVM,
+                    initialStyle: .artworkSquare,
+                    alwaysShowOverlayControls: true
+                ),
+                isDark: isDark,
+                size: CGSize(width: 300, height: 300)
+            )
+            if shouldWriteDisk {
+                try squarePNG.write(to: outRoot.appendingPathComponent("\(folder)/10-mini-player-square.png"), options: .atomic)
+            }
+            let squareMetrics = try SnapshotRenderer.analyzePNGData(squarePNG)
+            #expect(squareMetrics.isCompactSurfaceLegible, "\(folder) 10-mini-player-square failed compact legibility")
+            if isDark {
+                #expect(squareMetrics.meanLuminance < 0.36)
+            } else {
+                #expect(squareMetrics.meanLuminance > 0.52)
+            }
+
+            // 11-mini-player-strip.png (380×440)
+            let stripVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
+            stripVM.appearancePreference = mode
+            stripVM.isShowingMiniPlayer = true
+            let stripPNG = try SnapshotRenderer.renderMacCustomViewPNG(
+                MacMiniPlayerView(
+                    viewModel: stripVM,
+                    initialStyle: .compactStrip,
+                    initialDrawerExpanded: true,
+                    initialDrawerTab: .lyrics
+                ),
+                isDark: isDark,
+                size: CGSize(width: 380, height: 440)
+            )
+            if shouldWriteDisk {
+                try stripPNG.write(to: outRoot.appendingPathComponent("\(folder)/11-mini-player-strip.png"), options: .atomic)
+            }
+            let stripMetrics = try SnapshotRenderer.analyzePNGData(stripPNG)
+            #expect(stripMetrics.isCompactSurfaceLegible, "\(folder) 11-mini-player-strip failed compact legibility")
+            if isDark {
+                #expect(stripMetrics.meanLuminance < 0.35)
+            } else {
+                #expect(stripMetrics.meanLuminance > 0.65)
+            }
+
+            // Verify Apple Music Album Grid view mode legibility before switching to Album Stage
+            let gridVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
+            gridVM.appearancePreference = mode
+            gridVM.libraryViewMode = .albums
+            #expect(!gridVM.visibleAlbumGroups.isEmpty)
+            let gridPNG = try SnapshotRenderer.renderMacCustomViewPNG(
+                MacWorkspaceView(viewModel: gridVM),
+                isDark: isDark,
+                size: CGSize(width: 1460, height: 930)
+            )
+            let gridMetrics = try SnapshotRenderer.analyzePNGData(gridPNG)
+            #expect(gridMetrics.isNonBlankAndLegible, "\(folder) albums grid failed legibility check")
+            if isDark {
+                #expect(gridMetrics.meanLuminance < 0.35)
+            } else {
+                #expect(gridMetrics.meanLuminance > 0.65)
+            }
+
+            // 12-album-stage-lyrics.png (1460×930)
+            let stageVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
+            stageVM.appearancePreference = mode
+            stageVM.libraryViewMode = .albums
+            stageVM.isShowingAlbumStage = true
+            stageVM.isShowingNowPlaying = true
+            stageVM.inspectorTab = .lyrics
+            let stagePNG = try SnapshotRenderer.renderMacCustomViewPNG(
+                MacWorkspaceView(viewModel: stageVM),
+                isDark: isDark,
+                size: CGSize(width: 1460, height: 930)
+            )
+            if shouldWriteDisk {
+                try stagePNG.write(to: outRoot.appendingPathComponent("\(folder)/12-album-stage-lyrics.png"), options: .atomic)
+            }
+            let stageMetrics = try SnapshotRenderer.analyzePNGData(stagePNG)
+            #expect(stageMetrics.isNonBlankAndLegible, "\(folder) 12-album-stage-lyrics failed legibility")
+            if isDark {
+                #expect(stageMetrics.meanLuminance < 0.35)
+            } else {
+                #expect(stageMetrics.meanLuminance > 0.60)
+            }
+
+            // 13-fullscreen-player.png (1460×930, dark fluid theater in both themes)
+            let fullVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
+            fullVM.appearancePreference = mode
+            fullVM.isShowingFullScreenPlayer = true
+            let fullPNG = try SnapshotRenderer.renderMacCustomViewPNG(
+                MacWorkspaceView(viewModel: fullVM),
+                isDark: isDark,
+                size: CGSize(width: 1460, height: 930)
+            )
+            if shouldWriteDisk {
+                try fullPNG.write(to: outRoot.appendingPathComponent("\(folder)/13-fullscreen-player.png"), options: .atomic)
+            }
+            let fullMetrics = try SnapshotRenderer.analyzePNGData(fullPNG)
+            #expect(fullMetrics.isNonBlankAndLegible, "\(folder) 13-fullscreen-player failed legibility")
+            #expect(fullMetrics.meanLuminance < 0.35, "\(folder) 13-fullscreen-player must maintain dark theater contrast")
+        }
     }
 
     @Test("macOS live mainWindow and preferencesWindow NSAppearance Light/Dark runtime switching")
@@ -1501,6 +1614,209 @@ struct CloudTuneUITests {
         let prefsDarkLum = try captureLuminance(of: prefsWindow)
         #expect(mainDarkLum < 0.35)
         #expect(prefsDarkLum < 0.35)
+    }
+
+    @Test("macOS status bar template icon isTemplate == true, bright on dark menu bar, and dark on light menu bar")
+    @MainActor
+    func verifyMacOSStatusBarTemplateIconLegibility() throws {
+        let idleImage = MacMenuBarIconFactory.makeStatusBarTemplateImage(isPlaying: false)
+        let playingImage = MacMenuBarIconFactory.makeStatusBarTemplateImage(isPlaying: true)
+        #expect(idleImage.isTemplate == true)
+        #expect(playingImage.isTemplate == true)
+        #expect(idleImage.size == NSSize(width: 18, height: 18))
+        #expect(playingImage.size == NSSize(width: 18, height: 18))
+
+        func decodePixelLuminances(_ pngData: Data) throws -> [Double] {
+            let src = try #require(CGImageSourceCreateWithData(pngData as CFData, nil))
+            let cgImg = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+            let w = cgImg.width
+            let h = cgImg.height
+            let bytesPerRow = w * 4
+            var raw = [UInt8](repeating: 0, count: h * bytesPerRow)
+            let space = CGColorSpaceCreateDeviceRGB()
+            let ctx = try #require(CGContext(
+                data: &raw,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            var lums: [Double] = []
+            lums.reserveCapacity(w * h)
+            for idx in stride(from: 0, to: raw.count, by: 4) {
+                let r = Double(raw[idx]) / 255.0
+                let g = Double(raw[idx + 1]) / 255.0
+                let b = Double(raw[idx + 2]) / 255.0
+                lums.append(0.2126 * r + 0.7152 * g + 0.0722 * b)
+            }
+            return lums
+        }
+
+        for isPlaying in [false, true] {
+            let darkBarPNG = try SnapshotRenderer.renderMacStatusBarIconSamplePNG(
+                isPlaying: isPlaying,
+                isDarkMenuBar: true
+            )
+            let lightBarPNG = try SnapshotRenderer.renderMacStatusBarIconSamplePNG(
+                isPlaying: isPlaying,
+                isDarkMenuBar: false
+            )
+            let darkLums = try decodePixelLuminances(darkBarPNG)
+            let lightLums = try decodePixelLuminances(lightBarPNG)
+
+            // Dark menu bar (#141619, lum ~0.085): foreground template icon pixels must be bright white/silver (> 0.55)
+            // and must NEVER render pitch-black pixels (< 0.04)
+            let brightOnDarkCount = darkLums.filter { $0 > 0.55 }.count
+            let pitchBlackOnDarkCount = darkLums.filter { $0 < 0.04 }.count
+            let maxDarkBarLum = darkLums.max() ?? 0
+            #expect(brightOnDarkCount >= 36, "Expected bright foreground glyph pixels on dark menu bar (playing=\(isPlaying)), got \(brightOnDarkCount)")
+            #expect(maxDarkBarLum > 0.70, "Expected crisp bright highlight on dark menu bar, max luminance=\(maxDarkBarLum)")
+            #expect(pitchBlackOnDarkCount == 0, "Template icon must never draw pure black pixels on dark menu bar")
+
+            // Light menu bar (#EFF1F5, lum ~0.945): foreground template icon pixels must be deep charcoal (< 0.40)
+            let darkOnLightCount = lightLums.filter { $0 < 0.40 }.count
+            let minLightBarLum = lightLums.min() ?? 1.0
+            #expect(darkOnLightCount >= 36, "Expected dark foreground glyph pixels on light menu bar (playing=\(isPlaying)), got \(darkOnLightCount)")
+            #expect(minLightBarLum < 0.25, "Expected deep charcoal ink on light menu bar, min luminance=\(minLightBarLum)")
+        }
+
+        // Playing state draws acoustic wave arcs distinct from idle state
+        let idleDarkLums = try decodePixelLuminances(
+            SnapshotRenderer.renderMacStatusBarIconSamplePNG(isPlaying: false, isDarkMenuBar: true)
+        )
+        let playDarkLums = try decodePixelLuminances(
+            SnapshotRenderer.renderMacStatusBarIconSamplePNG(isPlaying: true, isDarkMenuBar: true)
+        )
+        #expect(idleDarkLums.count == playDarkLums.count)
+        let changedPixelCount = zip(idleDarkLums, playDarkLums).filter { abs($0 - $1) > 0.15 }.count
+        #expect(changedPixelCount >= 20)
+    }
+
+    @Test("macOS ViewModel uses MacFileCredentialBackend by default, restarts >3.5s on previous, toggles mute, and auto-queues cloud folder")
+    @MainActor
+    func verifyMacOSDefaultCredentialBackendRestartMuteAndFolderQueue() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cloudtune-mac-v13-\(UUID().uuidString)", isDirectory: true)
+        let suiteName = "com.gosu.cloudtune.tests.\(UUID().uuidString)"
+        let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer {
+            isolatedDefaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+        let isolatedStore = try AccountScopedStore(rootDirectory: tempRoot)
+
+        // 1) Default macOS init (keychainBackend: nil) must wire MacFileCredentialBackend
+        let defaultMacVM = CloudTuneViewModel(
+            accountStore: isolatedStore,
+            keychainBackend: nil,
+            userDefaults: isolatedDefaults,
+            enableLiveObservers: false
+        )
+        let usesMacFileBackend = Mirror(reflecting: defaultMacVM).children.contains { child in
+            child.value is MacFileCredentialBackend
+        }
+        #expect(usesMacFileBackend == true)
+
+        // 2) Mute toggle preserves & restores saved unmuted volume
+        defaultMacVM.setVolume(0.72)
+        #expect(defaultMacVM.isMuted == false)
+        defaultMacVM.toggleMute()
+        #expect(defaultMacVM.isMuted == true)
+        #expect(defaultMacVM.volume == 0.0)
+        defaultMacVM.toggleMute()
+        #expect(defaultMacVM.isMuted == false)
+        #expect(abs(defaultMacVM.volume - 0.72) < 0.001)
+
+        // 3) >= 3.5s previous restarts at 0:00; < 3.5s skips to previous track; playTrackFromCloudFolder queues trailing folder tracks
+        let fixture = try RepresentativeFixture.load(
+            from: repoRootURL().appendingPathComponent("contracts/representative-state.json")
+        )
+        let restartVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
+        restartVM.shuffle = false
+        restartVM.loopMode = .all
+        let restartTrackId = try #require(restartVM.currentTrackId)
+        restartVM.timeline.duration = 240.0
+        restartVM.timeline.currentTime = 12.5
+        await restartVM.playAdjacent(direction: -1)
+        #expect(restartVM.currentTrackId == restartTrackId)
+        #expect(restartVM.timeline.currentTime == 0.0)
+
+        let localSilentWavURL = tempRoot.appendingPathComponent("silent.wav")
+        let wavHeader: [UInt8] = [
+            0x52, 0x49, 0x46, 0x46, 0x24, 0x02, 0x00, 0x00,
+            0x57, 0x41, 0x56, 0x45, 0x66, 0x6D, 0x74, 0x20,
+            0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+            0x40, 0x1F, 0x00, 0x00, 0x80, 0x3E, 0x00, 0x00,
+            0x02, 0x00, 0x10, 0x00, 0x64, 0x61, 0x74, 0x61,
+            0x00, 0x02, 0x00, 0x00
+        ]
+        try (Data(wavHeader) + Data(repeating: 0, count: 512)).write(to: localSilentWavURL, options: .atomic)
+        let localWavURLString = localSilentWavURL.absoluteString
+
+        actor FolderQueueMockTransport: CloudHTTPTransport {
+            let fileURLString: String
+            init(fileURLString: String) { self.fileURLString = fileURLString }
+            func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
+                let url = request.url ?? URL(string: "https://cloud.189.cn/")!
+                if url.path.contains("getSessionForPC.action") {
+                    let b = #"{"res_code":0,"loginName":"macv13@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk","sessionSecret":"ss"}"#
+                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+                }
+                if url.path.contains("getFileDownloadUrl.action") {
+                    let body = #"{"res_code":0,"fileDownloadUrl":"\#(fileURLString)"}"#
+                    return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
+                }
+                return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
+            }
+            func importCookies(_ cookies: [HTTPCookie]) async {}
+            func clearCookies() async {}
+        }
+
+        let vm = CloudTuneViewModel(
+            cloudClient: Cloud189Client(transport: FolderQueueMockTransport(fileURLString: localWavURLString)),
+            accountStore: isolatedStore,
+            keychainBackend: InMemoryKeychainBackend(),
+            userDefaults: isolatedDefaults,
+            enableLiveObservers: false
+        )
+        vm.retryBaseDelayMs = 0
+        await vm.completeEmbeddedWebLogin(
+            callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=macv13")!,
+            cookies: []
+        )
+        await vm.updatePlaybackMode(.streamCache)
+
+        let largeBytes: UInt64 = 32 * 1024 * 1024
+        let lib = [
+            TrackSummary(id: "t-01", name: "01. Prelude.flac", folderPath: "Chamber", sizeBytes: largeBytes),
+            TrackSummary(id: "t-02", name: "02. Waltz.flac", folderPath: "Chamber", sizeBytes: largeBytes),
+            TrackSummary(id: "t-03", name: "03. Finale.flac", folderPath: "Chamber", sizeBytes: largeBytes)
+        ]
+        vm.shuffle = false
+        vm.loopMode = .all
+        vm.tracks = lib
+
+        await vm.playTrack(lib[1])
+        #expect(vm.currentTrackId == lib[1].id)
+
+        // < 3.5s: pressing Previous steps to lib[0]
+        vm.timeline.currentTime = 1.4
+        await vm.playAdjacent(direction: -1)
+        #expect(vm.currentTrackId == lib[0].id)
+
+        // playTrackFromCloudFolder plays target and queues remaining audio files in the same folder
+        let folderAudios = [
+            TrackSummary(id: "f-01", name: "01. Aria.flac", folderPath: "FolderA", sizeBytes: largeBytes),
+            TrackSummary(id: "f-02", name: "02. Variation I.flac", folderPath: "FolderA", sizeBytes: largeBytes),
+            TrackSummary(id: "f-03", name: "03. Variation II.flac", folderPath: "FolderA", sizeBytes: largeBytes),
+            TrackSummary(id: "f-04", name: "04. Variation III.flac", folderPath: "FolderA", sizeBytes: largeBytes)
+        ]
+        await vm.playTrackFromCloudFolder(folderAudios[1], folderAudioFiles: folderAudios)
+        #expect(vm.currentTrackId == folderAudios[1].id)
+        #expect(vm.upNextQueue.map(\.id) == [folderAudios[2].id, folderAudios[3].id])
     }
     #endif
 }

@@ -21,11 +21,14 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private let viewModel = CloudTuneViewModel()
     private var mainWindow: NSWindow?
     private var preferencesWindow: NSWindow?
+    private var miniPlayerWindow: NSWindow?
     private var menuBarController: MenuBarController?
     private var prefsNotificationToken: NSObjectProtocol?
     private var isQuittingExplicitly = false
+    private var wasShowingMiniPlayer = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        configureApplicationDockIcon()
         buildApplicationMenu()
         showOrCreateMainWindow()
         prefsNotificationToken = NotificationCenter.default.addObserver(
@@ -39,6 +42,8 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         menuBarController = MenuBarController(
             viewModel: viewModel,
+            onToggleMiniPlayer: { [weak self] in self?.handleToggleMiniPlayer() },
+            onOpenFullScreenPlayer: { [weak self] in self?.handleEnterFullScreenFromExternal() },
             onShowMainWindow: { [weak self] in self?.showOrCreateMainWindow() },
             onShowPreferences: { [weak self] in self?.showOrCreatePreferencesWindow() },
             onQuitApp: { [weak self] in self?.quitExplicitly() }
@@ -46,6 +51,7 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         applyAppearancePreference()
         observeAppearanceState()
         observeAuthenticationState()
+        observeMiniPlayerState()
         Task {
             await viewModel.bootstrap()
         }
@@ -59,18 +65,57 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         viewModel.shutdownForTermination()
     }
 
-    private func applyAppearancePreference() {
-        let resolvedAppearance: NSAppearance? = switch viewModel.appearancePreference {
-        case .system:
-            nil
-        case .light:
-            NSAppearance(named: .aqua)
-        case .dark:
-            NSAppearance(named: .darkAqua)
+    private func configureApplicationDockIcon() {
+        if let bundledURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let bundledImage = NSImage(contentsOf: bundledURL) {
+            NSApp.applicationIconImage = bundledImage
+            return
         }
-        NSApp.appearance = resolvedAppearance
+
+        let fm = FileManager.default
+        var candidateURLs: [URL] = [
+            URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+                .appendingPathComponent("Packaging/macos/AppIcon.icns")
+        ]
+        if var cursor = Bundle.main.executableURL?.deletingLastPathComponent() {
+            for _ in 0..<6 {
+                candidateURLs.append(cursor.appendingPathComponent("Packaging/macos/AppIcon.icns"))
+                let parent = cursor.deletingLastPathComponent()
+                if parent.path == cursor.path { break }
+                cursor = parent
+            }
+        }
+        for url in candidateURLs where fm.fileExists(atPath: url.path) {
+            if let diskIcon = NSImage(contentsOf: url) {
+                NSApp.applicationIconImage = diskIcon
+                return
+            }
+        }
+
+        let renderer = ImageRenderer(content: CloudTuneBrandMarkView(size: 512, cornerRadius: 114))
+        renderer.scale = 2.0
+        if let renderedIcon = renderer.nsImage {
+            NSApp.applicationIconImage = renderedIcon
+        }
+    }
+
+    private func resolvedWindowAppearance() -> NSAppearance? {
+        switch viewModel.appearancePreference {
+        case .system:
+            return nil
+        case .light:
+            return NSAppearance(named: .aqua)
+        case .dark:
+            return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    private func applyAppearancePreference() {
+        let resolvedAppearance = resolvedWindowAppearance()
         mainWindow?.appearance = resolvedAppearance
         preferencesWindow?.appearance = resolvedAppearance
+        miniPlayerWindow?.appearance = resolvedAppearance
+        menuBarController?.applyPopoverAppearance(resolvedAppearance)
     }
 
     private func observeAppearanceState() {
@@ -103,9 +148,50 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
     }
 
+    private func observeMiniPlayerState() {
+        withObservationTracking {
+            _ = viewModel.isShowingMiniPlayer
+            _ = viewModel.isMiniPlayerPinnedOnTop
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.syncMiniPlayerWindowState()
+                self.observeMiniPlayerState()
+            }
+        }
+    }
+
+    private func syncMiniPlayerWindowState() {
+        miniPlayerWindow?.level = viewModel.isMiniPlayerPinnedOnTop ? .floating : .normal
+        if viewModel.isShowingMiniPlayer && viewModel.isAuthenticated {
+            wasShowingMiniPlayer = true
+            mainWindow?.orderOut(nil)
+            showOrCreateMiniPlayerWindow()
+        } else if wasShowingMiniPlayer {
+            wasShowingMiniPlayer = false
+            miniPlayerWindow?.orderOut(nil)
+            showOrCreateMainWindow()
+        } else {
+            miniPlayerWindow?.orderOut(nil)
+        }
+    }
+
+    private func exitMiniPlayerAndShowMainWindow() {
+        wasShowingMiniPlayer = false
+        if viewModel.isShowingMiniPlayer {
+            viewModel.isShowingMiniPlayer = false
+        }
+        miniPlayerWindow?.orderOut(nil)
+        showOrCreateMainWindow()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            showOrCreateMainWindow()
+            if viewModel.isShowingMiniPlayer && viewModel.isAuthenticated {
+                showOrCreateMiniPlayerWindow()
+            } else {
+                showOrCreateMainWindow()
+            }
         }
         return true
     }
@@ -118,11 +204,13 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        let trackTitle = viewModel.nowPlayingMetadata?.title ?? viewModel.currentTrack?.name ?? "未在播放"
+        let trackTitle = viewModel.isAuthenticated
+            ? cloudTuneResolvedDisplayTitle(for: viewModel)
+            : "未在播放"
         let header = NSMenuItem(title: trackTitle, action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
-        if let artist = viewModel.nowPlayingMetadata?.artist, !artist.isEmpty {
+        if let artist = viewModel.nowPlayingMetadata?.artist?.trimmedNilIfEmpty ?? viewModel.currentTrack?.displayArtist {
             let sub = NSMenuItem(title: artist, action: nil, keyEquivalent: "")
             sub.isEnabled = false
             menu.addItem(sub)
@@ -156,6 +244,15 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         menu.addItem(.separator())
 
+        let miniItem = NSMenuItem(
+            title: viewModel.isShowingMiniPlayer ? "退出迷你播放器" : "迷你播放器",
+            action: #selector(handleToggleMiniPlayer),
+            keyEquivalent: ""
+        )
+        miniItem.target = self
+        miniItem.isEnabled = viewModel.isAuthenticated
+        menu.addItem(miniItem)
+
         let showWin = NSMenuItem(title: "显示主窗口", action: #selector(handleMenuShowWindow), keyEquivalent: "")
         showWin.target = self
         menu.addItem(showWin)
@@ -167,6 +264,10 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         if sender === preferencesWindow {
             _ = sender.makeFirstResponder(nil)
             return viewModel.canCloseSettingsSurface()
+        }
+        if sender === miniPlayerWindow {
+            exitMiniPlayerAndShowMainWindow()
+            return false
         }
         if sender === mainWindow {
             if viewModel.isShowingSettingsSheet {
@@ -181,6 +282,12 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func showOrCreateMainWindow() {
+        if viewModel.isShowingMiniPlayer {
+            wasShowingMiniPlayer = false
+            viewModel.isShowingMiniPlayer = false
+        }
+        miniPlayerWindow?.orderOut(nil)
+
         if let window = mainWindow {
             applyAppearancePreference()
             window.makeKeyAndOrderFront(nil)
@@ -196,7 +303,7 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         window.toolbarStyle = .unified
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.setContentSize(NSSize(width: 1460, height: 930))
-        window.minSize = NSSize(width: 1080, height: 720)
+        window.minSize = NSSize(width: 900, height: 620)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -205,6 +312,80 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func showOrCreateMiniPlayerWindow() {
+        if let existing = miniPlayerWindow {
+            existing.level = viewModel.isMiniPlayerPinnedOnTop ? .floating : .normal
+            applyAppearancePreference()
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let miniView = MacMiniPlayerView(
+            viewModel: viewModel,
+            onExpandMainWindow: { [weak self] in
+                self?.exitMiniPlayerAndShowMainWindow()
+            },
+            onPreferredSizeChange: { [weak self] newSize in
+                self?.resizeMiniPlayerWindow(to: newSize, animated: true)
+            }
+        )
+        let hosting = NSHostingController(rootView: miniView)
+        let window = NSWindow(contentViewController: hosting)
+        window.identifier = NSUserInterfaceItemIdentifier("cloudtune.miniplayer")
+        window.title = "CloudTune 迷你播放器"
+        window.styleMask = [.titled, .closable, .fullSizeContentView]
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = true
+        window.level = viewModel.isMiniPlayerPinnedOnTop ? .floating : .normal
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.standardWindowButton(.closeButton)?.isHidden = true
+        window.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        window.standardWindowButton(.zoomButton)?.isHidden = true
+        window.setContentSize(MacMiniPlayerView.artworkSquareSize)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        if let screenFrame = (mainWindow?.screen ?? NSScreen.main)?.visibleFrame {
+            let winSize = window.frame.size
+            let origin = NSPoint(
+                x: screenFrame.maxX - winSize.width - 28,
+                y: screenFrame.maxY - winSize.height - 36
+            )
+            window.setFrameOrigin(origin)
+        } else {
+            window.center()
+        }
+        self.miniPlayerWindow = window
+        applyAppearancePreference()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func resizeMiniPlayerWindow(to contentSize: CGSize, animated: Bool) {
+        guard let window = miniPlayerWindow else { return }
+        let currentFrame = window.frame
+        let targetFrameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize)).size
+        guard abs(currentFrame.width - targetFrameSize.width) > 0.5
+            || abs(currentFrame.height - targetFrameSize.height) > 0.5 else {
+            return
+        }
+        var nextFrame = NSRect(
+            x: currentFrame.midX - targetFrameSize.width * 0.5,
+            y: currentFrame.maxY - targetFrameSize.height,
+            width: targetFrameSize.width,
+            height: targetFrameSize.height
+        )
+        if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+            nextFrame.origin.x = min(max(visible.minX + 8, nextFrame.origin.x), visible.maxX - nextFrame.width - 8)
+            nextFrame.origin.y = min(max(visible.minY + 8, nextFrame.origin.y), visible.maxY - nextFrame.height - 8)
+        }
+        window.setFrame(nextFrame, display: true, animate: animated)
     }
 
     func showOrCreatePreferencesWindow() {
@@ -315,6 +496,17 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         controlMenu.addItem(next)
         controlMenu.addItem(.separator())
 
+        let shuffleItem = NSMenuItem(title: "随机播放", action: #selector(handleDockToggleShuffle), keyEquivalent: "s")
+        shuffleItem.keyEquivalentModifierMask = [.command, .option]
+        shuffleItem.target = self
+        controlMenu.addItem(shuffleItem)
+
+        let loopItem = NSMenuItem(title: "切换循环模式", action: #selector(handleCycleLoopMode), keyEquivalent: "r")
+        loopItem.keyEquivalentModifierMask = [.command, .option]
+        loopItem.target = self
+        controlMenu.addItem(loopItem)
+        controlMenu.addItem(.separator())
+
         let volUp = NSMenuItem(title: "增大音量", action: #selector(handleVolumeUp), keyEquivalent: String(UnicodeScalar(NSUpArrowFunctionKey)!))
         volUp.keyEquivalentModifierMask = [.command]
         volUp.target = self
@@ -324,6 +516,16 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         volDown.keyEquivalentModifierMask = [.command]
         volDown.target = self
         controlMenu.addItem(volDown)
+
+        let muteItem = NSMenuItem(title: "静音 / 取消静音", action: #selector(handleToggleMute), keyEquivalent: "")
+        muteItem.target = self
+        controlMenu.addItem(muteItem)
+        controlMenu.addItem(.separator())
+
+        let locateItem = NSMenuItem(title: "定位当前播放曲目", action: #selector(handleLocateCurrentTrack), keyEquivalent: "l")
+        locateItem.keyEquivalentModifierMask = [.command]
+        locateItem.target = self
+        controlMenu.addItem(locateItem)
         controlMenuItem.submenu = controlMenu
 
         // 4. View & Window Menu
@@ -337,9 +539,31 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             viewMenu.addItem(item)
         }
         viewMenu.addItem(.separator())
+
+        let albumStageItem = NSMenuItem(title: "显示 / 隐藏专辑封面舞台", action: #selector(handleToggleAlbumStage), keyEquivalent: "k")
+        albumStageItem.keyEquivalentModifierMask = [.command, .shift]
+        albumStageItem.target = self
+        viewMenu.addItem(albumStageItem)
+
+        let lyricsItem = NSMenuItem(title: "显示 / 隐藏同步歌词", action: #selector(handleToggleSyncedLyrics), keyEquivalent: "'")
+        lyricsItem.keyEquivalentModifierMask = [.command]
+        lyricsItem.target = self
+        viewMenu.addItem(lyricsItem)
+
         let queueItem = NSMenuItem(title: "显示 / 隐藏待播队列", action: #selector(handleToggleQueueInspector), keyEquivalent: "u")
         queueItem.target = self
         viewMenu.addItem(queueItem)
+        viewMenu.addItem(.separator())
+
+        let miniPlayerItem = NSMenuItem(title: "进入 / 退出迷你播放器", action: #selector(handleToggleMiniPlayer), keyEquivalent: "m")
+        miniPlayerItem.keyEquivalentModifierMask = [.command, .shift]
+        miniPlayerItem.target = self
+        viewMenu.addItem(miniPlayerItem)
+
+        let fullScreenItem = NSMenuItem(title: "进入 / 退出沉浸式全屏播放器", action: #selector(handleToggleFullScreenPlayer), keyEquivalent: "f")
+        fullScreenItem.keyEquivalentModifierMask = [.command, .shift]
+        fullScreenItem.target = self
+        viewMenu.addItem(fullScreenItem)
         viewMenuItem.submenu = viewMenu
 
         NSApp.mainMenu = mainMenu
@@ -357,12 +581,36 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             return viewModel.isAuthenticated && viewModel.canSkipPrevious
         case #selector(handleDockNext):
             return viewModel.isAuthenticated && viewModel.canSkipNext
+        case #selector(handleDockToggleShuffle):
+            menuItem.state = viewModel.shuffle ? .on : .off
+            return viewModel.isAuthenticated
+        case #selector(handleCycleLoopMode):
+            menuItem.state = viewModel.loopMode != .off ? .on : .off
+            return viewModel.isAuthenticated
+        case #selector(handleToggleMute):
+            menuItem.state = viewModel.isMuted ? .on : .off
+            return true
+        case #selector(handleLocateCurrentTrack):
+            return viewModel.isAuthenticated && viewModel.currentTrack != nil
+        case #selector(handleToggleAlbumStage):
+            menuItem.state = viewModel.isShowingAlbumStage ? .on : .off
+            return viewModel.isAuthenticated
+        case #selector(handleToggleSyncedLyrics):
+            menuItem.state = (viewModel.isShowingNowPlaying && viewModel.inspectorTab == .lyrics) ? .on : .off
+            return viewModel.isAuthenticated
+        case #selector(handleToggleQueueInspector):
+            menuItem.state = (viewModel.isShowingNowPlaying && viewModel.inspectorTab == .queue) ? .on : .off
+            return viewModel.isAuthenticated
+        case #selector(handleToggleMiniPlayer):
+            menuItem.state = viewModel.isShowingMiniPlayer ? .on : .off
+            return viewModel.isAuthenticated
+        case #selector(handleToggleFullScreenPlayer):
+            menuItem.state = viewModel.isShowingFullScreenPlayer ? .on : .off
+            return viewModel.isAuthenticated
         case #selector(handleVolumeUp),
              #selector(handleVolumeDown),
-             #selector(handleDockToggleShuffle),
              #selector(handleMenuFocusSearch),
-             #selector(handleSwitchModule(_:)),
-             #selector(handleToggleQueueInspector):
+             #selector(handleSwitchModule(_:)):
             return viewModel.isAuthenticated
         default:
             return true
@@ -377,7 +625,6 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         showOrCreatePreferencesWindow()
     }
 
-    /// Smart `Cmd+W`: dismiss active Sheet or Preferences window first; only hide main window to preserve playback.
     @objc private func handleMenuSmartCloseWindow() {
         if let keyWin = NSApp.keyWindow {
             if keyWin.isSheet, keyWin.sheetParent === preferencesWindow, let parent = keyWin.sheetParent {
@@ -386,6 +633,10 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
             if keyWin === preferencesWindow {
                 keyWin.performClose(nil)
+                return
+            }
+            if keyWin === miniPlayerWindow {
+                exitMiniPlayerAndShowMainWindow()
                 return
             }
         }
@@ -400,6 +651,10 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         if viewModel.pendingExternalVideoChoice != nil {
             viewModel.pendingExternalVideoChoice = nil
+            return
+        }
+        if viewModel.isShowingFullScreenPlayer {
+            viewModel.isShowingFullScreenPlayer = false
             return
         }
         if viewModel.isShowingSettingsSheet {
@@ -425,15 +680,72 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         NotificationCenter.default.post(name: .cloudTuneFocusSearch, object: nil)
     }
 
+    @objc private func handleLocateCurrentTrack() {
+        showOrCreateMainWindow()
+        NotificationCenter.default.post(name: .cloudTuneLocateCurrentTrack, object: nil)
+    }
+
     @objc private func handleSwitchModule(_ sender: NSMenuItem) {
         let tabs: [ModuleTab] = [.music, .video, .cloud, .transfers]
         guard tabs.indices.contains(sender.tag) else { return }
         showOrCreateMainWindow()
+        viewModel.isShowingFullScreenPlayer = false
+        viewModel.isShowingAlbumStage = false
         viewModel.activeModule = tabs[sender.tag]
     }
 
+    @objc private func handleToggleAlbumStage() {
+        showOrCreateMainWindow()
+        viewModel.isShowingFullScreenPlayer = false
+        viewModel.isShowingAlbumStage.toggle()
+    }
+
+    @objc private func handleToggleSyncedLyrics() {
+        showOrCreateMainWindow()
+        if viewModel.isShowingNowPlaying && viewModel.inspectorTab == .lyrics {
+            viewModel.isShowingNowPlaying = false
+        } else {
+            viewModel.inspectorTab = .lyrics
+            viewModel.isShowingNowPlaying = true
+        }
+    }
+
     @objc private func handleToggleQueueInspector() {
-        viewModel.isShowingNowPlaying.toggle()
+        showOrCreateMainWindow()
+        if viewModel.isShowingNowPlaying && viewModel.inspectorTab == .queue {
+            viewModel.isShowingNowPlaying = false
+        } else {
+            viewModel.inspectorTab = .queue
+            viewModel.isShowingNowPlaying = true
+        }
+    }
+
+    @objc private func handleToggleMiniPlayer() {
+        guard viewModel.isAuthenticated else { return }
+        if viewModel.isShowingMiniPlayer {
+            exitMiniPlayerAndShowMainWindow()
+        } else {
+            viewModel.isShowingFullScreenPlayer = false
+            viewModel.isShowingMiniPlayer = true
+        }
+    }
+
+    @objc private func handleToggleFullScreenPlayer() {
+        guard viewModel.isAuthenticated else { return }
+        if viewModel.isShowingFullScreenPlayer {
+            viewModel.isShowingFullScreenPlayer = false
+        } else {
+            handleEnterFullScreenFromExternal()
+        }
+    }
+
+    private func handleEnterFullScreenFromExternal() {
+        guard viewModel.isAuthenticated else {
+            showOrCreateMainWindow()
+            return
+        }
+        showOrCreateMainWindow()
+        viewModel.isShowingFullScreenPlayer = true
     }
 
     @objc private func handleDockTogglePlay() {
@@ -452,6 +764,10 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         viewModel.toggleShuffle()
     }
 
+    @objc private func handleCycleLoopMode() {
+        viewModel.cycleLoopMode()
+    }
+
     @objc private func handleVolumeUp() {
         viewModel.setVolume(viewModel.volume + 0.08)
     }
@@ -460,45 +776,94 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         viewModel.setVolume(viewModel.volume - 0.08)
     }
 
+    @objc private func handleToggleMute() {
+        viewModel.toggleMute()
+    }
+
     @objc private func handleMenuQuit() {
         quitExplicitly()
     }
 }
 
-/// Custom `NSStatusItem` + `NSView` + `NSMenu.popUp` menu bar controller (never uses SwiftUI `Menu`).
+/// Native template `NSStatusItem` + left-click `NSPopover` + right-click `NSMenu` status bar controller.
 @MainActor
 final class MenuBarController: NSObject {
     private let viewModel: CloudTuneViewModel
     private let statusItem: NSStatusItem
-    private let triggerView: StatusBarTriggerView
+    private let popover: NSPopover
+    private let popoverHostingController: NSHostingController<MacMenuBarPopoverView>
+    private let onToggleMiniPlayer: () -> Void
+    private let onOpenFullScreenPlayer: () -> Void
     private let onShowMainWindow: () -> Void
     private let onShowPreferences: () -> Void
     private let onQuitApp: () -> Void
-    private var savedUnmutedVolume: Double = 0.85
 
     init(
         viewModel: CloudTuneViewModel,
+        onToggleMiniPlayer: @escaping () -> Void,
+        onOpenFullScreenPlayer: @escaping () -> Void,
         onShowMainWindow: @escaping () -> Void,
         onShowPreferences: @escaping () -> Void,
         onQuitApp: @escaping () -> Void
     ) {
         self.viewModel = viewModel
+        self.onToggleMiniPlayer = onToggleMiniPlayer
+        self.onOpenFullScreenPlayer = onOpenFullScreenPlayer
         self.onShowMainWindow = onShowMainWindow
         self.onShowPreferences = onShowPreferences
         self.onQuitApp = onQuitApp
-        self.statusItem = NSStatusBar.system.statusItem(withLength: 30)
-        self.triggerView = StatusBarTriggerView(frame: NSRect(x: 0, y: 0, width: 30, height: 22))
+        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.animates = true
+        self.popover = pop
+
+        let placeholderView = MacMenuBarPopoverView(viewModel: viewModel)
+        self.popoverHostingController = NSHostingController(rootView: placeholderView)
         super.init()
 
-        if let button = statusItem.button {
-            triggerView.frame = button.bounds
-            triggerView.autoresizingMask = [.width, .height]
-            triggerView.onTrigger = { [weak self] anchorView in
-                self?.presentMenu(from: anchorView)
+        let configuredView = MacMenuBarPopoverView(
+            viewModel: viewModel,
+            onToggleMiniPlayer: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.onToggleMiniPlayer()
+            },
+            onOpenFullScreenPlayer: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.onOpenFullScreenPlayer()
+            },
+            onShowMainWindow: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.onShowMainWindow()
+            },
+            onShowPreferences: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.onShowPreferences()
+            },
+            onQuitApp: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.onQuitApp()
             }
-            button.addSubview(triggerView)
+        )
+        popoverHostingController.rootView = configuredView
+        popoverHostingController.sizingOptions = [.intrinsicContentSize]
+        popover.contentViewController = popoverHostingController
+
+        if let button = statusItem.button {
+            button.imagePosition = .imageOnly
+            button.toolTip = "CloudTune"
+            button.setAccessibilityLabel("CloudTune")
+            button.image = MacMenuBarIconFactory.makeStatusBarTemplateImage(isPlaying: viewModel.isPlaying)
+            button.target = self
+            button.action = #selector(handleStatusBarButtonAction(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+
         observePlaybackIcon()
+    }
+
+    func applyPopoverAppearance(_ appearance: NSAppearance?) {
+        popoverHostingController.view.appearance = appearance
     }
 
     private func observePlaybackIcon() {
@@ -508,20 +873,48 @@ final class MenuBarController: NSObject {
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.triggerView.isPlaying = self.viewModel.isPlaying
+                self.statusItem.button?.image = MacMenuBarIconFactory.makeStatusBarTemplateImage(
+                    isPlaying: self.viewModel.isPlaying
+                )
                 self.observePlaybackIcon()
             }
         }
     }
 
-    private func presentMenu(from view: NSView) {
+    @objc private func handleStatusBarButtonAction(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let isContextClick = (event?.type == .rightMouseUp)
+            || (event?.modifierFlags.contains(.control) == true)
+
+        if isContextClick {
+            if popover.isShown {
+                popover.performClose(nil)
+            }
+            let menu = buildContextMenu()
+            statusItem.menu = menu
+            sender.performClick(nil)
+            statusItem.menu = nil
+        } else {
+            if popover.isShown {
+                popover.performClose(sender)
+            } else {
+                popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
+    private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let trackTitle = viewModel.nowPlayingMetadata?.title ?? viewModel.currentTrack?.name ?? "未选择曲目"
+
+        let trackTitle = viewModel.isAuthenticated
+            ? cloudTuneResolvedDisplayTitle(for: viewModel)
+            : "未登录"
         let header = NSMenuItem(title: "CloudTune · \(trackTitle)", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
-        if let artist = viewModel.nowPlayingMetadata?.artist, !artist.isEmpty {
+        if let artist = viewModel.nowPlayingMetadata?.artist?.trimmedNilIfEmpty ?? viewModel.currentTrack?.displayArtist {
             let sub = NSMenuItem(title: artist, action: nil, keyEquivalent: "")
             sub.isEnabled = false
             menu.addItem(sub)
@@ -586,13 +979,37 @@ final class MenuBarController: NSObject {
         menu.addItem(volDownItem)
 
         let muteItem = NSMenuItem(
-            title: viewModel.volume <= 0.005 ? "取消静音" : "静音",
+            title: viewModel.isMuted ? "取消静音" : "静音",
             action: #selector(menuToggleMute),
             keyEquivalent: ""
         )
         muteItem.target = self
-        muteItem.state = viewModel.volume <= 0.005 ? .on : .off
+        muteItem.state = viewModel.isMuted ? .on : .off
         menu.addItem(muteItem)
+
+        menu.addItem(.separator())
+
+        let miniItem = NSMenuItem(
+            title: viewModel.isShowingMiniPlayer ? "退出迷你播放器" : "迷你播放器",
+            action: #selector(menuToggleMini),
+            keyEquivalent: "m"
+        )
+        miniItem.keyEquivalentModifierMask = [.command, .shift]
+        miniItem.target = self
+        miniItem.state = viewModel.isShowingMiniPlayer ? .on : .off
+        miniItem.isEnabled = viewModel.isAuthenticated
+        menu.addItem(miniItem)
+
+        let fullItem = NSMenuItem(
+            title: viewModel.isShowingFullScreenPlayer ? "退出全屏播放器" : "沉浸式全屏播放器",
+            action: #selector(menuOpenFullScreen),
+            keyEquivalent: "f"
+        )
+        fullItem.keyEquivalentModifierMask = [.command, .shift]
+        fullItem.target = self
+        fullItem.state = viewModel.isShowingFullScreenPlayer ? .on : .off
+        fullItem.isEnabled = viewModel.isAuthenticated
+        menu.addItem(fullItem)
 
         menu.addItem(.separator())
 
@@ -608,7 +1025,7 @@ final class MenuBarController: NSObject {
         quitItem.target = self
         menu.addItem(quitItem)
 
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.height + 4), in: view)
+        return menu
     }
 
     @objc private func menuTogglePlayPause() {
@@ -642,12 +1059,15 @@ final class MenuBarController: NSObject {
     }
 
     @objc private func menuToggleMute() {
-        if viewModel.volume <= 0.005 {
-            viewModel.setVolume(max(0.15, savedUnmutedVolume))
-        } else {
-            savedUnmutedVolume = viewModel.volume
-            viewModel.setVolume(0.0)
-        }
+        viewModel.toggleMute()
+    }
+
+    @objc private func menuToggleMini() {
+        onToggleMiniPlayer()
+    }
+
+    @objc private func menuOpenFullScreen() {
+        onOpenFullScreenPlayer()
     }
 
     @objc private func menuShowPrefs() {
@@ -660,37 +1080,6 @@ final class MenuBarController: NSObject {
 
     @objc private func menuQuit() {
         onQuitApp()
-    }
-}
-
-final class StatusBarTriggerView: NSView {
-    var onTrigger: ((NSView) -> Void)?
-    var isPlaying: Bool = false {
-        didSet { needsDisplay = true }
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        onTrigger?(self)
-    }
-
-    override func rightMouseDown(with event: NSEvent) {
-        onTrigger?(self)
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        let symbolName = isPlaying ? "waveform.circle.fill" : "music.note"
-        let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-        guard let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "CloudTune")?.withSymbolConfiguration(cfg) else {
-            return
-        }
-        img.isTemplate = true
-        let size = img.size
-        let origin = NSPoint(
-            x: (bounds.width - size.width) / 2.0,
-            y: (bounds.height - size.height) / 2.0
-        )
-        img.draw(in: NSRect(origin: origin, size: size))
     }
 }
 

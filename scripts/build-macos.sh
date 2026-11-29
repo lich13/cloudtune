@@ -45,12 +45,14 @@ fi
 
 cp "${ROOT_DIR}/Packaging/macos/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 cp "${ROOT_DIR}/Packaging/macos/AppIcon.icns" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
+python3 "${ROOT_DIR}/scripts/verify_icons.py" --macos "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VERSION}" "${APP_BUNDLE}/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "${APP_BUNDLE}/Contents/Info.plist"
 printf "APPL????" > "${APP_BUNDLE}/Contents/PkgInfo"
 
 SIGN_ID="${APPLE_SIGNING_IDENTITY:--}"
-codesign --force --deep --sign "${SIGN_ID}" "${APP_BUNDLE}"
+codesign --force --identifier com.gosu.cloudtune --sign "${SIGN_ID}" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+codesign --force --identifier com.gosu.cloudtune --sign "${SIGN_ID}" "${APP_BUNDLE}"
 codesign --verify --deep --strict "${APP_BUNDLE}"
 python3 "${ROOT_DIR}/scripts/verify_native_privacy.py" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 

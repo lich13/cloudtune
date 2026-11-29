@@ -19,6 +19,8 @@ IPA_PATH="${DIST_DIR}/CloudTune-${APP_VERSION}-ios-arm64.ipa"
 
 mkdir -p "${DIST_DIR}"
 
+python3 "${ROOT_DIR}/scripts/verify_icons.py" --ios "${ROOT_DIR}/ios/CloudTuneIOS/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+
 SWIFT_REMAP_FLAGS="-file-prefix-map ${ROOT_DIR}=/build/CloudTune -file-prefix-map ${HOME}=/build -file-prefix-map /private/var/folders=/build/var-folders -file-prefix-map /var/folders=/build/var-folders"
 C_REMAP_FLAGS="-ffile-prefix-map=${ROOT_DIR}=/build/CloudTune -ffile-prefix-map=${HOME}=/build -ffile-prefix-map=/private/var/folders=/build/var-folders -ffile-prefix-map=/var/folders=/build/var-folders"
 

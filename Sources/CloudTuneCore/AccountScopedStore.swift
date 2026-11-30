@@ -428,8 +428,13 @@ package actor AccountScopedStore {
                         if expectedTotalBytes == nil || expectedTotalBytes == 0 || diskSize == expectedTotalBytes {
                             if (try? fm.linkItem(at: singleURL, to: tempURL)) != nil {
                                 linkedSingleFileDirectly = true
-                            } else if (try? fm.moveItem(at: singleURL, to: tempURL)) != nil {
-                                movedSingleFileDirectly = true
+                            } else {
+                                let srcVol = (try? singleURL.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject
+                                let dstVol = (try? parentDir.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject
+                                if let srcVol, let dstVol, srcVol.isEqual(dstVol),
+                                   (try? fm.moveItem(at: singleURL, to: tempURL)) != nil {
+                                    movedSingleFileDirectly = true
+                                }
                             }
                         }
                     }
@@ -485,7 +490,7 @@ package actor AccountScopedStore {
                     try fm.moveItem(at: tempURL, to: coordinatedURL)
                 }
                 exportedSuccessfully = true
-                if linkedSingleFileDirectly, let singleStagedURL {
+                if !movedSingleFileDirectly, let singleStagedURL {
                     try? fm.removeItem(at: singleStagedURL)
                 }
             } catch {

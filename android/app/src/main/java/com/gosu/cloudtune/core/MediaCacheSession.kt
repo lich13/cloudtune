@@ -53,6 +53,7 @@ class MediaCacheSession(
     val cacheLimitBytes: Long = registration.cacheLimitBytes
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private val lock = Object()
     private val sidecarLock = Any()
     private val storageRwLock = java.util.concurrent.locks.ReentrantReadWriteLock()
@@ -121,7 +122,9 @@ class MediaCacheSession(
 
     init {
         val initialCounts = countsTowardQuota
-        sessionDir = cacheManager.markSessionActive(trackId, initialCounts)
+        val initialSeq = nextTransitionSeq()
+        activityTransitionSeq = initialSeq
+        sessionDir = cacheManager.markSessionActive(trackId, initialCounts, initialSeq)
         sessionDir.mkdirs()
         payloadFile = File(sessionDir, "payload.part")
         metadataFile = File(sessionDir, "session.json")
@@ -132,7 +135,21 @@ class MediaCacheSession(
                 val obj = JSONObject(metadataFile.readText(Charsets.UTF_8))
                 if (obj.optString("trackId") == trackId) {
                     val savedTotal = obj.optLong("totalSize", -1L).takeIf { it > 0L }
-                    if (savedTotal != null && registration.expectedSize > 0L && savedTotal != registration.expectedSize) {
+                    val parsedSpans = DisjointByteIntervals()
+                    val arr = obj.optJSONArray("intervals")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val item = arr.optJSONObject(i) ?: continue
+                            val s = item.optLong("start", -1L)
+                            val e = item.optLong("endExclusive", -1L)
+                            if (s >= 0L && e > s) {
+                                parsedSpans.insert(s, e)
+                            }
+                        }
+                    }
+                    val totalConflict = savedTotal != null && registration.expectedSize > 0L && savedTotal != registration.expectedSize
+                    val boundsConflict = registration.expectedSize > 0L && parsedSpans.upperBoundExclusive > registration.expectedSize
+                    if (totalConflict || boundsConflict) {
                         hadConflictingSavedSize = true
                     } else {
                         if (savedTotal != null) totalSize = savedTotal
@@ -150,17 +167,7 @@ class MediaCacheSession(
                             cacheLimitBytes
                         )
                         countsTowardQuota = !isOversizedBlockPool
-                        val arr = obj.optJSONArray("intervals")
-                        if (arr != null) {
-                            for (i in 0 until arr.length()) {
-                                val item = arr.optJSONObject(i) ?: continue
-                                val s = item.optLong("start", -1L)
-                                val e = item.optLong("endExclusive", -1L)
-                                if (s >= 0L && e > s) {
-                                    intervals.insert(s, e)
-                                }
-                            }
-                        }
+                        intervals = parsedSpans
                     }
                 }
             }
@@ -171,10 +178,10 @@ class MediaCacheSession(
             removeOversizedBlockFiles(sessionDir)
             payloadFile.delete()
         }
-        if (countsTowardQuota != initialCounts) {
-            cacheManager.markSessionActive(trackId, countsTowardQuota)
-        } else if (hadConflictingSavedSize && countsTowardQuota) {
-            cacheManager.reserveSessionBytes(trackId, 0L, cacheLimitBytes, countsTowardQuota = true)
+        if (countsTowardQuota != initialCounts || (hadConflictingSavedSize && countsTowardQuota)) {
+            val syncSeq = nextTransitionSeq()
+            activityTransitionSeq = syncSeq
+            cacheManager.syncSessionQuotaReset(trackId, countsTowardQuota, cacheLimitBytes, syncSeq)
         }
 
         if (isOversizedBlockPool) {
@@ -205,7 +212,7 @@ class MediaCacheSession(
     fun isCompatibleWithExpectedSize(expectedSize: Long): Boolean = synchronized(lock) {
         if (isRevoked) return@synchronized false
         val known = totalSize
-        if (isPromoted && expectedSize > 0L && known != null && known > 0L && known != expectedSize) {
+        if ((isPromoted || isPromoting) && expectedSize > 0L && known != null && known > 0L && known != expectedSize) {
             return@synchronized false
         }
         true
@@ -215,16 +222,19 @@ class MediaCacheSession(
         get() {
             val revoked: Boolean
             val promoted: Boolean
+            val promoting: Boolean
             val promotedPath: File?
             val oversized: Boolean
             synchronized(lock) {
                 revoked = isRevoked
                 promoted = isPromoted
+                promoting = isPromoting
                 promotedPath = promotedFile
                 oversized = isOversizedBlockPool
             }
             if (revoked) return false
             if (promoted) return (promotedPath ?: cacheDestination).isFile
+            if (promoting) return true
             if (oversized) return sessionDir.isDirectory
             return payloadFile.isFile
         }
@@ -232,7 +242,7 @@ class MediaCacheSession(
     fun updateRegistration(registration: StreamSourceRegistration) {
         val clampedThreads = registration.cacheThreads.coerceIn(1, AccountSettings.MAX_CACHE_THREADS)
         val fastHandled = synchronized(lock) {
-            if (isRevoked || isPromoted) {
+            if (isRevoked || isPromoted || isPromoting) {
                 remoteUrl = registration.remoteUrl
                 cacheThreads = clampedThreads
                 registeredExpectedSize = registration.expectedSize
@@ -240,9 +250,16 @@ class MediaCacheSession(
             }
             val incomingExp = registration.expectedSize
             val curTotal = totalSize
+            val wantOversized = shouldUseOversizedBlockPool(
+                fileName,
+                incomingExp.takeIf { it > 0L },
+                cacheLimitBytes
+            )
             val sizeConflict = incomingExp > 0L && (
                 (curTotal != null && curTotal > 0L && curTotal != incomingExp) ||
-                    (registeredExpectedSize > 0L && registeredExpectedSize != incomingExp && !intervals.isEmpty)
+                    (registeredExpectedSize > 0L && registeredExpectedSize != incomingExp) ||
+                    (intervals.upperBoundExclusive > incomingExp) ||
+                    (curTotal == null && wantOversized != isOversizedBlockPool)
                 )
             if (!sizeConflict) {
                 remoteUrl = registration.remoteUrl
@@ -258,6 +275,7 @@ class MediaCacheSession(
         val jobsToCancel = ArrayList<Job>()
         val waitersToWake = ArrayList<CoroutineWaiter>()
         var newCountsTowardQuota = true
+        var resetTransitionSeq = 0L
         var didReset = false
 
         val wl = storageRwLock.writeLock()
@@ -272,15 +290,24 @@ class MediaCacheSession(
                 cacheThreads = clampedThreads
                 val incomingExp = registration.expectedSize
                 val curTotal = totalSize
-                val sizeConflict = !isRevoked && !isPromoted && incomingExp > 0L && (
+                val wantOversized = shouldUseOversizedBlockPool(
+                    fileName,
+                    incomingExp.takeIf { it > 0L },
+                    cacheLimitBytes
+                )
+                val sizeConflict = !isRevoked && !isPromoted && !isPromoting && incomingExp > 0L && (
                     (curTotal != null && curTotal > 0L && curTotal != incomingExp) ||
-                        (registeredExpectedSize > 0L && registeredExpectedSize != incomingExp && !intervals.isEmpty)
+                        (registeredExpectedSize > 0L && registeredExpectedSize != incomingExp) ||
+                        (intervals.upperBoundExclusive > incomingExp) ||
+                        (curTotal == null && wantOversized != isOversizedBlockPool)
                     )
                 registeredExpectedSize = incomingExp
                 if (!sizeConflict) return@synchronized
 
                 didReset = true
                 storageEpoch += 1L
+                resetTransitionSeq = nextTransitionSeq()
+                activityTransitionSeq = resetTransitionSeq
                 totalSize = null
                 supportsRange = null
                 validator = null
@@ -298,16 +325,15 @@ class MediaCacheSession(
                 earlyMetadataComplete = !Cloud189Protocol.isAudioFile(fileName) || onEarlyMetadata == null
 
                 pendingWindowSlices.clear()
+                jobsToCancel.addAll(inFlightSlices.values)
+                inFlightSlices.clear()
                 jobsToCancel.addAll(activeWindowWorkers.values)
                 activeWindowWorkers.clear()
+                sequentialFallbackJob?.let { jobsToCancel.add(it) }
+                sequentialFallbackJob = null
                 waitersToWake.addAll(coroutineWaiters.values)
                 coroutineWaiters.clear()
 
-                val wantOversized = shouldUseOversizedBlockPool(
-                    fileName,
-                    incomingExp.takeIf { it > 0L },
-                    cacheLimitBytes
-                )
                 if (wantOversized && !isOversizedBlockPool) {
                     isOversizedBlockPool = true
                     countsTowardQuota = false
@@ -365,11 +391,7 @@ class MediaCacheSession(
             w.cont.resume(Unit)
         }
         if (didReset) {
-            if (newCountsTowardQuota) {
-                cacheManager.reserveSessionBytes(trackId, 0L, cacheLimitBytes, countsTowardQuota = true)
-            } else {
-                cacheManager.markSessionActive(trackId, countsTowardQuota = false)
-            }
+            cacheManager.syncSessionQuotaReset(trackId, newCountsTowardQuota, cacheLimitBytes, resetTransitionSeq)
         }
     }
 
@@ -430,8 +452,8 @@ class MediaCacheSession(
             isRevoked = true
             isPrefetching = false
             activeReaderCount = 0
-            activityTransitionSeq += 1L
-            seqSnapshot = activityTransitionSeq
+            seqSnapshot = nextTransitionSeq()
+            activityTransitionSeq = seqSnapshot
             wasOversized = isOversizedBlockPool
             waitersToFail = coroutineWaiters.values.toList()
             coroutineWaiters.clear()
@@ -458,15 +480,20 @@ class MediaCacheSession(
             j.cancel()
         }
         earlyJob?.cancel()
+        val hasPayloadOnDisk = !wasOversized && payloadFile.isFile
         if (wasOversized) {
             for (j in purgeOversizedPoolIfIdleOrRevoked()) {
                 j.cancel()
             }
-        } else {
+        } else if (hasPayloadOnDisk) {
             persistMetadataIfNeeded(force = true)
         }
         closeChannels()
-        cacheManager.markSessionInactive(trackId, allocatedSnapshot.takeIf { it > 0L }, seqSnapshot)
+        cacheManager.markSessionInactive(
+            trackId,
+            if (hasPayloadOnDisk) allocatedSnapshot.takeIf { it > 0L } else null,
+            seqSnapshot
+        )
         if (clearStatus) {
             onStatusUpdate?.invoke("stream:$trackId", accountHash, null)
         }
@@ -510,8 +537,9 @@ class MediaCacheSession(
             playheadOffset = initialOffset
             lastWorkerError = null
             if (wasIdle) {
-                activityTransitionSeq += 1L
-                reactivateSeq = activityTransitionSeq
+                val seq = nextTransitionSeq()
+                activityTransitionSeq = seq
+                reactivateSeq = seq
                 counts = countsTowardQuota
                 oversized = isOversizedBlockPool
             }
@@ -541,8 +569,9 @@ class MediaCacheSession(
                     didPublishRunningStatus = false
                     clearStatus = true
                 }
-                activityTransitionSeq += 1L
-                seqSnapshot = activityTransitionSeq
+                val seq = nextTransitionSeq()
+                activityTransitionSeq = seq
+                seqSnapshot = seq
                 becameIdleOversized = isOversizedBlockPool && !isRevoked
                 if (!isPromoted && !isRevoked) {
                     allocated = intervals.totalCoveredBytes
@@ -592,8 +621,9 @@ class MediaCacheSession(
                 didPublishRunningStatus = false
                 clearStatus = true
             }
-            activityTransitionSeq += 1L
-            seqSnapshot = activityTransitionSeq
+            val seq = nextTransitionSeq()
+            activityTransitionSeq = seq
+            seqSnapshot = seq
             allocated = intervals.totalCoveredBytes
             oversized = isOversizedBlockPool
             lock.notifyAll()
@@ -626,8 +656,9 @@ class MediaCacheSession(
             val wasIdle = (activeReaderCount == 0 && !isPrefetching)
             isPrefetching = true
             if (wasIdle) {
-                activityTransitionSeq += 1L
-                activateSeq = activityTransitionSeq
+                val seq = nextTransitionSeq()
+                activityTransitionSeq = seq
+                activateSeq = seq
                 activateCounts = countsTowardQuota
                 activateOversized = isOversizedBlockPool
             }
@@ -679,8 +710,9 @@ class MediaCacheSession(
                         clearStatus = true
                     }
                     if (!isRevoked && !isPromoted) {
-                        activityTransitionSeq += 1L
-                        seqSnapshot = activityTransitionSeq
+                        val seq = nextTransitionSeq()
+                        activityTransitionSeq = seq
+                        seqSnapshot = seq
                         allocated = intervals.totalCoveredBytes
                         becameIdleOversized = isOversizedBlockPool
                     }
@@ -761,7 +793,7 @@ class MediaCacheSession(
             val ch: FileChannel?
             val aborted: Boolean
             synchronized(lock) {
-                if (isRevoked || isPromoted) {
+                if (isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching)) {
                     aborted = true
                     useBlockPool = false
                     ch = null
@@ -790,7 +822,7 @@ class MediaCacheSession(
             }
 
             synchronized(lock) {
-                if (isRevoked || isPromoted) return
+                if (isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching)) return
                 if (expectedEpoch != null && storageEpoch != expectedEpoch) {
                     throw StaleStorageEpochException()
                 }
@@ -1003,7 +1035,7 @@ class MediaCacheSession(
             val seq: Long
             val jsonText: String
             synchronized(lock) {
-                if (isPromoted) return
+                if (isPromoted || isPromoting || isOversizedBlockPool) return
                 if (!force && mutationSeq <= persistedSeq) return
                 if (intervals.isEmpty && totalSize == null) return
                 dirtySidecarBytes = 0L
@@ -1018,7 +1050,7 @@ class MediaCacheSession(
                     .put("fileName", fileName)
                     .put("lastAccessedMs", System.currentTimeMillis())
                     .put("countsTowardQuota", countsTowardQuota)
-                    .put("isOversizedBlockPool", isOversizedBlockPool)
+                    .put("isOversizedBlockPool", false)
                     .put("intervals", arr)
                 totalSize?.let { obj.put("totalSize", it) }
                 supportsRange?.let { obj.put("supportsRange", it) }
@@ -1026,6 +1058,7 @@ class MediaCacheSession(
                 validator?.lastModified?.let { obj.put("lastModified", it) }
                 jsonText = obj.toString()
             }
+            if (!payloadFile.isFile) return
             if (runCatching { AtomicFileIO.writeText(metadataFile, jsonText) }.isSuccess) {
                 synchronized(lock) {
                     if (seq > persistedSeq) persistedSeq = seq
@@ -1056,6 +1089,7 @@ class MediaCacheSession(
             }
 
             var didPromote = false
+            val waitersToWake = ArrayList<CoroutineWaiter>()
             val wl = storageRwLock.writeLock()
             wl.lock()
             try {
@@ -1094,8 +1128,13 @@ class MediaCacheSession(
                     var closeExtra = false
                     synchronized(lock) {
                         promotedFile = cacheDestination
+                        if (totalSize == null) {
+                            totalSize = expectedSize
+                        }
                         isPromoting = false
                         isPromoted = true
+                        waitersToWake.addAll(coroutineWaiters.values)
+                        coroutineWaiters.clear()
                         if (reopened != null && !isRevoked) {
                             promotedRaf = reopened
                             promotedChannel = reopened.channel
@@ -1124,9 +1163,14 @@ class MediaCacheSession(
                         }
                         if (!isRevoked && restoredPromoted != null) {
                             promotedFile = cacheDestination
+                            if (totalSize == null) {
+                                totalSize = expectedSize
+                            }
                             promotedRaf = restoredPromoted
                             promotedChannel = restoredPromoted.channel
                             isPromoted = true
+                            waitersToWake.addAll(coroutineWaiters.values)
+                            coroutineWaiters.clear()
                         } else {
                             closePromoted = true
                         }
@@ -1137,6 +1181,9 @@ class MediaCacheSession(
                 }
             } finally {
                 wl.unlock()
+            }
+            for (w in waitersToWake) {
+                w.cont.resume(Unit)
             }
             if (didPromote && !isSessionRevoked) {
                 onWriteThroughCompleted?.invoke(accountHash, trackId, cacheDestination)
@@ -1276,6 +1323,7 @@ class MediaCacheSession(
         newSupportsRange: Boolean,
         incomingValidator: AssetVersionValidator?
     ): Long {
+        val fastWaitersToWake = ArrayList<CoroutineWaiter>()
         val fastEpoch: Long? = synchronized(lock) {
             var needsReset = false
             val existingVal = validator
@@ -1291,27 +1339,44 @@ class MediaCacheSession(
             }
             val resolvedTotal = if (newTotal != null && newTotal > 0L) newTotal else totalSize
             val wantOversized = shouldUseOversizedBlockPool(fileName, resolvedTotal, cacheLimitBytes)
-            if (needsReset || (wantOversized && !isOversizedBlockPool)) {
+            if (!isPromoted && !isPromoting && (needsReset || (wantOversized && !isOversizedBlockPool))) {
                 return@synchronized null
             }
-            if (newTotal != null && newTotal > 0L) {
-                totalSize = newTotal
-            }
-            if (newSupportsRange) {
-                supportsRange = true
-            } else if (supportsRange == null) {
-                supportsRange = false
-            }
-            if (incomingValidator != null) {
-                validator = incomingValidator
+            if (!isPromoted && !isPromoting) {
+                if (newTotal != null && newTotal > 0L) {
+                    totalSize = newTotal
+                    val iter = coroutineWaiters.entries.iterator()
+                    while (iter.hasNext()) {
+                        val entry = iter.next()
+                        if (entry.value.offset >= newTotal) {
+                            fastWaitersToWake.add(entry.value)
+                            iter.remove()
+                        }
+                    }
+                }
+                if (newSupportsRange) {
+                    supportsRange = true
+                } else if (supportsRange == null) {
+                    supportsRange = false
+                }
+                if (incomingValidator != null) {
+                    validator = incomingValidator
+                }
             }
             lock.notifyAll()
             storageEpoch
         }
-        if (fastEpoch != null) return fastEpoch
+        if (fastEpoch != null) {
+            for (w in fastWaitersToWake) {
+                w.cont.resume(Unit)
+            }
+            return fastEpoch
+        }
 
-        var didSwitchToOversized = false
-        var didResetQuota = false
+        var didSyncQuota = false
+        var syncedCountsTowardQuota = true
+        var syncTransitionSeq = 0L
+        val waitersToWake = ArrayList<CoroutineWaiter>()
         val updatedEpoch: Long
         val wl = storageRwLock.writeLock()
         wl.lock()
@@ -1321,6 +1386,10 @@ class MediaCacheSession(
             var shouldTruncate = false
             var shouldDeleteBlocksAndMeta = false
             synchronized(lock) {
+                if (isPromoted || isPromoting) {
+                    updatedEpoch = storageEpoch
+                    return@synchronized
+                }
                 var resetStorage = false
                 val existingVal = validator
                 if (existingVal != null && incomingValidator != null && !existingVal.matches(incomingValidator)) {
@@ -1346,17 +1415,16 @@ class MediaCacheSession(
                 }
                 val wantOversized = shouldUseOversizedBlockPool(fileName, totalSize, cacheLimitBytes)
                 var switchToOversized = false
-                if (wantOversized && !isOversizedBlockPool && !isPromoted) {
+                if (wantOversized && !isOversizedBlockPool) {
                     isOversizedBlockPool = true
                     countsTowardQuota = false
                     switchToOversized = true
-                    didSwitchToOversized = true
                     oldCh = payloadChannel
                     oldRaf = payloadRaf
                     payloadChannel = null
                     payloadRaf = null
                 }
-                if ((resetStorage || switchToOversized) && !isPromoted) {
+                if (resetStorage || switchToOversized) {
                     storageEpoch += 1L
                     intervals = DisjointByteIntervals()
                     residentBlockAccessSeq.clear()
@@ -1365,6 +1433,8 @@ class MediaCacheSession(
                     lastReservedQuotaBytes = 0L
                     dirtySidecarBytes = 0L
                     mutationSeq += 1L
+                    waitersToWake.addAll(coroutineWaiters.values)
+                    coroutineWaiters.clear()
                     if (resetStorage) {
                         didAttemptInitialHeaderPass = false
                         nextEarlyMetadataThreshold = EARLY_METADATA_INITIAL_BYTES
@@ -1375,7 +1445,24 @@ class MediaCacheSession(
                     shouldDeleteBlocksAndMeta = true
                     if (!isOversizedBlockPool) {
                         shouldTruncate = true
-                        didResetQuota = countsTowardQuota
+                    }
+                    if (switchToOversized || countsTowardQuota) {
+                        didSyncQuota = true
+                        syncedCountsTowardQuota = countsTowardQuota
+                        syncTransitionSeq = nextTransitionSeq()
+                        activityTransitionSeq = syncTransitionSeq
+                    }
+                } else {
+                    val curTotal = totalSize
+                    if (curTotal != null && curTotal > 0L) {
+                        val iter = coroutineWaiters.entries.iterator()
+                        while (iter.hasNext()) {
+                            val entry = iter.next()
+                            if (entry.value.offset >= curTotal) {
+                                waitersToWake.add(entry.value)
+                                iter.remove()
+                            }
+                        }
                     }
                 }
                 updatedEpoch = storageEpoch
@@ -1398,10 +1485,11 @@ class MediaCacheSession(
             wl.unlock()
         }
 
-        if (didSwitchToOversized) {
-            cacheManager.markSessionActive(trackId, countsTowardQuota = false)
-        } else if (didResetQuota) {
-            cacheManager.reserveSessionBytes(trackId, 0L, cacheLimitBytes, countsTowardQuota = true)
+        for (w in waitersToWake) {
+            w.cont.resume(Unit)
+        }
+        if (didSyncQuota) {
+            cacheManager.syncSessionQuotaReset(trackId, syncedCountsTowardQuota, cacheLimitBytes, syncTransitionSeq)
         }
         return updatedEpoch
     }
@@ -2252,6 +2340,9 @@ class MediaCacheSession(
     }
 
     companion object {
+        private val globalTransitionSeq = java.util.concurrent.atomic.AtomicLong(0L)
+        private fun nextTransitionSeq(): Long = globalTransitionSeq.incrementAndGet()
+
         const val MULTI_CONNECTION_THRESHOLD_BYTES = 1_048_576L
         const val URGENT_SLICE_BYTES = 524_288L
         const val WINDOW_SLICE_BYTES = 1_048_576L

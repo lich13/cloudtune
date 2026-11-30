@@ -215,6 +215,7 @@ class DisjointByteIntervals(initial: List<ByteInterval> = emptyList()) {
 
     val intervals: List<ByteInterval> get() = spans.toList()
     val isEmpty: Boolean get() = spans.isEmpty()
+    val upperBoundExclusive: Long get() = spans.lastOrNull()?.endExclusive ?: 0L
     val totalCoveredBytes: Long get() = spans.sumOf { it.length }
 
     fun copy(): DisjointByteIntervals = DisjointByteIntervals(spans)

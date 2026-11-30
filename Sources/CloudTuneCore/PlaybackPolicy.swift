@@ -241,14 +241,38 @@ package struct ByteInterval: Codable, Equatable, Hashable, Sendable {
 package struct DisjointByteIntervals: Codable, Equatable, Sendable {
     package private(set) var intervals: [ByteInterval] = []
 
+    private enum CodingKeys: String, CodingKey {
+        case intervals
+    }
+
     package init(intervals: [ByteInterval] = []) {
         for span in intervals where span.endExclusive > span.start {
             insert(start: span.start, endExclusive: span.endExclusive)
         }
     }
 
+    package init(from decoder: Decoder) throws {
+        if let keyed = try? decoder.container(keyedBy: CodingKeys.self),
+           let spans = try? keyed.decode([ByteInterval].self, forKey: .intervals) {
+            self.init(intervals: spans)
+            return
+        }
+        let single = try decoder.singleValueContainer()
+        let spans = try single.decode([ByteInterval].self)
+        self.init(intervals: spans)
+    }
+
+    package func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(intervals, forKey: .intervals)
+    }
+
     package var isEmpty: Bool {
         intervals.isEmpty
+    }
+
+    package var upperBoundExclusive: UInt64 {
+        intervals.last?.endExclusive ?? 0
     }
 
     package var totalCoveredBytes: UInt64 {

@@ -3214,6 +3214,159 @@ class Cloud189ProtocolAndProxyTest {
                 srv.registerSource(reg4, orphanCm)
                 assertTrue("Orphaned session evicted by registerSource must be revoked", orphSess2.isSessionRevoked)
                 assertFalse("Revoked orphaned session must be marked inactive in CacheManager", orphanCm.isSessionActive("track-orph-2"))
+
+                // Overwriting an existing token with a different trackId must also revoke the overwritten orphaned session
+                val orphSess4 = srv.obtainOrCreateSession(reg4, orphanCm)
+                assertTrue(orphanCm.isSessionActive("track-orph-4"))
+                val reg4Overwrite = reg4.copy(trackId = "track-orph-5", cacheDestination = orphanCm.cacheFile("track-orph-5", "o5.flac"))
+                srv.registerSource(reg4Overwrite, orphanCm)
+                assertTrue("Overwritten token's orphaned session must be revoked", orphSess4.isSessionRevoked)
+                assertFalse(orphanCm.isSessionActive("track-orph-4"))
+            }
+
+            // 7) Recreated session after high transitionSeq still deactivates cleanly, shrinking totalSize wakes parked coroutine waiters, and ETag-less reconnect length mutation aborts splicing
+            val pfRecreatedReg = StreamSourceRegistration(
+                accountHash = "acctPf",
+                trackId = "pf-recreated",
+                remoteUrl = "https://cdn.example.invalid/pf-re.flac",
+                cacheDestination = pfCm.cacheFile("pf-recreated", "pf-re.flac"),
+                expectedSize = pfTotal,
+                fileName = "pf-re.flac",
+                cacheLimitBytes = 32L * 1024 * 1024,
+                cacheThreads = 2
+            )
+            MediaCacheSession(pfRecreatedReg, pfCm, limiter, pfOpener).use { gen1 ->
+                gen1.startNextTrackPrefetch()
+                gen1.attachReader(0L)
+                gen1.detachReader()
+                gen1.attachReader(0L)
+                gen1.detachReader()
+            }
+            assertTrue(pfCm.hasIncompleteSession("pf-recreated"))
+            assertFalse(pfCm.isSessionActive("pf-recreated"))
+            MediaCacheSession(pfRecreatedReg, pfCm, limiter, pfOpener).use { gen2 ->
+                gen2.startNextTrackPrefetch()
+                assertFalse("Second-generation session must still deactivate cleanly after prefetch", pfCm.isSessionActive("pf-recreated"))
+            }
+
+            val probeGate = java.util.concurrent.CountDownLatch(1)
+            val shortAsset = ByteArray(400_000) { 0x3C }
+            val shortWakeOpener: UpstreamStreamOpener = { _, rangeHdr ->
+                probeGate.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                val resolved = parsed?.resolve(shortAsset.size.toLong())
+                if (resolved == null) {
+                    OpenedUpstreamStream(416, mapOf("content-range" to "bytes */${shortAsset.size}"), ByteArrayInputStream(ByteArray(0)))
+                } else {
+                    val slice = shortAsset.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                    OpenedUpstreamStream(
+                        statusCode = 206,
+                        headers = mapOf(
+                            "content-range" to "bytes ${resolved.first}-${resolved.second}/${shortAsset.size}",
+                            "content-length" to slice.size.toString()
+                        ),
+                        bodyStream = ByteArrayInputStream(slice),
+                        totalSize = shortAsset.size.toLong(),
+                        supportsRange = true
+                    )
+                }
+            }
+            MediaCacheSession(
+                StreamSourceRegistration(
+                    accountHash = "acctShort",
+                    trackId = "track-short-wake",
+                    remoteUrl = "https://cdn.example.invalid/short.flac",
+                    cacheDestination = pfCm.cacheFile("track-short-wake", "short.flac"),
+                    expectedSize = 0L,
+                    fileName = "short.flac",
+                    cacheLimitBytes = 32L * 1024 * 1024,
+                    cacheThreads = 2
+                ),
+                pfCm,
+                limiter,
+                shortWakeOpener
+            ).use { shortSess ->
+                shortSess.attachReader(600_000L)
+                val waiterDeferred = async {
+                    shortSess.readThroughSession(600_000L, ByteArray(4096), 0, 4096)
+                }
+                delay(25L)
+                probeGate.countDown()
+                shortSess.ensureMetadataProbed()
+                assertEquals(-1, withTimeout(3_000L) { waiterDeferred.await() })
+                shortSess.detachReader()
+            }
+
+            val v1Direct = ByteArray(80_000) { 0x1A }
+            val v2Direct = ByteArray(90_000) { 0x2B }
+            val mutateCalls = AtomicInteger(0)
+            val mutateNoEtagOpener: UpstreamStreamOpener = { _, rangeHdr ->
+                val c = mutateCalls.incrementAndGet()
+                if (c == 1 && rangeHdr == null) {
+                    OpenedUpstreamStream(
+                        statusCode = 200,
+                        headers = mapOf("content-length" to v1Direct.size.toString()),
+                        bodyStream = object : java.io.InputStream() {
+                            private var pos = 0
+                            override fun read(): Int {
+                                val one = ByteArray(1)
+                                val n = read(one, 0, 1)
+                                return if (n == 1) (one[0].toInt() and 0xFF) else -1
+                            }
+                            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                if (pos >= 32_768) throw java.io.IOException("dropped mid-stream")
+                                val take = minOf(len, 32_768 - pos)
+                                System.arraycopy(v1Direct, pos, b, off, take)
+                                pos += take
+                                return take
+                            }
+                        },
+                        totalSize = v1Direct.size.toLong(),
+                        supportsRange = true
+                    )
+                } else {
+                    val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                    val resolved = parsed?.resolve(v2Direct.size.toLong()) ?: (0L to (v2Direct.size - 1).toLong())
+                    val slice = v2Direct.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                    OpenedUpstreamStream(
+                        statusCode = 206,
+                        headers = mapOf(
+                            "content-range" to "bytes ${resolved.first}-${resolved.second}/${v2Direct.size}",
+                            "content-length" to slice.size.toString()
+                        ),
+                        bodyStream = ByteArrayInputStream(slice),
+                        totalSize = v2Direct.size.toLong(),
+                        supportsRange = true
+                    )
+                }
+            }
+            LocalStreamServer(limiter = limiter, opener = mutateNoEtagOpener).use { srv ->
+                val mutUrl = srv.registerSource(
+                    StreamSourceRegistration(
+                        token = "tok-mutate",
+                        accountHash = "acctMut",
+                        trackId = "track-mutate",
+                        remoteUrl = "https://cdn.example.invalid/mutate.mp3",
+                        cacheDestination = pfCm.cacheFile("track-mutate", "mutate.mp3"),
+                        expectedSize = 80_000L,
+                        fileName = "mutate.mp3",
+                        cacheLimitBytes = 32L * 1024 * 1024,
+                        cacheThreads = 2
+                    ),
+                    pfCm
+                )
+                val u = java.net.URI(mutUrl)
+                java.net.Socket("127.0.0.1", u.port).use { sock ->
+                    sock.getOutputStream().write("GET ${u.rawPath} HTTP/1.1\r\nHost: 127.0.0.1:${u.port}\r\n\r\n".toByteArray())
+                    sock.getOutputStream().flush()
+                    val rawBytes = sock.getInputStream().readBytes()
+                    val rawStr = String(rawBytes, 0, minOf(rawBytes.size, 512), Charsets.ISO_8859_1)
+                    val sepIdx = rawStr.indexOf("\r\n\r\n")
+                    assertTrue(sepIdx > 0)
+                    val bodyBytes = rawBytes.copyOfRange(sepIdx + 4, rawBytes.size)
+                    assertArrayEquals(v1Direct.copyOfRange(0, 32_768), bodyBytes)
+                    assertFalse("v2 bytes must never be spliced onto v1 response", bodyBytes.any { it == 0x2B.toByte() })
+                }
             }
         } finally {
             tempRoot.deleteRecursively()

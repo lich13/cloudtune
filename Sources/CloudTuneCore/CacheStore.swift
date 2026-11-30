@@ -319,13 +319,46 @@ package actor CacheStore {
         return outcome.usageBytes
     }
 
+    package func syncSessionQuotaReset(
+        trackId: String,
+        countsTowardQuota: Bool,
+        limitBytes: UInt64,
+        transitionSeq: UInt64
+    ) {
+        guard var existing = sessionLedger[trackId], transitionSeq >= existing.transitionSeq else {
+            return
+        }
+        if existing.countsTowardQuota {
+            sessionQuotaBytes = sessionQuotaBytes >= existing.allocatedBytes ? (sessionQuotaBytes - existing.allocatedBytes) : 0
+        }
+        existing.allocatedBytes = 0
+        existing.countsTowardQuota = countsTowardQuota
+        existing.lastAccessedMs = Self.nowMs()
+        existing.transitionSeq = transitionSeq
+        if !existing.isActive && !countsTowardQuota {
+            sessionLedger.removeValue(forKey: trackId)
+            try? fm.removeItem(at: sessionsRootDirectory.appendingPathComponent(existing.dirName, isDirectory: true))
+            return
+        }
+        sessionLedger[trackId] = existing
+        let outcome = evictIfNeededInternal(limitBytes: limitBytes, extraProtected: [trackId])
+        if outcome.didEvictCompletedEntries {
+            try? flushIndexNow()
+        }
+    }
+
     package func promoteSessionPayloadToCache(
         trackId: String,
         stagedPayloadURL: URL,
         destinationURL: URL,
         sizeBytes: UInt64,
-        limitBytes: UInt64
+        limitBytes: UInt64,
+        shouldCommit: (@Sendable () -> Bool)? = nil
     ) throws -> UInt64 {
+        if let shouldCommit, !shouldCommit() {
+            try? fm.removeItem(at: stagedPayloadURL)
+            throw CancellationError()
+        }
         if fm.fileExists(atPath: destinationURL.path) {
             _ = try fm.replaceItemAt(destinationURL, withItemAt: stagedPayloadURL)
         } else {

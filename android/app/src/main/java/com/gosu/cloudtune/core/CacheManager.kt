@@ -299,6 +299,32 @@ class CacheManager(
         usage
     }
 
+    fun syncSessionQuotaReset(
+        trackId: String,
+        countsTowardQuota: Boolean,
+        limitBytes: Long,
+        transitionSeq: Long
+    ) = synchronized(lock) {
+        val existing = sessionLedger[trackId] ?: return@synchronized
+        if (transitionSeq < existing.transitionSeq) return@synchronized
+        if (existing.countsTowardQuota) {
+            sessionQuotaBytes = (sessionQuotaBytes - existing.allocatedBytes).coerceAtLeast(0L)
+        }
+        existing.allocatedBytes = 0L
+        existing.countsTowardQuota = countsTowardQuota
+        existing.lastAccessedMs = clockMs()
+        existing.transitionSeq = transitionSeq
+        if (!existing.isActive && !countsTowardQuota) {
+            sessionLedger.remove(trackId)
+            File(sessionsRootDir, existing.dirName).deleteRecursively()
+            return@synchronized
+        }
+        val (_, evictedCompleted) = evictIfNeededLocked(limitBytes, setOf(trackId))
+        if (evictedCompleted) {
+            persistIndexLocked(existing.lastAccessedMs)
+        }
+    }
+
     fun promoteSessionPayloadToCache(
         trackId: String,
         stagedPayloadFile: File,

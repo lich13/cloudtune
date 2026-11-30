@@ -428,10 +428,14 @@ class LocalStreamServer(
     private fun registerSourceInternal(reg: StreamSourceRegistration, cacheManager: CacheManager) {
         var existingToUpdate: MediaCacheSession? = null
         var staleExisting: MediaCacheSession? = null
+        var overwrittenOrphan: MediaCacheSession? = null
         val orphaned: List<MediaCacheSession>
         synchronized(stateLock) {
-            sources.remove(reg.token)
+            val prevPair = sources.remove(reg.token)
             sources[reg.token] = reg to cacheManager
+            if (prevPair != null && (prevPair.first.accountHash != reg.accountHash || prevPair.first.trackId != reg.trackId)) {
+                overwrittenOrphan = collectOrphanedSessionLocked(prevPair.first.accountHash, prevPair.first.trackId)
+            }
             val key = sessionKey(reg.accountHash, reg.trackId)
             cacheSessionsByKey[key]?.let { existing ->
                 if (existing.hasValidBackingOnDisk && existing.isCompatibleWithExpectedSize(reg.expectedSize)) {
@@ -443,6 +447,7 @@ class LocalStreamServer(
             }
             orphaned = evictInactiveSourcesLocked(preservingToken = reg.token)
         }
+        overwrittenOrphan?.revokeAndCancelAll()
         staleExisting?.revokeAndCancelAll()
         existingToUpdate?.updateRegistration(reg)
         for (ms in orphaned) {
@@ -1065,6 +1070,7 @@ class LocalStreamServer(
                         }
 
                         val initialValidator = currentUpstream.validator
+                        var establishedFullLength = upstreamFullLength
                         var directEpoch = mediaSession.applyUpstreamMetadata(
                             upstreamFullLength,
                             currentUpstream.supportsRange,
@@ -1181,11 +1187,12 @@ class LocalStreamServer(
                                         break@streamLoop
                                     }
                                     val resumeOffset = resolvedStart + delivered
-                                    if (resolvedEnd != null && resumeOffset > resolvedEnd!!) {
+                                    val curResolvedEnd = resolvedEnd
+                                    if (curResolvedEnd != null && resumeOffset > curResolvedEnd) {
                                         completedCleanly = !session.revoked.get()
                                         break@streamLoop
                                     }
-                                    val resumeRange = ParsedByteRange(resumeOffset, resolvedEnd ?: requestedRange?.end).headerValue
+                                    val resumeRange = ParsedByteRange(resumeOffset, curResolvedEnd ?: requestedRange?.end).headerValue
                                     val expectedResumeStart: Long = resumeOffset
                                     runCatching { currentUpstream.bodyStream.close(); currentUpstream.onClose() }
                                     if (heldPermit == null) {
@@ -1211,24 +1218,43 @@ class LocalStreamServer(
                                             contentRangeHeader = nextOpened.headers["content-range"]
                                         )
                                     }.isSuccess
-                                    if (!valid || session.revoked.get() ||
-                                        (delivered > 0L && initialValidator != null && nextOpened.validator != null && !initialValidator.matches(nextOpened.validator))
-                                    ) {
-                                        runCatching { nextOpened.bodyStream.close(); nextOpened.onClose() }
-                                        completedCleanly = false
-                                        break@streamLoop
-                                    }
                                     val nextUpstreamFull = RangeHeaderValidator.extractFullAssetLength(
                                         statusCode = nextOpened.statusCode,
                                         requestHadRange = true,
                                         contentRangeHeader = nextOpened.headers["content-range"],
                                         contentLengthHeader = nextOpened.headers["content-length"]
                                     )
-                                    directEpoch = mediaSession.applyUpstreamMetadata(
+                                    val validatorMismatch = delivered > 0L && (
+                                        (initialValidator != null) != (nextOpened.validator != null) ||
+                                            (initialValidator != null && nextOpened.validator != null && !initialValidator.matches(nextOpened.validator))
+                                        )
+                                    val lengthMismatch = delivered > 0L && (
+                                        (establishedFullLength != null && nextUpstreamFull != null && establishedFullLength != nextUpstreamFull) ||
+                                            (nextUpstreamFull != null && resumeOffset >= nextUpstreamFull)
+                                        )
+                                    if (!valid || session.revoked.get() || validatorMismatch || lengthMismatch) {
+                                        runCatching { nextOpened.bodyStream.close(); nextOpened.onClose() }
+                                        completedCleanly = false
+                                        break@streamLoop
+                                    }
+                                    val nextEpoch = mediaSession.applyUpstreamMetadata(
                                         nextUpstreamFull,
                                         nextOpened.supportsRange,
                                         nextOpened.validator
                                     )
+                                    if (delivered > 0L && nextEpoch != directEpoch) {
+                                        runCatching { nextOpened.bodyStream.close(); nextOpened.onClose() }
+                                        completedCleanly = false
+                                        break@streamLoop
+                                    }
+                                    directEpoch = nextEpoch
+                                    if (establishedFullLength == null && nextUpstreamFull != null && nextUpstreamFull > 0L) {
+                                        establishedFullLength = nextUpstreamFull
+                                        if (expectedSliceBytes == null && requestedRange?.end == null && nextUpstreamFull >= resolvedStart) {
+                                            expectedSliceBytes = nextUpstreamFull - resolvedStart
+                                            resolvedEnd = nextUpstreamFull - 1L
+                                        }
+                                    }
                                     currentUpstream = nextOpened
                                     session.activeUpstream = nextOpened
                                 }

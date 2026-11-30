@@ -920,12 +920,17 @@ package actor StreamProxyServer {
     }
 
     package func registerSource(_ registration: StreamSourceRegistration, cacheStore: CacheStore) -> URL {
-        if sourcesByToken[registration.token] != nil {
+        let previousReg = sourcesByToken[registration.token]
+        if previousReg != nil {
             tokenInsertionOrder.removeAll { $0 == registration.token }
         }
         sourcesByToken[registration.token] = registration
         tokenInsertionOrder.append(registration.token)
         cacheStoresByAccount[registration.accountHash] = cacheStore
+        if let previousReg,
+           previousReg.accountHash != registration.accountHash || previousReg.trackId != registration.trackId {
+            revokeOrphanedSessionIfNoOtherTokens(accountHash: previousReg.accountHash, trackId: previousReg.trackId)
+        }
         let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
         if let existing = sessionsByKey[key] {
             if existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
@@ -942,7 +947,7 @@ package actor StreamProxyServer {
         return URL(string: "http://127.0.0.1:\(port)/stream/\(registration.token)/\(encodedName)")!
     }
 
-    private func evictInactiveSourcesIfNeeded(preservingToken: String) {
+    private func evictInactiveSourcesIfNeeded(preservingToken: String?) {
         guard sourcesByToken.count > Self.maxRegisteredSources else { return }
         let activeTokens = connectionRegistry.activeTokens()
         var idx = 0
@@ -1137,6 +1142,7 @@ package actor StreamProxyServer {
             conn.attachTask( Task { _ = await worker.value } )
             let canKeepAlive = await worker.value
             unregisterConnection(id: conn.id)
+            await evictInactiveSourcesIfNeeded(preservingToken: nil)
             if !canKeepAlive || conn.isRevoked || Task.isCancelled {
                 conn.closeOnce()
                 return
@@ -1596,7 +1602,9 @@ package actor StreamProxyServer {
                 contentRangeHeader: opened.headers["content-range"],
                 contentLengthHeader: opened.headers["content-length"]
             )
+            let initialStatusCode = opened.statusCode
             let initialValidator = opened.validator
+            var establishedFullLength = upstreamFullLength
             var directEpoch = try? session.applyUpstreamMetadata(
                 totalSize: upstreamFullLength,
                 supportsRange: opened.supportsRange,
@@ -1758,24 +1766,51 @@ package actor StreamProxyServer {
                             statusCode: nextOpened.statusCode,
                             contentRangeHeader: nextOpened.headers["content-range"]
                         )
-                        if delivered > 0,
-                           let initVal = initialValidator,
-                           let nextVal = nextOpened.validator,
-                           !initVal.matches(nextVal) {
-                            streamCompletedCleanly = false
-                            break streamLoop
-                        }
                         let nextUpstreamFull = RangeHeaderValidator.extractFullAssetLength(
                             statusCode: nextOpened.statusCode,
                             requestHadRange: true,
                             contentRangeHeader: nextOpened.headers["content-range"],
                             contentLengthHeader: nextOpened.headers["content-length"]
                         )
-                        directEpoch = try? session.applyUpstreamMetadata(
+                        if delivered > 0 {
+                            if (initialValidator != nil) != (nextOpened.validator != nil) {
+                                streamCompletedCleanly = false
+                                break streamLoop
+                            }
+                            if let initVal = initialValidator,
+                               let nextVal = nextOpened.validator,
+                               !initVal.matches(nextVal) {
+                                streamCompletedCleanly = false
+                                break streamLoop
+                            }
+                            if let prevFull = establishedFullLength,
+                               let nextFull = nextUpstreamFull,
+                               prevFull != nextFull {
+                                streamCompletedCleanly = false
+                                break streamLoop
+                            }
+                            if let nextFull = nextUpstreamFull, resumeStart >= nextFull {
+                                streamCompletedCleanly = false
+                                break streamLoop
+                            }
+                        }
+                        let nextEpoch = try? session.applyUpstreamMetadata(
                             totalSize: nextUpstreamFull,
                             supportsRange: nextOpened.supportsRange,
                             validator: nextOpened.validator
                         )
+                        if delivered > 0, nextEpoch != directEpoch {
+                            streamCompletedCleanly = false
+                            break streamLoop
+                        }
+                        directEpoch = nextEpoch
+                        if establishedFullLength == nil, let nextFull = nextUpstreamFull, nextFull > 0 {
+                            establishedFullLength = nextFull
+                            if expectedResponseBytes == nil && requestedRange?.end == nil && nextFull >= resolvedStart {
+                                expectedResponseBytes = nextFull - resolvedStart
+                                resolvedEnd = nextFull - 1
+                            }
+                        }
                         opened = nextOpened
                     } catch {
                         streamCompletedCleanly = false
@@ -1784,7 +1819,7 @@ package actor StreamProxyServer {
                 }
             }
 
-            if streamCompletedCleanly && opened.statusCode == 200 && expectedResponseBytes == nil && resolvedStart == 0 && !isTinyProbe {
+            if streamCompletedCleanly && initialStatusCode == 200 && expectedResponseBytes == nil && resolvedStart == 0 && !isTinyProbe {
                 await session.finalizeDirectStreamAtEOF(finalBytes: delivered, expectedEpoch: directEpoch)
             }
             if resolvedStart == 0 && !isTinyProbe && !conn.isRevoked && !Task.isCancelled {

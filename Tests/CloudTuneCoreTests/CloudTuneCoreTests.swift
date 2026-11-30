@@ -2415,6 +2415,7 @@ struct CloudTuneCoreTests {
 
         let store2 = try CacheStore(cacheDirectory: cacheDir)
         #expect(await store2.existingCachedFile(trackId: "track-partial") == nil)
+        #expect(await store2.hasIncompleteSession(trackId: "track-partial") == true)
         #expect(await store2.existingCachedFile(trackId: "track-completed") != nil)
 
         // 2) Out-of-order range writes + truncated/short payload.part crash recovery -> byte-exact promotion
@@ -3429,6 +3430,213 @@ struct CloudTuneCoreTests {
         #expect(await pfStore.existingCachedFile(trackId: "pf-keep-song") != nil)
         #expect(await pfStore.hasIncompleteSession(trackId: "pf-skipped") == false)
         pfSession.revokeAndCancelAll()
+
+        // 7) Recreated session after high transitionSeq still deactivates cleanly, shrinking totalSize wakes parked EOF waiters, and ETag-less reconnect total-length change aborts splicing
+        let pfRecreatedReg = StreamSourceRegistration(
+            accountHash: "acctPf",
+            trackId: "pf-recreated",
+            remoteURL: URL(string: "https://cdn.example.invalid/pf-re.flac")!,
+            cacheDestinationURL: await pfStore.cacheFileURL(trackId: "pf-recreated", originalFileName: "pf-re.flac"),
+            expectedSize: bigPrefetchTotal,
+            fileName: "pf-re.flac",
+            cacheLimitBytes: 32 * 1024 * 1024,
+            cacheThreads: 2
+        )
+        let pfSessionGen1 = try await MediaCacheSession(
+            registration: pfRecreatedReg,
+            cacheStore: pfStore,
+            semaphore: epochSem,
+            fetcher: pfFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        await pfSessionGen1.startNextTrackPrefetch()
+        pfSessionGen1.attachReader(initialOffset: 0)
+        pfSessionGen1.detachReader()
+        pfSessionGen1.attachReader(initialOffset: 0)
+        pfSessionGen1.detachReader()
+        pfSessionGen1.revokeAndCancelAll()
+        for _ in 0..<30 {
+            if !(await pfStore.isSessionActive(trackId: "pf-recreated")) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await pfStore.hasIncompleteSession(trackId: "pf-recreated") == true)
+        #expect(await pfStore.isSessionActive(trackId: "pf-recreated") == false)
+
+        let pfSessionGen2 = try await MediaCacheSession(
+            registration: pfRecreatedReg,
+            cacheStore: pfStore,
+            semaphore: epochSem,
+            fetcher: pfFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        await pfSessionGen2.startNextTrackPrefetch()
+        #expect(await pfStore.isSessionActive(trackId: "pf-recreated") == false)
+        pfSessionGen2.revokeAndCancelAll()
+
+        // Parked waiter at offset >= newly discovered shorter totalSize wakes immediately with EOF (Data())
+        let probeHoldGate = CoreAsyncGate()
+        let shortAsset = Data(repeating: 0x3C, count: 400_000)
+        let shortWakeFetcher = MockUpstreamFetcher { _, rangeHdr in
+            await probeHoldGate.enterAndWaitIfClosed()
+            let parsed = rangeHdr.flatMap { RangeHeaderValidator.parseRequestRange($0) }
+            guard let resolved = parsed?.resolve(totalLength: UInt64(shortAsset.count)) else {
+                return (416, ["content-range": "bytes */\(shortAsset.count)"], AsyncThrowingStream { $0.finish() })
+            }
+            let slice = shortAsset.subdata(in: Int(resolved.start)..<(Int(resolved.end) + 1))
+            return (
+                206,
+                [
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/\(shortAsset.count)",
+                    "content-length": "\(slice.count)"
+                ],
+                AsyncThrowingStream { cont in
+                    cont.yield(slice)
+                    cont.finish()
+                }
+            )
+        }
+        let shortWakeSession = try await MediaCacheSession(
+            registration: StreamSourceRegistration(
+                accountHash: "acctShort",
+                trackId: "track-short-wake",
+                remoteURL: URL(string: "https://cdn.example.invalid/short.flac")!,
+                cacheDestinationURL: await pfStore.cacheFileURL(trackId: "track-short-wake", originalFileName: "short.flac"),
+                expectedSize: 0,
+                fileName: "short.flac",
+                cacheLimitBytes: 32 * 1024 * 1024,
+                cacheThreads: 2
+            ),
+            cacheStore: pfStore,
+            semaphore: epochSem,
+            fetcher: shortWakeFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        shortWakeSession.attachReader(initialOffset: 600_000)
+        let eofWaiterTask = Task<Data, Error> {
+            try await shortWakeSession.readThroughSession(at: 600_000, maxLength: 4096)
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        try await Task.WhenReadyRelease(gate: probeHoldGate, session: shortWakeSession)
+        let eofResult = try await eofWaiterTask.value
+        #expect(eofResult.isEmpty)
+        shortWakeSession.detachReader()
+        shortWakeSession.revokeAndCancelAll()
+
+        // Direct 200 OK reconnect without ETag where Content-Range total length mutates MUST abort instead of splicing v2 onto v1
+        let v1Direct = Data(repeating: 0x1A, count: 80_000)
+        let v2Direct = Data(repeating: 0x2B, count: 90_000)
+        let directDropCalls = LockedBox(0)
+        let mutateNoEtagFetcher = MockUpstreamFetcher { _, rangeHdr in
+            let callNum = directDropCalls.withValue { val -> Int in
+                val += 1
+                return val
+            }
+            if callNum == 1 && rangeHdr == nil {
+                return (
+                    200,
+                    ["content-length": "\(v1Direct.count)"], // No ETag!
+                    AsyncThrowingStream { cont in
+                        cont.yield(v1Direct.prefix(32_768))
+                        cont.finish(throwing: CloudTuneError.protocolError("dropped mid-stream"))
+                    }
+                )
+            }
+            let parsed = rangeHdr.flatMap { RangeHeaderValidator.parseRequestRange($0) }
+            let resolved = parsed?.resolve(totalLength: UInt64(v2Direct.count)) ?? (start: 0, end: UInt64(v2Direct.count - 1))
+            let slice = v2Direct.subdata(in: Int(resolved.start)..<(Int(resolved.end) + 1))
+            return (
+                206,
+                [
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/\(v2Direct.count)", // Total changed 80k -> 90k with no ETag!
+                    "content-length": "\(slice.count)"
+                ],
+                AsyncThrowingStream { cont in
+                    cont.yield(slice)
+                    cont.finish()
+                }
+            )
+        }
+        let mutateProxy = try StreamProxyServer(semaphore: epochSem, fetcher: mutateNoEtagFetcher)
+        let mutateURL = await mutateProxy.registerSource(
+            StreamSourceRegistration(
+                token: "tok-mutate",
+                accountHash: "acctMut",
+                trackId: "track-mutate",
+                remoteURL: URL(string: "https://cdn.example.invalid/mutate.mp3")!,
+                cacheDestinationURL: await pfStore.cacheFileURL(trackId: "track-mutate", originalFileName: "mutate.mp3"),
+                expectedSize: 80_000,
+                fileName: "mutate.mp3",
+                cacheLimitBytes: 32 * 1024 * 1024,
+                cacheThreads: 2
+            ),
+            cacheStore: pfStore
+        )
+        let mutWire = try Self.fetchRawHTTPWireResponse(url: mutateURL)
+        let mutSep = try #require(mutWire.range(of: Data("\r\n\r\n".utf8)))
+        let mutBody = mutWire.subdata(in: mutSep.upperBound..<mutWire.count)
+        #expect(mutBody == v1Direct.prefix(32_768))
+        #expect(!mutBody.contains(0x2B))
+        await mutateProxy.shutdown()
+
+        // Promotion vs concurrent revokeAndCancelAll + conflicting expectedSize registration must never leave 0-byte promoted cache
+        let promRaceStore = try CacheStore(cacheDirectory: root.appendingPathComponent("prom-race-cache", isDirectory: true))
+        let promRaceBytes = Data((0..<131_072).map { UInt8(($0 * 19 + 7) & 0xFF) })
+        let promRaceReg = StreamSourceRegistration(
+            accountHash: "acctPromRace",
+            trackId: "track-prom-race",
+            remoteURL: URL(string: "https://cdn.example.invalid/prom-race.flac")!,
+            cacheDestinationURL: await promRaceStore.cacheFileURL(trackId: "track-prom-race", originalFileName: "prom-race.flac"),
+            expectedSize: UInt64(promRaceBytes.count),
+            fileName: "prom-race.flac",
+            cacheLimitBytes: 32 * 1024 * 1024,
+            cacheThreads: 2
+        )
+        let promRaceSess = try await MediaCacheSession(
+            registration: promRaceReg,
+            cacheStore: promRaceStore,
+            semaphore: epochSem,
+            fetcher: sizeFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        _ = try promRaceSess.applyUpstreamMetadata(totalSize: UInt64(promRaceBytes.count), supportsRange: true, validator: nil)
+        try promRaceSess.recordDirectStreamChunk(promRaceBytes, at: 0, expectedEpoch: promRaceSess.currentStorageEpoch)
+        promRaceSess.updateRegistration(
+            StreamSourceRegistration(
+                accountHash: "acctPromRace",
+                trackId: "track-prom-race",
+                remoteURL: promRaceReg.remoteURL,
+                cacheDestinationURL: promRaceReg.cacheDestinationURL,
+                expectedSize: UInt64(promRaceBytes.count) + 65_536,
+                fileName: "prom-race.flac",
+                cacheLimitBytes: 32 * 1024 * 1024,
+                cacheThreads: 2
+            )
+        )
+        for _ in 0..<30 {
+            if await promRaceStore.existingCachedFile(trackId: "track-prom-race") != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        if let promCached = await promRaceStore.existingCachedFile(trackId: "track-prom-race") {
+            #expect(try Data(contentsOf: promCached) == promRaceBytes)
+            #expect(promRaceSess.isCompatible(withExpectedSize: UInt64(promRaceBytes.count) + 65_536) == false)
+        }
+        promRaceSess.revokeAndCancelAll()
     }
 
     private static func fetchRawHTTPWireResponse(url: URL) throws -> Data {
@@ -3465,6 +3673,13 @@ struct CloudTuneCoreTests {
             out.append(buf, count: n)
         }
         return out
+    }
+}
+
+private extension Task where Success == Never, Failure == Never {
+    static func WhenReadyRelease(gate: CoreAsyncGate, session: MediaCacheSession) async throws {
+        await gate.open()
+        try await session.ensureMetadataProbed()
     }
 }
 

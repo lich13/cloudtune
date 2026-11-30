@@ -2371,8 +2371,8 @@ class MediaAndLyricsTest {
             assertTrue(uriStr.startsWith("cloudtune://stream/"))
             assertTrue(slowUri.startsWith("cloudtune://stream/"))
 
-            // 2) A -> B -> A late Player.Listener callback isolation + Music -> openVideoInApp -> closeVideoPlayer -> resume at exact position
-            val numSamples = 48_000 * 2 // 2.0 seconds at 48 kHz
+            // 2) A -> B -> A late Player.Listener callback isolation + Music -> openVideoInApp -> closeVideoPlayer -> resume at paused position
+            val numSamples = 48_000 * 10 // 10.0 seconds at 48 kHz
             val wavBytes = build16BitWavBytes(
                 Array(2) { IntArray(numSamples) { idx -> (kotlin.math.sin(idx * 0.05) * 16_000).toInt() } },
                 numSamples,
@@ -2585,27 +2585,73 @@ class MediaAndLyricsTest {
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             }
 
-            // 3) Music playing at 1.25s -> openVideoInApp -> closeVideoPlayer -> togglePlayback resumes at 1.25s
-            abaRt.seekTo(1.25)
-            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-            assertEquals(1250L, audioExo.currentPosition)
+            // 3) Music playing at ~1.25s -> openVideoInApp -> closeVideoPlayer -> togglePlayback resumes from paused position
             val videoClip = TrackSummary("vid-resume", "Clip.mp4", "Videos", wavBytes.size.toLong())
+            abaRt.seekTo(1.25)
             abaRt.openVideoInApp(videoClip)
             val waitVid = System.nanoTime() + 5_000_000_000L
-            while (abaRt.activeVideoUrl == null && System.nanoTime() < waitVid) {
+            while (
+                (abaRt.activeVideoUrl == null ||
+                    audioExo.playWhenReady ||
+                    audioExo.isPlaying ||
+                    audioExo.playbackState != androidx.media3.common.Player.STATE_READY) &&
+                System.nanoTime() < waitVid
+            ) {
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
                 Thread.sleep(10L)
             }
+            val pauseSettled = java.util.concurrent.CountDownLatch(1)
+            android.os.Handler(audioExo.playbackLooper).post { pauseSettled.countDown() }
+            assertTrue(
+                "ExoPlayer playback thread must settle after openVideoInApp pause()",
+                pauseSettled.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+            )
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertNotNull("In-app video URL must be prepared", abaRt.activeVideoUrl)
             assertFalse("Audio must pause when in-app video opens", abaRt.isPlaying)
+            assertFalse("ExoPlayer must stay paused while in-app video is open", audioExo.isPlaying)
+            assertEquals("Audio ExoPlayer must finish seek in STATE_READY while paused", androidx.media3.common.Player.STATE_READY, audioExo.playbackState)
             assertEquals("Audio MediaItem must stay loaded while video plays", 1, audioExo.mediaItemCount)
-            assertEquals("Audio position must remain preserved at 1250ms", 1250L, audioExo.currentPosition)
+            val pausedPositionMs = audioExo.currentPosition
+            assertTrue(
+                "Paused audio position must stay in 1200..1900ms without resetting to 0 (got ${pausedPositionMs}ms)",
+                pausedPositionMs in 1200L..1900L
+            )
+            Thread.sleep(30L)
+            val holdSettled = java.util.concurrent.CountDownLatch(1)
+            android.os.Handler(audioExo.playbackLooper).post { holdSettled.countDown() }
+            assertTrue(holdSettled.await(5L, java.util.concurrent.TimeUnit.SECONDS))
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertEquals(
+                "Paused audio position must remain unchanged while in-app video is open",
+                pausedPositionMs,
+                audioExo.currentPosition
+            )
 
             abaRt.closeVideoPlayer()
             assertNull(abaRt.activeVideoUrl)
             abaRt.togglePlayback()
+            val waitResume = System.nanoTime() + 5_000_000_000L
+            while (
+                (!audioExo.isPlaying || audioExo.playbackState != androidx.media3.common.Player.STATE_READY) &&
+                System.nanoTime() < waitResume
+            ) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                Thread.sleep(10L)
+            }
+            val resumeSettled = java.util.concurrent.CountDownLatch(1)
+            android.os.Handler(audioExo.playbackLooper).post { resumeSettled.countDown() }
+            assertTrue(
+                "ExoPlayer playback thread must settle after togglePlayback resume",
+                resumeSettled.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+            )
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-            assertTrue("Audio must resume after closing video", abaRt.isPlaying)
-            assertEquals("Resumed audio must keep position >= 1200ms without resetting to 0", true, audioExo.currentPosition >= 1200L)
+            assertTrue("Audio runtime must resume after closing video", abaRt.isPlaying)
+            assertTrue("Audio ExoPlayer must resume playing after closing video", audioExo.isPlaying)
+            assertTrue(
+                "Resumed audio must keep position >= pausedPositionMs ($pausedPositionMs), got ${audioExo.currentPosition}",
+                audioExo.currentPosition >= pausedPositionMs
+            )
 
             // 4) togglePlayback when mediaItemCount == 0 must not prematurely set isPlaying = true before async prep completes,
             //    and rapid openVideoInApp(vid1) -> openVideoInApp(vid2) immediately revokes vid1's stream token

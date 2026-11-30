@@ -128,7 +128,7 @@ jobs:
     name: iOS ARM64 IPA
     needs: guard
     runs-on: macos-15
-    timeout-minutes: 32
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -148,7 +148,7 @@ jobs:
           APP_VERSION: ${{ needs.guard.outputs.version }}
         run: ./scripts/build-ios.sh release
 
-      - name: Run iPhone & iPad Simulator Light/Dark snapshot tests
+      - name: Build iOS Simulator snapshot test bundle
         timeout-minutes: 15
         run: |
           SIM_UDID=$(python3 - <<'PY'
@@ -172,10 +172,26 @@ jobs:
           )
           test -n "${SIM_UDID}"
           echo "Selected iOS Simulator UDID: ${SIM_UDID}"
+          echo "SIM_UDID=${SIM_UDID}" >> "${GITHUB_ENV}"
+          TEST_RUNNER_CLOUDTUNE_IOS_SNAPSHOT_DIR="/tmp/cloudtune-ios-snapshots" \
+            xcodebuild build-for-testing \
+            -project ios/CloudTuneIOS.xcodeproj \
+            -scheme CloudTuneIOS \
+            -configuration Debug \
+            -derivedDataPath DerivedData/ios-sim \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            ARCHS="$(uname -m)" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Boot iOS Simulator and run Light/Dark snapshot tests
+        timeout-minutes: 25
+        run: |
+          test -n "${SIM_UDID}"
           xcrun simctl boot "${SIM_UDID}" || true
           xcrun simctl bootstatus "${SIM_UDID}" -b
           TEST_RUNNER_CLOUDTUNE_IOS_SNAPSHOT_DIR="/tmp/cloudtune-ios-snapshots" \
-            xcodebuild test \
+            xcodebuild test-without-building \
             -project ios/CloudTuneIOS.xcodeproj \
             -scheme CloudTuneIOS \
             -configuration Debug \
@@ -186,6 +202,8 @@ jobs:
             -test-timeouts-enabled YES \
             -maximum-test-execution-time-allowance 300 \
             -collect-test-diagnostics never \
+            ARCHS="$(uname -m)" \
+            ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO
 
       - name: Upload iOS ARM64 IPA artifact

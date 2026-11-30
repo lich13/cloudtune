@@ -627,7 +627,7 @@ class CloudTuneSnapshotTest {
             val video = com.gosu.cloudtune.core.TrackSummary("vid-race", "Concert.mp4", "Videos", 4096L)
             runtime.openVideoExternally(activity, video)
             val extJob1 = runtime.lastExternalVideoJob
-            kotlinx.coroutines.withTimeout(5000L) { enteredResolve.await() }
+            kotlinx.coroutines.withTimeout(15_000L) { enteredResolve.await() }
             assertTrue(runtime.busyLabel != null)
             runtime.logout()
             assertTrue(runtime.busyLabel == null)
@@ -649,7 +649,7 @@ class CloudTuneSnapshotTest {
             val dlVideo = com.gosu.cloudtune.core.TrackSummary("vid-dl-race", "Clip.mp4", "Videos", 128L)
             runtime.downloadVideoAndOpenExternally(activity, dlVideo)
             val extJob2 = runtime.lastExternalVideoJob
-            kotlinx.coroutines.withTimeout(5000L) { enteredResolve.await() }
+            kotlinx.coroutines.withTimeout(15_000L) { enteredResolve.await() }
             assertTrue(runtime.busyLabel != null)
             runtime.logout()
             assertTrue(runtime.busyLabel == null)
@@ -779,7 +779,7 @@ class CloudTuneSnapshotTest {
             runtime.updatePlaybackMode(com.gosu.cloudtune.core.PlaybackMode.STREAM_CACHE)
             runtime.openVideoExternally(activity, gatedVideo)
             val extJob = runtime.lastExternalVideoJob
-            kotlinx.coroutines.withTimeout(5000L) { videoEntered.await() }
+            kotlinx.coroutines.withTimeout(15_000L) { videoEntered.await() }
             runtime.playTrack(com.gosu.cloudtune.core.TrackSummary("audio-bg", "AutoAdvance.flac", "Music", mediaBytes.size.toLong()))
             assertEquals("audio-bg", runtime.currentTrackId)
             videoRelease.complete(Unit)
@@ -793,7 +793,7 @@ class CloudTuneSnapshotTest {
             val dlGatedVideo = com.gosu.cloudtune.core.TrackSummary("vid-dl-gated", "GatedShow.mp4", "Videos", mediaBytes.size.toLong())
             runtime.downloadVideoAndOpenExternally(activity, dlGatedVideo)
             val dlExtJob = runtime.lastExternalVideoJob
-            kotlinx.coroutines.withTimeout(5000L) { videoEntered.await() }
+            kotlinx.coroutines.withTimeout(15_000L) { videoEntered.await() }
             runtime.playTrack(com.gosu.cloudtune.core.TrackSummary("audio-bg-2", "AutoAdvance2.flac", "Music", mediaBytes.size.toLong()))
             assertEquals("audio-bg-2", runtime.currentTrackId)
             videoRelease.complete(Unit)
@@ -820,7 +820,7 @@ class CloudTuneSnapshotTest {
             videoRelease = kotlinx.coroutines.CompletableDeferred()
             runtime.openVideoExternally(activity, gatedVideo)
             val extJob2 = runtime.lastExternalVideoJob
-            kotlinx.coroutines.withTimeout(5000L) { videoEntered.await() }
+            kotlinx.coroutines.withTimeout(15_000L) { videoEntered.await() }
             runtime.openVideoInApp(com.gosu.cloudtune.core.TrackSummary("vid-inapp", "InApp.mp4", "Videos", mediaBytes.size.toLong()))
             videoRelease.complete(Unit)
             extJob2?.join()

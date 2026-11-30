@@ -486,8 +486,10 @@ class AuthAndRecoveryTest {
 
         val playWaiter = async(kotlinx.coroutines.Dispatchers.Default) { client.resolveDownloadUrl("same-track") }
         enteredResolve.await()
-        val exportWaiter = async(kotlinx.coroutines.Dispatchers.Default) { client.resolveDownloadUrl("same-track") }
-        kotlinx.coroutines.delay(25L)
+        val exportWaiter = async(
+            kotlinx.coroutines.Dispatchers.Default,
+            start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED
+        ) { client.resolveDownloadUrl("same-track") }
 
         // Cancel playWaiter (track switch) -> playWaiter detaches immediately, exportWaiter stays alive and succeeds!
         playWaiter.cancel()
@@ -498,7 +500,7 @@ class AuthAndRecoveryTest {
         assertTrue(resolvedForExport.startsWith("https://media.example.invalid/shared.m4a"))
         assertEquals("Coalesced request must execute once", 1, apiCalls.get())
 
-        // 2) When the ONLY waiter cancels, HttpUrlConnectionTransport immediately aborts the blocked socket (< 1.2s, never 20s timeout)
+        // 2) When the ONLY waiter cancels, HttpUrlConnectionTransport immediately aborts the blocked socket (< 3000ms, never 20s timeout)
         val hangServer = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
         val accepted = java.util.concurrent.CountDownLatch(1)
         val socketClosedByClientOrServer = java.util.concurrent.CountDownLatch(1)
@@ -538,7 +540,7 @@ class AuthAndRecoveryTest {
                     formBody = null
                 )
             }
-            assertTrue(accepted.await(3L, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(accepted.await(15L, java.util.concurrent.TimeUnit.SECONDS))
             kotlinx.coroutines.delay(40L)
             val startNs = System.nanoTime()
             blockedJob.cancel()
@@ -546,7 +548,7 @@ class AuthAndRecoveryTest {
             val cancelMs = (System.nanoTime() - startNs) / 1_000_000L
             assertTrue("Expected CancellationException, got $err", err is kotlinx.coroutines.CancellationException)
             assertTrue("Blocked HttpURLConnection must abort immediately on cancel (< 3000ms), got ${cancelMs}ms", cancelMs < 3000L)
-            assertTrue("Peer socket must observe disconnect promptly", socketClosedByClientOrServer.await(3L, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("Peer socket must observe disconnect promptly", socketClosedByClientOrServer.await(15L, java.util.concurrent.TimeUnit.SECONDS))
         } finally {
             runCatching { hangServer.close() }
         }

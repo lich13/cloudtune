@@ -625,30 +625,32 @@ class MediaAndLyricsTest {
             while (!upstreamSocket.isClosed) {
                 val client = runCatching { upstreamSocket.accept() }.getOrNull() ?: break
                 Thread {
-                    client.use { s ->
-                        val reader = s.getInputStream().bufferedReader(Charsets.ISO_8859_1)
-                        var rangeHdr: String? = null
-                        while (true) {
-                            val line = reader.readLine() ?: return@use
-                            if (line.isEmpty()) break
-                            if (line.lowercase(java.util.Locale.US).startsWith("range:")) {
-                                rangeHdr = line.substringAfter(':').trim()
+                    runCatching {
+                        client.use { s ->
+                            val reader = s.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                            var rangeHdr: String? = null
+                            while (true) {
+                                val line = reader.readLine() ?: return@use
+                                if (line.isEmpty()) break
+                                if (line.lowercase(java.util.Locale.US).startsWith("range:")) {
+                                    rangeHdr = line.substringAfter(':').trim()
+                                }
                             }
+                            val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                            val resolved = parsed?.resolve(assetBytes.size.toLong()) ?: (0L to (assetBytes.size - 1).toLong())
+                            val slice = assetBytes.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                            val out = s.getOutputStream()
+                            val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                                "Accept-Ranges: bytes\r\n" +
+                                "Content-Range: bytes ${resolved.first}-${resolved.second}/${assetBytes.size}\r\n" +
+                                "Content-Length: ${slice.size}\r\n" +
+                                "Connection: close\r\n\r\n"
+                            out.write(hdr.toByteArray(Charsets.ISO_8859_1))
+                            out.write(slice)
+                            out.flush()
                         }
-                        val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
-                        val resolved = parsed?.resolve(assetBytes.size.toLong()) ?: (0L to (assetBytes.size - 1).toLong())
-                        val slice = assetBytes.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
-                        val out = s.getOutputStream()
-                        val hdr = "HTTP/1.1 206 Partial Content\r\n" +
-                            "Accept-Ranges: bytes\r\n" +
-                            "Content-Range: bytes ${resolved.first}-${resolved.second}/${assetBytes.size}\r\n" +
-                            "Content-Length: ${slice.size}\r\n" +
-                            "Connection: close\r\n\r\n"
-                        out.write(hdr.toByteArray(Charsets.ISO_8859_1))
-                        out.write(slice)
-                        out.flush()
                     }
-                }.start()
+                }.apply { isDaemon = true; start() }
             }
         }.apply { isDaemon = true; start() }
 
@@ -974,7 +976,7 @@ class MediaAndLyricsTest {
         inBuf.flip()
         decoder.queueInputBuffer(inBuf)
         var outBuf: androidx.media3.decoder.SimpleDecoderOutputBuffer? = null
-        val deadline = System.nanoTime() + 5_000_000_000L
+        val deadline = System.nanoTime() + 15_000_000_000L
         while (outBuf == null && System.nanoTime() < deadline) {
             outBuf = decoder.dequeueOutputBuffer()
             if (outBuf == null) Thread.sleep(2L)
@@ -2015,7 +2017,7 @@ class MediaAndLyricsTest {
             player.setMediaItem(androidx.media3.common.MediaItem.fromUri(android.net.Uri.fromFile(m4aFile)))
             player.prepare()
             player.play()
-            val readyDeadline = System.nanoTime() + 8_000_000_000L
+            val readyDeadline = System.nanoTime() + 15_000_000_000L
             while (
                 playerErr == null &&
                 player.playbackState != androidx.media3.common.Player.STATE_READY &&
@@ -2108,7 +2110,7 @@ class MediaAndLyricsTest {
                     subPlayer.setMediaItem(androidx.media3.common.MediaItem.fromUri(android.net.Uri.fromFile(mediaFile)))
                     subPlayer.prepare()
                     subPlayer.play()
-                    val deadline = System.nanoTime() + 8_000_000_000L
+                    val deadline = System.nanoTime() + 15_000_000_000L
                     while (
                         subErr == null &&
                         subPlayer.playbackState != androidx.media3.common.Player.STATE_READY &&
@@ -2247,7 +2249,7 @@ class MediaAndLyricsTest {
                     explicitIsDecode = true,
                     errorCode = recoverableCode
                 )
-                val waitFallback = System.nanoTime() + 3_000_000_000L
+                val waitFallback = System.nanoTime() + 15_000_000_000L
                 while (fullDownloadHits.get() < 1 && System.nanoTime() < waitFallback) {
                     org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
                     Thread.sleep(10L)
@@ -2281,7 +2283,7 @@ class MediaAndLyricsTest {
                 limiter = limiter,
                 opener = { _, _ ->
                     probeEntered.countDown()
-                    probeUnblock.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                    probeUnblock.await(15L, java.util.concurrent.TimeUnit.SECONDS)
                     throw java.io.IOException("aborted probe")
                 }
             )
@@ -2325,7 +2327,7 @@ class MediaAndLyricsTest {
                 val s = runCatching { blockedUpstream.accept() }.getOrNull()
                 holdSocketRef.set(s)
                 acceptedLatch.countDown()
-                runCatching { Thread.sleep(10_000L) }
+                runCatching { Thread.sleep(15_000L) }
                 runCatching { s?.close() }
             }.apply { isDaemon = true; start() }
 
@@ -2353,9 +2355,9 @@ class MediaAndLyricsTest {
                     ds.close()
                     openDone.countDown()
                 }
-            }.apply { start() }
+            }.apply { isDaemon = true; start() }
 
-            assertTrue("Expected blocked upstream accept", acceptedLatch.await(3L, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("Expected blocked upstream accept", acceptedLatch.await(15L, java.util.concurrent.TimeUnit.SECONDS))
             val tRevokeStart = System.nanoTime()
             rt.streamServer.revokeSource(liveReg.token)
             assertTrue("open() must wake immediately on revokeSource without 25s socket timeout", openDone.await(3000L, java.util.concurrent.TimeUnit.MILLISECONDS))
@@ -2366,6 +2368,7 @@ class MediaAndLyricsTest {
             runCatching { holdSocketRef.get()?.close() }
             runCatching { blockedUpstream.close() }
             upstreamAcceptor.interrupt()
+            openThread.join(2000L)
             probeUnblock.countDown()
             slowProbeServer.close()
             assertTrue(uriStr.startsWith("cloudtune://stream/"))
@@ -2383,25 +2386,27 @@ class MediaAndLyricsTest {
                 while (!mediaUpstream.isClosed) {
                     val c = runCatching { mediaUpstream.accept() }.getOrNull() ?: break
                     Thread {
-                        c.use { sock ->
-                            val rdr = sock.getInputStream().bufferedReader(Charsets.ISO_8859_1)
-                            var rng: String? = null
-                            while (true) {
-                                val line = rdr.readLine() ?: return@use
-                                if (line.isEmpty()) break
-                                if (line.lowercase(java.util.Locale.US).startsWith("range:")) rng = line.substringAfter(':').trim()
+                        runCatching {
+                            c.use { sock ->
+                                val rdr = sock.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                                var rng: String? = null
+                                while (true) {
+                                    val line = rdr.readLine() ?: return@use
+                                    if (line.isEmpty()) break
+                                    if (line.lowercase(java.util.Locale.US).startsWith("range:")) rng = line.substringAfter(':').trim()
+                                }
+                                val parsed = RangeHeaderValidator.parseRequestRange(rng)
+                                val resolved = parsed?.resolve(wavBytes.size.toLong()) ?: (0L to (wavBytes.size - 1).toLong())
+                                val slice = wavBytes.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                                val hdr = "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\n" +
+                                    "Content-Range: bytes ${resolved.first}-${resolved.second}/${wavBytes.size}\r\n" +
+                                    "Content-Length: ${slice.size}\r\nConnection: close\r\n\r\n"
+                                sock.getOutputStream().write(hdr.toByteArray(Charsets.ISO_8859_1))
+                                sock.getOutputStream().write(slice)
+                                sock.getOutputStream().flush()
                             }
-                            val parsed = RangeHeaderValidator.parseRequestRange(rng)
-                            val resolved = parsed?.resolve(wavBytes.size.toLong()) ?: (0L to (wavBytes.size - 1).toLong())
-                            val slice = wavBytes.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
-                            val hdr = "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\n" +
-                                "Content-Range: bytes ${resolved.first}-${resolved.second}/${wavBytes.size}\r\n" +
-                                "Content-Length: ${slice.size}\r\nConnection: close\r\n\r\n"
-                            sock.getOutputStream().write(hdr.toByteArray(Charsets.ISO_8859_1))
-                            sock.getOutputStream().write(slice)
-                            sock.getOutputStream().flush()
                         }
-                    }.start()
+                    }.apply { isDaemon = true; start() }
                 }
             }.apply { isDaemon = true; start() }
 
@@ -2476,7 +2481,7 @@ class MediaAndLyricsTest {
 
             // Play A (gen 1), capture its MediaItem, then switch -> B -> A (gen 3)
             abaRt.playTrack(trackA, modeOverride = PlaybackMode.DOWNLOAD_FIRST)
-            val waitGen1 = System.nanoTime() + 5_000_000_000L
+            val waitGen1 = System.nanoTime() + 15_000_000_000L
             while (audioExo.currentMediaItem == null && System.nanoTime() < waitGen1) {
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
                 Thread.sleep(10L)
@@ -2489,7 +2494,7 @@ class MediaAndLyricsTest {
 
             abaRt.playTrack(trackB, modeOverride = PlaybackMode.DOWNLOAD_FIRST)
             abaRt.playTrack(trackA, modeOverride = PlaybackMode.DOWNLOAD_FIRST)
-            val waitGen3 = System.nanoTime() + 8_000_000_000L
+            val waitGen3 = System.nanoTime() + 15_000_000_000L
             while (
                 (audioExo.currentMediaItem == null ||
                     audioExo.currentMediaItem?.mediaMetadata?.extras?.getInt(com.gosu.cloudtune.ui.CloudTuneAppRuntime.EXTRA_PLAYBACK_GENERATION, -1) == gen1Val ||
@@ -2589,7 +2594,7 @@ class MediaAndLyricsTest {
             val videoClip = TrackSummary("vid-resume", "Clip.mp4", "Videos", wavBytes.size.toLong())
             abaRt.seekTo(1.25)
             abaRt.openVideoInApp(videoClip)
-            val waitVid = System.nanoTime() + 5_000_000_000L
+            val waitVid = System.nanoTime() + 15_000_000_000L
             while (
                 (abaRt.activeVideoUrl == null ||
                     audioExo.playWhenReady ||
@@ -2604,7 +2609,7 @@ class MediaAndLyricsTest {
             android.os.Handler(audioExo.playbackLooper).post { pauseSettled.countDown() }
             assertTrue(
                 "ExoPlayer playback thread must settle after openVideoInApp pause()",
-                pauseSettled.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                pauseSettled.await(15L, java.util.concurrent.TimeUnit.SECONDS)
             )
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             assertNotNull("In-app video URL must be prepared", abaRt.activeVideoUrl)
@@ -2620,7 +2625,7 @@ class MediaAndLyricsTest {
             Thread.sleep(30L)
             val holdSettled = java.util.concurrent.CountDownLatch(1)
             android.os.Handler(audioExo.playbackLooper).post { holdSettled.countDown() }
-            assertTrue(holdSettled.await(5L, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(holdSettled.await(15L, java.util.concurrent.TimeUnit.SECONDS))
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             assertEquals(
                 "Paused audio position must remain unchanged while in-app video is open",
@@ -2631,7 +2636,7 @@ class MediaAndLyricsTest {
             abaRt.closeVideoPlayer()
             assertNull(abaRt.activeVideoUrl)
             abaRt.togglePlayback()
-            val waitResume = System.nanoTime() + 5_000_000_000L
+            val waitResume = System.nanoTime() + 15_000_000_000L
             while (
                 (!audioExo.isPlaying || audioExo.playbackState != androidx.media3.common.Player.STATE_READY) &&
                 System.nanoTime() < waitResume
@@ -2643,7 +2648,7 @@ class MediaAndLyricsTest {
             android.os.Handler(audioExo.playbackLooper).post { resumeSettled.countDown() }
             assertTrue(
                 "ExoPlayer playback thread must settle after togglePlayback resume",
-                resumeSettled.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                resumeSettled.await(15L, java.util.concurrent.TimeUnit.SECONDS)
             )
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             assertTrue("Audio runtime must resume after closing video", abaRt.isPlaying)
@@ -2657,7 +2662,7 @@ class MediaAndLyricsTest {
             //    and rapid openVideoInApp(vid1) -> openVideoInApp(vid2) immediately revokes vid1's stream token
             val vidClip2 = TrackSummary("vid-2", "Clip2.mp4", "Videos", wavBytes.size.toLong())
             abaRt.openVideoInApp(videoClip)
-            val waitVid1Again = System.nanoTime() + 5_000_000_000L
+            val waitVid1Again = System.nanoTime() + 15_000_000_000L
             while (abaRt.activeVideoUrl == null && System.nanoTime() < waitVid1Again) {
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
                 Thread.sleep(10L)

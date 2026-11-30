@@ -109,6 +109,13 @@ android {
             all {
                 it.systemProperty("robolectric.graphicsMode", "NATIVE")
                 it.environment("CLOUDTUNE_RENDER_SNAPSHOTS", System.getenv("CLOUDTUNE_RENDER_SNAPSHOTS") ?: "0")
+                it.testLogging {
+                    events(org.gradle.api.tasks.testing.logging.TestLogEvent.FAILED)
+                    exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+                    showExceptions = true
+                    showCauses = true
+                    showStackTraces = true
+                }
             }
         }
     }

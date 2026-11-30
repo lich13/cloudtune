@@ -19,7 +19,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-private class ScriptedHttpTransport(
+internal class ScriptedHttpTransport(
     private val handler: suspend (
         url: String,
         method: String,
@@ -459,5 +459,96 @@ class AuthAndRecoveryTest {
                 currentTimeSeconds = 3.5
             )
         )
+    }
+
+    @Test
+    fun verifySingleFlightWaiterRefCountAndImmediateSocketAbortOnCancel() = runBlocking {
+        // 1) Cancelling one waiter on Cloud189Client.resolveDownloadUrl MUST NOT cancel a shared waiter (e.g. USER_EXPORT_DOWNLOAD)
+        val enteredResolve = CompletableDeferred<Unit>()
+        val releaseResolve = CompletableDeferred<Unit>()
+        val apiCalls = AtomicInteger(0)
+        val sharedTransport = ScriptedHttpTransport { url, _, _, _, _ ->
+            when {
+                url.contains("getSessionForPC.action") ->
+                    CloudHttpResponse(200, emptyMap(), """{"res_code":0,"loginName":"sf@example.invalid","sessionKey":"sk","sessionSecret":"ss"}""".toByteArray())
+                url.contains("getFileDownloadUrl.action") -> {
+                    apiCalls.incrementAndGet()
+                    enteredResolve.complete(Unit)
+                    releaseResolve.await()
+                    val exp = Instant.now().epochSecond + 600
+                    CloudHttpResponse(200, emptyMap(), """{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/shared.m4a?expired=$exp"}""".toByteArray())
+                }
+                else -> error("Unexpected $url")
+            }
+        }
+        val client = Cloud189Client(sharedTransport)
+        client.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=sf")
+
+        val playWaiter = async(kotlinx.coroutines.Dispatchers.Default) { client.resolveDownloadUrl("same-track") }
+        enteredResolve.await()
+        val exportWaiter = async(kotlinx.coroutines.Dispatchers.Default) { client.resolveDownloadUrl("same-track") }
+        kotlinx.coroutines.delay(25L)
+
+        // Cancel playWaiter (track switch) -> playWaiter detaches immediately, exportWaiter stays alive and succeeds!
+        playWaiter.cancel()
+        val playOutcome = runCatching { playWaiter.await() }
+        assertTrue("Cancelled waiter must throw CancellationException", playOutcome.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+        releaseResolve.complete(Unit)
+        val resolvedForExport = exportWaiter.await()
+        assertTrue(resolvedForExport.startsWith("https://media.example.invalid/shared.m4a"))
+        assertEquals("Coalesced request must execute once", 1, apiCalls.get())
+
+        // 2) When the ONLY waiter cancels, HttpUrlConnectionTransport immediately aborts the blocked socket (< 1.2s, never 20s timeout)
+        val hangServer = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val accepted = java.util.concurrent.CountDownLatch(1)
+        val socketClosedByClientOrServer = java.util.concurrent.CountDownLatch(1)
+        val serverWorker = Thread {
+            val sock = runCatching { hangServer.accept() }.getOrNull()
+            accepted.countDown()
+            try {
+                val buf = ByteArray(256)
+                // Read headers, then never send response headers so client blocks in conn.responseCode
+                val ins = sock?.getInputStream()
+                if (ins != null) {
+                    var total = 0
+                    while (total < 16) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        total += n
+                    }
+                    // Block until client disconnects or test ends
+                    while (ins.read(buf) >= 0) {
+                        // wait for EOF on client disconnect
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                socketClosedByClientOrServer.countDown()
+                runCatching { sock?.close() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val realTransport = HttpUrlConnectionTransport()
+            val blockedJob = async(kotlinx.coroutines.Dispatchers.IO) {
+                realTransport.send(
+                    url = "http://127.0.0.1:${hangServer.localPort}/hang-api",
+                    method = "GET",
+                    headers = emptyMap(),
+                    formBody = null
+                )
+            }
+            assertTrue(accepted.await(3L, java.util.concurrent.TimeUnit.SECONDS))
+            kotlinx.coroutines.delay(40L)
+            val startNs = System.nanoTime()
+            blockedJob.cancel()
+            val err = runCatching { blockedJob.await() }.exceptionOrNull()
+            val cancelMs = (System.nanoTime() - startNs) / 1_000_000L
+            assertTrue("Expected CancellationException, got $err", err is kotlinx.coroutines.CancellationException)
+            assertTrue("Blocked HttpURLConnection must abort immediately on cancel (< 3000ms), got ${cancelMs}ms", cancelMs < 3000L)
+            assertTrue("Peer socket must observe disconnect promptly", socketClosedByClientOrServer.await(3L, java.util.concurrent.TimeUnit.SECONDS))
+        } finally {
+            runCatching { hangServer.close() }
+        }
     }
 }

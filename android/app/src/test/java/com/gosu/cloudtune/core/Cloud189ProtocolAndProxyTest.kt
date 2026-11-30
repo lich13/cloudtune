@@ -3034,6 +3034,8 @@ class Cloud189ProtocolAndProxyTest {
                     openPausedRangeSocket(proxyOversizedUrl, "bytes=0-${twoBlocksBytes - 1}", 32_768).use { c1Paused ->
                         assertTrue(c1Paused.headerText.startsWith("HTTP/1.1 206"))
                         assertTrue(c1Paused.headerText.lowercase().contains("content-length: $twoBlocksBytes"))
+                        // Let c1Paused's server writer fill the loopback socket buffer inside block 0 and park before seeking ahead
+                        delay(80)
 
                         for (blk in 2 until 10) {
                             val off = blk.toLong() * (4L * 1024 * 1024)
@@ -3804,6 +3806,928 @@ class Cloud189ProtocolAndProxyTest {
             }
         } finally {
             tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyLimiterHandoffCancelRapidFiveTrackSwitchExport403SurvivalAndHttp200CancelGuard() = runBlocking {
+        // 1) Single-slot GlobalTransferLimiter handoff-window cancellation MUST NEVER leak permits
+        val oneSlotLimiter = GlobalTransferLimiter(maxPermits = 1)
+        repeat(60) { iter ->
+            val p0 = oneSlotLimiter.acquire(TransferPriority.ACTIVE_STREAM_WINDOW)
+            val waiterEntered = CompletableDeferred<Unit>()
+            val waiter1 = async(Dispatchers.Default) {
+                waiterEntered.complete(Unit)
+                oneSlotLimiter.withPermit(TransferPriority.ACTIVE_STREAM_WINDOW) {
+                    delay(5L)
+                }
+            }
+            waiterEntered.await()
+            delay(2L)
+            // Race release() and waiter1.cancel() concurrently on separate threads to hit handoff window
+            val releaser = async(Dispatchers.IO) { oneSlotLimiter.release(p0) }
+            waiter1.cancel()
+            releaser.await()
+            runCatching { waiter1.await() }
+
+            // Subsequent waiter2 MUST acquire without deadlock, and activePermits MUST return to 0
+            withTimeout(2_000L) {
+                oneSlotLimiter.withPermit(TransferPriority.ACTIVE_STREAM_WINDOW) {
+                    assertEquals("Iter $iter activePermits inside permit", 1, oneSlotLimiter.activePermits)
+                }
+            }
+            assertEquals("Iter $iter leaked permit!", 0, oneSlotLimiter.activePermits)
+        }
+
+        // 2) Controlled blocked upstream: 5 rapid track switches -> 6th track + concurrent t1 USER_EXPORT_DOWNLOAD surviving 403 refresh
+        val tempDir = Files.createTempDirectory("cloudtune-rapid-storm").toFile()
+        val fullSize = 1_048_576 // 1 MiB per track
+        val trackPayloads = (1..6).associate { idx ->
+            "trk-$idx" to ByteArray(fullSize) { pos -> ((pos * 17 + idx * 31) and 0xFF).toByte() }
+        }
+        val openedConns = ConcurrentHashMap<String, AtomicInteger>()
+        val closedConns = ConcurrentHashMap<String, AtomicInteger>()
+        val readBytesByTrack = ConcurrentHashMap<String, AtomicLong>()
+        val first403Issued = AtomicBoolean(false)
+        val refreshEntered = CompletableDeferred<Unit>()
+        val releaseRefresh = CompletableDeferred<Unit>()
+        val unblockSlowTracks = CompletableDeferred<Unit>()
+
+        val upstreamServer = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+        val upstreamAcceptThread = Thread {
+            while (!upstreamServer.isClosed) {
+                val client = runCatching { upstreamServer.accept() }.getOrNull() ?: break
+                Thread {
+                    var currentTrackKey = "unknown"
+                    client.use { sock ->
+                        val rdr = sock.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                        val reqLine = rdr.readLine() ?: return@use
+                        val path = reqLine.split(' ').getOrNull(1).orEmpty()
+                        var rangeHdr: String? = null
+                        while (true) {
+                            val line = rdr.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.lowercase(java.util.Locale.US).startsWith("range:")) {
+                                rangeHdr = line.substringAfter(':').trim()
+                            }
+                        }
+                        val trackKey = path.substringAfter('/').substringBefore('?')
+                        currentTrackKey = trackKey
+                        openedConns.computeIfAbsent(trackKey) { AtomicInteger(0) }.incrementAndGet()
+                        val isStaleToken = path.contains("v=stale")
+                        val out = sock.getOutputStream()
+                        if (trackKey == "trk-1" && isStaleToken && first403Issued.compareAndSet(false, true) || (trackKey == "trk-1" && isStaleToken)) {
+                            out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                            out.flush()
+                            return@use
+                        }
+                        val payload = trackPayloads[trackKey] ?: return@use
+                        val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                        val resolved = parsed?.resolve(payload.size.toLong()) ?: (0L to (payload.size - 1).toLong())
+                        val len = (resolved.second - resolved.first + 1L).toInt()
+                        val hdr = "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\n" +
+                            "Content-Range: bytes ${resolved.first}-${resolved.second}/${payload.size}\r\n" +
+                            "Content-Length: $len\r\nConnection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.ISO_8859_1))
+                        out.flush()
+
+                        val isProbe = (len <= 1)
+                        val isSlowSuperseded = trackKey in setOf("trk-2", "trk-3", "trk-4", "trk-5") && !isProbe
+                        var pos = resolved.first.toInt()
+                        val endExcl = resolved.second.toInt() + 1
+                        while (pos < endExcl) {
+                            val step = minOf(16_384, endExcl - pos)
+                            out.write(payload, pos, step)
+                            out.flush()
+                            pos += step
+                            readBytesByTrack.computeIfAbsent(trackKey) { AtomicLong(0L) }.addAndGet(step.toLong())
+                            if (isSlowSuperseded) {
+                                // Block body stream until client aborts socket on track switch (or test cleanup unblocks).
+                                val prevTimeout = sock.soTimeout
+                                sock.soTimeout = 50
+                                val deadline = System.nanoTime() + 15_000_000_000L
+                                while (!unblockSlowTracks.isCompleted && System.nanoTime() < deadline) {
+                                    try {
+                                        if (rdr.read() < 0) break
+                                    } catch (_: java.net.SocketTimeoutException) {
+                                        // Continue waiting until client closes socket or unblockSlowTracks completes
+                                    } catch (_: IOException) {
+                                        break
+                                    }
+                                }
+                                runCatching { sock.soTimeout = prevTimeout }
+                                break
+                            }
+                        }
+                    }
+                    closedConns.computeIfAbsent(currentTrackKey) { AtomicInteger(0) }.incrementAndGet()
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val stormLimiter = GlobalTransferLimiter(urgentPermits = 2, sharedPermits = 6)
+        val urlCallCounts = ConcurrentHashMap<String, AtomicInteger>()
+        val stormTransport = ScriptedHttpTransport { url, _, _, _, _ ->
+            if (url.contains("getSessionForPC.action")) {
+                CloudHttpResponse(200, emptyMap(), """{"res_code":0,"loginName":"storm@example.invalid","sessionKey":"sk","sessionSecret":"ss"}""".toByteArray())
+            } else {
+                val fileId = url.substringAfter("fileId=").substringBefore('&')
+                val n = urlCallCounts.computeIfAbsent(fileId) { AtomicInteger(0) }.incrementAndGet()
+                if (fileId == "trk-1" && n >= 2) {
+                    refreshEntered.complete(Unit)
+                    releaseRefresh.await()
+                }
+                val ver = if (fileId == "trk-1" && n == 1) "stale" else "fresh"
+                val exp = java.time.Instant.now().epochSecond + 600
+                val dl = "http://127.0.0.1:${upstreamServer.localPort}/$fileId?v=$ver&expired=$exp"
+                CloudHttpResponse(200, emptyMap(), """{"res_code":0,"fileDownloadUrl":"$dl"}""".toByteArray())
+            }
+        }
+
+        val stormRt = CloudTuneAppRuntime(
+            cloudClient = Cloud189Client(stormTransport),
+            accountStore = AccountStore(File(tempDir, "store")),
+            credentialStore = null,
+            limiter = stormLimiter,
+            enableLiveLoops = true,
+            dispatcher = Dispatchers.Default,
+            ioDispatcher = Dispatchers.IO
+        )
+        try {
+            stormRt.cloudClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=storm")
+            stormRt.activateAccount("storm@example.invalid", "storm@example.invalid")
+            stormRt.mutateAccountSettings { it.copy(playbackMode = PlaybackMode.DOWNLOAD_FIRST, downloadThreads = 4) }
+
+            val tracks = (1..6).map { idx -> TrackSummary("trk-$idx", "Song$idx.m4a", "Music", fullSize.toLong()) }
+            stormRt.tracks = tracks
+            stormRt.loopMode = LoopMode.ONE
+
+            val exportedBytesRef = java.util.concurrent.atomic.AtomicReference<ByteArray?>()
+            // Start BOTH playTrack(t1) and USER_EXPORT_DOWNLOAD(t1) so both hit 403 and coalesce onto 403 refresh!
+            stormRt.playTrack(tracks[0])
+            stormRt.enqueueDownloadWithExporter(
+                track = tracks[0],
+                exportTreeUri = "saf://exports",
+                exporter = { staged, rel, _, _ ->
+                    exportedBytesRef.set(staged.readBytes())
+                    "saf://exports/$rel"
+                }
+            )
+            withTimeout(5_000L) { refreshEntered.await() }
+
+            // Rapidly switch 5 times (t1 -> t2 -> t3 -> t4 -> t5 -> t6) while t1 refresh & t2..t5 bodies are blocked!
+            for (idx in 1..4) {
+                stormRt.playTrack(tracks[idx])
+                withTimeout(5_000L) {
+                    while ((openedConns["trk-${idx + 1}"]?.get() ?: 0) < 2) {
+                        delay(10L)
+                    }
+                }
+            }
+            // Switch to final target 6th track (trk-6)!
+            stormRt.playTrack(tracks[5])
+            releaseRefresh.complete(Unit)
+
+            // Wait for 6th track to finish playback preparation AND t1 USER_EXPORT_DOWNLOAD to complete!
+            try {
+                withTimeout(10_000L) {
+                    while (stormRt.lastPreparedPlaybackUrl == null ||
+                        stormRt.currentTrackId != "trk-6" ||
+                        exportedBytesRef.get() == null ||
+                        stormLimiter.activePermits > 0
+                    ) {
+                        delay(15L)
+                    }
+                }
+            } catch (te: kotlinx.coroutines.TimeoutCancellationException) {
+                throw AssertionError(
+                    "Timed out: lastUrl=${stormRt.lastPreparedPlaybackUrl}, curr=${stormRt.currentTrackId}, status=${stormRt.statusMessage}, exported=${exportedBytesRef.get() != null}, permits=${stormLimiter.activePermits}",
+                    te
+                )
+            }
+            assertEquals("trk-6", stormRt.currentTrackId)
+            assertArrayEquals("t1 USER_EXPORT_DOWNLOAD must survive 403 refresh + track switch intact", trackPayloads["trk-1"], exportedBytesRef.get())
+            for (superseded in listOf("trk-2", "trk-3", "trk-4", "trk-5")) {
+                val readB = readBytesByTrack[superseded]?.get() ?: 0L
+                assertTrue(
+                    "Superseded $superseded must abort early without downloading full 1 MiB (read=$readB)",
+                    readB < fullSize.toLong()
+                )
+                val waitClose = System.nanoTime() + 3_000_000_000L
+                while ((closedConns[superseded]?.get() ?: 0) < (openedConns[superseded]?.get() ?: 0) && System.nanoTime() < waitClose) {
+                    delay(10L)
+                }
+                assertEquals(
+                    "All upstream sockets for $superseded must close promptly on cancel",
+                    openedConns[superseded]?.get() ?: 0,
+                    closedConns[superseded]?.get() ?: 0
+                )
+            }
+            assertEquals("Zero leaked permits after rapid 5x switch", 0, stormLimiter.activePermits)
+
+            // 3) Unknown-length HTTP 200 cancelled mid-transfer MUST NOT promote truncated file + detachReader cancels sequentialFallback + prefetch tail priority
+            val guardCm = CacheManager(File(tempDir, "guard-cm"))
+            val chunkDelivered = CompletableDeferred<Unit>()
+            val holdHttp200 = CompletableDeferred<Unit>()
+            val http200Aborted = AtomicBoolean(false)
+            val unknown200Opener: UpstreamStreamOpener = { _, _ ->
+                OpenedUpstreamStream(
+                    statusCode = 200,
+                    headers = emptyMap(),
+                    bodyStream = object : InputStream() {
+                        private var sent = 0
+                        override fun read(): Int {
+                            val b = ByteArray(1)
+                            val n = read(b, 0, 1)
+                            return if (n == 1) (b[0].toInt() and 0xFF) else -1
+                        }
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            if (http200Aborted.get()) throw IOException("aborted")
+                            if (sent < 32_768) {
+                                val take = minOf(len, 32_768 - sent)
+                                for (i in 0 until take) b[off + i] = 0x5A
+                                sent += take
+                                if (sent >= 32_768) chunkDelivered.complete(Unit)
+                                return take
+                            }
+                            val waitEnd = System.nanoTime() + 10_000_000_000L
+                            while (!http200Aborted.get() && !holdHttp200.isCompleted && System.nanoTime() < waitEnd) {
+                                Thread.sleep(10L)
+                            }
+                            return -1
+                        }
+                    },
+                    totalSize = null,
+                    supportsRange = false,
+                    onClose = { http200Aborted.set(true) }
+                )
+            }
+            val seqSession = MediaCacheSession(
+                StreamSourceRegistration(
+                    accountHash = "acct200",
+                    trackId = "trk-unknown-200",
+                    remoteUrl = "https://cdn.example.invalid/live200.mp3",
+                    cacheDestination = guardCm.cacheFile("trk-unknown-200", "live200.mp3"),
+                    expectedSize = 0L,
+                    fileName = "live200.mp3",
+                    cacheLimitBytes = 32L * 1024 * 1024,
+                    cacheThreads = 2
+                ),
+                guardCm,
+                stormLimiter,
+                unknown200Opener
+            )
+            seqSession.attachReader(0L)
+            val firstBuf = ByteArray(16_384)
+            val nRead = seqSession.readThroughSession(0L, firstBuf, 0, firstBuf.size)
+            assertTrue(nRead > 0)
+            withTimeout(3_000L) { chunkDelivered.await() }
+            // Detaching last reader must cancel sequentialFallbackJob & abort upstream without promoting truncated 32 KiB!
+            seqSession.detachReader()
+            withTimeout(3_000L) {
+                while (!http200Aborted.get()) delay(10L)
+            }
+            assertNull("Truncated unknown-length HTTP 200 stream MUST NOT be promoted to completed cache", guardCm.existingCachedFile("trk-unknown-200"))
+            seqSession.revokeAndCancelAll()
+
+            // Verify background prefetch tail warmup inherits NEXT_TRACK_PREFETCH (does not steal reserved URGENT_PLAYBACK slot)
+            val prioLimiter = GlobalTransferLimiter(urgentPermits = 1, sharedPermits = 1)
+            val heldShared = prioLimiter.acquire(TransferPriority.USER_EXPORT_DOWNLOAD)
+            val tailBytes = ByteArray(2 * 1024 * 1024) { (it and 0xFF).toByte() }
+            val urgentSlotStolenByPrefetch = AtomicBoolean(false)
+            val tailOpener: UpstreamStreamOpener = { _, rangeHdr ->
+                if (prioLimiter.activePermits > 1) {
+                    urgentSlotStolenByPrefetch.set(true)
+                }
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                val resolved = parsed?.resolve(tailBytes.size.toLong()) ?: (0L to (tailBytes.size - 1).toLong())
+                val slice = tailBytes.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "content-range" to "bytes ${resolved.first}-${resolved.second}/${tailBytes.size}",
+                        "content-length" to slice.size.toString()
+                    ),
+                    bodyStream = ByteArrayInputStream(slice),
+                    totalSize = tailBytes.size.toLong(),
+                    supportsRange = true
+                )
+            }
+            val tailSess = MediaCacheSession(
+                StreamSourceRegistration(
+                    accountHash = "acctTail",
+                    trackId = "trk-tail-prio",
+                    remoteUrl = "https://cdn.example.invalid/tail.m4a",
+                    cacheDestination = guardCm.cacheFile("trk-tail-prio", "tail.m4a"),
+                    expectedSize = tailBytes.size.toLong(),
+                    fileName = "tail.m4a",
+                    cacheLimitBytes = 32L * 1024 * 1024,
+                    cacheThreads = 2
+                ),
+                guardCm,
+                prioLimiter,
+                tailOpener
+            )
+            val pfJob = async(Dispatchers.IO) { tailSess.startNextTrackPrefetch() }
+            delay(80L)
+            assertFalse("Background prefetch tail warmup must NOT steal reserved URGENT_PLAYBACK slot while shared slot is full", urgentSlotStolenByPrefetch.get())
+            // Dynamic promotion on playback start: while shared slot is STILL occupied by heldShared,
+            // attaching a reader & reading head + tail MUST immediately promote into the free URGENT_PLAYBACK slot!
+            tailSess.attachReader(0L)
+            val headBuf = ByteArray(4096)
+            val tailReadBuf = ByteArray(1024)
+            withTimeout(2_000L) {
+                assertEquals(4096, tailSess.readThroughSession(0L, headBuf, 0, headBuf.size))
+                assertEquals(1024, tailSess.readThroughSession((tailBytes.size - 1024).toLong(), tailReadBuf, 0, tailReadBuf.size))
+            }
+            assertTrue("Promoted reader must claim reserved URGENT_PLAYBACK slot while shared slot is held", urgentSlotStolenByPrefetch.get())
+            tailSess.detachReader()
+            prioLimiter.release(heldShared)
+            withTimeout(5_000L) { pfJob.await() }
+            tailSess.deactivateIfIdle()
+            tailSess.revokeAndCancelAll()
+
+            // Verify SocketTrackingSslSocketFactory aborts blocked HTTPS mid-body read in < 500ms
+            // AND LocalStreamServer.close() races cleanly with concurrent revokeSource / lease close
+            val p12File = File(tempDir, "loopback-tls.p12")
+            val javaHome = System.getProperty("java.home")
+            val keytoolBin = File(javaHome, "bin/keytool")
+            if (keytoolBin.canExecute()) {
+                val ktRc = ProcessBuilder(
+                    keytoolBin.absolutePath,
+                    "-genkeypair", "-alias", "tls", "-keyalg", "RSA", "-keysize", "2048",
+                    "-storetype", "PKCS12", "-keystore", p12File.absolutePath,
+                    "-storepass", "changeit", "-dname", "CN=127.0.0.1", "-validity", "1"
+                ).redirectErrorStream(true).start().waitFor()
+                assertEquals(0, ktRc)
+                val ks = java.security.KeyStore.getInstance("PKCS12")
+                p12File.inputStream().use { ks.load(it, "changeit".toCharArray()) }
+                val kmf = javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm()).apply {
+                    init(ks, "changeit".toCharArray())
+                }
+                val tmf = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm()).apply {
+                    init(ks)
+                }
+                val sslCtx = javax.net.ssl.SSLContext.getInstance("TLS").apply {
+                    init(kmf.keyManagers, tmf.trustManagers, null)
+                }
+                val sslServer = sslCtx.serverSocketFactory.createServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1")) as javax.net.ssl.SSLServerSocket
+                val midTlsBody = java.util.concurrent.CountDownLatch(1)
+                val tlsSrvThread = Thread {
+                    runCatching {
+                        (sslServer.accept() as javax.net.ssl.SSLSocket).use { client ->
+                            val r = client.inputStream.bufferedReader(Charsets.ISO_8859_1)
+                            while (true) {
+                                val l = r.readLine() ?: break
+                                if (l.isEmpty()) break
+                            }
+                            val out = client.outputStream
+                            out.write("HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                            out.write(ByteArray(4096) { 0x5A })
+                            out.flush()
+                            Thread.sleep(10_000L)
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+
+                val savedDefaultSsl = javax.net.ssl.HttpsURLConnection.getDefaultSSLSocketFactory()
+                val savedDefaultHv = javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier()
+                try {
+                    javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(sslCtx.socketFactory)
+                    javax.net.ssl.HttpsURLConnection.setDefaultHostnameVerifier { _, _ -> true }
+                    val httpsOpener = HttpUrlConnectionStreamOpener()
+                    val tlsJob = async(Dispatchers.IO) {
+                        val opened = httpsOpener.openWithCancelAbort("https://127.0.0.1:${sslServer.localPort}/stall.m4a", null)
+                        opened.useWithCancelAbort { flag ->
+                            val scratch = ByteArray(8192)
+                            val n1 = opened.bodyStream.read(scratch)
+                            if (n1 > 0) midTlsBody.countDown()
+                            while (!flag.get()) {
+                                val n2 = opened.bodyStream.read(scratch)
+                                if (n2 < 0) break
+                            }
+                        }
+                    }
+                    assertTrue("Expected first TLS body chunk", midTlsBody.await(5L, java.util.concurrent.TimeUnit.SECONDS))
+                    delay(40L)
+                    val tAbort0 = System.nanoTime()
+                    tlsJob.cancel()
+                    runCatching { tlsJob.await() }
+                    val tlsAbortMs = (System.nanoTime() - tAbort0) / 1_000_000L
+                    assertTrue("HTTPS mid-body cancel must abort in < 500ms, got ${tlsAbortMs}ms", tlsAbortMs < 500L)
+                } finally {
+                    javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(savedDefaultSsl)
+                    javax.net.ssl.HttpsURLConnection.setDefaultHostnameVerifier(savedDefaultHv)
+                    runCatching { sslServer.close() }
+                    tlsSrvThread.interrupt()
+                }
+            }
+
+            // Rapid LocalStreamServer.close() racing with revokeSource & releaseInProcessLease
+            repeat(12) { iter ->
+                val raceSrv = LocalStreamServer(stormLimiter, { _, _ ->
+                    OpenedUpstreamStream(200, mapOf("content-length" to "64"), ByteArrayInputStream(ByteArray(64)), totalSize = 64L, supportsRange = true)
+                })
+                val reg = StreamSourceRegistration(
+                    token = "close-race-$iter",
+                    accountHash = "acctCloseRace",
+                    trackId = "trk-close-$iter",
+                    remoteUrl = "https://cdn.example.invalid/r.m4a",
+                    cacheDestination = guardCm.cacheFile("trk-close-$iter", "r.m4a"),
+                    expectedSize = 64L,
+                    fileName = "r.m4a",
+                    cacheLimitBytes = 16L * 1024 * 1024,
+                    cacheThreads = 2
+                )
+                raceSrv.registerInProcessSource(reg, guardCm)
+                val lease = requireNotNull(raceSrv.acquireInProcessLease("acctCloseRace", reg.token))
+                val sess = lease.bindAndAttachSession(0L)
+                val tmp = ByteArray(64)
+                assertTrue(sess.readThroughSessionBlocking(0L, tmp, 0, 16) > 0)
+                val j1 = async(Dispatchers.IO) { raceSrv.revokeSource(reg.token) }
+                val j2 = async(Dispatchers.IO) { raceSrv.close() }
+                val j3 = async(Dispatchers.IO) { lease.close() }
+                j1.join(); j2.join(); j3.join()
+            }
+        } finally {
+            unblockSlowTracks.complete(Unit)
+            releaseRefresh.complete(Unit)
+            stormRt.streamServer?.close()
+            stormRt.scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            runCatching { upstreamServer.close() }
+            upstreamAcceptThread.join(1000L)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyRound2RevokeDetachFinalizerCoalesceSingleFlightHttpsKeepAliveAndCancelGap() = runBlocking {
+        val tempDir = Files.createTempDirectory("cloudtune-round2").toFile()
+        try {
+            val cm = CacheManager(File(tempDir, "cache"))
+            val limiter = GlobalTransferLimiter(urgentPermits = 1, sharedPermits = 2)
+            val payload = makePeriodicBytes(2 * 1024 * 1024, mul = 13)
+            val largeTotal = 32L * 1024L * 1024L
+            val rangeOpener = UpstreamStreamOpener { _, rangeHdr ->
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                val resolved = parsed?.resolve(largeTotal) ?: (0L to (largeTotal - 1L))
+                val len = (resolved.second - resolved.first + 1L).toInt()
+                val slice = makePeriodicBytes(len, startOffset = resolved.first, mul = 13)
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "accept-ranges" to "bytes",
+                        "content-range" to "bytes ${resolved.first}-${resolved.second}/$largeTotal",
+                        "content-length" to slice.size.toString()
+                    ),
+                    bodyStream = ByteArrayInputStream(slice),
+                    totalSize = largeTotal,
+                    supportsRange = true
+                )
+            }
+
+            // 1) Item 2: Revoked session's late detachReader() MUST NOT clobber reopened session's metadata or promoted owner
+            val srv = LocalStreamServer(limiter = limiter, opener = rangeOpener)
+            try {
+                val reg1 = StreamSourceRegistration(
+                    token = "tok-r2-1",
+                    accountHash = "acctR2",
+                    trackId = "trk-detach-clobber",
+                    remoteUrl = "https://cdn.example.invalid/a.m4a",
+                    cacheDestination = cm.cacheFile("trk-detach-clobber", "a.m4a"),
+                    expectedSize = largeTotal,
+                    fileName = "a.m4a",
+                    cacheLimitBytes = 128L * 1024 * 1024,
+                    cacheThreads = 1
+                )
+                srv.registerInProcessSource(reg1, cm)
+                val s1 = srv.obtainOrCreateSession(reg1, cm)
+                s1.attachReader(0L)
+                val scratch = ByteArray(4096)
+                assertEquals(4096, s1.readThroughSession(0L, scratch, 0, 4096))
+                // Revoke s1 BEFORE reader calls detachReader()
+                srv.revokeSource(reg1.token)
+                // Reopen a brand new session s2 on the exact same (acctR2, trk-detach-clobber) and cache offset 20 MiB
+                val reg2 = reg1.copy(token = "tok-r2-2")
+                srv.registerInProcessSource(reg2, cm)
+                val s2 = srv.obtainOrCreateSession(reg2, cm)
+                org.junit.Assert.assertNotSame(s1, s2)
+                s2.attachReader(20_971_520L)
+                assertEquals(4096, s2.readThroughSession(20_971_520L, scratch, 0, 4096))
+                // Occupy both shared permits so only a promoted owner can claim the reserved urgent permit
+                val sh1 = limiter.acquire(TransferPriority.USER_EXPORT_DOWNLOAD)
+                val sh2 = limiter.acquire(TransferPriority.USER_EXPORT_DOWNLOAD)
+                try {
+                    // Late detachReader() from already-revoked s1 arrives now!
+                    s1.detachReader()
+                    // s2's tail owner promotion MUST still be intact (acquiring reserved urgent permit immediately without deadlocking)
+                    val promotedGrant = kotlinx.coroutines.withTimeout(3000L) {
+                        limiter.acquire(TransferPriority.NEXT_TRACK_PREFETCH, ownerKey = "session:acctR2:trk-detach-clobber:tail")
+                    }
+                    assertEquals(TransferPriority.URGENT_PLAYBACK, promotedGrant)
+                    limiter.release(promotedGrant)
+                } finally {
+                    limiter.release(sh1)
+                    limiter.release(sh2)
+                }
+                s2.detachReader()
+                val sidecar = File(cm.sessionDir("trk-detach-clobber"), "session.json")
+                assertTrue(sidecar.isFile)
+                // Late s1.detachReader() AFTER s2 wrote its sidecar MUST NOT overwrite s2's 20 MiB interval!
+                s1.detachReader()
+                val savedJson = sidecar.readText(Charsets.UTF_8)
+                assertTrue("Expected s2's 20971520 interval in session.json, got: $savedJson", savedJson.contains("20971520"))
+
+                // 2) Item 3 & Item 4: Concurrent obtainOrCreateSession / lease binds coalesce to a single MediaCacheSession instance
+                val coalesceReg = StreamSourceRegistration(
+                    token = "tok-coalesce",
+                    accountHash = "acctR2",
+                    trackId = "trk-coalesce-1",
+                    remoteUrl = "https://cdn.example.invalid/c.m4a",
+                    cacheDestination = cm.cacheFile("trk-coalesce-1", "c.m4a"),
+                    expectedSize = payload.size.toLong(),
+                    fileName = "c.m4a",
+                    cacheLimitBytes = 64L * 1024 * 1024,
+                    cacheThreads = 2
+                )
+                srv.registerInProcessSource(coalesceReg, cm)
+                val startGun = java.util.concurrent.CountDownLatch(1)
+                val obtained = (0 until 8).map { idx ->
+                    async(Dispatchers.IO) {
+                        startGun.await(3L, java.util.concurrent.TimeUnit.SECONDS)
+                        if (idx % 2 == 0) {
+                            srv.obtainOrCreateSession(coalesceReg, cm)
+                        } else {
+                            val l = requireNotNull(srv.acquireInProcessLease("acctR2", coalesceReg.token))
+                            try {
+                                l.bindAndAttachSession(0L)
+                            } finally {
+                                l.close()
+                            }
+                        }
+                    }
+                }
+                startGun.countDown()
+                val instances = obtained.map { it.await() }
+                for (inst in instances.drop(1)) {
+                    org.junit.Assert.assertSame("Concurrent opens must coalesce onto identical MediaCacheSession", instances[0], inst)
+                }
+                assertFalse(instances[0].isSessionRevoked)
+            } finally {
+                srv.close()
+            }
+
+            // 3) Item 6 & Item 7: Concurrent refreshes on different failedUrls never cancel export + detached single-flight never overwrites newer cache
+            val refreshAEntered = CompletableDeferred<Unit>()
+            val releaseRefreshA = CompletableDeferred<Unit>()
+            val refreshBEntered = CompletableDeferred<Unit>()
+            val releaseRefreshB = CompletableDeferred<Unit>()
+            val freshExportUrl = "https://edge-fresh.example.invalid/exp.flac?Expires=4102444800"
+            val multiUrlLimiter = GlobalTransferLimiter(urgentPermits = 2, sharedPermits = 4)
+            val resolverIdx = java.util.concurrent.atomic.AtomicInteger(0)
+            val multiUrlEngine = TransferEngine(
+                limiter = multiUrlLimiter,
+                opener = { u, rangeHdr ->
+                    if (u.contains("expired-gw") || u.contains("expired-edge")) {
+                        OpenedUpstreamStream(
+                            statusCode = 403,
+                            headers = mapOf("content-length" to "4096"),
+                            bodyStream = object : java.io.InputStream() {
+                                override fun read(): Int {
+                                    Thread.sleep(15_000L)
+                                    return -1
+                                }
+                            }
+                        )
+                    } else {
+                        val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                        val resolved = parsed?.resolve(65_536L) ?: (0L to 65_535L)
+                        val len = (resolved.second - resolved.first + 1L).toInt()
+                        OpenedUpstreamStream(
+                            statusCode = 206,
+                            headers = mapOf(
+                                "accept-ranges" to "bytes",
+                                "content-range" to "bytes ${resolved.first}-${resolved.second}/65536",
+                                "content-length" to len.toString()
+                            ),
+                            bodyStream = ByteArrayInputStream(payload.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)),
+                            totalSize = 65_536L,
+                            supportsRange = true
+                        )
+                    }
+                },
+                urlRefresher = { _, failed ->
+                    if (failed?.contains("expired-gw") == true) {
+                        refreshAEntered.complete(Unit)
+                        releaseRefreshA.await()
+                        freshExportUrl
+                    } else {
+                        refreshBEntered.complete(Unit)
+                        releaseRefreshB.await()
+                        freshExportUrl
+                    }
+                },
+                urlResolver = {
+                    if (resolverIdx.incrementAndGet() == 1) {
+                        "https://expired-gw.example.invalid/exp.flac"
+                    } else {
+                        "https://expired-edge.example.invalid/exp.flac"
+                    }
+                }
+            )
+            val expDest = File(tempDir, "exp-out.flac")
+            val expTrack = TrackSummary("trk-multi-403", "Exp.flac", "Music", 65_536L)
+            val expJob = async(Dispatchers.IO) {
+                multiUrlEngine.downloadTrackToStandaloneFile(
+                    track = expTrack,
+                    destinationFile = expDest,
+                    parallelThreads = 1,
+                    accountHash = "acctMulti"
+                )
+            }
+            refreshAEntered.await()
+            val playJob = async(Dispatchers.IO) {
+                multiUrlEngine.downloadTrackToCache(
+                    track = expTrack,
+                    cacheManager = cm,
+                    parallelThreads = 1,
+                    cacheLimitBytes = 64L * 1024 * 1024,
+                    kind = "playback",
+                    accountHash = "acctMulti"
+                )
+            }
+            refreshBEntered.await()
+            playJob.cancel()
+            releaseRefreshB.complete(Unit)
+            runCatching { playJob.await() }
+            val t403Start = System.nanoTime()
+            releaseRefreshA.complete(Unit)
+            expJob.await()
+            val elapsed403Ms = (System.nanoTime() - t403Start) / 1_000_000L
+            assertTrue("Stalled 403 body must abort immediately without 15s drain (took ${elapsed403Ms}ms)", elapsed403Ms < 3000L)
+            org.junit.Assert.assertArrayEquals(payload.copyOfRange(0, 65_536), expDest.readBytes())
+
+            // Item 7: Cloud189Client cancelled single-flight finishing late must NOT overwrite newer URL / edgeUrl
+            val callIdx = java.util.concurrent.atomic.AtomicInteger(0)
+            val firstEntered = CompletableDeferred<Unit>()
+            val allowFirstFinish = CompletableDeferred<Unit>()
+            val clientTransport = object : CloudHttpTransport {
+                override suspend fun send(
+                    url: String,
+                    method: String,
+                    headers: Map<String, String>,
+                    formBody: List<Pair<String, String>>?
+                ): CloudHttpResponse {
+                    if (url.contains("getSessionForPC.action")) {
+                        return CloudHttpResponse(200, emptyMap(), """{"res_code":0,"loginName":"sf@example.invalid","sessionKey":"sk","sessionSecret":"ss"}""".toByteArray())
+                    }
+                    val n = callIdx.incrementAndGet()
+                    if (n == 1) {
+                        firstEntered.complete(Unit)
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { allowFirstFinish.await() }
+                        return CloudHttpResponse(200, emptyMap(), """{"res_code":0,"fileDownloadUrl":"https://stale-gw.example.invalid/f.m4a?Expires=4102444800"}""".toByteArray())
+                    }
+                    return CloudHttpResponse(200, emptyMap(), """{"res_code":0,"fileDownloadUrl":"https://fresh-gw2.example.invalid/f.m4a?Expires=4102444800"}""".toByteArray())
+                }
+                override fun importCookieHeader(domainUrl: String, cookieHeader: String?) = Unit
+                override fun clearCookies() = Unit
+            }
+            val sfClient = Cloud189Client(clientTransport)
+            sfClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=sf")
+            val w1 = async(Dispatchers.IO) { sfClient.resolveDownloadUrl("file-sf-1") }
+            firstEntered.await()
+            w1.cancel()
+            runCatching { w1.await() }
+            val resolved2 = sfClient.resolveDownloadUrl("file-sf-1")
+            assertEquals("https://fresh-gw2.example.invalid/f.m4a?Expires=4102444800", resolved2)
+            sfClient.recordResolvedEdgeUrl("file-sf-1", "https://edge2.example.invalid/f.m4a?Expires=4102444800")
+            allowFirstFinish.complete(Unit)
+            delay(50L)
+            assertEquals(
+                "Detached first single-flight must NOT overwrite edge2 with stale-gw",
+                "https://edge2.example.invalid/f.m4a?Expires=4102444800",
+                sfClient.resolveDownloadUrl("file-sf-1")
+            )
+            // Out-of-order clearPromotedOwner(seq=10) arriving AFTER promoteOwner(seq=11) must NOT clobber active promotion
+            val seqLimiter = GlobalTransferLimiter(urgentPermits = 1, sharedPermits = 1)
+            val heldShared = seqLimiter.acquire(TransferPriority.USER_EXPORT_DOWNLOAD)
+            try {
+                seqLimiter.promoteOwner("session:acct:seq-test:tail", TransferPriority.URGENT_PLAYBACK, transitionSeq = 11L)
+                seqLimiter.clearPromotedOwner("session:acct:seq-test:tail", transitionSeq = 10L)
+                val seqGrant = kotlinx.coroutines.withTimeout(2000L) {
+                    seqLimiter.acquire(TransferPriority.NEXT_TRACK_PREFETCH, ownerKey = "session:acct:seq-test:tail")
+                }
+                assertEquals(TransferPriority.URGENT_PLAYBACK, seqGrant)
+                seqLimiter.release(seqGrant)
+            } finally {
+                seqLimiter.release(heldShared)
+            }
+
+            // 4) Item 9: useWithCancelAbort on pre-cancelled coroutine MUST still abort/close handed-off OpenedUpstreamStream
+            val closedOnPreCancel = java.util.concurrent.atomic.AtomicBoolean(false)
+            val preCancelledJob = async(Dispatchers.IO) {
+                val preOpened = OpenedUpstreamStream(
+                    statusCode = 200,
+                    headers = emptyMap(),
+                    bodyStream = ByteArrayInputStream(ByteArray(16)),
+                    onClose = { closedOnPreCancel.set(true) }
+                )
+                kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.cancel()
+                preOpened.useWithCancelAbort { _ -> }
+            }
+            runCatching { preCancelledJob.await() }
+            assertTrue("useWithCancelAbort must close stream even when cancelled before entry", closedOnPreCancel.get())
+
+            // 5) Item 10: Failed prefetch returns false & successful prefetch returns true
+            val failPrefetchSess = MediaCacheSession(
+                registration = StreamSourceRegistration(
+                    accountHash = "acctPf",
+                    trackId = "trk-pf-fail",
+                    remoteUrl = "https://cdn.example.invalid/fail.m4a",
+                    cacheDestination = cm.cacheFile("trk-pf-fail", "fail.m4a"),
+                    expectedSize = 2_097_152L,
+                    fileName = "fail.m4a",
+                    cacheLimitBytes = 64L * 1024 * 1024,
+                    cacheThreads = 2
+                ),
+                cacheManager = cm,
+                limiter = multiUrlLimiter,
+                opener = { _, _ -> throw IOException("upstream down") },
+                urlRefresher = null,
+                onEdgeUrlResolved = null,
+                onStatusUpdate = null,
+                onWriteThroughCompleted = null,
+                onEarlyMetadata = null
+            )
+            assertFalse("Failed probe must return false from startNextTrackPrefetch()", failPrefetchSess.startNextTrackPrefetch())
+            failPrefetchSess.revokeAndCancelAll()
+
+            // 6) Item 8: HTTPS Keep-Alive reuses 1 TLS handshake across 2 Range slices AND aborts reused stalled TLS stream in < 3000ms,
+            //            plus HttpUrlConnectionStreamOpener.close() cleans idlePlainPool
+            val p12 = File(tempDir, "r2-ka-tls.p12")
+            val keytool = File(System.getProperty("java.home"), "bin/keytool")
+            if (keytool.canExecute()) {
+                assertEquals(
+                    0,
+                    ProcessBuilder(
+                        keytool.absolutePath, "-genkeypair", "-alias", "ka", "-keyalg", "EC", "-groupname", "secp256r1",
+                        "-storetype", "PKCS12", "-keystore", p12.absolutePath, "-storepass", "changeit",
+                        "-dname", "CN=127.0.0.1", "-validity", "1"
+                    ).redirectErrorStream(true).start().waitFor()
+                )
+                val ks = java.security.KeyStore.getInstance("PKCS12").apply {
+                    p12.inputStream().use { load(it, "changeit".toCharArray()) }
+                }
+                val kmf = javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm()).apply {
+                    init(ks, "changeit".toCharArray())
+                }
+                val tmf = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm()).apply {
+                    init(ks)
+                }
+                val sslCtx = javax.net.ssl.SSLContext.getInstance("TLS").apply {
+                    init(kmf.keyManagers, tmf.trustManagers, null)
+                }
+                val sslSrv = sslCtx.serverSocketFactory.createServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1")) as javax.net.ssl.SSLServerSocket
+                val tlsAcceptCount = java.util.concurrent.atomic.AtomicInteger(0)
+                val tlsHandshakeCount = java.util.concurrent.atomic.AtomicInteger(0)
+                val req3ChunkRead = java.util.concurrent.CountDownLatch(1)
+                val srvThread = Thread {
+                    runCatching {
+                        while (!sslSrv.isClosed) {
+                            val client = (sslSrv.accept() as javax.net.ssl.SSLSocket)
+                            tlsAcceptCount.incrementAndGet()
+                            client.addHandshakeCompletedListener { tlsHandshakeCount.incrementAndGet() }
+                            client.use { sock ->
+                                val rdr = sock.inputStream.bufferedReader(Charsets.ISO_8859_1)
+                                val out = sock.outputStream
+                                var reqNumOnConn = 0
+                                while (!sock.isClosed) {
+                                    val first = rdr.readLine() ?: break
+                                    if (first.isEmpty()) continue
+                                    while (true) {
+                                        val hdr = rdr.readLine() ?: return@use
+                                        if (hdr.isEmpty()) break
+                                    }
+                                    reqNumOnConn += 1
+                                    if (reqNumOnConn <= 2) {
+                                        val startOff = (reqNumOnConn - 1) * 1024
+                                        val body = payload.copyOfRange(startOff, startOff + 1024)
+                                        val respHdr = "HTTP/1.1 206 Partial Content\r\n" +
+                                            "Accept-Ranges: bytes\r\n" +
+                                            "Content-Range: bytes $startOff-${startOff + 1023}/${payload.size}\r\n" +
+                                            "Content-Length: 1024\r\n" +
+                                            "Connection: keep-alive\r\n\r\n"
+                                        out.write(respHdr.toByteArray(Charsets.ISO_8859_1))
+                                        out.write(body)
+                                        out.flush()
+                                    } else {
+                                        val respHdr = "HTTP/1.1 206 Partial Content\r\n" +
+                                            "Accept-Ranges: bytes\r\n" +
+                                            "Content-Range: bytes 2048-67583/${payload.size}\r\n" +
+                                            "Content-Length: 65536\r\n" +
+                                            "Connection: keep-alive\r\n\r\n"
+                                        out.write(respHdr.toByteArray(Charsets.ISO_8859_1))
+                                        out.write(payload.copyOfRange(2048, 3072))
+                                        out.flush()
+                                        Thread.sleep(20_000L)
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+
+                val prevFactory = javax.net.ssl.HttpsURLConnection.getDefaultSSLSocketFactory()
+                val prevHv = javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier()
+                val kaOpener = HttpUrlConnectionStreamOpener()
+                try {
+                    val baseSslFactory = sslCtx.socketFactory
+                    javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(baseSslFactory)
+                    javax.net.ssl.HttpsURLConnection.setDefaultHostnameVerifier { _, _ -> true }
+                    val fWrap1 = SharedAbortableSslSocketFactory(baseSslFactory)
+                    val fWrap2 = SharedAbortableSslSocketFactory(baseSslFactory)
+                    assertEquals("SharedAbortableSslSocketFactory must delegate equals for OkHttp Address pooling", fWrap1, fWrap2)
+                    assertEquals(fWrap1.hashCode(), fWrap2.hashCode())
+                    val unconnWrapped = fWrap1.createSocket() as AbortTrackableSslSocket
+                    try {
+                        unconnWrapped.setUseSessionTickets(true)
+                        unconnWrapped.setHostname("media.example.invalid")
+                        unconnWrapped.setAlpnProtocols(byteArrayOf(8, 'h'.code.toByte(), 't'.code.toByte(), 't'.code.toByte(), 'p'.code.toByte(), '/'.code.toByte(), '1'.code.toByte(), '.'.code.toByte(), '1'.code.toByte()))
+                        assertEquals(listOf("http/1.1"), unconnWrapped.sslParameters.applicationProtocols.toList())
+                    } finally {
+                        runCatching { unconnWrapped.close() }
+                    }
+                    val httpsUrl = "https://127.0.0.1:${sslSrv.localPort}/ka.m4a"
+
+                    val o1 = kaOpener.openWithCancelAbort(httpsUrl, "bytes=0-1023")
+                    val slice1 = o1.useWithCancelAbort { o1.bodyStream.readBytes() }
+                    val o2 = kaOpener.openWithCancelAbort(httpsUrl, "bytes=1024-2047")
+                    val slice2 = o2.useWithCancelAbort { o2.bodyStream.readBytes() }
+                    org.junit.Assert.assertArrayEquals(payload.copyOfRange(0, 1024), slice1)
+                    org.junit.Assert.assertArrayEquals(payload.copyOfRange(1024, 2048), slice2)
+                    assertEquals("Two sequential HTTPS Range slices must reuse 1 TCP accept", 1, tlsAcceptCount.get())
+                    assertEquals("Two sequential HTTPS Range slices must reuse 1 TLS handshake", 1, tlsHandshakeCount.get())
+
+                    // Third request reuses that SAME Keep-Alive TLS socket, stalls for 20s mid-body, and must abort in < 3000ms
+                    val stalledReusedJob = async(Dispatchers.IO) {
+                        val opened3 = kaOpener.openWithCancelAbort(httpsUrl, "bytes=2048-67583")
+                        opened3.useWithCancelAbort { flag ->
+                            val buf = ByteArray(4096)
+                            val n1 = opened3.bodyStream.read(buf)
+                            if (n1 > 0) req3ChunkRead.countDown()
+                            while (!flag.get()) {
+                                if (opened3.bodyStream.read(buf) < 0) break
+                            }
+                        }
+                    }
+                    assertTrue("Expected first chunk on reused TLS socket", req3ChunkRead.await(5L, java.util.concurrent.TimeUnit.SECONDS))
+                    assertEquals("Third request must still reuse the original TLS handshake", 1, tlsHandshakeCount.get())
+                    val tCancel = System.nanoTime()
+                    stalledReusedJob.cancel()
+                    runCatching { stalledReusedJob.await() }
+                    val abortElapsedMs = (System.nanoTime() - tCancel) / 1_000_000L
+                    assertTrue("Mid-body cancel on Keep-Alive reused HTTPS socket must abort in < 3000ms (got ${abortElapsedMs}ms)", abortElapsedMs < 3000L)
+                } finally {
+                    kaOpener.close()
+                    javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(prevFactory)
+                    javax.net.ssl.HttpsURLConnection.setDefaultHostnameVerifier(prevHv)
+                    runCatching { sslSrv.close() }
+                    srvThread.interrupt()
+                }
+            }
+
+            // Plain HTTP idle pool cleanup on close()
+            val plainSrv = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+            val plainThread = Thread {
+                runCatching {
+                    plainSrv.accept().use { s ->
+                        val r = s.inputStream.bufferedReader(Charsets.ISO_8859_1)
+                        while (true) {
+                            val l = r.readLine() ?: break
+                            if (l.isEmpty()) break
+                        }
+                        s.outputStream.write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ntest".toByteArray(Charsets.ISO_8859_1))
+                        s.outputStream.flush()
+                        Thread.sleep(2_000L)
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+            val plainOpener = HttpUrlConnectionStreamOpener()
+            try {
+                val po = plainOpener.openWithCancelAbort("http://127.0.0.1:${plainSrv.localPort}/p.bin", null)
+                val b = po.useWithCancelAbort { po.bodyStream.readBytes() }
+                assertEquals(4, b.size)
+                assertEquals(1, plainOpener.idlePlainPoolHostCountForTest())
+                plainOpener.close()
+                assertEquals(0, plainOpener.idlePlainPoolHostCountForTest())
+            } finally {
+                plainOpener.close()
+                runCatching { plainSrv.close() }
+                plainThread.interrupt()
+            }
+        } finally {
+            tempDir.deleteRecursively()
         }
     }
 }

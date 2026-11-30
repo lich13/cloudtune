@@ -139,10 +139,21 @@ package final class MediaCacheSession: @unchecked Sendable {
     private var activeWindowWorkers: [Int: Task<Void, Never>] = [:]
     private var nextWindowWorkerID: Int = 0
     private var nextWorkerToken: UInt64 = 0
+    private final class InFlightRefreshEntry: @unchecked Sendable {
+        let id = UUID()
+        let failedURL: URL
+        var waiters: [UUID: CheckedContinuation<URL, Error>] = [:]
+        var task: Task<Void, Never>?
+
+        init(failedURL: URL) {
+            self.failedURL = failedURL
+        }
+    }
+
     private var sequentialFallbackTask: Task<Void, Never>?
     private var sequentialFallbackToken: UInt64 = 0
     private var tailWarmupScheduled = false
-    private var inFlightRefreshTask: (failedURL: URL, task: Task<URL, Error>)?
+    private var inFlightRefreshEntries: [UUID: InFlightRefreshEntry] = [:]
 
     private var windowBytesTransferred: UInt64 = 0
     private var lastSpeedSampleInstant: ContinuousClock.Instant = .now
@@ -299,6 +310,10 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     package var hasActiveActivity: Bool {
         lock.withLock { !isRevoked && (activeReaderCount > 0 || isPrefetching) }
+    }
+
+    package var isPrefetchingActive: Bool {
+        lock.withLock { !isRevoked && isPrefetching }
     }
 
     package func isCompatible(withExpectedSize expectedSize: UInt64) -> Bool {
@@ -533,8 +548,18 @@ package final class MediaCacheSession: @unchecked Sendable {
     }
 
     package func promoteToActivePlayback() {
+        guard let seq = lock.withLock({ isRevoked ? nil : Self.nextTransitionSeq() }) else { return }
+        promoteToActivePlayback(transitionSeq: seq)
+    }
+
+    private func promoteToActivePlayback(transitionSeq: UInt64) {
         let key = "session:\(accountHash):\(trackId)"
-        Task { await semaphore.promoteOwner(key, to: .activeStreamWindow) }
+        let tailKey = "\(key):tail"
+        let sem = semaphore
+        Task {
+            await sem.promoteOwner(key, to: .activeStreamWindow, transitionSeq: transitionSeq)
+            await sem.promoteOwner(tailKey, to: .urgentPlayback, transitionSeq: transitionSeq)
+        }
     }
 
     private func purgeOversizedPoolIfIdleOrRevoked() -> [Task<Void, Never>] {
@@ -571,6 +596,7 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     package func revokeAndCancelAll() {
         var waitersToFail: [ReaderWaiter] = []
+        var refreshWaitersToFail: [CheckedContinuation<URL, Error>] = []
         var tasksToCancel: [Task<Void, Never>] = []
         var earlyTask: Task<Void, Never>?
         var shouldClearStatus = false
@@ -598,6 +624,14 @@ package final class MediaCacheSession: @unchecked Sendable {
                 sequentialFallbackTask = nil
                 sequentialFallbackToken = 0
             }
+            for refresh in inFlightRefreshEntries.values {
+                refreshWaitersToFail.append(contentsOf: refresh.waiters.values)
+                refresh.waiters.removeAll()
+                if let t = refresh.task {
+                    tasksToCancel.append(t)
+                }
+            }
+            inFlightRefreshEntries.removeAll()
             earlyTask = earlyMetadataTask
             earlyMetadataTask = nil
             shouldClearStatus = didPublishRunningStatus
@@ -606,6 +640,9 @@ package final class MediaCacheSession: @unchecked Sendable {
 
         for w in waitersToFail {
             w.continuation.resume(throwing: CancellationError())
+        }
+        for rw in refreshWaitersToFail {
+            rw.resume(throwing: CancellationError())
         }
         for t in tasksToCancel {
             t.cancel()
@@ -617,7 +654,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                 t.cancel()
             }
         } else if hasPayloadOnDisk {
-            persistMetadataIfNeeded(force: true)
+            persistMetadataIfNeeded(force: true, allowWhenRevoked: true)
         }
         closeFDs()
 
@@ -628,8 +665,13 @@ package final class MediaCacheSession: @unchecked Sendable {
         let store = cacheStore
         let tid = trackId
         let acct = accountHash
+        let sem = semaphore
+        let ownerKey = "session:\(acct):\(tid)"
+        let tailKey = "\(ownerKey):tail"
         let statusCB = onStatusUpdate
         Task {
+            await sem.clearPromotedOwner(ownerKey, transitionSeq: seq)
+            await sem.clearPromotedOwner(tailKey, transitionSeq: seq)
             if allocated > 0 {
                 await store.markSessionInactive(trackId: tid, allocatedBytes: allocated, transitionSeq: seq)
             } else {
@@ -642,15 +684,27 @@ package final class MediaCacheSession: @unchecked Sendable {
     }
 
     package func attachReader(initialOffset: UInt64) {
+        var promoteSeq: UInt64?
         let reactivate: (seq: UInt64, counts: Bool, oversized: Bool)? = lock.withLock {
             let wasIdle = (activeReaderCount == 0 && !isPrefetching && !isRevoked && !isPromoted)
+            let shouldPromoteOwner = !isRevoked && activeReaderCount == 0
             activeReaderCount += 1
             playheadOffset = initialOffset
             lastWorkerError = nil
-            guard wasIdle else { return nil }
-            let seq = Self.nextTransitionSeq()
-            activityTransitionSeq = seq
-            return (seq, countsTowardQuota, isOversizedBlockPool)
+            if wasIdle {
+                let seq = Self.nextTransitionSeq()
+                activityTransitionSeq = seq
+                if shouldPromoteOwner {
+                    promoteSeq = seq
+                }
+                return (seq, countsTowardQuota, isOversizedBlockPool)
+            } else if shouldPromoteOwner {
+                promoteSeq = Self.nextTransitionSeq()
+            }
+            return nil
+        }
+        if let promoteSeq {
+            promoteToActivePlayback(transitionSeq: promoteSeq)
         }
         if let reactivate {
             if reactivate.oversized {
@@ -670,29 +724,55 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     package func detachReader() {
         var idleWindowTasks: [Task<Void, Never>] = []
+        var seqTaskToCancel: Task<Void, Never>?
         var shouldClearStatus = false
         var idleInfo: (allocated: UInt64?, seq: UInt64, oversized: Bool)?
+        var wasRevoked = false
 
         lock.withLock {
             activeReaderCount = max(0, activeReaderCount - 1)
+            if isRevoked {
+                wasRevoked = true
+                return
+            }
             if activeReaderCount == 0 && !isPrefetching {
                 pendingWindowSlices.removeAll()
                 idleWindowTasks = Array(activeWindowWorkers.values)
                 activeWindowWorkers.removeAll()
-                if inFlightSlices.isEmpty && sequentialFallbackTask == nil && didPublishRunningStatus {
+                if supportsRange == false {
+                    idleWindowTasks.append(contentsOf: inFlightSlices.values)
+                    inFlightSlices.removeAll()
+                    inFlightSliceTokens.removeAll()
+                }
+                if let seq = sequentialFallbackTask {
+                    seqTaskToCancel = seq
+                    sequentialFallbackTask = nil
+                    sequentialFallbackToken = 0
+                }
+                if inFlightSlices.isEmpty && didPublishRunningStatus {
                     didPublishRunningStatus = false
                     shouldClearStatus = true
                 }
                 let seq = Self.nextTransitionSeq()
                 activityTransitionSeq = seq
-                let alloc: UInt64? = (!isPromoted && !isRevoked) ? intervals.totalCoveredBytes : nil
-                idleInfo = (alloc, seq, isOversizedBlockPool && !isRevoked)
+                let alloc: UInt64? = !isPromoted ? intervals.totalCoveredBytes : nil
+                idleInfo = (alloc, seq, isOversizedBlockPool)
             }
         }
+        guard !wasRevoked else { return }
         for t in idleWindowTasks {
             t.cancel()
         }
+        seqTaskToCancel?.cancel()
         if let idleInfo {
+            let sem = semaphore
+            let ownerKey = "session:\(accountHash):\(trackId)"
+            let tailKey = "\(ownerKey):tail"
+            let clearSeq = idleInfo.seq
+            Task {
+                await sem.clearPromotedOwner(ownerKey, transitionSeq: clearSeq)
+                await sem.clearPromotedOwner(tailKey, transitionSeq: clearSeq)
+            }
             if idleInfo.oversized {
                 for t in purgeOversizedPoolIfIdleOrRevoked() {
                     t.cancel()
@@ -746,6 +826,9 @@ package final class MediaCacheSession: @unchecked Sendable {
             t.cancel()
         }
         guard let idleInfo else { return }
+        let ownerKey = "session:\(accountHash):\(trackId)"
+        await semaphore.clearPromotedOwner(ownerKey, transitionSeq: idleInfo.seq)
+        await semaphore.clearPromotedOwner("\(ownerKey):tail", transitionSeq: idleInfo.seq)
         if idleInfo.oversized {
             for t in purgeOversizedPoolIfIdleOrRevoked() {
                 t.cancel()
@@ -764,27 +847,32 @@ package final class MediaCacheSession: @unchecked Sendable {
     }
 
     package func startNextTrackPrefetch() async {
+        _ = await runNextTrackPrefetch()
+    }
+
+    package func runNextTrackPrefetch() async -> Bool {
         if Task.isCancelled {
             await deactivateIfIdle()
-            return
+            return false
         }
-        let startAction: (alreadyDone: Bool, activate: (seq: UInt64, counts: Bool, oversized: Bool)?) = lock.withLock {
-            if isRevoked || isPromoted { return (true, nil) }
+        let startAction: (alreadyDone: Bool, alreadySatisfied: Bool, activate: (seq: UInt64, counts: Bool, oversized: Bool)?) = lock.withLock {
+            if isRevoked { return (true, false, nil) }
+            if isPromoted { return (true, true, nil) }
             if let total = totalSize, total > 0, intervals.isComplete(totalSize: total) {
-                return (true, nil)
+                return (true, true, nil)
             }
             let wasIdle = (activeReaderCount == 0 && !isPrefetching)
             isPrefetching = true
             if wasIdle {
                 let seq = Self.nextTransitionSeq()
                 activityTransitionSeq = seq
-                return (false, (seq, countsTowardQuota, isOversizedBlockPool))
+                return (false, false, (seq, countsTowardQuota, isOversizedBlockPool))
             }
-            return (false, nil)
+            return (false, false, nil)
         }
         if startAction.alreadyDone {
             await deactivateIfIdle()
-            return
+            return startAction.alreadySatisfied
         }
         if let act = startAction.activate {
             if act.oversized {
@@ -796,8 +884,10 @@ package final class MediaCacheSession: @unchecked Sendable {
                 transitionSeq: act.seq
             )
         }
+        var probeSucceeded = false
         do {
             try await ensureMetadataProbed(priority: .nextTrackPrefetch)
+            probeSucceeded = true
             scheduleSlidingWindowIfNeeded(around: 0, priorityOverride: .nextTrackPrefetch)
             while !Task.isCancelled {
                 let busy = lock.withLock {
@@ -813,9 +903,11 @@ package final class MediaCacheSession: @unchecked Sendable {
         var tasksToCancel: [Task<Void, Never>] = []
         var stopStatus = false
         var idleInfo: (allocated: UInt64, seq: UInt64, oversized: Bool)?
+        var wasRevoked = false
         lock.withLock {
             isPrefetching = false
-            if activeReaderCount == 0 {
+            wasRevoked = isRevoked
+            if activeReaderCount == 0 && !isRevoked {
                 pendingWindowSlices.removeAll()
                 tasksToCancel.append(contentsOf: activeWindowWorkers.values)
                 activeWindowWorkers.removeAll()
@@ -831,7 +923,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                     didPublishRunningStatus = false
                     stopStatus = true
                 }
-                if !isRevoked && !isPromoted {
+                if !isPromoted {
                     let seq = Self.nextTransitionSeq()
                     activityTransitionSeq = seq
                     idleInfo = (intervals.totalCoveredBytes, seq, isOversizedBlockPool)
@@ -841,24 +933,40 @@ package final class MediaCacheSession: @unchecked Sendable {
         for t in tasksToCancel {
             t.cancel()
         }
-        if let idleInfo {
-            if idleInfo.oversized {
-                for t in purgeOversizedPoolIfIdleOrRevoked() {
-                    t.cancel()
+        if !wasRevoked {
+            if let idleInfo {
+                let sem = semaphore
+                let ownerKey = "session:\(accountHash):\(trackId)"
+                let tailKey = "\(ownerKey):tail"
+                let clearSeq = idleInfo.seq
+                Task {
+                    await sem.clearPromotedOwner(ownerKey, transitionSeq: clearSeq)
+                    await sem.clearPromotedOwner(tailKey, transitionSeq: clearSeq)
                 }
+                if idleInfo.oversized {
+                    for t in purgeOversizedPoolIfIdleOrRevoked() {
+                        t.cancel()
+                    }
+                } else {
+                    persistMetadataIfNeeded(force: true)
+                }
+                await cacheStore.markSessionInactive(
+                    trackId: trackId,
+                    allocatedBytes: idleInfo.allocated,
+                    transitionSeq: idleInfo.seq
+                )
             } else {
                 persistMetadataIfNeeded(force: true)
             }
-            await cacheStore.markSessionInactive(
-                trackId: trackId,
-                allocatedBytes: idleInfo.allocated,
-                transitionSeq: idleInfo.seq
-            )
-        } else {
-            persistMetadataIfNeeded(force: true)
         }
         if stopStatus, let onStatusUpdate {
             await onStatusUpdate("stream:\(trackId)", accountHash, nil)
+        }
+        return lock.withLock {
+            !isRevoked && (
+                isPromoted ||
+                    (probeSucceeded && (intervals.totalCoveredBytes > 1 || (totalSize == 1 && intervals.totalCoveredBytes == 1)))
+            )
         }
     }
 
@@ -1221,10 +1329,10 @@ package final class MediaCacheSession: @unchecked Sendable {
         return buf
     }
 
-    private func persistMetadataIfNeeded(force: Bool) {
+    private func persistMetadataIfNeeded(force: Bool, allowWhenRevoked: Bool = false) {
         sidecarLock.withLock {
             let snapshot: (UInt64, MediaCacheSessionMetadata)? = lock.withLock {
-                if isPromoted || isPromoting || isOversizedBlockPool { return nil }
+                if (isRevoked && !allowWhenRevoked) || isPromoted || isPromoting || isOversizedBlockPool { return nil }
                 if !force && mutationSeq <= persistedSeq { return nil }
                 if intervals.isEmpty && totalSize == nil { return nil }
                 dirtySidecarBytes = 0
@@ -1860,6 +1968,7 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     private func scheduleUrgentSliceIfNeeded(at offset: UInt64) {
         let ownerKey = "session:\(accountHash):\(trackId)"
+        var promoteCoveredWaiter = false
         lock.withLock {
             guard !isRevoked, !isPromoted, supportsRange != false else { return }
             if intervals.contiguousAvailable(from: offset) > 0 { return }
@@ -1871,7 +1980,10 @@ package final class MediaCacheSession: @unchecked Sendable {
             let alreadyCoveredByInFlight = inFlightSlices.keys.contains {
                 $0.start <= firstMissing.start && $0.endExclusive > firstMissing.start
             }
-            if alreadyCoveredByInFlight { return }
+            if alreadyCoveredByInFlight {
+                promoteCoveredWaiter = true
+                return
+            }
             pendingWindowSlices.removeAll {
                 $0.start >= firstMissing.start && $0.endExclusive <= firstMissing.endExclusive
             }
@@ -1882,6 +1994,10 @@ package final class MediaCacheSession: @unchecked Sendable {
                 await self?.runRangeSlice(firstMissing, priority: .urgentPlayback, ownerKey: ownerKey, sliceToken: token)
             }
         }
+        if promoteCoveredWaiter {
+            let sem = semaphore
+            Task { await sem.promoteSingleWaiter(forOwner: ownerKey, to: .urgentPlayback) }
+        }
     }
 
     private func scheduleSlidingWindowIfNeeded(
@@ -1889,6 +2005,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         priorityOverride: TransferPriority? = nil
     ) {
         let ownerKey = "session:\(accountHash):\(trackId)"
+        let tailKey = "\(ownerKey):tail"
         lock.withLock {
             guard !isRevoked, !isPromoted, supportsRange == true else { return }
             guard let total = totalSize, total >= Self.multiConnectionThresholdBytes else { return }
@@ -1906,9 +2023,12 @@ package final class MediaCacheSession: @unchecked Sendable {
                         if !covered {
                             nextWorkerToken &+= 1
                             let token = nextWorkerToken
+                            let tailPriority: TransferPriority = activeReaderCount > 0
+                                ? .urgentPlayback
+                                : (priorityOverride ?? .nextTrackPrefetch)
                             inFlightSliceTokens[lastSpan] = token
                             inFlightSlices[lastSpan] = Task<Void, Never> { [weak self] in
-                                await self?.runRangeSlice(lastSpan, priority: .urgentPlayback, ownerKey: ownerKey, sliceToken: token)
+                                await self?.runRangeSlice(lastSpan, priority: tailPriority, ownerKey: tailKey, sliceToken: token)
                             }
                         }
                     }
@@ -2115,6 +2235,13 @@ package final class MediaCacheSession: @unchecked Sendable {
                         heldPermit: &heldPermit
                     )
                     if opened.statusCode == 200 && cursor == 0 {
+                        let expectedFullLen: UInt64? = {
+                            if let raw = opened.headers["content-length"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               let parsed = UInt64(raw) {
+                                return parsed
+                            }
+                            return opened.totalSize
+                        }()
                         let streamEpoch = try applyUpstreamMetadata(
                             totalSize: opened.totalSize,
                             supportsRange: false,
@@ -2133,7 +2260,11 @@ package final class MediaCacheSession: @unchecked Sendable {
                             seqOffset += UInt64(chunk.count)
                         }
                         await releaseHeldPermit()
-                        if !stoppedEarly && !Task.isCancelled {
+                        try Task.checkCancellation()
+                        if !stoppedEarly && !Task.isCancelled && !lock.withLock({ isRevoked }) {
+                            if let expectedFullLen, seqOffset < expectedFullLen {
+                                throw CloudTuneError.protocolError("无 Range 顺序流提前断开 (\(seqOffset)/\(expectedFullLen))")
+                            }
                             await finalizeUnknownLengthStreamAtEOF(finalBytes: seqOffset, expectedEpoch: streamEpoch)
                         }
                         return
@@ -2253,6 +2384,13 @@ package final class MediaCacheSession: @unchecked Sendable {
             guard (200..<300).contains(opened.statusCode) else {
                 throw CloudTuneError.httpStatus(opened.statusCode, "顺序回退媒体流响应失败")
             }
+            let expectedFullLen: UInt64? = {
+                if let raw = opened.headers["content-length"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   let parsed = UInt64(raw) {
+                    return parsed
+                }
+                return opened.totalSize
+            }()
             let streamEpoch = try applyUpstreamMetadata(
                 totalSize: opened.totalSize,
                 supportsRange: opened.supportsRange,
@@ -2270,7 +2408,11 @@ package final class MediaCacheSession: @unchecked Sendable {
                 try recordDirectStreamChunk(chunk, at: seqCursor, expectedEpoch: streamEpoch)
                 seqCursor += UInt64(chunk.count)
             }
-            if !stoppedEarly && !Task.isCancelled {
+            try Task.checkCancellation()
+            if !stoppedEarly && !Task.isCancelled && !lock.withLock({ isRevoked }) {
+                if let expectedFullLen, seqCursor < expectedFullLen {
+                    throw CloudTuneError.protocolError("无 Range 顺序回退流提前断开 (\(seqCursor)/\(expectedFullLen))")
+                }
                 await finalizeUnknownLengthStreamAtEOF(finalBytes: seqCursor, expectedEpoch: streamEpoch)
             }
         } catch is CancellationError {
@@ -2338,65 +2480,122 @@ package final class MediaCacheSession: @unchecked Sendable {
             heldPermit = try await semaphore.acquire(priority: priority, ownerKey: ownerKey)
             let reopened = try await fetcher.openUpstream(url: refreshed, rangeHeader: rangeHeader)
             if (200..<300).contains(reopened.statusCode), reopened.finalURL != currentURL {
-                lock.withLock { remoteURL = reopened.finalURL }
-                await onEdgeURLResolved?(trackId, reopened.finalURL)
+                let updatedEdge: Bool = lock.withLock {
+                    if !isRevoked, remoteURL == currentURL {
+                        remoteURL = reopened.finalURL
+                        return true
+                    }
+                    return false
+                }
+                if updatedEdge {
+                    await onEdgeURLResolved?(trackId, reopened.finalURL)
+                }
             }
             return reopened
         }
 
         if (200..<300).contains(initial.statusCode), initial.finalURL != currentURL {
-            lock.withLock { remoteURL = initial.finalURL }
-            await onEdgeURLResolved?(trackId, initial.finalURL)
+            let updatedEdge: Bool = lock.withLock {
+                if !isRevoked, remoteURL == currentURL {
+                    remoteURL = initial.finalURL
+                    return true
+                }
+                return false
+            }
+            if updatedEdge {
+                await onEdgeURLResolved?(trackId, initial.finalURL)
+            }
         }
         return initial
     }
 
     private func refreshRemoteURLSingleFlight(failedURL: URL) async throws -> URL {
         guard let refresher = urlRefresher else { return failedURL }
-        let joinOrSpawn: (existing: Task<URL, Error>?, quickCached: URL?) = lock.withLock {
-            if remoteURL != failedURL {
-                return (nil, remoteURL)
-            }
-            if let active = inFlightRefreshTask, active.failedURL == failedURL {
-                return (active.task, nil)
-            }
-            return (nil, nil)
-        }
-        if let quick = joinOrSpawn.quickCached {
-            return quick
-        }
-        if let existing = joinOrSpawn.existing {
-            return try await existing.value
-        }
-
-        let tid = trackId
-        let refreshTask = Task<URL, Error> {
-            try await refresher(tid, failedURL)
-        }
-        let actualTask: Task<URL, Error> = lock.withLock {
-            if let raced = inFlightRefreshTask, raced.failedURL == failedURL {
-                refreshTask.cancel()
-                return raced.task
-            }
-            inFlightRefreshTask = (failedURL, refreshTask)
-            return refreshTask
-        }
-        do {
-            let fresh = try await actualTask.value
-            lock.withLock {
-                if inFlightRefreshTask?.failedURL == failedURL {
-                    inFlightRefreshTask = nil
+        try Task.checkCancellation()
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+                var spawnedEntry: InFlightRefreshEntry?
+                lock.withLock {
+                    if Task.isCancelled || isRevoked {
+                        cont.resume(throwing: CancellationError())
+                        return
+                    }
+                    if remoteURL != failedURL {
+                        cont.resume(returning: remoteURL)
+                        return
+                    }
+                    if let active = inFlightRefreshEntries.values.first(where: { $0.failedURL == failedURL }) {
+                        active.waiters[waiterID] = cont
+                        return
+                    }
+                    let created = InFlightRefreshEntry(failedURL: failedURL)
+                    created.waiters[waiterID] = cont
+                    inFlightRefreshEntries[created.id] = created
+                    spawnedEntry = created
                 }
+                guard let entry = spawnedEntry else { return }
+                let tid = trackId
+                let entryID = entry.id
+                let task = Task<Void, Never> { [weak self] in
+                    let result: Result<URL, Error>
+                    do {
+                        let fresh = try await refresher(tid, failedURL)
+                        result = .success(fresh)
+                    } catch {
+                        result = .failure(error)
+                    }
+                    self?.completeRemoteURLRefresh(entryID: entryID, result: result)
+                }
+                var cancelImmediately = false
+                lock.withLock {
+                    if inFlightRefreshEntries[entryID] != nil && !entry.waiters.isEmpty && !isRevoked {
+                        entry.task = task
+                    } else {
+                        inFlightRefreshEntries.removeValue(forKey: entryID)
+                        cancelImmediately = true
+                    }
+                }
+                if cancelImmediately {
+                    task.cancel()
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.cancelRemoteURLRefreshWaiter(waiterID: waiterID)
+        }
+    }
+
+    private func completeRemoteURLRefresh(entryID: UUID, result: Result<URL, Error>) {
+        var waitersToResume: [CheckedContinuation<URL, Error>] = []
+        lock.withLock {
+            guard let active = inFlightRefreshEntries.removeValue(forKey: entryID) else { return }
+            if case let .success(fresh) = result, !isRevoked, remoteURL == active.failedURL {
                 remoteURL = fresh
             }
-            return fresh
-        } catch {
-            lock.withLock {
-                if inFlightRefreshTask?.failedURL == failedURL {
-                    inFlightRefreshTask = nil
+            waitersToResume = Array(active.waiters.values)
+            active.waiters.removeAll()
+        }
+        for cont in waitersToResume {
+            cont.resume(with: result)
+        }
+    }
+
+    private func cancelRemoteURLRefreshWaiter(waiterID: UUID) {
+        var removedCont: CheckedContinuation<URL, Error>?
+        var taskToCancel: Task<Void, Never>?
+        lock.withLock {
+            for (entryID, entry) in inFlightRefreshEntries {
+                if let cont = entry.waiters.removeValue(forKey: waiterID) {
+                    removedCont = cont
+                    if entry.waiters.isEmpty {
+                        inFlightRefreshEntries.removeValue(forKey: entryID)
+                        taskToCancel = entry.task
+                    }
+                    break
                 }
             }
-            throw error
         }
+        removedCont?.resume(throwing: CancellationError())
+        taskToCancel?.cancel()
     }
 }

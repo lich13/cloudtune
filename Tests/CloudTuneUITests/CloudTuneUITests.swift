@@ -1979,6 +1979,260 @@ struct CloudTuneUITests {
         )
         #expect(fallbackPNG != dashPNG)
     }
+
+    @Test("v1.4.1 UI concurrency: 5x rapid track switch + same-track 403 export survival, stream prefetch reuse, and openVideoInApp audio resume position")
+    @MainActor
+    func verifyV141RapidFiveTrackSwitchExport403SurvivalAndVideoResumePosition() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cloudtune-v141-ui-\(UUID().uuidString)", isDirectory: true)
+        let exportDir = tempRoot.appendingPathComponent("exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let fullSize = 1_048_576
+        var trackPayloads: [String: Data] = [:]
+        for idx in 1...6 {
+            trackPayloads["trk-\(idx)"] = Data((0..<fullSize).map { UInt8(($0 * 17 + idx * 31) & 0xFF) })
+        }
+        // Build a valid 2-second 48kHz stereo 16-bit WAV for AVPlayer position resume verification
+        let sampleCount = 48_000 * 2
+        let pcmByteCount = sampleCount * 4
+        var wavHeader = Data("RIFF".utf8)
+        func appendU32LE(_ d: inout Data, _ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        func appendU16LE(_ d: inout Data, _ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        appendU32LE(&wavHeader, UInt32(36 + pcmByteCount))
+        wavHeader.append(contentsOf: "WAVEfmt ".utf8)
+        appendU32LE(&wavHeader, 16)
+        appendU16LE(&wavHeader, 1)
+        appendU16LE(&wavHeader, 2)
+        appendU32LE(&wavHeader, 48_000)
+        appendU32LE(&wavHeader, 48_000 * 4)
+        appendU16LE(&wavHeader, 4)
+        appendU16LE(&wavHeader, 16)
+        wavHeader.append(contentsOf: "data".utf8)
+        appendU32LE(&wavHeader, UInt32(pcmByteCount))
+        wavHeader.append(Data(repeating: 0, count: pcmByteCount))
+        trackPayloads["trk-wav-resume"] = wavHeader
+
+        let openedStreams = MutableTestState<[String: Int]>([:])
+        let terminatedStreams = MutableTestState<[String: Int]>([:])
+        let readBytes = MutableTestState<[String: Int]>([:])
+        let refreshGate = AsyncTestGate(initiallyOpen: false)
+        let slowBodyGate = AsyncTestGate(initiallyOpen: false)
+        let urlCallCounts = MutableTestState<[String: Int]>([:])
+
+        let transport = ConfigurableMockCloudTransport { req in
+            let url = req.url!
+            let urlStr = url.absoluteString
+            if urlStr.contains("getSessionForPC.action") {
+                let b = #"{"res_code":0,"loginName":"storm@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk","sessionSecret":"ss"}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+            }
+            let comps = URLComponents(string: urlStr)
+            let fileId = comps?.queryItems?.first(where: { $0.name == "fileId" })?.value ?? "unknown"
+            let callNum = urlCallCounts.withValue { dict -> Int in
+                let next = (dict[fileId] ?? 0) + 1
+                dict[fileId] = next
+                return next
+            }
+            if fileId == "trk-1" && callNum >= 2 {
+                await refreshGate.enterAndWaitIfClosed()
+            }
+            let ver = (fileId == "trk-1" && callNum == 1) ? "stale" : "fresh"
+            let exp = Int(Date().timeIntervalSince1970) + 600
+            let dl = "https://cdn.example.invalid/\(fileId)?v=\(ver)&expired=\(exp)"
+            let body = #"{"res_code":0,"fileDownloadUrl":"\#(dl)"}"#
+            return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
+        }
+
+        struct StormUpstreamFetcher: UpstreamStreamFetcher {
+            let payloads: [String: Data]
+            let openedStreams: MutableTestState<[String: Int]>
+            let terminatedStreams: MutableTestState<[String: Int]>
+            let readBytes: MutableTestState<[String: Int]>
+            let slowBodyGate: AsyncTestGate
+
+            func openStream(url: URL, rangeHeader: String?) async throws -> (
+                statusCode: Int,
+                headers: [String: String],
+                chunks: AsyncThrowingStream<Data, Error>
+            ) {
+                let opened = try await openUpstream(url: url, rangeHeader: rangeHeader)
+                return (opened.statusCode, opened.headers, opened.chunks)
+            }
+
+            func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
+                let key = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                openedStreams.withValue { $0[key, default: 0] += 1 }
+                if key == "trk-1", url.query?.contains("v=stale") == true {
+                    terminatedStreams.withValue { $0[key, default: 0] += 1 }
+                    return OpenedUpstreamStream(
+                        statusCode: 403,
+                        headers: [:],
+                        finalURL: url,
+                        requestHadRange: rangeHeader != nil,
+                        chunks: AsyncThrowingStream { $0.finish() }
+                    )
+                }
+                guard let payload = payloads[key] else {
+                    terminatedStreams.withValue { $0[key, default: 0] += 1 }
+                    return OpenedUpstreamStream(
+                        statusCode: 404,
+                        headers: [:],
+                        finalURL: url,
+                        requestHadRange: rangeHeader != nil,
+                        chunks: AsyncThrowingStream { $0.finish() }
+                    )
+                }
+                let parsed = RangeHeaderValidator.parseRequestRange(rangeHeader)
+                let resolved = parsed?.resolve(totalLength: UInt64(payload.count)) ?? (0, UInt64(payload.count - 1))
+                let slice = payload.subdata(in: Int(resolved.start)..<(Int(resolved.end) + 1))
+                let isProbe = (slice.count <= 1)
+                let isSlowSuperseded = ["trk-2", "trk-3", "trk-4", "trk-5"].contains(key) && !isProbe
+                let termState = terminatedStreams
+                let readState = readBytes
+                let gate = slowBodyGate
+                return OpenedUpstreamStream(
+                    statusCode: 206,
+                    headers: [
+                        "content-range": "bytes \(resolved.start)-\(resolved.end)/\(payload.count)",
+                        "content-length": "\(slice.count)",
+                    ],
+                    finalURL: url,
+                    requestHadRange: rangeHeader != nil,
+                    chunks: AsyncThrowingStream { cont in
+                        cont.onTermination = { _ in
+                            termState.withValue { $0[key, default: 0] += 1 }
+                        }
+                        if isSlowSuperseded {
+                            let head = slice.prefix(min(16_384, slice.count))
+                            readState.withValue { $0[key, default: 0] += head.count }
+                            cont.yield(Data(head))
+                            Task {
+                                await gate.enterAndWaitIfClosed()
+                                cont.finish()
+                            }
+                        } else {
+                            readState.withValue { $0[key, default: 0] += slice.count }
+                            cont.yield(slice)
+                            cont.finish()
+                        }
+                    }
+                )
+            }
+        }
+
+        let suiteName = "com.gosu.cloudtune.v141.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let sem = GlobalTransferSemaphore(urgentPermits: 2, sharedPermits: 6)
+        let fetcher = StormUpstreamFetcher(
+            payloads: trackPayloads,
+            openedStreams: openedStreams,
+            terminatedStreams: terminatedStreams,
+            readBytes: readBytes,
+            slowBodyGate: slowBodyGate
+        )
+        let vm = CloudTuneViewModel(
+            cloudClient: Cloud189Client(transport: transport),
+            accountStore: try AccountScopedStore(rootDirectory: tempRoot.appendingPathComponent("accounts", isDirectory: true)),
+            keychainBackend: InMemoryKeychainBackend(),
+            semaphore: sem,
+            upstreamFetcher: fetcher,
+            userDefaults: defaults,
+            enableLiveObservers: false
+        )
+        defer { vm.shutdownForTermination() }
+        vm.setVolume(0)
+
+        await vm.completeEmbeddedWebLogin(
+            callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=storm")!,
+            cookies: []
+        )
+        await vm.updatePlaybackMode(.downloadFirst)
+
+        let tracks = (1...6).map { idx in
+            TrackSummary(id: "trk-\(idx)", name: "Song\(idx).m4a", folderPath: "Music", sizeBytes: UInt64(fullSize))
+        }
+        vm.tracks = tracks
+
+        // 1) Start playTrack(t1) AND enqueueTrackDownload(t1): both hit 403 and coalesce onto refreshTrackURL
+        let p1 = Task { @MainActor in await vm.playTrack(tracks[0]) }
+        await vm.enqueueTrackDownload(tracks[0], explicitDirectoryURL: exportDir)
+        await refreshGate.waitUntilEntered()
+
+        // Rapidly switch 5 times (t1 -> t2 -> t3 -> t4 -> t5 -> t6) while upstream for t2..t5 blocks!
+        var supersededTasks: [Task<Void, Never>] = [p1]
+        for idx in 1...4 {
+            let nextTrack = tracks[idx]
+            let t = Task { @MainActor in await vm.playTrack(nextTrack) }
+            supersededTasks.append(t)
+            let waitDeadline = ContinuousClock.now + .seconds(5)
+            while openedStreams.withValue({ $0[nextTrack.id, default: 0] }) < 2 && ContinuousClock.now < waitDeadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        let p6 = Task { @MainActor in await vm.playTrack(tracks[5]) }
+        await refreshGate.open()
+        await p6.value
+        for st in supersededTasks {
+            await st.value
+        }
+
+        // Wait for t1 USER_EXPORT_DOWNLOAD to finish writing to exportDir
+        let exportedT1URL = exportDir.appendingPathComponent(tracks[0].name, isDirectory: false)
+        let exportDeadline = ContinuousClock.now + .seconds(10)
+        while !FileManager.default.fileExists(atPath: exportedT1URL.path) && ContinuousClock.now < exportDeadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.currentTrackId == "trk-6")
+        #expect(try Data(contentsOf: exportedT1URL) == trackPayloads["trk-1"])
+
+        for superseded in ["trk-2", "trk-3", "trk-4", "trk-5"] {
+            let bytes = readBytes.withValue { $0[superseded, default: 0] }
+            #expect(bytes < fullSize, "Superseded \(superseded) must abort early without full download")
+            let termDeadline = ContinuousClock.now + .seconds(3)
+            while terminatedStreams.withValue({ $0[superseded, default: 0] }) < openedStreams.withValue({ $0[superseded, default: 0] })
+                && ContinuousClock.now < termDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(terminatedStreams.withValue { $0[superseded, default: 0] } == openedStreams.withValue { $0[superseded, default: 0] })
+        }
+        #expect(await sem.activePermits == 0)
+        await slowBodyGate.open()
+
+        // 2) Music playing at 1.25s -> openVideoInApp -> close video (activeVideoURL = nil) -> togglePlayback resumes at >= 1.2s
+        let resumeSong = TrackSummary(
+            id: "trk-wav-resume",
+            name: "ResumeSong.wav",
+            folderPath: "Music",
+            sizeBytes: UInt64(wavHeader.count)
+        )
+        await vm.playTrack(resumeSong)
+        #expect(vm.isPlaying == true)
+        await vm.seekPlayback(to: 1.25)
+        #expect(abs(vm.currentTime - 1.25) < 0.1)
+        let heldAudioItem = vm.player.currentItem
+        #expect(heldAudioItem != nil)
+
+        await vm.openVideoInApp(TrackSummary(id: "trk-6", name: "ConcertClip.mp4", folderPath: "Videos", sizeBytes: UInt64(fullSize)))
+        #expect(vm.activeVideoURL != nil)
+        #expect(vm.isPlaying == false)
+        #expect(vm.player.currentItem === heldAudioItem, "openVideoInApp must preserve paused audio AVPlayerItem")
+        #expect(vm.currentTime >= 1.20)
+
+        vm.activeVideoURL = nil
+        await vm.togglePlayback()
+        #expect(vm.isPlaying == true)
+        #expect(vm.player.currentItem === heldAudioItem)
+        #expect(vm.currentTime >= 1.20, "Resuming music after closing video must preserve position")
+    }
     #endif
 }
 #endif

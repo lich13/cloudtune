@@ -32,15 +32,15 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 CLOUDTUNE_RENDER_SNAPSHOTS=1 swift test
 
 # 打包 macOS Release .app 与 .dmg
-APP_VERSION="1.4.0" PACKAGE_DMG=1 ./scripts/build-macos.sh release
+APP_VERSION="1.4.1" PACKAGE_DMG=1 ./scripts/build-macos.sh release
 
 # 打包 iOS 真机 ARM64 .ipa 并执行 vtool / ATS / 隐私门禁校验
-APP_VERSION="1.4.0" ./scripts/build-ios.sh release
+APP_VERSION="1.4.1" ./scripts/build-ios.sh release
 ```
 
 ### Android
 
 ```bash
 cd android
-CLOUDTUNE_RENDER_SNAPSHOTS=1 ./gradlew testDebugUnitTest lintRelease assembleRelease --no-daemon -PappVersion="1.4.0"
+CLOUDTUNE_RENDER_SNAPSHOTS=1 ./gradlew testDebugUnitTest lintRelease assembleRelease --no-daemon -PappVersion="1.4.1"
 ```

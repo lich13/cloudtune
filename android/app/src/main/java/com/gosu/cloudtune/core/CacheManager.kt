@@ -257,6 +257,34 @@ class CacheManager(
         }
     }
 
+    internal fun markSessionInactiveInMemoryImmediate(
+        trackId: String,
+        allocatedBytes: Long? = null,
+        transitionSeq: Long? = null
+    ) = synchronized(lock) {
+        val existing = sessionLedger[trackId] ?: return@synchronized
+        if (transitionSeq != null && transitionSeq < existing.transitionSeq) {
+            return@synchronized
+        }
+        if (!existing.countsTowardQuota) {
+            existing.isActive = false
+            if (transitionSeq != null) {
+                existing.transitionSeq = transitionSeq
+            }
+            return@synchronized
+        }
+        if (allocatedBytes != null) {
+            val safeAlloc = allocatedBytes.coerceAtLeast(0L)
+            sessionQuotaBytes = (sessionQuotaBytes - existing.allocatedBytes + safeAlloc).coerceAtLeast(0L)
+            existing.allocatedBytes = safeAlloc
+        }
+        existing.isActive = false
+        existing.lastAccessedMs = clockMs()
+        if (transitionSeq != null) {
+            existing.transitionSeq = transitionSeq
+        }
+    }
+
     fun isSessionActive(trackId: String): Boolean = synchronized(lock) {
         sessionLedger[trackId]?.isActive == true
     }

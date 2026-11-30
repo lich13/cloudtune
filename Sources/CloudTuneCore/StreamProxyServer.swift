@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 
 package struct StreamSourceRegistration: Sendable {
+    package let registrationID: UUID
     package let token: String
     package let accountHash: String
     package let trackId: String
@@ -23,6 +24,7 @@ package struct StreamSourceRegistration: Sendable {
         cacheLimitBytes: UInt64,
         cacheThreads: Int = AccountSettings.defaultCacheThreads
     ) {
+        self.registrationID = UUID()
         self.token = token
         self.accountHash = accountHash
         self.trackId = trackId
@@ -750,10 +752,15 @@ package actor StreamProxyServer {
     private nonisolated let onWriteThroughCompleted: (@Sendable (String, String, URL) async -> Void)?
     private nonisolated let onEarlyMetadata: (@Sendable (String, String, ParsedAudioMetadata) async -> Void)?
     private nonisolated let connectionRegistry = ConnectionRegistry()
+    private final class InFlightSessionCreation: @unchecked Sendable {
+        var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    }
+
     private var sourcesByToken: [String: StreamSourceRegistration] = [:]
     private var tokenInsertionOrder: [String] = []
     private var cacheStoresByAccount: [String: CacheStore] = [:]
     private var sessionsByKey: [String: MediaCacheSession] = [:]
+    private var inFlightSessionCreations: [String: InFlightSessionCreation] = [:]
     private var activeDirectStreamCounts: [String: Int] = [:]
 
     package init(
@@ -877,41 +884,166 @@ package actor StreamProxyServer {
         "\(accountHash):\(trackId)"
     }
 
+    private func awaitInFlightSessionCreation(forKey key: String) async {
+        guard let pending = inFlightSessionCreations[key] else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled || inFlightSessionCreations[key] !== pending {
+                    cont.resume()
+                    return
+                }
+                pending.waiters[waiterID] = cont
+            }
+        } onCancel: {
+            Task {
+                await self.cancelInFlightSessionCreationWaiter(key: key, waiterID: waiterID)
+            }
+        }
+    }
+
+    private func cancelInFlightSessionCreationWaiter(key: String, waiterID: UUID) {
+        guard let pending = inFlightSessionCreations[key],
+              let removed = pending.waiters.removeValue(forKey: waiterID) else {
+            return
+        }
+        removed.resume()
+    }
+
+    private func finishInFlightSessionCreation(key: String, gate: InFlightSessionCreation) {
+        if inFlightSessionCreations[key] === gate {
+            inFlightSessionCreations.removeValue(forKey: key)
+        }
+        let waiters = Array(gate.waiters.values)
+        gate.waiters.removeAll()
+        for cont in waiters {
+            cont.resume()
+        }
+    }
+
     package func obtainOrCreateSession(
         for registration: StreamSourceRegistration,
         cacheStore: CacheStore
     ) async throws -> MediaCacheSession {
         cacheStoresByAccount[registration.accountHash] = cacheStore
         let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
-        if let existing = sessionsByKey[key] {
-            if existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
-                existing.updateRegistration(registration)
-                return existing
+        while true {
+            try Task.checkCancellation()
+            guard cacheStoresByAccount[registration.accountHash] != nil else {
+                throw CancellationError()
             }
-            sessionsByKey.removeValue(forKey: key)
-            existing.revokeAndCancelAll()
-        }
-        let created = try await MediaCacheSession(
-            registration: registration,
-            cacheStore: cacheStore,
-            semaphore: semaphore,
-            fetcher: fetcher,
-            urlRefresher: urlRefresher,
-            onEdgeURLResolved: onEdgeURLResolved,
-            onStatusUpdate: onAccountStreamStatusUpdate,
-            onWriteThroughCompleted: onWriteThroughCompleted,
-            onEarlyMetadata: onEarlyMetadata
-        )
-        if let raced = sessionsByKey[key] {
-            if raced.hasValidBackingOnDisk && raced.isCompatible(withExpectedSize: registration.expectedSize) {
+            if let existing = sessionsByKey[key] {
+                if !existing.isSessionRevoked && existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
+                    existing.updateRegistration(registration)
+                    return existing
+                }
+                sessionsByKey.removeValue(forKey: key)
+                existing.revokeAndCancelAll()
+            }
+            if inFlightSessionCreations[key] != nil {
+                await awaitInFlightSessionCreation(forKey: key)
+                continue
+            }
+            let gate = InFlightSessionCreation()
+            inFlightSessionCreations[key] = gate
+            defer { finishInFlightSessionCreation(key: key, gate: gate) }
+            let created = try await MediaCacheSession(
+                registration: registration,
+                cacheStore: cacheStore,
+                semaphore: semaphore,
+                fetcher: fetcher,
+                urlRefresher: urlRefresher,
+                onEdgeURLResolved: onEdgeURLResolved,
+                onStatusUpdate: onAccountStreamStatusUpdate,
+                onWriteThroughCompleted: onWriteThroughCompleted,
+                onEarlyMetadata: onEarlyMetadata
+            )
+            guard !Task.isCancelled, cacheStoresByAccount[registration.accountHash] != nil else {
                 created.revokeAndCancelAll()
-                raced.updateRegistration(registration)
-                return raced
+                throw CancellationError()
             }
-            raced.revokeAndCancelAll()
+            if let raced = sessionsByKey[key] {
+                if !raced.isSessionRevoked && raced.hasValidBackingOnDisk && raced.isCompatible(withExpectedSize: registration.expectedSize) {
+                    created.revokeAndCancelAll()
+                    raced.updateRegistration(registration)
+                    return raced
+                }
+                raced.revokeAndCancelAll()
+            }
+            sessionsByKey[key] = created
+            return created
         }
-        sessionsByKey[key] = created
-        return created
+    }
+
+    private enum ClientSessionAcquisition {
+        case active(MediaCacheSession)
+        case revoked
+    }
+
+    private func isClientRegistrationActive(
+        conn: ActiveStreamConnection,
+        registration: StreamSourceRegistration
+    ) -> Bool {
+        guard !conn.isRevoked,
+              let currentReg = sourcesByToken[conn.token],
+              currentReg.registrationID == registration.registrationID,
+              cacheStoresByAccount[registration.accountHash] != nil else {
+            return false
+        }
+        return true
+    }
+
+    private func obtainOrCreateSessionForClient(
+        conn: ActiveStreamConnection,
+        registration: StreamSourceRegistration,
+        cacheStore: CacheStore
+    ) async throws -> ClientSessionAcquisition {
+        let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
+        while true {
+            guard isClientRegistrationActive(conn: conn, registration: registration) else {
+                return .revoked
+            }
+            if let existing = sessionsByKey[key] {
+                if !existing.isSessionRevoked && existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
+                    existing.updateRegistration(registration)
+                    return .active(existing)
+                }
+                sessionsByKey.removeValue(forKey: key)
+                existing.revokeAndCancelAll()
+            }
+            if inFlightSessionCreations[key] != nil {
+                await awaitInFlightSessionCreation(forKey: key)
+                continue
+            }
+            let gate = InFlightSessionCreation()
+            inFlightSessionCreations[key] = gate
+            defer { finishInFlightSessionCreation(key: key, gate: gate) }
+            let created = try await MediaCacheSession(
+                registration: registration,
+                cacheStore: cacheStore,
+                semaphore: semaphore,
+                fetcher: fetcher,
+                urlRefresher: urlRefresher,
+                onEdgeURLResolved: onEdgeURLResolved,
+                onStatusUpdate: onAccountStreamStatusUpdate,
+                onWriteThroughCompleted: onWriteThroughCompleted,
+                onEarlyMetadata: onEarlyMetadata
+            )
+            guard isClientRegistrationActive(conn: conn, registration: registration) else {
+                created.revokeAndCancelAll()
+                return .revoked
+            }
+            if let raced = sessionsByKey[key] {
+                if !raced.isSessionRevoked && raced.hasValidBackingOnDisk && raced.isCompatible(withExpectedSize: registration.expectedSize) {
+                    created.revokeAndCancelAll()
+                    raced.updateRegistration(registration)
+                    return .active(raced)
+                }
+                raced.revokeAndCancelAll()
+            }
+            sessionsByKey[key] = created
+            return .active(created)
+        }
     }
 
     package func promoteSessionIfPresent(accountHash: String, trackId: String) {
@@ -923,6 +1055,9 @@ package actor StreamProxyServer {
         let previousReg = sourcesByToken[registration.token]
         if previousReg != nil {
             tokenInsertionOrder.removeAll { $0 == registration.token }
+            for conn in connectionRegistry.removeAll(matchingToken: registration.token) {
+                conn.revokeAndShutdownSocket()
+            }
         }
         sourcesByToken[registration.token] = registration
         tokenInsertionOrder.append(registration.token)
@@ -933,7 +1068,7 @@ package actor StreamProxyServer {
         }
         let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
         if let existing = sessionsByKey[key] {
-            if existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
+            if !existing.isSessionRevoked && existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
                 existing.updateRegistration(registration)
             } else {
                 sessionsByKey.removeValue(forKey: key)
@@ -976,7 +1111,7 @@ package actor StreamProxyServer {
         }
         guard !stillReferenced else { return }
         let key = Self.sessionKey(accountHash: accountHash, trackId: trackId)
-        if let sess = sessionsByKey[key], !sess.hasActiveActivity {
+        if let sess = sessionsByKey[key], !sess.isPrefetchingActive {
             sessionsByKey.removeValue(forKey: key)
             sess.revokeAndCancelAll()
         }
@@ -1058,16 +1193,18 @@ package actor StreamProxyServer {
         connectionRegistry.remove(id: id)
     }
 
-    private func isSourceStillRegistered(token: String, accountHash: String) -> Bool {
-        guard let reg = sourcesByToken[token] else { return false }
+    private func isSourceStillRegistered(token: String, registrationID: UUID, accountHash: String) -> Bool {
+        guard let reg = sourcesByToken[token], reg.registrationID == registrationID else { return false }
         return reg.accountHash == accountHash && cacheStoresByAccount[accountHash] != nil
     }
 
-    private func updateSourceURL(token: String, newURL: URL) {
-        if var reg = sourcesByToken[token] {
+    private func updateSourceURL(token: String, registrationID: UUID, newURL: URL) -> Bool {
+        if var reg = sourcesByToken[token], reg.registrationID == registrationID {
             reg.remoteURL = newURL
             sourcesByToken[token] = reg
+            return true
         }
+        return false
     }
 
     private nonisolated func writeSocketAsync(_ fd: Int32, _ data: Data) async -> Bool {
@@ -1361,7 +1498,13 @@ package actor StreamProxyServer {
             requestedRange = nil
         }
 
-        guard let session = try? await obtainOrCreateSession(for: source, cacheStore: cacheStore) else {
+        let session: MediaCacheSession
+        switch try? await obtainOrCreateSessionForClient(conn: conn, registration: source, cacheStore: cacheStore) {
+        case let .active(resolved):
+            session = resolved
+        case .revoked:
+            return false
+        case nil:
             _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
             return false
         }
@@ -1696,7 +1839,8 @@ package actor StreamProxyServer {
                         }
                         let chunkLen = UInt64(slice.count)
                         let isFinalChunk = expectedResponseBytes.map { delivered + chunkLen >= $0 } ?? false
-                        if !conn.isRevoked, await isSourceStillRegistered(token: source.token, accountHash: source.accountHash) {
+                        if !conn.isRevoked,
+                           await isSourceStillRegistered(token: source.token, registrationID: source.registrationID, accountHash: source.accountHash) {
                             if isTinyProbe {
                                 // Tiny 2-byte probe records metadata without triggering early audio parse
                                 directEpoch = try? session.applyUpstreamMetadata(
@@ -1819,7 +1963,7 @@ package actor StreamProxyServer {
                 }
             }
 
-            if streamCompletedCleanly && initialStatusCode == 200 && expectedResponseBytes == nil && resolvedStart == 0 && !isTinyProbe {
+            if streamCompletedCleanly && !conn.isRevoked && !Task.isCancelled && initialStatusCode == 200 && expectedResponseBytes == nil && resolvedStart == 0 && !isTinyProbe {
                 await session.finalizeDirectStreamAtEOF(finalBytes: delivered, expectedEpoch: directEpoch)
             }
             if resolvedStart == 0 && !isTinyProbe && !conn.isRevoked && !Task.isCancelled {
@@ -1854,19 +1998,21 @@ package actor StreamProxyServer {
             let newURL = try await refresher(source.trackId, failedURL)
             heldPermit = try await semaphore.acquire(priority: .urgentPlayback, ownerKey: ownerKey)
             source.remoteURL = newURL
-            await updateSourceURL(token: source.token, newURL: newURL)
+            _ = await updateSourceURL(token: source.token, registrationID: source.registrationID, newURL: newURL)
             let reopened = try await fetcher.openUpstream(url: newURL, rangeHeader: rangeHeader)
             if (200..<300).contains(reopened.statusCode), reopened.finalURL != source.remoteURL {
                 source.remoteURL = reopened.finalURL
-                await updateSourceURL(token: source.token, newURL: reopened.finalURL)
-                await onEdgeURLResolved?(source.trackId, reopened.finalURL)
+                if await updateSourceURL(token: source.token, registrationID: source.registrationID, newURL: reopened.finalURL) {
+                    await onEdgeURLResolved?(source.trackId, reopened.finalURL)
+                }
             }
             return reopened
         }
         if (200..<300).contains(initial.statusCode), initial.finalURL != source.remoteURL {
             source.remoteURL = initial.finalURL
-            await updateSourceURL(token: source.token, newURL: initial.finalURL)
-            await onEdgeURLResolved?(source.trackId, initial.finalURL)
+            if await updateSourceURL(token: source.token, registrationID: source.registrationID, newURL: initial.finalURL) {
+                await onEdgeURLResolved?(source.trackId, initial.finalURL)
+            }
         }
         return initial
     }

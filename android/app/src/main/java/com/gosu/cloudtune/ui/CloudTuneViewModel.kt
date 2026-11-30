@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Bundle
 import android.webkit.CookieManager
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
@@ -23,6 +24,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -57,8 +59,11 @@ import com.gosu.cloudtune.core.StagedFileExporter
 import com.gosu.cloudtune.core.StreamSourceRegistration
 import com.gosu.cloudtune.core.TrackSummary
 import com.gosu.cloudtune.core.TransferEngine
+import com.gosu.cloudtune.core.TransferPriority
 import com.gosu.cloudtune.core.TransferSnapshotPayload
 import com.gosu.cloudtune.core.TransferStatus
+import com.gosu.cloudtune.core.openWithCancelAbort
+import com.gosu.cloudtune.core.useWithCancelAbort
 import com.gosu.cloudtune.data.AccountStore
 import com.gosu.cloudtune.data.CredentialStore
 import com.gosu.cloudtune.data.EncryptedCredentialStore
@@ -67,6 +72,7 @@ import com.gosu.cloudtune.media.ArtworkPalette
 import com.gosu.cloudtune.media.ArtworkPaletteExtractor
 import com.gosu.cloudtune.media.AudioMetadataHelper
 import com.gosu.cloudtune.media.CloudTuneMediaDataSourceFactory
+import com.gosu.cloudtune.media.CloudTuneRenderersFactory
 import com.gosu.cloudtune.media.ExtractedAudioMetadata
 import com.gosu.cloudtune.media.LyricsDocument
 import com.gosu.cloudtune.media.LyricsParser
@@ -383,11 +389,14 @@ class CloudTuneAppRuntime(
     private var bootstrapDeferred: Deferred<Unit>? = null
     internal var cookieCleanupDeferred: Deferred<Unit>? = null
     private var cacheManager: CacheManager? = null
-    private var mediaController: MediaController? = null
+    private var mediaController: Player? = null
     private var pendingMediaItem: MediaItem? = null
     internal var lastPreparedPlaybackUrl: String? = null
     private var qrPollJob: Job? = null
     private var uiProgressClockJob: Job? = null
+    private var activePlaybackJob: Job? = null
+    private var retryRecoveryJob: Job? = null
+    private var activeInAppVideoJob: Job? = null
     private var scheduledPrefetchJob: Job? = null
     private var activePrefetchJob: Job? = null
     private var sidecarJob: Job? = null
@@ -400,8 +409,29 @@ class CloudTuneAppRuntime(
     private var prefetchingTrackId: String? = null
     private var hasSidecarLyricsForCurrentTrack: Boolean = false
     private var hasEmbeddedArtworkForCurrentTrack: Boolean = false
+    internal data class PlaybackEventOrigin(
+        val mediaId: String?,
+        val generation: Int
+    )
+
+    private data class RecordedRawPlayerError(
+        val ref: java.lang.ref.WeakReference<PlaybackException>,
+        val errorCode: Int,
+        val timestampMs: Long,
+        val message: String?,
+        val origin: PlaybackEventOrigin
+    )
+
+    private val rawErrorOriginLock = Any()
+    private val recentRawPlayerErrors = ArrayDeque<RecordedRawPlayerError>(8)
+
     @Volatile private var authEpoch: Int = 0
     @Volatile private var playbackGeneration: Int = 0
+    @Volatile private var boundRawServicePlayer: Player? = null
+    @Volatile private var rawServicePlayerListener: Player.Listener? = null
+    @Volatile private var lastRawErrorOrigin: PlaybackEventOrigin? = null
+    @Volatile private var lastRawEndedOrigin: PlaybackEventOrigin? = null
+    @Volatile private var inAppVideoGeneration: Int = 0
     @Volatile private var externalVideoGeneration: Int = 0
     @Volatile private var cloudBrowserGeneration: Int = 0
     @Volatile private var videoBrowserGeneration: Int = 0
@@ -1387,6 +1417,7 @@ class CloudTuneAppRuntime(
         accountStorageKey = storageKey
         accountName = displayName
         playbackGeneration += 1
+        inAppVideoGeneration += 1
         externalVideoGeneration += 1
         cloudBrowserGeneration += 1
         videoBrowserGeneration += 1
@@ -1459,6 +1490,12 @@ class CloudTuneAppRuntime(
         qrPollJob = null
         uiProgressClockJob?.cancel()
         uiProgressClockJob = null
+        activePlaybackJob?.cancel()
+        activePlaybackJob = null
+        retryRecoveryJob?.cancel()
+        retryRecoveryJob = null
+        activeInAppVideoJob?.cancel()
+        activeInAppVideoJob = null
         scheduledPrefetchJob?.cancel()
         scheduledPrefetchJob = null
         activePrefetchJob?.cancel()
@@ -1468,6 +1505,7 @@ class CloudTuneAppRuntime(
         lastExternalVideoJob?.cancel()
         lastExternalVideoJob = null
         playbackGeneration += 1
+        inAppVideoGeneration += 1
         externalVideoGeneration += 1
         cloudBrowserGeneration += 1
         videoBrowserGeneration += 1
@@ -1855,53 +1893,72 @@ class CloudTuneAppRuntime(
     ) {
         val acctKey = activeAccountKey ?: return
         val cm = cacheManager ?: return
-        activeAudioSourceToken?.let { token ->
-            activeAudioSourceToken = null
-            streamServer?.revokeSource(token)
-        }
+        val priorPlaybackJob = activePlaybackJob
+        activePlaybackJob = null
+        priorPlaybackJob?.cancel()
+        val priorRetryJob = retryRecoveryJob
+        retryRecoveryJob = null
+        priorRetryJob?.cancel()
+        val priorInAppVideoJob = activeInAppVideoJob
+        activeInAppVideoJob = null
+        priorInAppVideoJob?.cancel()
         sidecarJob?.cancel()
         sidecarJob = null
-        closeVideoPlayer()
+        scheduledPrefetchJob?.cancel()
+        scheduledPrefetchJob = null
         playbackGeneration += 1
         val gen = playbackGeneration
         activeTrack = track
         currentTrackId = track.id
         prefetchedTrackId = null
+        pendingMediaItem = null
+        isPlaying = false
+        activeAudioSourceToken?.let { token ->
+            activeAudioSourceToken = null
+            streamServer?.revokeSource(token)
+        }
+        closeVideoPlayer()
+        mediaController?.let { mc ->
+            mc.stop()
+            mc.clearMediaItems()
+        }
+        updateUiProgressClock()
+        val fallbackAlbum = track.album?.takeIf { it.isNotBlank() }
+            ?: track.folderPath.ifBlank { committedSettings.musicFolder?.name ?: "CloudTune" }
         if (!isRecoveryRetry) {
             recoveryAttempts = 0
             hasSidecarLyricsForCurrentTrack = false
             hasEmbeddedArtworkForCurrentTrack = false
+            nowPlayingTitle = track.title?.takeIf { it.isNotBlank() } ?: track.name
+            nowPlayingArtist = track.displayArtist
+            nowPlayingAlbum = fallbackAlbum
             nowPlayingArtwork = null
             artworkPalette = ArtworkPalette.emeraldStudioDefault
             nowPlayingQualityBadge = track.qualityBadge
             lyricsDocument = LyricsDocument.empty
             isLoadingLyrics = track.lyricsFileId != null
             duration = track.durationSeconds?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+            updateCurrentTimeAndSyncThreshold(0.0)
         } else if (!hasSidecarLyricsForCurrentTrack && track.lyricsFileId != null) {
             isLoadingLyrics = true
         }
         val candidateCacheDest = cm.cacheFile(track.id, track.name)
-        val coalesceInFlightPrefetch = !forceStreamProxy && (
-            prefetchingTrackId == track.id || transferEngine.hasInFlightCacheDownload(candidateCacheDest)
-        )
-        if (!coalesceInFlightPrefetch) {
+        val hasTransferEnginePrefetch = !forceStreamProxy && transferEngine.hasInFlightCacheDownload(candidateCacheDest)
+        if (!hasTransferEnginePrefetch) {
             activePrefetchJob?.cancel()
             activePrefetchJob = null
             prefetchingTrackId = null
         }
-        scheduledPrefetchJob?.cancel()
-        scheduledPrefetchJob = null
         if (shuffle && track.id !in shuffleOrderIds && tracksById.containsKey(track.id)) {
             shuffleOrderIds = PlaybackQueueResolver.buildShuffleOrder(tracks, track.id)
         }
         syncQueueAvailabilityToBridge()
         val accountHash = Cloud189Protocol.accountBucketHash(acctKey)
-        val fallbackAlbum = track.album?.takeIf { it.isNotBlank() }
-            ?: track.folderPath.ifBlank { committedSettings.musicFolder?.name ?: "CloudTune" }
         sidecarJob = launchSidecarFetchIfNeeded(track = track, expectedAccount = acctKey, cm = cm, expectedGen = gen)
 
-        scope.launch {
-            loadingTrackId = track.id
+        loadingTrackId = track.id
+        var selfPlaybackJob: Job? = null
+        val launchedJob = scope.launch {
             val effectiveMode = modeOverride ?: committedSettings.playbackMode
             try {
                 val (cached, inFlightNow) = withContext(ioDispatcher) {
@@ -1918,7 +1975,6 @@ class CloudTuneAppRuntime(
                     }
                     existing to inFlight
                 }
-                streamServer?.promoteSessionIfPresent(accountHash, track.id)
                 if (cached != null) {
                     val (usage, meta) = withContext(ioDispatcher) {
                         cm.usageBytes() to AudioMetadataHelper.extract(
@@ -1931,10 +1987,12 @@ class CloudTuneAppRuntime(
                     if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != acctKey || cacheManager !== cm) return@launch
                     cacheUsageBytes = usage
                     val fileUri = Uri.fromFile(cached)?.toString() ?: cached.toURI().toString()
-                    startControllerPlayback(track, fileUri, isLoopback = false, metadata = meta)
+                    if (selfPlaybackJob != null && activePlaybackJob === selfPlaybackJob) activePlaybackJob = null
+                    loadingTrackId = null
+                    startControllerPlayback(track, fileUri, isLoopback = false, metadata = meta, generation = gen)
                     return@launch
                 }
-                val downloadFirst = (!forceStreamProxy && streamServer == null && (coalesceInFlightPrefetch || inFlightNow)) ||
+                val downloadFirst = (!forceStreamProxy && inFlightNow) ||
                     PlaybackDecisionPolicy.shouldDownloadBeforePlayback(
                         mode = effectiveMode,
                         sizeBytes = track.sizeBytes,
@@ -1961,8 +2019,11 @@ class CloudTuneAppRuntime(
                     if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != acctKey || cacheManager !== cm) return@launch
                     cacheUsageBytes = usage
                     val fileUri = Uri.fromFile(file)?.toString() ?: file.toURI().toString()
-                    startControllerPlayback(track, fileUri, isLoopback = false, metadata = meta)
+                    if (selfPlaybackJob != null && activePlaybackJob === selfPlaybackJob) activePlaybackJob = null
+                    loadingTrackId = null
+                    startControllerPlayback(track, fileUri, isLoopback = false, metadata = meta, generation = gen)
                 } else {
+                    streamServer?.promoteSessionIfPresent(accountHash, track.id)
                     val remoteUrl = cloudClient.resolveDownloadUrl(track.id)
                     if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != acctKey || cacheManager !== cm) return@launch
                     val dest = withContext(ioDispatcher) { cm.cacheFile(track.id, track.name) }
@@ -1984,41 +2045,73 @@ class CloudTuneAppRuntime(
                         registeredToken?.let { server?.revokeSource(it) }
                         return@launch
                     }
+                    if (selfPlaybackJob != null && activePlaybackJob === selfPlaybackJob) activePlaybackJob = null
+                    loadingTrackId = null
                     startControllerPlayback(
                         track = track,
                         uriString = playUrl,
                         isLoopback = true,
                         metadata = null,
-                        sourceToken = registeredToken
+                        sourceToken = registeredToken,
+                        generation = gen
                     )
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
+                if (selfPlaybackJob != null && activePlaybackJob === selfPlaybackJob) {
+                    activePlaybackJob = null
+                }
+                if (gen == playbackGeneration) {
+                    loadingTrackId = null
+                }
                 if (gen == playbackGeneration && isAuthenticated) {
                     handlePlaybackError(track, e.message.orEmpty(), wasLoopback = false)
                 }
             } finally {
+                if (selfPlaybackJob != null && activePlaybackJob === selfPlaybackJob) {
+                    activePlaybackJob = null
+                }
                 if (gen == playbackGeneration) {
                     loadingTrackId = null
                 }
             }
+        }
+        if (!launchedJob.isCompleted) {
+            selfPlaybackJob = launchedJob
+            activePlaybackJob = launchedJob
         }
     }
 
     private fun decodeUiArtworkBitmap(bytes: ByteArray?): Bitmap? =
         AudioMetadataHelper.decodeSampledBitmap(bytes, maxDimensionPx = MAX_UI_ARTWORK_DIMENSION_PX)
 
+    private fun isCurrentPlaybackMediaItem(
+        item: MediaItem?,
+        expectedGen: Int = playbackGeneration,
+        expectedTrackId: String? = currentTrackId
+    ): Boolean {
+        if (item == null || expectedTrackId == null) return false
+        if (item.mediaId != expectedTrackId) return false
+        val itemGen = item.mediaMetadata.extras?.getInt(EXTRA_PLAYBACK_GENERATION, -1) ?: -1
+        return itemGen == expectedGen
+    }
+
     private fun buildMediaMetadata(
         track: TrackSummary,
         title: String,
         artist: String?,
         album: String,
-        artworkBytes: ByteArray?
+        artworkBytes: ByteArray?,
+        generation: Int = playbackGeneration
     ): MediaMetadata {
+        val extras = Bundle().apply {
+            putInt(EXTRA_PLAYBACK_GENERATION, generation)
+        }
         val builder = MediaMetadata.Builder()
             .setTitle(title)
             .setAlbumTitle(album.ifBlank { track.folderPath })
+            .setExtras(extras)
         if (!artist.isNullOrBlank()) {
             builder.setArtist(artist)
         }
@@ -2033,7 +2126,8 @@ class CloudTuneAppRuntime(
         uriString: String,
         isLoopback: Boolean,
         metadata: ExtractedAudioMetadata?,
-        sourceToken: String? = null
+        sourceToken: String? = null,
+        generation: Int = playbackGeneration
     ) {
         val priorAudioToken = activeAudioSourceToken
         activeAudioSourceToken = sourceToken
@@ -2086,7 +2180,8 @@ class CloudTuneAppRuntime(
                 title = resolvedTitle,
                 artist = resolvedArtist,
                 album = resolvedAlbum,
-                artworkBytes = metadata?.artworkBytes
+                artworkBytes = metadata?.artworkBytes,
+                generation = generation
             )
             val item = MediaItem.Builder()
                 .setMediaId(track.id)
@@ -2172,7 +2267,7 @@ class CloudTuneAppRuntime(
         applyExtractedMetadataToTrackCache(expectedAccount, trackId, extracted)
 
         mediaController?.let { mc ->
-            if (mc.currentMediaItem?.mediaId == trackId && mc.currentMediaItem != null) {
+            if (isCurrentPlaybackMediaItem(mc.currentMediaItem, expectedGen = expectedGen, expectedTrackId = trackId)) {
                 val metaBuilder = mc.currentMediaItem!!.mediaMetadata.buildUpon()
                     .setTitle(nowPlayingTitle ?: extracted.title)
                     .setAlbumTitle((nowPlayingAlbum ?: extracted.album).ifBlank { track.folderPath })
@@ -2268,7 +2363,7 @@ class CloudTuneAppRuntime(
             applyExtractedMetadataToTrackCache(expectedAccount, trackId, enriched)
         }
         mediaController?.let { mc ->
-            if (mc.currentMediaItem?.mediaId == trackId && mc.currentMediaItem != null) {
+            if (isCurrentPlaybackMediaItem(mc.currentMediaItem, expectedGen = gen, expectedTrackId = trackId)) {
                 val updatedItem = mc.currentMediaItem!!.buildUpon()
                     .setMediaMetadata(
                         buildMediaMetadata(
@@ -2276,7 +2371,8 @@ class CloudTuneAppRuntime(
                             title = enriched.title,
                             artist = enriched.artist,
                             album = enriched.album,
-                            artworkBytes = enriched.artworkBytes
+                            artworkBytes = enriched.artworkBytes,
+                            generation = gen
                         )
                     )
                     .build()
@@ -2471,7 +2567,7 @@ class CloudTuneAppRuntime(
                             artworkPalette = palette ?: ArtworkPalette.emeraldStudioDefault
                             if (compactThumb != null && compactThumb.isNotEmpty()) {
                                 mediaController?.let { mc ->
-                                    if (mc.currentMediaItem?.mediaId == track.id && mc.currentMediaItem != null) {
+                                    if (isCurrentPlaybackMediaItem(mc.currentMediaItem, expectedGen = expectedGen, expectedTrackId = track.id)) {
                                         val updatedMeta = mc.currentMediaItem!!.mediaMetadata.buildUpon()
                                             .setArtworkData(compactThumb, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
                                             .build()
@@ -2536,31 +2632,27 @@ class CloudTuneAppRuntime(
             return null
         }
         val (downloaded, updatedUsage) = withContext(ioDispatcher) {
-            val bytes = limiter.withPermit {
-                val opened = sidecarOpener.open(remoteUrl, null)
-                try {
+            val bytes = limiter.withPermit(priority = TransferPriority.NEXT_TRACK_PREFETCH) {
+                val opened = sidecarOpener.openWithCancelAbort(remoteUrl, null)
+                opened.useWithCancelAbort { abortedFlag ->
                     if (opened.statusCode !in 200..299) {
-                        return@withPermit null
+                        return@useWithCancelAbort null
                     }
                     val out = ByteArrayOutputStream()
                     val buf = ByteArray(16_384)
                     var total = 0
-                    while (true) {
+                    while (!abortedFlag.get() && isActive) {
                         val n = opened.bodyStream.read(buf)
+                        if (abortedFlag.get() || !isActive) return@useWithCancelAbort null
                         if (n < 0) break
                         if (n == 0) continue
                         if (total + n > maxBytes) {
-                            return@withPermit null
+                            return@useWithCancelAbort null
                         }
                         out.write(buf, 0, n)
                         total += n
                     }
                     out.toByteArray().takeIf { it.isNotEmpty() }
-                } finally {
-                    runCatching {
-                        opened.bodyStream.close()
-                        opened.onClose()
-                    }
                 }
             } ?: return@withContext (null to null)
 
@@ -2588,15 +2680,38 @@ class CloudTuneAppRuntime(
         track: TrackSummary,
         message: String,
         wasLoopback: Boolean,
-        explicitIsDecode: Boolean? = null
+        explicitIsDecode: Boolean? = null,
+        errorCode: Int? = null,
+        currentTracks: Tracks? = null
     ) {
         val failedGeneration = playbackGeneration
+        retryRecoveryJob?.cancel()
+        retryRecoveryJob = null
         val lower = message.lowercase()
         val lowerName = track.name.lowercase()
         val isTimeout = lower.contains("timeout") || lower.contains("timed out")
         val isUnsupportedExt = lowerName.endsWith(".ape") || lowerName.endsWith(".wma")
+        val isDecodeCode = errorCode != null && errorCode in setOf(
+            PlaybackException.ERROR_CODE_DECODING_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED
+        )
+        val audioTrackDefinitelySupported = currentTracks != null &&
+            currentTracks.containsType(C.TRACK_TYPE_AUDIO) &&
+            currentTracks.isTypeSupported(C.TRACK_TYPE_AUDIO)
+        val isDefinitiveUnsupported = !audioTrackDefinitelySupported && (
+            errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+                errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+        )
         val isDecode = explicitIsDecode ?: (
-            lower.contains("decode") ||
+            isDecodeCode ||
+                lower.contains("decode") ||
                 lower.contains("unrecognized") ||
                 lower.contains("unsupported") ||
                 (wasLoopback && !isTimeout && isUnsupportedExt)
@@ -2606,7 +2721,8 @@ class CloudTuneAppRuntime(
             wasLoopbackStream = wasLoopback,
             wasDownloadPhaseTimeout = isTimeout,
             isDecodeOrFormatUnsupported = isDecode,
-            priorAttemptCount = recoveryAttempts
+            priorAttemptCount = recoveryAttempts,
+            isDefinitiveCodecUnsupported = isDefinitiveUnsupported
         )
         recoveryAttempts += 1
         when (action) {
@@ -2647,14 +2763,28 @@ class CloudTuneAppRuntime(
                     StatusKind.INFO
                 )
                 val delayMs = maxOf(0L, retryBaseDelayMs) * action.attempt
-                scope.launch {
-                    if (delayMs > 0L) {
-                        delay(delayMs)
+                var selfRetryJob: Job? = null
+                val retryJob = scope.launch {
+                    try {
+                        if (delayMs > 0L) {
+                            delay(delayMs)
+                        }
+                        if (!isActive || !isAuthenticated || playbackGeneration != failedGeneration) {
+                            return@launch
+                        }
+                        if (selfRetryJob != null && retryRecoveryJob === selfRetryJob) {
+                            retryRecoveryJob = null
+                        }
+                        playTrack(track = track, isRecoveryRetry = true)
+                    } finally {
+                        if (selfRetryJob != null && retryRecoveryJob === selfRetryJob) {
+                            retryRecoveryJob = null
+                        }
                     }
-                    if (!isActive || !isAuthenticated || playbackGeneration != failedGeneration) {
-                        return@launch
-                    }
-                    playTrack(track = track, isRecoveryRetry = true)
+                }
+                if (!retryJob.isCompleted) {
+                    selfRetryJob = retryJob
+                    retryRecoveryJob = retryJob
                 }
             }
         }
@@ -2682,6 +2812,7 @@ class CloudTuneAppRuntime(
             }
             isPlaying = nextPlaying
             updateUiProgressClock()
+            scheduleUpcomingPrefetch()
             return
         }
         if (controller.isPlaying) {
@@ -2691,7 +2822,14 @@ class CloudTuneAppRuntime(
             if (activeVideoUrl != null || videoPlayer != null) {
                 closeVideoPlayer()
             }
-            if (controller.mediaItemCount == 0) playTrack(curr) else controller.play()
+            if (controller.mediaItemCount == 0) {
+                if (activeAccountKey != null && cacheManager != null) {
+                    playTrack(curr)
+                    return
+                }
+            } else {
+                controller.play()
+            }
             isPlaying = true
         }
         updateUiProgressClock()
@@ -2756,14 +2894,26 @@ class CloudTuneAppRuntime(
 
     fun openVideoInApp(video: TrackSummary) {
         if (!isAuthenticated) return
-        playbackGeneration += 1
+        val hadIncompleteAudioPrep = activePlaybackJob != null || retryRecoveryJob != null || loadingTrackId != null
+        activePlaybackJob?.cancel()
+        activePlaybackJob = null
+        retryRecoveryJob?.cancel()
+        retryRecoveryJob = null
+        activeInAppVideoJob?.cancel()
+        activeInAppVideoJob = null
+        if (hadIncompleteAudioPrep) {
+            playbackGeneration += 1
+            loadingTrackId = null
+            pendingMediaItem = null
+        }
+        inAppVideoGeneration += 1
         externalVideoGeneration += 1
         sidecarJob?.cancel()
         sidecarJob = null
         lastExternalVideoJob?.cancel()
         lastExternalVideoJob = null
         pendingExternalVideoAction = null
-        val gen = playbackGeneration
+        val vidGen = inAppVideoGeneration
         val expectedAccount = activeAccountKey
         recoveryAttempts = 0
         scheduledPrefetchJob?.cancel()
@@ -2773,27 +2923,39 @@ class CloudTuneAppRuntime(
         prefetchingTrackId = null
         mediaController?.pause()
         isPlaying = false
+        activeVideoSourceToken?.let { token ->
+            activeVideoSourceToken = null
+            streamServer?.revokeSource(token)
+        }
+        videoPlayer?.let { vp ->
+            runCatching {
+                vp.stop()
+                vp.clearMediaItems()
+            }
+        }
+        isVideoPlaying = false
         updateUiProgressClock()
 
-        scope.launch {
+        var selfVideoJob: Job? = null
+        val videoJob = scope.launch {
             val assignedBusy = "准备视频播放 ${video.name}..."
             busyLabel = assignedBusy
             try {
                 val cm = cacheManager
                 val cached = withContext(ioDispatcher) { cm?.existingCachedFile(video.id) }
-                if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != expectedAccount) return@launch
+                if (!isActive || vidGen != inAppVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount) return@launch
                 var registeredToken: String? = null
                 val resolvedPlayUrl = if (cached != null && cm === cacheManager) {
                     Uri.fromFile(cached)?.toString() ?: cached.toURI().toString()
                 } else {
                     val remoteUrl = cloudClient.resolveDownloadUrl(video.id)
-                    if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != expectedAccount) return@launch
+                    if (!isActive || vidGen != inAppVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount) return@launch
                     val acct = activeAccountKey
                     val currentCm = cacheManager
                     val server = streamServer
                     if (server != null && currentCm != null && acct != null && acct == expectedAccount) {
                         val dest = withContext(ioDispatcher) { currentCm.cacheFile(video.id, video.name) }
-                        if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != expectedAccount || cacheManager !== currentCm) return@launch
+                        if (!isActive || vidGen != inAppVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount || cacheManager !== currentCm) return@launch
                         val reg = StreamSourceRegistration(
                             accountHash = Cloud189Protocol.accountBucketHash(acct),
                             trackId = video.id,
@@ -2810,7 +2972,7 @@ class CloudTuneAppRuntime(
                         remoteUrl
                     }
                 }
-                if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != expectedAccount) {
+                if (!isActive || vidGen != inAppVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount) {
                     registeredToken?.let { streamServer?.revokeSource(it) }
                     return@launch
                 }
@@ -2826,15 +2988,31 @@ class CloudTuneAppRuntime(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
-                if (gen == playbackGeneration && isAuthenticated && activeAccountKey == expectedAccount) {
+                if (vidGen == inAppVideoGeneration && isAuthenticated && activeAccountKey == expectedAccount) {
                     setStatus(e.message, StatusKind.ERROR)
                 }
             } finally {
+                if (selfVideoJob != null && activeInAppVideoJob === selfVideoJob) {
+                    activeInAppVideoJob = null
+                }
                 if (busyLabel == assignedBusy) {
                     busyLabel = null
                 }
             }
         }
+        if (!videoJob.isCompleted) {
+            selfVideoJob = videoJob
+            activeInAppVideoJob = videoJob
+        }
+    }
+
+    internal fun acquireInProcessStreamLease(
+        accountHash: String,
+        token: String
+    ): LocalStreamServer.InProcessStreamLease? {
+        val acct = activeAccountKey ?: return null
+        if (!isAuthenticated || Cloud189Protocol.accountBucketHash(acct) != accountHash) return null
+        return streamServer?.acquireInProcessLease(accountHash, token)
     }
 
     internal fun resolveInProcessStream(
@@ -2888,7 +3066,7 @@ class CloudTuneAppRuntime(
                 .setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
                 .build()
-            ExoPlayer.Builder(ctx)
+            ExoPlayer.Builder(ctx, CloudTuneRenderersFactory(ctx))
                 .setMediaSourceFactory(createMediaSourceFactory(ctx))
                 .setAudioAttributes(videoAttrs, true)
                 .setHandleAudioBecomingNoisy(true)
@@ -2926,6 +3104,9 @@ class CloudTuneAppRuntime(
     }
 
     fun closeVideoPlayer() {
+        inAppVideoGeneration += 1
+        activeInAppVideoJob?.cancel()
+        activeInAppVideoJob = null
         isVideoPlaying = false
         videoWidth = 0
         videoHeight = 0
@@ -3438,13 +3619,25 @@ class CloudTuneAppRuntime(
         scheduledPrefetchJob?.cancel()
         scheduledPrefetchJob = null
         if (!enableLiveLoops || !isAuthenticated || loopMode == LoopMode.ONE || currentTrack == null) return
+        if (activePlaybackJob != null || retryRecoveryJob != null || loadingTrackId != null) return
+
+        val mc = mediaController
+        if (mc != null) {
+            if (!isCurrentPlaybackMediaItem(mc.currentMediaItem) ||
+                mc.playbackState != Player.STATE_READY ||
+                !mc.isPlaying
+            ) {
+                return
+            }
+        } else if (!isPlaying) {
+            return
+        }
 
         if (committedSettings.playbackMode == PlaybackMode.DOWNLOAD_FIRST) {
             triggerUpcomingPrefetchNow()
             return
         }
 
-        val mc = mediaController
         val durMs = mc?.duration?.takeIf { it > 0L } ?: (duration * 1000.0).toLong()
         val posMs = mc?.currentPosition?.coerceAtLeast(0L) ?: (currentTime * 1000.0).toLong()
         if (durMs <= 0L) return
@@ -3452,13 +3645,30 @@ class CloudTuneAppRuntime(
         val remainingMs = (durMs - posMs).coerceAtLeast(0L)
         if (remainingMs <= 30_000L) {
             triggerUpcomingPrefetchNow()
-        } else if (isPlaying) {
+        } else {
             val waitMs = remainingMs - 30_000L
             val gen = playbackGeneration
             scheduledPrefetchJob = scope.launch {
                 delay(waitMs)
-                if (isActive && isAuthenticated && isPlaying && gen == playbackGeneration) {
-                    triggerUpcomingPrefetchNow()
+                if (
+                    isActive &&
+                    isAuthenticated &&
+                    gen == playbackGeneration &&
+                    activePlaybackJob == null &&
+                    retryRecoveryJob == null &&
+                    loadingTrackId == null
+                ) {
+                    val activeMc = mediaController
+                    val readyToPrefetch = if (activeMc != null) {
+                        isCurrentPlaybackMediaItem(activeMc.currentMediaItem, expectedGen = gen) &&
+                            activeMc.playbackState == Player.STATE_READY &&
+                            activeMc.isPlaying
+                    } else {
+                        isPlaying
+                    }
+                    if (readyToPrefetch) {
+                        triggerUpcomingPrefetchNow()
+                    }
                 }
             }
         }
@@ -3468,6 +3678,7 @@ class CloudTuneAppRuntime(
         val cm = cacheManager ?: return
         val expectedAcct = activeAccountKey ?: return
         if (!isAuthenticated || loopMode == LoopMode.ONE || currentTrack == null) return
+        if (activePlaybackJob != null || retryRecoveryJob != null || loadingTrackId != null) return
         val next = PlaybackQueueResolver.peekPrefetchCandidate(
             currentTrack = currentTrack,
             libraryTracks = tracks,
@@ -3487,17 +3698,25 @@ class CloudTuneAppRuntime(
         prefetchingTrackId = next.id
         val activeId = currentTrackId.orEmpty()
         val accountHash = Cloud189Protocol.accountBucketHash(expectedAcct)
-        var launchedJob: Job? = null
-        val job = scope.launch {
+        var selfPrefetchJob: Job? = null
+        val launchedJob = scope.launch {
             try {
-                withContext(ioDispatcher) {
+                val alreadyCached = withContext(ioDispatcher) {
                     if (isAuthenticated && authEpoch == expectedEpoch && activeAccountKey == expectedAcct && cacheManager === cm) {
                         cm.setProtectedTrackIds(setOf(activeId, next.id))
+                        cm.existingCachedFile(next.id) != null
+                    } else {
+                        false
                     }
                 }
                 if (!isActive || !isAuthenticated || authEpoch != expectedEpoch || playbackGeneration != expectedPlayGen || activeAccountKey != expectedAcct || cacheManager !== cm) {
                     return@launch
                 }
+                if (alreadyCached) {
+                    prefetchedTrackId = next.id
+                    return@launch
+                }
+                var prefetchSucceeded = false
                 val server = streamServer
                 if (committedSettings.playbackMode == PlaybackMode.STREAM_CACHE &&
                     server != null &&
@@ -3520,12 +3739,17 @@ class CloudTuneAppRuntime(
                     )
                     var prefetchSession: MediaCacheSession? = null
                     try {
-                        val session = withContext(ioDispatcher) {
-                            server.obtainOrCreateSession(reg, cm).also { prefetchSession = it }
+                        prefetchSucceeded = withContext(ioDispatcher) {
+                            val session = server.obtainOrCreateSession(reg, cm).also { prefetchSession = it }
+                            val sessionOk = session.startNextTrackPrefetch()
+                            sessionOk || cm.existingCachedFile(next.id) != null
                         }
-                        session.startNextTrackPrefetch()
                     } finally {
-                        prefetchSession?.deactivateIfIdle()
+                        prefetchSession?.let { sess ->
+                            withContext(kotlinx.coroutines.NonCancellable + ioDispatcher) {
+                                sess.deactivateIfIdle()
+                            }
+                        }
                     }
                 } else {
                     transferEngine.downloadTrackToCache(
@@ -3536,8 +3760,9 @@ class CloudTuneAppRuntime(
                         kind = "prefetch",
                         accountHash = accountHash
                     )
+                    prefetchSucceeded = true
                 }
-                if (isActive && isAuthenticated && authEpoch == expectedEpoch && playbackGeneration == expectedPlayGen && activeAccountKey == expectedAcct && cacheManager === cm) {
+                if (prefetchSucceeded && isActive && isAuthenticated && authEpoch == expectedEpoch && playbackGeneration == expectedPlayGen && activeAccountKey == expectedAcct && cacheManager === cm) {
                     prefetchedTrackId = next.id
                 }
             } catch (ce: CancellationException) {
@@ -3548,15 +3773,219 @@ class CloudTuneAppRuntime(
                 if (prefetchingTrackId == next.id) {
                     prefetchingTrackId = null
                 }
-                if (launchedJob != null && activePrefetchJob === launchedJob) {
+                if (selfPrefetchJob != null && activePrefetchJob === selfPrefetchJob) {
                     activePrefetchJob = null
                 }
             }
         }
-        if (!job.isCompleted) {
-            launchedJob = job
-            activePrefetchJob = job
+        if (!launchedJob.isCompleted) {
+            selfPrefetchJob = launchedJob
+            activePrefetchJob = launchedJob
         }
+    }
+
+    private fun extractEventOrigin(item: MediaItem?): PlaybackEventOrigin? {
+        if (item == null) return null
+        val gen = item.mediaMetadata.extras?.getInt(EXTRA_PLAYBACK_GENERATION, -1) ?: -1
+        return PlaybackEventOrigin(mediaId = item.mediaId, generation = gen)
+    }
+
+    private fun recordRawPlayerErrorOrigin(error: PlaybackException, origin: PlaybackEventOrigin?) {
+        lastRawErrorOrigin = origin
+        if (origin == null) return
+        synchronized(rawErrorOriginLock) {
+            if (recentRawPlayerErrors.size >= 16) {
+                recentRawPlayerErrors.removeFirst()
+            }
+            recentRawPlayerErrors.addLast(
+                RecordedRawPlayerError(
+                    ref = java.lang.ref.WeakReference(error),
+                    errorCode = error.errorCode,
+                    timestampMs = error.timestampMs,
+                    message = error.message,
+                    origin = origin
+                )
+            )
+        }
+    }
+
+    private fun lookupRawPlayerErrorOrigin(error: PlaybackException): PlaybackEventOrigin? {
+        synchronized(rawErrorOriginLock) {
+            for (i in recentRawPlayerErrors.indices.reversed()) {
+                val entry = recentRawPlayerErrors[i]
+                if (entry.ref.get() === error) {
+                    return entry.origin
+                }
+            }
+            for (i in recentRawPlayerErrors.indices.reversed()) {
+                val entry = recentRawPlayerErrors[i]
+                if (entry.errorCode == error.errorCode &&
+                    entry.timestampMs == error.timestampMs &&
+                    entry.message == error.message
+                ) {
+                    return entry.origin
+                }
+            }
+        }
+        return lastRawErrorOrigin
+    }
+
+    internal fun bindRawServicePlayer(rawPlayer: Player) {
+        unbindRawServicePlayer(boundRawServicePlayer)
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                recordRawPlayerErrorOrigin(error, extractEventOrigin(rawPlayer.currentMediaItem))
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED) {
+                    lastRawEndedOrigin = extractEventOrigin(rawPlayer.currentMediaItem)
+                }
+            }
+        }
+        boundRawServicePlayer = rawPlayer
+        rawServicePlayerListener = listener
+        rawPlayer.addListener(listener)
+    }
+
+    internal fun unbindRawServicePlayer(rawPlayer: Player?) {
+        val curPlayer = boundRawServicePlayer
+        val curListener = rawServicePlayerListener
+        if (curPlayer != null && (rawPlayer == null || curPlayer === rawPlayer)) {
+            if (curListener != null) {
+                runCatching { curPlayer.removeListener(curListener) }
+            }
+            boundRawServicePlayer = null
+            rawServicePlayerListener = null
+            lastRawErrorOrigin = null
+            lastRawEndedOrigin = null
+            synchronized(rawErrorOriginLock) {
+                recentRawPlayerErrors.clear()
+            }
+        }
+    }
+
+    private fun isTerminalEventOriginCurrent(
+        controller: Player,
+        rawOrigin: PlaybackEventOrigin?,
+        explicitOrigin: PlaybackEventOrigin? = null
+    ): Boolean {
+        val expectedId = currentTrackId ?: return false
+        val expectedGen = playbackGeneration
+        if (explicitOrigin != null) {
+            return explicitOrigin.mediaId == expectedId && explicitOrigin.generation == expectedGen
+        }
+        if (boundRawServicePlayer != null) {
+            val resolved = rawOrigin ?: return false
+            if (resolved.mediaId != expectedId || resolved.generation != expectedGen) {
+                return false
+            }
+        }
+        return isCurrentPlaybackMediaItem(controller.currentMediaItem, expectedGen = expectedGen, expectedTrackId = expectedId)
+    }
+
+    @OptIn(UnstableApi::class)
+    internal fun attachAudioPlayer(controller: Player) {
+        mediaController = controller
+        controller.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                if (!isCurrentPlaybackMediaItem(controller.currentMediaItem)) return
+                if (playing && (activeVideoUrl != null || videoPlayer != null)) {
+                    closeVideoPlayer()
+                }
+                isPlaying = playing
+                updateUiProgressClock()
+                scheduleUpcomingPrefetch()
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (!isCurrentPlaybackMediaItem(controller.currentMediaItem)) return
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> {
+                        scheduledPrefetchJob?.cancel()
+                        scheduledPrefetchJob = null
+                        activePrefetchJob?.cancel()
+                        activePrefetchJob = null
+                        prefetchingTrackId = null
+                    }
+                    Player.STATE_READY -> {
+                        recoveryAttempts = 0
+                        if (controller.duration > 0L) {
+                            duration = controller.duration / 1000.0
+                        }
+                        scheduleUpcomingPrefetch()
+                    }
+                    Player.STATE_ENDED -> {
+                        if (controller.playbackState != Player.STATE_ENDED) return
+                        if (!isTerminalEventOriginCurrent(controller, lastRawEndedOrigin)) return
+                        playAdjacent(1, autoAdvanceAtEnd = true)
+                    }
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (!isCurrentPlaybackMediaItem(newPosition.mediaItem ?: controller.currentMediaItem)) return
+                if (!isUserScrubbing) {
+                    updateCurrentTimeAndSyncThreshold(newPosition.positionMs.coerceAtLeast(0L) / 1000.0)
+                }
+                scheduleUpcomingPrefetch()
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (controller.playerError == null) return
+                val explicitErrOrigin = if (error.extras.containsKey(EXTRA_PLAYBACK_GENERATION)) {
+                    PlaybackEventOrigin(
+                        mediaId = error.extras.getString(EXTRA_ORIGIN_MEDIA_ID) ?: controller.currentMediaItem?.mediaId,
+                        generation = error.extras.getInt(EXTRA_PLAYBACK_GENERATION, -1)
+                    )
+                } else {
+                    null
+                }
+                if (!isTerminalEventOriginCurrent(controller, lookupRawPlayerErrorOrigin(error), explicitErrOrigin)) return
+                val isDecodeError = error.errorCode in setOf(
+                    PlaybackException.ERROR_CODE_DECODING_FAILED,
+                    PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+                    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+                    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                    PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+                    PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+                    PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED
+                )
+                val isIoTimeout = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+                val errMsg = when {
+                    isIoTimeout -> "network connection timeout"
+                    !error.message.isNullOrBlank() -> error.message!!
+                    else -> "playback error (${error.errorCodeName})"
+                }
+                currentTrack?.let {
+                    handlePlaybackError(
+                        track = it,
+                        message = errMsg,
+                        wasLoopback = currentPlaybackIsLoopback,
+                        explicitIsDecode = isDecodeError,
+                        errorCode = error.errorCode,
+                        currentTracks = controller.currentTracks
+                    )
+                }
+            }
+        })
+        pendingMediaItem?.let { queued ->
+            pendingMediaItem = null
+            if (isCurrentPlaybackMediaItem(queued)) {
+                controller.setMediaItem(queued)
+                controller.prepare()
+                if (isPlaying) {
+                    controller.play()
+                }
+            }
+        }
+        updateUiProgressClock()
     }
 
     private fun connectMediaController(context: Context) {
@@ -3565,82 +3994,14 @@ class CloudTuneAppRuntime(
         future.addListener({
             runCatching {
                 val controller = future.get()
-                mediaController = controller
-                controller.addListener(object : Player.Listener {
-                    override fun onIsPlayingChanged(playing: Boolean) {
-                        if (playing && (activeVideoUrl != null || videoPlayer != null)) {
-                            closeVideoPlayer()
-                        }
-                        isPlaying = playing
-                        updateUiProgressClock()
-                        scheduleUpcomingPrefetch()
-                    }
-
-                    override fun onPlaybackStateChanged(playbackState: Int) {
-                        if (playbackState == Player.STATE_READY) {
-                            recoveryAttempts = 0
-                            if (controller.duration > 0L) {
-                                duration = controller.duration / 1000.0
-                            }
-                            scheduleUpcomingPrefetch()
-                        } else if (playbackState == Player.STATE_ENDED) {
-                            playAdjacent(1, autoAdvanceAtEnd = true)
-                        }
-                    }
-
-                    override fun onPositionDiscontinuity(
-                        oldPosition: Player.PositionInfo,
-                        newPosition: Player.PositionInfo,
-                        reason: Int
-                    ) {
-                        if (!isUserScrubbing) {
-                            updateCurrentTimeAndSyncThreshold(newPosition.positionMs.coerceAtLeast(0L) / 1000.0)
-                        }
-                        scheduleUpcomingPrefetch()
-                    }
-
-                    override fun onPlayerError(error: PlaybackException) {
-                        val isDecodeError = error.errorCode in setOf(
-                            PlaybackException.ERROR_CODE_DECODING_FAILED,
-                            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
-                            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
-                            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-                            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
-                            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
-                            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
-                            PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
-                            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED
-                        )
-                        val isIoTimeout = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
-                        val errMsg = when {
-                            isIoTimeout -> "network connection timeout"
-                            !error.message.isNullOrBlank() -> error.message!!
-                            else -> "playback error (${error.errorCodeName})"
-                        }
-                        currentTrack?.let {
-                            handlePlaybackError(
-                                track = it,
-                                message = errMsg,
-                                wasLoopback = currentPlaybackIsLoopback,
-                                explicitIsDecode = isDecodeError
-                            )
-                        }
-                    }
-                })
-                pendingMediaItem?.let { queued ->
-                    pendingMediaItem = null
-                    controller.setMediaItem(queued)
-                    controller.prepare()
-                    if (isPlaying) {
-                        controller.play()
-                    }
-                }
-                updateUiProgressClock()
+                attachAudioPlayer(controller)
             }
         }, context.mainExecutor)
     }
 
     companion object {
+        internal const val EXTRA_PLAYBACK_GENERATION = "com.gosu.cloudtune.PLAYBACK_GENERATION"
+        internal const val EXTRA_ORIGIN_MEDIA_ID = "com.gosu.cloudtune.ORIGIN_MEDIA_ID"
         private const val PREFS_NAME = "cloudtune_ui_prefs"
         private const val KEY_APPEARANCE_MODE = "appearance_mode"
         private const val KEY_DYNAMIC_COLOR = "dynamic_color_enabled"

@@ -234,12 +234,18 @@ package actor Cloud189Client {
     package private(set) var activeSession: ActiveCloudSession?
     package private(set) var persistedCredential: PersistedRefreshCredential?
     private var pendingQr: PendingQrLogin?
+    private struct InFlightLinkResolution {
+        let id: UUID
+        var waiters: [UUID: CheckedContinuation<URL, Error>]
+        let task: Task<Void, Never>
+    }
+
     private var sessionEpoch: UInt64 = 0
     private var authCycleId: UInt64 = 0
     private var inFlightRenewal: (authCycle: UInt64, failedEpoch: UInt64, task: Task<Void, Error>)?
     private var resolvedLinks: [ResolvedLinkKey: ResolvedLinkEntry] = [:]
     private var resolvedLinkOrder: [ResolvedLinkKey] = []
-    private var inFlightLinkResolutions: [ResolvedLinkKey: Task<URL, Error>] = [:]
+    private var inFlightLinkResolutions: [ResolvedLinkKey: InFlightLinkResolution] = [:]
 
     package init(
         transport: CloudHTTPTransport = URLSessionCloudHTTPTransport(),
@@ -809,6 +815,7 @@ package actor Cloud189Client {
         guard activeSession != nil else { return }
         let normalizedFinal = Cloud189Protocol.normalizeMediaStreamURL(finalURL)
         let key = ResolvedLinkKey(authCycleId: authCycleId, fileId: fileId)
+        guard inFlightLinkResolutions[key] == nil else { return }
         let now = nowEpochSeconds()
         let expiry = Cloud189Protocol.parseLinkExpirationEpochSeconds(normalizedFinal) ?? (now + 300.0)
         guard expiry > now else { return }
@@ -829,10 +836,14 @@ package actor Cloud189Client {
     }
 
     private func clearResolvedLinkState() {
-        for task in inFlightLinkResolutions.values {
-            task.cancel()
-        }
+        let entries = Array(inFlightLinkResolutions.values)
         inFlightLinkResolutions.removeAll()
+        for entry in entries {
+            entry.task.cancel()
+            for cont in entry.waiters.values {
+                cont.resume(throwing: CancellationError())
+            }
+        }
         resolvedLinks.removeAll()
         resolvedLinkOrder.removeAll()
     }
@@ -852,54 +863,124 @@ package actor Cloud189Client {
     }
 
     private func fetchDownloadURLSingleFlight(key: ResolvedLinkKey) async throws -> URL {
-        if let existing = inFlightLinkResolutions[key] {
-            let resolved = try await existing.value
-            guard authCycleId == key.authCycleId, activeSession != nil else {
-                throw CancellationError()
+        try Task.checkCancellation()
+        let waiterID = UUID()
+        let resolved = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+                attachOrStartLinkResolution(key: key, waiterID: waiterID, continuation: cont)
             }
-            return resolved
+        } onCancel: {
+            Task {
+                await self.cancelLinkResolutionWaiter(key: key, waiterID: waiterID)
+            }
         }
-        let task = Task<URL, Error> {
-            let json = try await self.signedGetJSON(
-                path: "/getFileDownloadUrl.action",
-                query: [("fileId", key.fileId), ("dt", "3"), ("flag", "1")]
-            )
-            guard self.authCycleId == key.authCycleId, self.activeSession != nil else {
-                throw CancellationError()
-            }
-            guard let raw = Cloud189Protocol.stringValue(json["fileDownloadUrl"]), !raw.isEmpty else {
-                throw CloudTuneError.protocolError("没有获取到文件下载地址")
-            }
-            guard let url = Cloud189Protocol.normalizeMediaStreamURL(raw) else {
-                throw CloudTuneError.protocolError("文件下载地址格式无效")
-            }
-            let now = self.nowEpochSeconds()
-            if let expiry = Cloud189Protocol.parseLinkExpirationEpochSeconds(url), expiry > now {
-                self.storeResolvedLink(
-                    ResolvedLinkEntry(
-                        gatewayURL: url,
-                        edgeURL: nil,
-                        effectiveExpiresAtEpochSeconds: expiry
-                    ),
-                    for: key
-                )
-            }
-            return url
+        guard authCycleId == key.authCycleId, activeSession != nil else {
+            throw CancellationError()
         }
-        inFlightLinkResolutions[key] = task
-        do {
-            let url = try await task.value
-            if inFlightLinkResolutions[key] == nil || authCycleId == key.authCycleId {
-                inFlightLinkResolutions.removeValue(forKey: key)
+        return resolved
+    }
+
+    private func attachOrStartLinkResolution(
+        key: ResolvedLinkKey,
+        waiterID: UUID,
+        continuation: CheckedContinuation<URL, Error>
+    ) {
+        if Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        guard authCycleId == key.authCycleId, activeSession != nil else {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        let now = nowEpochSeconds()
+        if let cached = resolvedLinks[key], cached.effectiveExpiresAtEpochSeconds > now {
+            continuation.resume(returning: cached.preferredURL)
+            return
+        }
+        if var existing = inFlightLinkResolutions[key] {
+            existing.waiters[waiterID] = continuation
+            inFlightLinkResolutions[key] = existing
+            return
+        }
+        let entryID = UUID()
+        let task = Task<Void, Never> {
+            let result: Result<URL, Error>
+            do {
+                let url = try await self.performLinkResolutionRequest(key: key)
+                result = .success(url)
+            } catch {
+                result = .failure(error)
             }
-            guard authCycleId == key.authCycleId, activeSession != nil else {
-                throw CancellationError()
+            self.completeLinkResolution(key: key, entryID: entryID, result: result)
+        }
+        inFlightLinkResolutions[key] = InFlightLinkResolution(
+            id: entryID,
+            waiters: [waiterID: continuation],
+            task: task
+        )
+    }
+
+    private func performLinkResolutionRequest(key: ResolvedLinkKey) async throws -> URL {
+        let json = try await self.signedGetJSON(
+            path: "/getFileDownloadUrl.action",
+            query: [("fileId", key.fileId), ("dt", "3"), ("flag", "1")]
+        )
+        guard self.authCycleId == key.authCycleId, self.activeSession != nil else {
+            throw CancellationError()
+        }
+        guard let raw = Cloud189Protocol.stringValue(json["fileDownloadUrl"]), !raw.isEmpty else {
+            throw CloudTuneError.protocolError("没有获取到文件下载地址")
+        }
+        guard let url = Cloud189Protocol.normalizeMediaStreamURL(raw) else {
+            throw CloudTuneError.protocolError("文件下载地址格式无效")
+        }
+        return url
+    }
+
+    private func completeLinkResolution(
+        key: ResolvedLinkKey,
+        entryID: UUID,
+        result: Result<URL, Error>
+    ) {
+        guard let active = inFlightLinkResolutions[key], active.id == entryID else { return }
+        inFlightLinkResolutions.removeValue(forKey: key)
+        let finalResult: Result<URL, Error>
+        if authCycleId != key.authCycleId || activeSession == nil {
+            finalResult = .failure(CancellationError())
+        } else {
+            if case let .success(url) = result {
+                let now = nowEpochSeconds()
+                if let expiry = Cloud189Protocol.parseLinkExpirationEpochSeconds(url), expiry > now {
+                    storeResolvedLink(
+                        ResolvedLinkEntry(
+                            gatewayURL: url,
+                            edgeURL: nil,
+                            effectiveExpiresAtEpochSeconds: expiry
+                        ),
+                        for: key
+                    )
+                }
             }
-            return url
-        } catch {
+            finalResult = result
+        }
+        for cont in active.waiters.values {
+            cont.resume(with: finalResult)
+        }
+    }
+
+    private func cancelLinkResolutionWaiter(key: ResolvedLinkKey, waiterID: UUID) {
+        guard var active = inFlightLinkResolutions[key],
+              let removed = active.waiters.removeValue(forKey: waiterID) else {
+            return
+        }
+        if active.waiters.isEmpty {
             inFlightLinkResolutions.removeValue(forKey: key)
-            throw error
+            active.task.cancel()
+        } else {
+            inFlightLinkResolutions[key] = active
         }
+        removed.resume(throwing: CancellationError())
     }
 
     private func scanRecursive(folderId: String, folderName: String, audioOnly: Bool) async throws -> [TrackSummary] {

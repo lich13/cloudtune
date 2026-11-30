@@ -454,9 +454,21 @@ package actor TransferEngine {
     private var runningTasks: [String: Task<Void, Error>] = [:]
     private var runningTaskTokens: [String: UUID] = [:]
     private var activeStagingFiles: [String: PositionedStagingFile] = [:]
+    private struct TrackRefreshKey: Hashable {
+        let trackId: String
+        let failedURL: URL?
+    }
+
+    private struct InFlightTrackRefresh {
+        let id: UUID
+        let failedURL: URL?
+        var waiters: [UUID: CheckedContinuation<URL, Error>]
+        let task: Task<Void, Never>
+    }
+
     private var inFlightCacheDownloads: [String: InFlightCacheDownload] = [:]
     private var latestTrackURLs: [String: URL] = [:]
-    private var inFlightTrackRefreshes: [String: (failedURL: URL?, task: Task<URL, Error>)] = [:]
+    private var inFlightTrackRefreshes: [TrackRefreshKey: InFlightTrackRefresh] = [:]
     private var speedSamples: [String: TaskSpeedSample] = [:]
     private var aggregateMonotonicBytes: UInt64 = 0
     private var aggregateLastSampleBytes: UInt64 = 0
@@ -797,10 +809,14 @@ package actor TransferEngine {
                 statusAccountHashes.removeValue(forKey: key)
             }
         }
-        for entry in inFlightTrackRefreshes.values {
-            entry.task.cancel()
-        }
+        let refreshEntries = Array(inFlightTrackRefreshes.values)
         inFlightTrackRefreshes.removeAll()
+        for entry in refreshEntries {
+            entry.task.cancel()
+            for cont in entry.waiters.values {
+                cont.resume(throwing: CancellationError())
+            }
+        }
         latestTrackURLs.removeAll()
         notifyActivityChanged(force: true)
     }
@@ -1563,34 +1579,104 @@ package actor TransferEngine {
     }
 
     private func refreshTrackURL(trackId: String, failedURL: URL?) async throws -> URL {
+        try Task.checkCancellation()
         if let cached = latestTrackURLs[trackId], cached != failedURL {
             return cached
         }
-        if let existing = inFlightTrackRefreshes[trackId], existing.failedURL == failedURL {
-            return try await existing.task.value
+        let refreshKey = TrackRefreshKey(trackId: trackId, failedURL: failedURL)
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+                attachOrStartTrackRefresh(key: refreshKey, waiterID: waiterID, continuation: cont)
+            }
+        } onCancel: {
+            Task {
+                await self.cancelTrackRefreshWaiter(key: refreshKey, waiterID: waiterID)
+            }
         }
+    }
+
+    private func attachOrStartTrackRefresh(
+        key: TrackRefreshKey,
+        waiterID: UUID,
+        continuation: CheckedContinuation<URL, Error>
+    ) {
+        if Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        if let cached = latestTrackURLs[key.trackId], cached != key.failedURL {
+            continuation.resume(returning: cached)
+            return
+        }
+        if var existing = inFlightTrackRefreshes[key] {
+            existing.waiters[waiterID] = continuation
+            inFlightTrackRefreshes[key] = existing
+            return
+        }
+        let entryID = UUID()
         let refreshFn = urlRefresher
         let resolveFn = urlResolver
-        let task = Task<URL, Error> {
-            if let refreshFn {
-                return try await refreshFn(trackId, failedURL)
+        let trackId = key.trackId
+        let failedURL = key.failedURL
+        let task = Task<Void, Never> {
+            let result: Result<URL, Error>
+            do {
+                let fresh: URL
+                if let refreshFn {
+                    fresh = try await refreshFn(trackId, failedURL)
+                } else {
+                    fresh = try await resolveFn(trackId)
+                }
+                result = .success(fresh)
+            } catch {
+                result = .failure(error)
             }
-            return try await resolveFn(trackId)
+            self.completeTrackRefresh(key: key, entryID: entryID, result: result)
         }
-        inFlightTrackRefreshes[trackId] = (failedURL: failedURL, task: task)
-        do {
-            let fresh = try await task.value
-            if inFlightTrackRefreshes[trackId]?.failedURL == failedURL {
-                inFlightTrackRefreshes.removeValue(forKey: trackId)
-            }
-            latestTrackURLs[trackId] = fresh
-            return fresh
-        } catch {
-            if inFlightTrackRefreshes[trackId]?.failedURL == failedURL {
-                inFlightTrackRefreshes.removeValue(forKey: trackId)
-            }
-            throw error
+        let bagToken = cancellationBag.register { task.cancel() }
+        Task { [cancellationBag] in
+            _ = await task.result
+            cancellationBag.unregister(bagToken)
         }
+        inFlightTrackRefreshes[key] = InFlightTrackRefresh(
+            id: entryID,
+            failedURL: failedURL,
+            waiters: [waiterID: continuation],
+            task: task
+        )
+    }
+
+    private func completeTrackRefresh(
+        key: TrackRefreshKey,
+        entryID: UUID,
+        result: Result<URL, Error>
+    ) {
+        guard let active = inFlightTrackRefreshes[key], active.id == entryID else { return }
+        inFlightTrackRefreshes.removeValue(forKey: key)
+        if case let .success(fresh) = result {
+            let currentCached = latestTrackURLs[key.trackId]
+            if currentCached == nil || currentCached == key.failedURL {
+                latestTrackURLs[key.trackId] = fresh
+            }
+        }
+        for cont in active.waiters.values {
+            cont.resume(with: result)
+        }
+    }
+
+    private func cancelTrackRefreshWaiter(key: TrackRefreshKey, waiterID: UUID) {
+        guard var active = inFlightTrackRefreshes[key],
+              let removed = active.waiters.removeValue(forKey: waiterID) else {
+            return
+        }
+        if active.waiters.isEmpty {
+            inFlightTrackRefreshes.removeValue(forKey: key)
+            active.task.cancel()
+        } else {
+            inFlightTrackRefreshes[key] = active
+        }
+        removed.resume(throwing: CancellationError())
     }
 
     private func probeTarget(
@@ -1623,9 +1709,12 @@ package actor TransferEngine {
             }
             let total = opened.totalSize ?? fallbackSize
             let resolvedFinal = opened.finalURL
-            latestTrackURLs[trackId] = resolvedFinal
-            if resolvedFinal != candidateURL {
-                await edgeURLRecorder?(trackId, resolvedFinal)
+            let cur = latestTrackURLs[trackId]
+            if !Task.isCancelled, (cur == nil || cur == candidateURL || cur == resolvedFinal) {
+                latestTrackURLs[trackId] = resolvedFinal
+                if resolvedFinal != candidateURL {
+                    await edgeURLRecorder?(trackId, resolvedFinal)
+                }
             }
             return (resolvedFinal, max(total, fallbackSize), opened.supportsRange)
         }
@@ -1748,9 +1837,13 @@ package actor TransferEngine {
                         needsURLRefresh = true
                     } else {
                         if opened.finalURL != currentURL {
+                            let preRedirectURL = currentURL
                             currentURL = opened.finalURL
-                            latestTrackURLs[trackId] = opened.finalURL
-                            await edgeURLRecorder?(trackId, opened.finalURL)
+                            let cur = latestTrackURLs[trackId]
+                            if !Task.isCancelled, (cur == nil || cur == preRedirectURL || cur == opened.finalURL) {
+                                latestTrackURLs[trackId] = opened.finalURL
+                                await edgeURLRecorder?(trackId, opened.finalURL)
+                            }
                         }
                         if cursor > 0 {
                             try RangeHeaderValidator.validateResumeResponse(
@@ -1868,9 +1961,13 @@ package actor TransferEngine {
                         needsURLRefresh = true
                     } else {
                         if opened.finalURL != currentURL {
+                            let preRedirectURL = currentURL
                             currentURL = opened.finalURL
-                            latestTrackURLs[trackId] = opened.finalURL
-                            await edgeURLRecorder?(trackId, opened.finalURL)
+                            let cur = latestTrackURLs[trackId]
+                            if !Task.isCancelled, (cur == nil || cur == preRedirectURL || cur == opened.finalURL) {
+                                latestTrackURLs[trackId] = opened.finalURL
+                                await edgeURLRecorder?(trackId, opened.finalURL)
+                            }
                         }
                         guard opened.statusCode == 200 || opened.statusCode == 206 else {
                             throw CloudTuneError.httpStatus(opened.statusCode, "流式下载响应异常")

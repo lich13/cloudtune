@@ -27,6 +27,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
@@ -335,10 +336,13 @@ class TransferEngine(
     private val cachedFileResolver: ((String, String) -> File?)? = null,
     private val urlResolver: suspend (String) -> String
 ) {
-    private data class InFlightTrackRefresh(
+    private class InFlightTrackRefresh(
         val failedUrl: String?,
-        val deferred: kotlinx.coroutines.CompletableDeferred<String>
-    )
+        val waiterIds: HashSet<UUID> = HashSet(),
+        val deferred: kotlinx.coroutines.CompletableDeferred<String> = kotlinx.coroutines.CompletableDeferred()
+    ) {
+        @Volatile var job: Job? = null
+    }
     private class InFlightCacheDownload(
         val workerId: UUID,
         val cacheKey: String,
@@ -656,6 +660,7 @@ class TransferEngine(
         }
         synchronized(trackRefreshLock) {
             for (entry in inFlightTrackRefreshes.values) {
+                entry.job?.cancel()
                 entry.deferred.cancel()
             }
             inFlightTrackRefreshes.clear()
@@ -1330,53 +1335,92 @@ class TransferEngine(
         }
     }
 
+    private data class TrackRefreshKey(
+        val trackId: String,
+        val failedUrl: String?
+    )
+
     private val trackRefreshLock = Any()
     private val latestTrackUrls = HashMap<String, String>()
-    private val inFlightTrackRefreshes = HashMap<String, InFlightTrackRefresh>()
+    private val inFlightTrackRefreshes = HashMap<TrackRefreshKey, InFlightTrackRefresh>()
 
     private suspend fun refreshTrackUrl(trackId: String, failedUrl: String?): String {
-        var existingDeferred: kotlinx.coroutines.CompletableDeferred<String>? = null
-        var ownedDeferred: kotlinx.coroutines.CompletableDeferred<String>? = null
+        currentCoroutineContext().ensureActive()
+        val refreshKey = TrackRefreshKey(trackId = trackId, failedUrl = failedUrl)
+        val waiterId = UUID.randomUUID()
+        val entry: InFlightTrackRefresh
+        val shouldLaunch: Boolean
         synchronized(trackRefreshLock) {
             val cached = latestTrackUrls[trackId]
             if (!cached.isNullOrEmpty() && cached != failedUrl) {
                 return cached
             }
-            val current = inFlightTrackRefreshes[trackId]
-            if (current != null && current.failedUrl == failedUrl) {
-                existingDeferred = current.deferred
+            val current = inFlightTrackRefreshes[refreshKey]
+            if (current != null && current.deferred.isActive) {
+                current.waiterIds.add(waiterId)
+                entry = current
+                shouldLaunch = false
             } else {
-                val created = kotlinx.coroutines.CompletableDeferred<String>()
-                inFlightTrackRefreshes[trackId] = InFlightTrackRefresh(failedUrl, created)
-                ownedDeferred = created
+                val created = InFlightTrackRefresh(failedUrl = failedUrl)
+                created.waiterIds.add(waiterId)
+                inFlightTrackRefreshes[refreshKey] = created
+                entry = created
+                shouldLaunch = true
             }
         }
-        if (existingDeferred != null) {
-            return existingDeferred.await()
+        if (shouldLaunch) {
+            val launchedJob = scope.launch(Dispatchers.IO) {
+                try {
+                    val fresh = if (urlRefresher != null) {
+                        urlRefresher.invoke(trackId, failedUrl)
+                    } else {
+                        urlResolver(trackId)
+                    }
+                    synchronized(trackRefreshLock) {
+                        if (inFlightTrackRefreshes[refreshKey] === entry) {
+                            inFlightTrackRefreshes.remove(refreshKey)
+                            val curCached = latestTrackUrls[trackId]
+                            if (curCached.isNullOrEmpty() || curCached == failedUrl) {
+                                latestTrackUrls[trackId] = fresh
+                            }
+                        }
+                    }
+                    entry.deferred.complete(fresh)
+                } catch (t: Throwable) {
+                    synchronized(trackRefreshLock) {
+                        if (inFlightTrackRefreshes[refreshKey] === entry) {
+                            inFlightTrackRefreshes.remove(refreshKey)
+                        }
+                    }
+                    entry.deferred.completeExceptionally(t)
+                }
+            }
+            var cancelImmediately = false
+            synchronized(trackRefreshLock) {
+                entry.job = launchedJob
+                if ((entry.waiterIds.isEmpty() || inFlightTrackRefreshes[refreshKey] !== entry) && !entry.deferred.isCompleted) {
+                    inFlightTrackRefreshes.remove(refreshKey, entry)
+                    cancelImmediately = true
+                }
+            }
+            if (cancelImmediately) {
+                launchedJob.cancel()
+            }
         }
-        val deferred = ownedDeferred!!
-        try {
-            val fresh = if (urlRefresher != null) {
-                urlRefresher.invoke(trackId, failedUrl)
-            } else {
-                urlResolver(trackId)
-            }
+        return try {
+            entry.deferred.await()
+        } catch (ce: CancellationException) {
+            var jobToCancel: Job? = null
             synchronized(trackRefreshLock) {
-                if (inFlightTrackRefreshes[trackId]?.deferred === deferred) {
-                    inFlightTrackRefreshes.remove(trackId)
-                }
-                latestTrackUrls[trackId] = fresh
-            }
-            deferred.complete(fresh)
-            return fresh
-        } catch (t: Throwable) {
-            synchronized(trackRefreshLock) {
-                if (inFlightTrackRefreshes[trackId]?.deferred === deferred) {
-                    inFlightTrackRefreshes.remove(trackId)
+                if (entry.waiterIds.remove(waiterId) && entry.waiterIds.isEmpty()) {
+                    if (inFlightTrackRefreshes[refreshKey] === entry) {
+                        inFlightTrackRefreshes.remove(refreshKey)
+                    }
+                    jobToCancel = entry.job
                 }
             }
-            deferred.completeExceptionally(t)
-            throw t
+            jobToCancel?.cancel()
+            throw ce
         }
     }
 
@@ -1392,9 +1436,10 @@ class TransferEngine(
             for (attempt in 0 until 2) {
                 var needsRefresh = false
                 val probeOutcome: Triple<String, Long, Boolean>? = limiter.withPermit(priority = priority, ownerKey = ownerKey) {
-                    val opened = opener.open(candidateUrl, "bytes=0-0")
-                    try {
+                    val opened = opener.openWithCancelAbort(candidateUrl, "bytes=0-0")
+                    opened.useWithCancelAbort { _ ->
                         if (opened.statusCode in listOf(403, 404, 410) && attempt == 0) {
+                            opened.abortImmediately()
                             needsRefresh = true
                             null
                         } else {
@@ -1415,8 +1460,6 @@ class TransferEngine(
                             val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() } ?: candidateUrl
                             Triple(resolvedFinal, maxOf(total, fallbackSize), opened.supportsRange)
                         }
-                    } finally {
-                        runCatching { opened.bodyStream.close(); opened.onClose() }
                     }
                 }
                 if (needsRefresh) {
@@ -1425,10 +1468,15 @@ class TransferEngine(
                 }
                 if (probeOutcome != null) {
                     val finalUrl = probeOutcome.first
+                    var updatedUrl = false
                     synchronized(trackRefreshLock) {
-                        latestTrackUrls[trackId] = finalUrl
+                        val cur = latestTrackUrls[trackId]
+                        if (isActive && (cur.isNullOrEmpty() || cur == candidateUrl || cur == finalUrl)) {
+                            latestTrackUrls[trackId] = finalUrl
+                            updatedUrl = true
+                        }
                     }
-                    if (finalUrl != candidateUrl) {
+                    if (updatedUrl && finalUrl != candidateUrl) {
                         edgeUrlRecorder?.invoke(trackId, finalUrl)
                     }
                     return@withContext probeOutcome
@@ -1541,60 +1589,74 @@ class TransferEngine(
                 var needsRefresh = false
                 val failedUrlSnapshot = currentUrl
                 limiter.withPermit(priority = priority, ownerKey = ownerKey) {
-                    val opened = opener.open(currentUrl, rangeSpec)
+                    val opened = opener.openWithCancelAbort(currentUrl, rangeSpec)
                     try {
-                        if (opened.statusCode in listOf(403, 404, 410)) {
-                            needsRefresh = true
-                        } else {
-                            val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() }
-                            if (resolvedFinal != null && resolvedFinal != currentUrl) {
-                                currentUrl = resolvedFinal
-                                synchronized(trackRefreshLock) {
-                                    latestTrackUrls[trackId] = resolvedFinal
+                        opened.useWithCancelAbort { abortedFlag ->
+                            if (opened.statusCode in listOf(403, 404, 410)) {
+                                opened.abortImmediately()
+                                needsRefresh = true
+                            } else {
+                                val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() }
+                                if (resolvedFinal != null && resolvedFinal != currentUrl) {
+                                    val preRedirectUrl = currentUrl
+                                    currentUrl = resolvedFinal
+                                    var updatedUrl = false
+                                    synchronized(trackRefreshLock) {
+                                        val cur = latestTrackUrls[trackId]
+                                        if (!abortedFlag.get() && (cur.isNullOrEmpty() || cur == preRedirectUrl || cur == resolvedFinal)) {
+                                            latestTrackUrls[trackId] = resolvedFinal
+                                            updatedUrl = true
+                                        }
+                                    }
+                                    if (updatedUrl) {
+                                        edgeUrlRecorder?.invoke(trackId, resolvedFinal)
+                                    }
                                 }
-                                edgeUrlRecorder?.invoke(trackId, resolvedFinal)
-                            }
-                            if (cursor > 0L) {
-                                RangeHeaderValidator.validateResumeResponse(
-                                    expectedStartOffset = cursor,
-                                    statusCode = opened.statusCode,
-                                    contentRangeHeader = opened.headers["content-range"]
-                                )
-                            } else if (opened.statusCode != 206 && opened.statusCode != 200) {
-                                throw CloudTuneException("分片请求失败 (HTTP ${opened.statusCode})")
-                            }
+                                if (cursor > 0L) {
+                                    RangeHeaderValidator.validateResumeResponse(
+                                        expectedStartOffset = cursor,
+                                        statusCode = opened.statusCode,
+                                        contentRangeHeader = opened.headers["content-range"]
+                                    )
+                                } else if (opened.statusCode != 206 && opened.statusCode != 200) {
+                                    throw CloudTuneException("分片请求失败 (HTTP ${opened.statusCode})")
+                                }
 
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val currentLimit = coordinator.currentEndExclusive(workerId, sliceEndExclusive)
-                                val targetStop = minOf(sliceEndExclusive, currentLimit)
-                                if (cursor >= targetStop) break
-                                val n = opened.bodyStream.read(buf)
-                                if (n < 0) break
-                                if (n == 0) continue
-                                val toWrite = minOf(n.toLong(), targetStop - cursor).toInt()
-                                if (toWrite <= 0) break
-                                stagingFile.writePositioned(buf, 0, toWrite, cursor)
-                                cursor += toWrite.toLong()
-                                bytesThisSlice += toWrite.toLong()
-                                val updatedEnd = coordinator.advanceAndReadLimit(workerId, cursor)
-                                recordProgressDelta(taskId, toWrite.toLong())
-                                attempt = 0
-                                if (cursor >= minOf(sliceEndExclusive, updatedEnd)) {
-                                    break
+                                while (!abortedFlag.get()) {
+                                    currentCoroutineContext().ensureActive()
+                                    val currentLimit = coordinator.currentEndExclusive(workerId, sliceEndExclusive)
+                                    val targetStop = minOf(sliceEndExclusive, currentLimit)
+                                    if (cursor >= targetStop) break
+                                    val n = opened.bodyStream.read(buf)
+                                    if (abortedFlag.get() || !currentCoroutineContext().isActive) {
+                                        currentCoroutineContext().ensureActive()
+                                        break
+                                    }
+                                    if (n < 0) break
+                                    if (n == 0) continue
+                                    val toWrite = minOf(n.toLong(), targetStop - cursor).toInt()
+                                    if (toWrite <= 0) break
+                                    stagingFile.writePositioned(buf, 0, toWrite, cursor)
+                                    cursor += toWrite.toLong()
+                                    bytesThisSlice += toWrite.toLong()
+                                    val updatedEnd = coordinator.advanceAndReadLimit(workerId, cursor)
+                                    recordProgressDelta(taskId, toWrite.toLong())
+                                    attempt = 0
+                                    if (cursor >= minOf(sliceEndExclusive, updatedEnd)) {
+                                        break
+                                    }
+                                    if (priority == TransferPriority.USER_EXPORT_DOWNLOAD &&
+                                        bytesThisSlice >= 524_288L &&
+                                        limiter.hasHigherPriorityWaiters(priority)
+                                    ) {
+                                        break
+                                    }
                                 }
-                                if (priority == TransferPriority.USER_EXPORT_DOWNLOAD &&
-                                    bytesThisSlice >= 524_288L &&
-                                    limiter.hasHigherPriorityWaiters(priority)
-                                ) {
-                                    break
-                                }
+                                stagingFile.flushSidecarNow()
                             }
-                            stagingFile.flushSidecarNow()
                         }
                     } finally {
                         stagingFile.flushSidecarNow()
-                        runCatching { opened.bodyStream.close(); opened.onClose() }
                     }
                 }
 
@@ -1653,41 +1715,55 @@ class TransferEngine(
                 var needsRefresh = false
                 val failedUrlSnapshot = currentUrl
                 limiter.withPermit(priority = priority, ownerKey = ownerKey) {
-                    val opened = opener.open(currentUrl, null)
+                    val opened = opener.openWithCancelAbort(currentUrl, null)
                     try {
-                        if (opened.statusCode in listOf(403, 404, 410)) {
-                            needsRefresh = true
-                        } else {
-                            val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() }
-                            if (resolvedFinal != null && resolvedFinal != currentUrl) {
-                                currentUrl = resolvedFinal
-                                synchronized(trackRefreshLock) {
-                                    latestTrackUrls[trackId] = resolvedFinal
+                        opened.useWithCancelAbort { abortedFlag ->
+                            if (opened.statusCode in listOf(403, 404, 410)) {
+                                opened.abortImmediately()
+                                needsRefresh = true
+                            } else {
+                                val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() }
+                                if (resolvedFinal != null && resolvedFinal != currentUrl) {
+                                    val preRedirectUrl = currentUrl
+                                    currentUrl = resolvedFinal
+                                    var updatedUrl = false
+                                    synchronized(trackRefreshLock) {
+                                        val cur = latestTrackUrls[trackId]
+                                        if (!abortedFlag.get() && (cur.isNullOrEmpty() || cur == preRedirectUrl || cur == resolvedFinal)) {
+                                            latestTrackUrls[trackId] = resolvedFinal
+                                            updatedUrl = true
+                                        }
+                                    }
+                                    if (updatedUrl) {
+                                        edgeUrlRecorder?.invoke(trackId, resolvedFinal)
+                                    }
                                 }
-                                edgeUrlRecorder?.invoke(trackId, resolvedFinal)
+                                if (opened.statusCode != 200 && opened.statusCode != 206) {
+                                    throw CloudTuneException("流式下载请求失败 (HTTP ${opened.statusCode})")
+                                }
+                                while (!abortedFlag.get()) {
+                                    currentCoroutineContext().ensureActive()
+                                    val n = opened.bodyStream.read(buf)
+                                    if (abortedFlag.get() || !currentCoroutineContext().isActive) {
+                                        currentCoroutineContext().ensureActive()
+                                        break
+                                    }
+                                    if (n < 0) break
+                                    if (n == 0) continue
+                                    val toWrite = if (expectedTotal != null) {
+                                        minOf(n.toLong(), expectedTotal - written).toInt()
+                                    } else n
+                                    if (toWrite <= 0) break
+                                    stagingFile.writePositioned(buf, 0, toWrite, written)
+                                    written += toWrite.toLong()
+                                    recordProgressDelta(taskId, toWrite.toLong())
+                                    if (expectedTotal != null && written >= expectedTotal) break
+                                }
+                                stagingFile.flushSidecarNow()
                             }
-                            if (opened.statusCode != 200 && opened.statusCode != 206) {
-                                throw CloudTuneException("流式下载请求失败 (HTTP ${opened.statusCode})")
-                            }
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val n = opened.bodyStream.read(buf)
-                                if (n < 0) break
-                                if (n == 0) continue
-                                val toWrite = if (expectedTotal != null) {
-                                    minOf(n.toLong(), expectedTotal - written).toInt()
-                                } else n
-                                if (toWrite <= 0) break
-                                stagingFile.writePositioned(buf, 0, toWrite, written)
-                                written += toWrite.toLong()
-                                recordProgressDelta(taskId, toWrite.toLong())
-                                if (expectedTotal != null && written >= expectedTotal) break
-                            }
-                            stagingFile.flushSidecarNow()
                         }
                     } finally {
                         stagingFile.flushSidecarNow()
-                        runCatching { opened.bodyStream.close(); opened.onClose() }
                     }
                 }
                 if (needsRefresh) {

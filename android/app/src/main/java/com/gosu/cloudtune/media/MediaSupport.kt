@@ -33,6 +33,7 @@ import androidx.media3.session.MediaSessionService
 import com.gosu.cloudtune.MainActivity
 import com.gosu.cloudtune.R
 import com.gosu.cloudtune.core.Cloud189Protocol
+import com.gosu.cloudtune.core.LocalStreamServer
 import com.gosu.cloudtune.core.MediaCacheSession
 import com.gosu.cloudtune.ui.CloudTuneAppRuntime
 import java.io.ByteArrayOutputStream
@@ -1301,6 +1302,7 @@ class CloudTuneCacheDataSource(
     private val runtime: CloudTuneAppRuntime
 ) : BaseDataSource(true) {
     private var currentUri: Uri? = null
+    private var activeLease: LocalStreamServer.InProcessStreamLease? = null
     private var activeSession: MediaCacheSession? = null
     private var localFileRaf: RandomAccessFile? = null
     private var cursorOffset: Long = 0L
@@ -1319,52 +1321,61 @@ class CloudTuneCacheDataSource(
         }
         val accountHash = segments[0]
         val token = segments[1]
-        val resolved = runtime.resolveInProcessStream(accountHash, token)
+        val lease = runtime.acquireInProcessStreamLease(accountHash, token)
             ?: throw IOException("媒体流令牌已失效或已切换账号")
-        val (reg, cm, session) = resolved
+        activeLease = lease
         currentUri = uri
 
-        val cached = cm.existingCachedFile(reg.trackId)
-        if (cached != null && cached.isFile && cached.length() > 0L) {
-            val raf = RandomAccessFile(cached, "r")
-            val fileLen = try {
-                raf.length()
-            } catch (t: Throwable) {
-                runCatching { raf.close() }
-                throw if (t is IOException) t else IOException(t.message ?: "读取本地缓存长度失败", t)
+        try {
+            val reg = lease.registration
+            val cm = lease.cacheManager
+            val cached = cm.existingCachedFile(reg.trackId)
+            if (cached != null && cached.isFile && cached.length() > 0L) {
+                val raf = RandomAccessFile(cached, "r")
+                val fileLen = try {
+                    raf.length()
+                } catch (t: Throwable) {
+                    runCatching { raf.close() }
+                    throw if (t is IOException) t else IOException(t.message ?: "读取本地缓存长度失败", t)
+                }
+                if (lease.isRevoked) {
+                    runCatching { raf.close() }
+                    throw IOException("媒体流令牌已失效")
+                }
+                if (dataSpec.position < 0L || dataSpec.position > fileLen) {
+                    runCatching { raf.close() }
+                    throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+                }
+                try {
+                    raf.seek(dataSpec.position)
+                } catch (t: Throwable) {
+                    runCatching { raf.close() }
+                    throw if (t is IOException) t else IOException(t.message ?: "定位本地缓存失败", t)
+                }
+                localFileRaf = raf
+                cursorOffset = dataSpec.position
+                val actualReadable = (fileLen - dataSpec.position).coerceAtLeast(0L)
+                val internalCap = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                    minOf(dataSpec.length, actualReadable)
+                } else {
+                    actualReadable
+                }
+                endOffsetExclusive = dataSpec.position + internalCap
+                opened = true
+                transferStarted(dataSpec)
+                return if (dataSpec.length != C.LENGTH_UNSET.toLong()) dataSpec.length else actualReadable
             }
-            if (dataSpec.position < 0L || dataSpec.position > fileLen) {
-                runCatching { raf.close() }
+
+            if (dataSpec.position < 0L) {
                 throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
             }
-            try {
-                raf.seek(dataSpec.position)
-            } catch (t: Throwable) {
-                runCatching { raf.close() }
-                throw if (t is IOException) t else IOException(t.message ?: "定位本地缓存失败", t)
-            }
-            localFileRaf = raf
-            cursorOffset = dataSpec.position
-            val actualReadable = (fileLen - dataSpec.position).coerceAtLeast(0L)
-            val internalCap = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-                minOf(dataSpec.length, actualReadable)
-            } else {
-                actualReadable
-            }
-            endOffsetExclusive = dataSpec.position + internalCap
-            opened = true
-            transferStarted(dataSpec)
-            return if (dataSpec.length != C.LENGTH_UNSET.toLong()) dataSpec.length else actualReadable
-        }
-
-        if (dataSpec.position < 0L) {
-            throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
-        }
-        session.attachReader(dataSpec.position)
-        activeSession = session
-        try {
+            val session = lease.bindAndAttachSession(dataSpec.position)
+            activeSession = session
             if (session.knownTotalSize == null || session.knownSupportsRange == null) {
                 session.ensureMetadataProbedBlocking()
+            }
+            if (lease.isRevoked || session.isSessionRevoked) {
+                throw IOException("媒体流令牌已失效")
             }
             val total = session.knownTotalSize
             if (total != null && dataSpec.position > total) {
@@ -1397,14 +1408,22 @@ class CloudTuneCacheDataSource(
             transferStarted(dataSpec)
             return returnLen
         } catch (t: Throwable) {
+            currentUri = null
             activeSession = null
-            session.detachReader()
+            activeLease = null
+            runCatching { localFileRaf?.close() }
+            localFileRaf = null
+            runCatching { lease.close() }
             throw if (t is IOException) t else IOException(t.message ?: "打开流失败", t)
         }
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
+        val lease = activeLease
+        if (lease != null && lease.isRevoked) {
+            throw IOException("媒体流令牌已失效")
+        }
         val endExcl = endOffsetExclusive
         if (endExcl != null && cursorOffset >= endExcl) {
             return C.RESULT_END_OF_INPUT
@@ -1438,11 +1457,12 @@ class CloudTuneCacheDataSource(
         currentUri = null
         val raf = localFileRaf
         localFileRaf = null
-        val sess = activeSession
         activeSession = null
+        val lease = activeLease
+        activeLease = null
         try {
             runCatching { raf?.close() }
-            sess?.detachReader()
+            runCatching { lease?.close() }
         } finally {
             if (opened) {
                 opened = false
@@ -1503,6 +1523,7 @@ class CloudTuneMediaDataSourceFactory(
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
     private var exoPlayer: ExoPlayer? = null
+    private var boundRuntime: CloudTuneAppRuntime? = null
     private var mediaSession: MediaSession? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val registeredListeners = CopyOnWriteArraySet<Player.Listener>()
@@ -1510,6 +1531,7 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         val runtime = CloudTuneAppRuntime.getOrCreate(applicationContext)
+        boundRuntime = runtime
         setMediaNotificationProvider(
             DefaultMediaNotificationProvider.Builder(applicationContext)
                 .build()
@@ -1522,12 +1544,13 @@ class PlaybackService : MediaSessionService() {
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
-        val rawPlayer = ExoPlayer.Builder(this)
+        val rawPlayer = ExoPlayer.Builder(this, CloudTuneRenderersFactory(applicationContext))
             .setMediaSourceFactory(runtime.createMediaSourceFactory(applicationContext))
             .setAudioAttributes(audioAttrs, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
         exoPlayer = rawPlayer
+        runtime.bindRawServicePlayer(rawPlayer)
 
         val forwardingPlayer = object : ForwardingPlayer(rawPlayer) {
             override fun addListener(listener: Player.Listener) {
@@ -1626,13 +1649,16 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        val rawPlayer = exoPlayer
+        boundRuntime?.unbindRawServicePlayer(rawPlayer)
+        boundRuntime = null
         PlaybackSessionBridge.onQueueAvailabilityChanged = null
         PlaybackSessionBridge.onSkipNext = null
         PlaybackSessionBridge.onSkipPrevious = null
         registeredListeners.clear()
         mediaSession?.release()
         mediaSession = null
-        exoPlayer?.release()
+        rawPlayer?.release()
         exoPlayer = null
         super.onDestroy()
     }

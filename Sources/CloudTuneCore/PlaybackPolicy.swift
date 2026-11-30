@@ -34,6 +34,8 @@ package actor GlobalTransferSemaphore {
     package var queuedWaiterCount: Int { waiters.count }
     private var waiters: [Waiter] = []
     private var promotedOwners: [String: TransferPriority] = [:]
+    private var ownerPromotionSeq: [String: UInt64] = [:]
+    private var ownerPromotionOrder: [String] = []
     private var lastDispatchedOwnerByPriority: [TransferPriority: String] = [:]
 
     package init() {
@@ -121,7 +123,32 @@ package actor GlobalTransferSemaphore {
         return grantedPriority
     }
 
-    package func promoteOwner(_ ownerKey: String, to newPriority: TransferPriority) {
+    private func recordOwnerSeq(_ ownerKey: String, transitionSeq: UInt64?) -> Bool {
+        guard let transitionSeq else { return true }
+        if let prevSeq = ownerPromotionSeq[ownerKey], transitionSeq < prevSeq {
+            return false
+        }
+        if ownerPromotionSeq[ownerKey] == nil {
+            ownerPromotionOrder.append(ownerKey)
+            if ownerPromotionOrder.count > 512 {
+                var idx = 0
+                while ownerPromotionOrder.count > 512 && idx < ownerPromotionOrder.count {
+                    let candidate = ownerPromotionOrder[idx]
+                    if promotedOwners[candidate] == nil {
+                        ownerPromotionSeq.removeValue(forKey: candidate)
+                        ownerPromotionOrder.remove(at: idx)
+                    } else {
+                        idx += 1
+                    }
+                }
+            }
+        }
+        ownerPromotionSeq[ownerKey] = transitionSeq
+        return true
+    }
+
+    package func promoteOwner(_ ownerKey: String, to newPriority: TransferPriority, transitionSeq: UInt64? = nil) {
+        guard recordOwnerSeq(ownerKey, transitionSeq: transitionSeq) else { return }
         if let existing = promotedOwners[ownerKey], existing <= newPriority {
             // Already at equal or higher priority
         } else {
@@ -130,9 +157,20 @@ package actor GlobalTransferSemaphore {
         for idx in waiters.indices where waiters[idx].ownerKey == ownerKey && newPriority < waiters[idx].priority {
             waiters[idx].priority = newPriority
         }
+        dispatchEligibleWaiters()
     }
 
-    package func clearPromotedOwner(_ ownerKey: String) {
+    package func promoteSingleWaiter(forOwner ownerKey: String, to newPriority: TransferPriority) {
+        let alreadyAtTarget = waiters.contains { $0.ownerKey == ownerKey && $0.priority <= newPriority }
+        if !alreadyAtTarget,
+           let idx = waiters.firstIndex(where: { $0.ownerKey == ownerKey && newPriority < $0.priority }) {
+            waiters[idx].priority = newPriority
+        }
+        dispatchEligibleWaiters()
+    }
+
+    package func clearPromotedOwner(_ ownerKey: String, transitionSeq: UInt64? = nil) {
+        guard recordOwnerSeq(ownerKey, transitionSeq: transitionSeq) else { return }
         promotedOwners.removeValue(forKey: ownerKey)
     }
 

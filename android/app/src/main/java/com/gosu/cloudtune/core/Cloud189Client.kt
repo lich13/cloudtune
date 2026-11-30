@@ -10,15 +10,24 @@ import java.net.URLEncoder
 import java.util.Collections
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToLong
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -61,136 +70,178 @@ class HttpUrlConnectionTransport : CloudHttpTransport {
         method: String,
         headers: Map<String, String>,
         formBody: List<Pair<String, String>>?
-    ): CloudHttpResponse = withContext(Dispatchers.IO) {
-        val initialUri = URI(url)
-        var currentUrl = url
-        var currentMethod = method
-        var currentHeaders = headers.toMap()
-        var currentBody = formBody
-        var redirects = 0
-
-        while (redirects < 6) {
-            val uri = URI(currentUrl)
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                requestMethod = currentMethod
-                connectTimeout = 20_000
-                readTimeout = 30_000
-                useCaches = false
-                setRequestProperty("User-Agent", Cloud189Constants.DESKTOP_BROWSER_USER_AGENT)
+    ): CloudHttpResponse {
+        val activeConn = AtomicReference<HttpURLConnection?>(null)
+        val trackedSockets: MutableSet<java.net.Socket> = java.util.Collections.synchronizedSet(LinkedHashSet())
+        return runWithImmediateCancelAbort(
+            onCancelAbort = {
+                closeTrackedSocketsRawFirst(trackedSockets)
+                activeConn.getAndSet(null)?.let { runCatching { it.disconnect() } }
             }
+        ) { abortedFlag ->
+            withContext(Dispatchers.IO) {
+                val initialUri = URI(url)
+                var currentUrl = url
+                var currentMethod = method
+                var currentHeaders = headers.toMap()
+                var currentBody = formBody
+                var redirects = 0
 
-            var keepAliveReusable = false
-            try {
-                val allowCookies = Cloud189Protocol.isSameOrigin(initialUri, uri) ||
-                    Cloud189Protocol.isTrustedTianyiOrigin(uri)
-                if (allowCookies) {
-                    val cookieValue = cookieHeaderFor(uri)
-                    if (cookieValue.isNotEmpty()) {
-                        conn.setRequestProperty("Cookie", cookieValue)
+                while (redirects < 6) {
+                    ensureActive()
+                    val uri = URI(currentUrl)
+                    val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                        attachAbortableSslSocketTracker(this)
+                        instanceFollowRedirects = false
+                        requestMethod = currentMethod
+                        connectTimeout = 20_000
+                        readTimeout = 30_000
+                        useCaches = false
+                        setRequestProperty("User-Agent", Cloud189Constants.DESKTOP_BROWSER_USER_AGENT)
                     }
-                }
-                for ((k, v) in currentHeaders) {
-                    conn.setRequestProperty(k, v)
-                }
-
-                if (currentBody != null && currentMethod == "POST") {
-                    conn.doOutput = true
-                    conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-                    val encoded = currentBody.joinToString("&") { (k, v) ->
-                        "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
-                    }.toByteArray(Charsets.UTF_8)
-                    conn.outputStream.use { it.write(encoded) }
-                }
-
-                val status = conn.responseCode
-                val rawHeaders = conn.headerFields
-                if (allowCookies) {
-                    synchronized(cookieLock) {
-                        val cookieHeaders = rawHeaders.filterKeys { it != null }.mapKeys { it.key!! }
-                        runCatching { cookieManager.put(uri, cookieHeaders) }
+                    activeConn.set(conn)
+                    if (abortedFlag.get() || !isActive) {
+                        activeConn.compareAndSet(conn, null)
+                        runCatching { conn.disconnect() }
+                        ensureActive()
                     }
-                }
 
-                if (status in listOf(301, 302, 303, 307, 308)) {
-                    val location = conn.getHeaderField("Location")
-                    if (!location.isNullOrBlank()) {
-                        val nextUri = runCatching { uri.resolve(location) }.getOrNull()
-                            ?: throw CloudTuneException("重定向地址无效")
-                        val sameOrigin = Cloud189Protocol.isSameOrigin(initialUri, nextUri) &&
-                            Cloud189Protocol.isSameOrigin(uri, nextUri)
-                        if (!sameOrigin) {
-                            if (!Cloud189Protocol.isTrustedTianyiOrigin(nextUri)) {
-                                throw CloudTuneException("拒绝向非受信域名重定向鉴权请求")
+                    var keepAliveReusable = false
+                    try {
+                        withActiveSocketTracker(trackedSockets) {
+                            val allowCookies = Cloud189Protocol.isSameOrigin(initialUri, uri) ||
+                                Cloud189Protocol.isTrustedTianyiOrigin(uri)
+                            if (allowCookies) {
+                                val cookieValue = cookieHeaderFor(uri)
+                                if (cookieValue.isNotEmpty()) {
+                                    conn.setRequestProperty("Cookie", cookieValue)
+                                }
                             }
-                            if ((status == 307 || status == 308) && currentBody != null) {
-                                throw CloudTuneException("拒绝跨源重定向转发鉴权表单请求")
+                            for ((k, v) in currentHeaders) {
+                                conn.setRequestProperty(k, v)
                             }
-                            currentHeaders = currentHeaders.filterKeys {
-                                it.lowercase(Locale.US) !in SENSITIVE_REDIRECT_HEADERS
+
+                            if (currentBody != null && currentMethod == "POST") {
+                                conn.doOutput = true
+                                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                                val encoded = currentBody.joinToString("&") { (k, v) ->
+                                    "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+                                }.toByteArray(Charsets.UTF_8)
+                                conn.outputStream.use { it.write(encoded) }
                             }
+
+                            val status = conn.responseCode
+                            if (abortedFlag.get() || !isActive) {
+                                ensureActive()
+                            }
+                            val rawHeaders = conn.headerFields
+                            if (allowCookies) {
+                                synchronized(cookieLock) {
+                                    val cookieHeaders = rawHeaders.filterKeys { it != null }.mapKeys { it.key!! }
+                                    runCatching { cookieManager.put(uri, cookieHeaders) }
+                                }
+                            }
+
+                            if (status in listOf(301, 302, 303, 307, 308)) {
+                                val location = conn.getHeaderField("Location")
+                                if (!location.isNullOrBlank()) {
+                                    val nextUri = runCatching { uri.resolve(location) }.getOrNull()
+                                        ?: throw CloudTuneException("重定向地址无效")
+                                    val sameOrigin = Cloud189Protocol.isSameOrigin(initialUri, nextUri) &&
+                                        Cloud189Protocol.isSameOrigin(uri, nextUri)
+                                    if (!sameOrigin) {
+                                        if (!Cloud189Protocol.isTrustedTianyiOrigin(nextUri)) {
+                                            throw CloudTuneException("拒绝向非受信域名重定向鉴权请求")
+                                        }
+                                        if ((status == 307 || status == 308) && currentBody != null) {
+                                            throw CloudTuneException("拒绝跨源重定向转发鉴权表单请求")
+                                        }
+                                        currentHeaders = currentHeaders.filterKeys {
+                                            it.lowercase(Locale.US) !in SENSITIVE_REDIRECT_HEADERS
+                                        }
+                                    }
+                                    runCatching {
+                                        conn.inputStream?.use { it.readBytes() }
+                                        keepAliveReusable = !abortedFlag.get() && isActive
+                                    }
+                                    activeConn.compareAndSet(conn, null)
+                                    currentUrl = nextUri.toString()
+                                    if (status == 301 || status == 302 || status == 303) {
+                                        currentMethod = "GET"
+                                        currentBody = null
+                                    }
+                                    redirects += 1
+                                    return@withActiveSocketTracker null
+                                }
+                            }
+
+                            val flatHeaders = mutableMapOf<String, String>()
+                            for ((k, v) in rawHeaders) {
+                                if (k != null && !v.isNullOrEmpty()) {
+                                    flatHeaders[k.lowercase(Locale.US)] = v.last()
+                                }
+                            }
+
+                            val bytes = if (status in 200..299) {
+                                val payloadBytes = conn.inputStream?.use { it.readBytes() } ?: ByteArray(0)
+                                if (abortedFlag.get() || !isActive) {
+                                    ensureActive()
+                                }
+                                val declaredLength = flatHeaders["content-length"]?.trim()?.toLongOrNull()
+                                val contentEncoding = flatHeaders["content-encoding"]?.trim()?.lowercase(Locale.US)
+                                if (!currentMethod.equals("HEAD", ignoreCase = true) &&
+                                    status != 204 &&
+                                    status != 205 &&
+                                    declaredLength != null &&
+                                    declaredLength > 0L &&
+                                    (contentEncoding.isNullOrEmpty() || contentEncoding == "identity") &&
+                                    payloadBytes.size.toLong() < declaredLength
+                                ) {
+                                    keepAliveReusable = false
+                                    throw java.io.IOException("HTTP 响应体提前截断 (${payloadBytes.size}/$declaredLength 字节)")
+                                }
+                                keepAliveReusable = !abortedFlag.get() && isActive
+                                payloadBytes
+                            } else if (status in 300..399) {
+                                runCatching {
+                                    val payloadBytes = conn.inputStream?.use { it.readBytes() } ?: ByteArray(0)
+                                    keepAliveReusable = !abortedFlag.get() && isActive
+                                    payloadBytes
+                                }.getOrDefault(ByteArray(0))
+                            } else {
+                                runCatching {
+                                    val errStream = conn.errorStream
+                                    val payloadBytes = errStream?.use { it.readBytes() } ?: ByteArray(0)
+                                    keepAliveReusable = !abortedFlag.get() && isActive
+                                    payloadBytes
+                                }.getOrDefault(ByteArray(0))
+                            }
+
+                            if (abortedFlag.get() || !isActive) {
+                                keepAliveReusable = false
+                                ensureActive()
+                            }
+                            CloudHttpResponse(status, flatHeaders, bytes)
+                        }?.let { return@withContext it }
+                    } catch (t: Throwable) {
+                        if (abortedFlag.get() || !isActive) {
+                            keepAliveReusable = false
+                            ensureActive()
                         }
-                        runCatching {
-                            conn.inputStream?.use { it.readBytes() }
-                            keepAliveReusable = true
+                        throw t
+                    } finally {
+                        activeConn.compareAndSet(conn, null)
+                        if (keepAliveReusable) {
+                            trackedSockets.clear()
+                        } else {
+                            closeTrackedSocketsRawFirst(trackedSockets)
+                            runCatching { conn.disconnect() }
                         }
-                        currentUrl = nextUri.toString()
-                        if (status == 301 || status == 302 || status == 303) {
-                            currentMethod = "GET"
-                            currentBody = null
-                        }
-                        redirects += 1
-                        continue
                     }
                 }
-
-                val flatHeaders = mutableMapOf<String, String>()
-                for ((k, v) in rawHeaders) {
-                    if (k != null && !v.isNullOrEmpty()) {
-                        flatHeaders[k.lowercase(Locale.US)] = v.last()
-                    }
-                }
-
-                val bytes = if (status in 200..299) {
-                    val payloadBytes = conn.inputStream?.use { it.readBytes() } ?: ByteArray(0)
-                    val declaredLength = flatHeaders["content-length"]?.trim()?.toLongOrNull()
-                    val contentEncoding = flatHeaders["content-encoding"]?.trim()?.lowercase(Locale.US)
-                    if (!currentMethod.equals("HEAD", ignoreCase = true) &&
-                        status != 204 &&
-                        status != 205 &&
-                        declaredLength != null &&
-                        declaredLength > 0L &&
-                        (contentEncoding.isNullOrEmpty() || contentEncoding == "identity") &&
-                        payloadBytes.size.toLong() < declaredLength
-                    ) {
-                        keepAliveReusable = false
-                        throw java.io.IOException("HTTP 响应体提前截断 (${payloadBytes.size}/$declaredLength 字节)")
-                    }
-                    keepAliveReusable = true
-                    payloadBytes
-                } else if (status in 300..399) {
-                    runCatching {
-                        val payloadBytes = conn.inputStream?.use { it.readBytes() } ?: ByteArray(0)
-                        keepAliveReusable = true
-                        payloadBytes
-                    }.getOrDefault(ByteArray(0))
-                } else {
-                    runCatching {
-                        val errStream = conn.errorStream
-                        val payloadBytes = errStream?.use { it.readBytes() } ?: ByteArray(0)
-                        keepAliveReusable = true
-                        payloadBytes
-                    }.getOrDefault(ByteArray(0))
-                }
-
-                return@withContext CloudHttpResponse(status, flatHeaders, bytes)
-            } finally {
-                if (!keepAliveReusable) {
-                    runCatching { conn.disconnect() }
-                }
+                throw CloudTuneException("请求重定向次数过多")
             }
         }
-        throw CloudTuneException("请求重定向次数过多")
     }
 
     override fun importCookieHeader(domainUrl: String, cookieHeader: String?) {
@@ -289,8 +340,17 @@ class Cloud189Client(
         fun matches(url: String): Boolean = gatewayUrl == url || edgeUrl == url
     }
 
+    private class InFlightLinkResolution(
+        val key: ResolvedLinkKey,
+        val waiterIds: HashSet<UUID> = HashSet(),
+        val deferred: CompletableDeferred<String> = CompletableDeferred()
+    ) {
+        @Volatile var job: Job? = null
+    }
+
     private val mutex = Mutex()
     private val sessionLock = Any()
+    private val singleFlightScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile var sessionEpoch: Int = 0
         private set
     @Volatile private var authCycleId: Long = 0L
@@ -305,14 +365,15 @@ class Cloud189Client(
             return size > 512
         }
     }
-    private val inFlightLinkResolutions = HashMap<ResolvedLinkKey, CompletableDeferred<String>>()
+    private val inFlightLinkResolutions = HashMap<ResolvedLinkKey, InFlightLinkResolution>()
 
     val isAuthenticated: Boolean get() = activeSession != null
     val accountName: String? get() = activeSession?.loginName ?: persistedCredential?.accountName
 
     private fun clearResolvedLinkStateLocked() {
-        for (deferred in inFlightLinkResolutions.values) {
-            deferred.cancel()
+        for (entry in inFlightLinkResolutions.values) {
+            entry.job?.cancel()
+            entry.deferred.cancel()
         }
         inFlightLinkResolutions.clear()
         resolvedLinks.clear()
@@ -845,6 +906,8 @@ class Cloud189Client(
         synchronized(sessionLock) {
             if (activeSession == null) return
             val key = ResolvedLinkKey(authCycleId = authCycleId, fileId = fileId)
+            val activeRefresh = inFlightLinkResolutions[key]
+            if (activeRefresh != null && activeRefresh.deferred.isActive) return
             val now = nowEpochMillis()
             val expiry = Cloud189Protocol.parseLinkExpirationEpochMillis(normalized) ?: (now + 300_000L)
             if (expiry <= now) return
@@ -858,68 +921,101 @@ class Cloud189Client(
     }
 
     private suspend fun fetchDownloadUrlSingleFlight(key: ResolvedLinkKey): String {
-        var existingDeferred: CompletableDeferred<String>? = null
-        var ownedDeferred: CompletableDeferred<String>? = null
+        currentCoroutineContext().ensureActive()
+        val waiterId = UUID.randomUUID()
+        val entry: InFlightLinkResolution
+        val shouldLaunch: Boolean
         synchronized(sessionLock) {
             if (authCycleId != key.authCycleId || activeSession == null) {
                 throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
             }
             val current = inFlightLinkResolutions[key]
-            if (current != null) {
-                existingDeferred = current
+            if (current != null && current.deferred.isActive) {
+                current.waiterIds.add(waiterId)
+                entry = current
+                shouldLaunch = false
             } else {
-                val created = CompletableDeferred<String>()
+                val created = InFlightLinkResolution(key = key)
+                created.waiterIds.add(waiterId)
                 inFlightLinkResolutions[key] = created
-                ownedDeferred = created
+                entry = created
+                shouldLaunch = true
             }
         }
 
-        if (existingDeferred != null) {
-            val resolved = existingDeferred!!.await()
-            synchronized(sessionLock) {
-                if (authCycleId != key.authCycleId || activeSession == null) {
-                    throw CloudTuneException("登录会话已变更，请重试")
-                }
-            }
-            return resolved
-        }
-
-        val deferred = ownedDeferred!!
-        try {
-            val json = signedGetJson(
-                path = "/getFileDownloadUrl.action",
-                query = listOf("fileId" to key.fileId, "dt" to "3", "flag" to "1")
-            )
-            val raw = Cloud189Protocol.optNonBlank(json, "fileDownloadUrl")
-                ?: throw CloudTuneException("没有获取到文件下载地址")
-            val normalized = Cloud189Protocol.normalizeMediaStreamUrl(raw)
-            synchronized(sessionLock) {
-                if (inFlightLinkResolutions[key] === deferred) {
-                    inFlightLinkResolutions.remove(key)
-                }
-                if (authCycleId != key.authCycleId || activeSession == null) {
-                    throw CloudTuneException("登录会话已变更，请重试")
-                }
-                val now = nowEpochMillis()
-                val expiry = Cloud189Protocol.parseLinkExpirationEpochMillis(normalized)
-                if (expiry != null && expiry > now) {
-                    resolvedLinks[key] = ResolvedLinkEntry(
-                        gatewayUrl = normalized,
-                        edgeUrl = null,
-                        effectiveExpiresAtMillis = expiry
+        if (shouldLaunch) {
+            val launchedJob = singleFlightScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    val json = signedGetJson(
+                        path = "/getFileDownloadUrl.action",
+                        query = listOf("fileId" to key.fileId, "dt" to "3", "flag" to "1")
                     )
+                    val raw = Cloud189Protocol.optNonBlank(json, "fileDownloadUrl")
+                        ?: throw CloudTuneException("没有获取到文件下载地址")
+                    val normalized = Cloud189Protocol.normalizeMediaStreamUrl(raw)
+                    synchronized(sessionLock) {
+                        val isOwner = (inFlightLinkResolutions[key] === entry)
+                        if (isOwner) {
+                            inFlightLinkResolutions.remove(key)
+                        }
+                        if (authCycleId != key.authCycleId || activeSession == null) {
+                            throw CloudTuneException("登录会话已变更，请重试")
+                        }
+                        if (isOwner) {
+                            val now = nowEpochMillis()
+                            val expiry = Cloud189Protocol.parseLinkExpirationEpochMillis(normalized)
+                            if (expiry != null && expiry > now) {
+                                resolvedLinks[key] = ResolvedLinkEntry(
+                                    gatewayUrl = normalized,
+                                    edgeUrl = null,
+                                    effectiveExpiresAtMillis = expiry
+                                )
+                            }
+                        }
+                    }
+                    entry.deferred.complete(normalized)
+                } catch (t: Throwable) {
+                    synchronized(sessionLock) {
+                        if (inFlightLinkResolutions[key] === entry) {
+                            inFlightLinkResolutions.remove(key)
+                        }
+                    }
+                    entry.deferred.completeExceptionally(t)
                 }
             }
-            deferred.complete(normalized)
-            return normalized
-        } catch (t: Throwable) {
+            var cancelImmediately = false
             synchronized(sessionLock) {
-                if (inFlightLinkResolutions[key] === deferred) {
-                    inFlightLinkResolutions.remove(key)
+                entry.job = launchedJob
+                if (entry.waiterIds.isEmpty() && !entry.deferred.isCompleted) {
+                    cancelImmediately = true
                 }
             }
-            deferred.completeExceptionally(t)
-            throw t
+            if (cancelImmediately) {
+                launchedJob.cancel()
+            }
+        }
+
+        return try {
+            val resolved = entry.deferred.await()
+            synchronized(sessionLock) {
+                if (authCycleId != key.authCycleId || activeSession == null) {
+                    throw CloudTuneException("登录会话已变更，请重试")
+                }
+            }
+            resolved
+        } catch (ce: CancellationException) {
+            var jobToCancel: Job? = null
+            synchronized(sessionLock) {
+                if (entry.waiterIds.remove(waiterId) && entry.waiterIds.isEmpty()) {
+                    if (inFlightLinkResolutions[key] === entry) {
+                        inFlightLinkResolutions.remove(key)
+                    }
+                    jobToCancel = entry.job
+                }
+            }
+            jobToCancel?.cancel()
+            currentCoroutineContext().ensureActive()
+            throw CloudTuneException("登录会话已变更，请重试", isSessionExpired = true)
         }
     }
 
@@ -1246,7 +1342,7 @@ class Cloud189Client(
         }
 
         if (existingDeferred != null) {
-            existingDeferred!!.await()
+            existingDeferred.await()
             synchronized(sessionLock) {
                 if (authCycleId != authCycle || activeSession == null) {
                     throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)

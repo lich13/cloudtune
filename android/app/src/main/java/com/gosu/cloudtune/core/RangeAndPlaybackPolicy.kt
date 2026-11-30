@@ -2,9 +2,12 @@ package com.gosu.cloudtune.core
 
 import java.util.Locale
 import java.util.UUID
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlin.coroutines.resume
 
 enum class TransferPriority(val rank: Int) {
     URGENT_PLAYBACK(0),
@@ -17,7 +20,7 @@ enum class TransferPriority(val rank: Int) {
  * Priority remote transfer scheduler (`4` dedicated `P0 URGENT_PLAYBACK` slots + `32` shared fair slots = `36` default)
  * governing media cache sessions, active stream windows, user export downloads, and next-track prefetches.
  */
-class GlobalTransferLimiter private constructor(
+class GlobalTransferLimiter internal constructor(
     val urgentPermits: Int,
     val sharedPermits: Int
 ) {
@@ -41,6 +44,7 @@ class GlobalTransferLimiter private constructor(
     private var peakCount = 0
     private val waiters = ArrayList<Waiter>()
     private val promotedOwners = HashMap<String, TransferPriority>()
+    private val ownerPromotionSeq = LinkedHashMap<String, Long>(64, 0.75f, true)
     private val lastDispatchedOwnerByPriority = HashMap<TransferPriority, String>()
 
     val activePermits: Int get() = synchronized(lock) { activeCount }
@@ -64,10 +68,15 @@ class GlobalTransferLimiter private constructor(
         }
     }
 
+    private val onPermitCancelled: (Throwable, TransferPriority, CoroutineContext) -> Unit =
+        { _, grantedPriority, _ -> release(grantedPriority) }
+
+    @OptIn(InternalCoroutinesApi::class)
     suspend fun acquire(
         priority: TransferPriority = TransferPriority.ACTIVE_STREAM_WINDOW,
         ownerKey: String? = null
     ): TransferPriority {
+        currentCoroutineContext().ensureActive()
         var immediateGrant: TransferPriority? = null
         synchronized(lock) {
             val promoted = ownerKey?.let { promotedOwners[it] }
@@ -82,18 +91,28 @@ class GlobalTransferLimiter private constructor(
         }
 
         return suspendCancellableCoroutine { cont ->
-            val waiter: Waiter
+            var immediateToken: Any? = null
+            var queuedWaiter: Waiter? = null
             synchronized(lock) {
                 val promoted = ownerKey?.let { promotedOwners[it] }
                 val effective = if (promoted != null && promoted.rank < priority.rank) promoted else priority
                 if (canGrantLocked(effective)) {
-                    recordGrantLocked(effective)
-                    cont.resume(effective)
-                    return@suspendCancellableCoroutine
+                    val token = cont.tryResume(effective, null, onPermitCancelled)
+                    if (token != null) {
+                        recordGrantLocked(effective)
+                    }
+                    immediateToken = token
+                } else {
+                    val w = Waiter(priority = effective, ownerKey = ownerKey, continuation = cont)
+                    waiters.add(w)
+                    queuedWaiter = w
                 }
-                waiter = Waiter(priority = effective, ownerKey = ownerKey, continuation = cont)
-                waiters.add(waiter)
             }
+            if (immediateToken != null) {
+                cont.completeResume(immediateToken)
+                return@suspendCancellableCoroutine
+            }
+            val waiter = queuedWaiter ?: return@suspendCancellableCoroutine
             cont.invokeOnCancellation {
                 synchronized(lock) {
                     waiters.removeIf { it.id == waiter.id }
@@ -102,8 +121,25 @@ class GlobalTransferLimiter private constructor(
         }
     }
 
+    @OptIn(InternalCoroutinesApi::class)
+    private fun dispatchEligibleWaitersLocked(
+        toComplete: MutableList<Pair<CancellableContinuation<TransferPriority>, Any>>
+    ) {
+        while (waiters.isNotEmpty() && activeCount < maxPermits) {
+            val idx = selectNextEligibleWaiterIndexLocked() ?: break
+            val next = waiters.removeAt(idx)
+            val token = next.continuation.tryResume(next.priority, null, onPermitCancelled) ?: continue
+            if (next.ownerKey != null) {
+                lastDispatchedOwnerByPriority[next.priority] = next.ownerKey
+            }
+            recordGrantLocked(next.priority)
+            toComplete.add(next.continuation to token)
+        }
+    }
+
+    @OptIn(InternalCoroutinesApi::class)
     fun release(priority: TransferPriority = TransferPriority.ACTIVE_STREAM_WINDOW) {
-        val toResume = ArrayList<Pair<CancellableContinuation<TransferPriority>, TransferPriority>>(2)
+        val toComplete = ArrayList<Pair<CancellableContinuation<TransferPriority>, Any>>(2)
         synchronized(lock) {
             if (activeCount <= 0) return
             activeCount -= 1
@@ -114,19 +150,10 @@ class GlobalTransferLimiter private constructor(
                 if (activeNonUrgentCount > 0) activeNonUrgentCount -= 1
                 else if (activeUrgentCount > 0) activeUrgentCount -= 1
             }
-            while (waiters.isNotEmpty() && activeCount < maxPermits) {
-                val idx = selectNextEligibleWaiterIndexLocked() ?: break
-                val next = waiters.removeAt(idx)
-                if (!next.continuation.isActive) continue
-                if (next.ownerKey != null) {
-                    lastDispatchedOwnerByPriority[next.priority] = next.ownerKey
-                }
-                recordGrantLocked(next.priority)
-                toResume.add(next.continuation to next.priority)
-            }
+            dispatchEligibleWaitersLocked(toComplete)
         }
-        for ((cont, granted) in toResume) {
-            cont.resume(granted)
+        for ((cont, token) in toComplete) {
+            cont.completeResume(token)
         }
     }
 
@@ -148,8 +175,30 @@ class GlobalTransferLimiter private constructor(
         return null
     }
 
-    fun promoteOwner(ownerKey: String, newPriority: TransferPriority) {
+    private fun recordOwnerSeqLocked(ownerKey: String, transitionSeq: Long?): Boolean {
+        if (transitionSeq == null) return true
+        val prevSeq = ownerPromotionSeq[ownerKey]
+        if (prevSeq != null && transitionSeq < prevSeq) {
+            return false
+        }
+        ownerPromotionSeq[ownerKey] = transitionSeq
+        if (ownerPromotionSeq.size > MAX_TRACKED_OWNER_SEQS) {
+            val iter = ownerPromotionSeq.entries.iterator()
+            while (ownerPromotionSeq.size > MAX_TRACKED_OWNER_SEQS && iter.hasNext()) {
+                val candidate = iter.next()
+                if (!promotedOwners.containsKey(candidate.key)) {
+                    iter.remove()
+                }
+            }
+        }
+        return true
+    }
+
+    @OptIn(InternalCoroutinesApi::class)
+    fun promoteOwner(ownerKey: String, newPriority: TransferPriority, transitionSeq: Long? = null) {
+        val toComplete = ArrayList<Pair<CancellableContinuation<TransferPriority>, Any>>(2)
         synchronized(lock) {
+            if (!recordOwnerSeqLocked(ownerKey, transitionSeq)) return
             val prev = promotedOwners[ownerKey]
             if (prev == null || newPriority.rank < prev.rank) {
                 promotedOwners[ownerKey] = newPriority
@@ -159,11 +208,34 @@ class GlobalTransferLimiter private constructor(
                     w.priority = newPriority
                 }
             }
+            dispatchEligibleWaitersLocked(toComplete)
+        }
+        for ((cont, token) in toComplete) {
+            cont.completeResume(token)
         }
     }
 
-    fun clearPromotedOwner(ownerKey: String) {
+    @OptIn(InternalCoroutinesApi::class)
+    fun promoteSingleWaiter(ownerKey: String, newPriority: TransferPriority) {
+        val toComplete = ArrayList<Pair<CancellableContinuation<TransferPriority>, Any>>(1)
         synchronized(lock) {
+            val alreadyAtTarget = waiters.any { it.ownerKey == ownerKey && it.priority.rank <= newPriority.rank }
+            if (!alreadyAtTarget) {
+                val candidate = waiters.firstOrNull { it.ownerKey == ownerKey && newPriority.rank < it.priority.rank }
+                if (candidate != null) {
+                    candidate.priority = newPriority
+                }
+            }
+            dispatchEligibleWaitersLocked(toComplete)
+        }
+        for ((cont, token) in toComplete) {
+            cont.completeResume(token)
+        }
+    }
+
+    fun clearPromotedOwner(ownerKey: String, transitionSeq: Long? = null) {
+        synchronized(lock) {
+            if (!recordOwnerSeqLocked(ownerKey, transitionSeq)) return
             promotedOwners.remove(ownerKey)
         }
     }
@@ -192,6 +264,7 @@ class GlobalTransferLimiter private constructor(
     companion object {
         const val DEFAULT_URGENT_PERMITS = 4
         const val DEFAULT_SHARED_PERMITS = 32
+        private const val MAX_TRACKED_OWNER_SEQS = 512
     }
 }
 
@@ -514,25 +587,37 @@ object PlaybackDecisionPolicy {
         return mode == PlaybackMode.DOWNLOAD_FIRST
     }
 
+    private fun buildUnsupportedCodecStop(
+        fileName: String,
+        wasLoopbackStream: Boolean
+    ): PlaybackFailureAction.StopImmediatelyUnsupportedCodec {
+        val dot = fileName.lastIndexOf('.')
+        val ext = if (dot >= 0) fileName.substring(dot).lowercase(Locale.ROOT) else "当前格式"
+        val prefix = if (wasLoopbackStream) "音频编码不受系统解码器支持" else "本地完整文件编码不受系统解码器支持"
+        return PlaybackFailureAction.StopImmediatelyUnsupportedCodec(
+            "$prefix（$ext），已停止自动重试，请使用外部播放器打开。"
+        )
+    }
+
     fun classifyPlaybackFailure(
         fileName: String,
         wasLoopbackStream: Boolean,
         wasDownloadPhaseTimeout: Boolean,
         isDecodeOrFormatUnsupported: Boolean,
-        priorAttemptCount: Int
+        priorAttemptCount: Int,
+        isDefinitiveCodecUnsupported: Boolean = false
     ): PlaybackFailureAction {
         if (wasDownloadPhaseTimeout && !wasLoopbackStream && priorAttemptCount == 0) {
             return PlaybackFailureAction.FallbackToStreamProxyOnce
+        }
+        if (isDefinitiveCodecUnsupported) {
+            return buildUnsupportedCodecStop(fileName, wasLoopbackStream)
         }
         if (isDecodeOrFormatUnsupported) {
             if (wasLoopbackStream && priorAttemptCount == 0) {
                 return PlaybackFailureAction.FallbackToFullDownloadOnce
             }
-            val dot = fileName.lastIndexOf('.')
-            val ext = if (dot >= 0) fileName.substring(dot).lowercase(Locale.ROOT) else "当前格式"
-            return PlaybackFailureAction.StopImmediatelyUnsupportedCodec(
-                "本地完整文件编码不受系统解码器支持（$ext），已停止自动重试，请使用外部播放器打开。"
-            )
+            return buildUnsupportedCodecStop(fileName, wasLoopbackStream)
         }
         if (priorAttemptCount >= MAX_RECOVERY_ATTEMPTS) {
             return PlaybackFailureAction.StopAfterMaxRetries

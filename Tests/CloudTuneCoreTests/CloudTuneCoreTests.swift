@@ -3097,6 +3097,7 @@ struct CloudTuneCoreTests {
         defer { if c1Paused.fd >= 0 { Darwin.close(c1Paused.fd) } }
         #expect(c1Paused.headerText.hasPrefix("HTTP/1.1 206"))
         #expect(c1Paused.headerText.lowercased().contains("content-length: \(twoBlockLen)"))
+        try await Task.sleep(for: .milliseconds(80))
 
         for blk in 2..<10 {
             let off = UInt64(blk) * (4 * 1024 * 1024)
@@ -4337,6 +4338,714 @@ struct CloudTuneCoreTests {
                 }
             }
         }
+    }
+
+    @Test("v1.4.1 Core concurrency: single-slot semaphore handoff cancel, single-flight waiter refcount, active revokeSource, HTTP 200 cancel guard & prefetch tail priority")
+    func verifyV141SemaphoreHandoffSingleFlightRevokeHttp200GuardAndTailPriority() async throws {
+        // 1) Single-slot GlobalTransferSemaphore handoff-window cancellation MUST NEVER leak permits
+        let oneSlot = GlobalTransferSemaphore(maxPermits: 1)
+        for iter in 0..<60 {
+            let held = try await oneSlot.acquire(priority: .activeStreamWindow)
+            let waiterStarted = CoreAsyncGate()
+            let waiter1 = Task {
+                await waiterStarted.open()
+                try await oneSlot.withPermit(priority: .activeStreamWindow) {
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+            }
+            while await oneSlot.queuedWaiterCount < 1 {
+                await waiterStarted.enterAndWaitIfClosed()
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            let releaser = Task.detached {
+                await oneSlot.release(priority: held)
+            }
+            waiter1.cancel()
+            await releaser.value
+            _ = await waiter1.result
+
+            try await oneSlot.withPermit(priority: .activeStreamWindow) {
+                #expect(await oneSlot.activePermits == 1, "Iter \(iter) activePermits inside permit")
+            }
+            #expect(await oneSlot.activePermits == 0, "Iter \(iter) leaked permit")
+        }
+
+        // 2) Cloud189Client.resolveDownloadURL waiter refcounting: cancelling play waiter MUST NOT cancel shared export waiter
+        let resolveGate = CoreAsyncGate()
+        let apiCallCount = LockedBox(0)
+        struct SingleFlightGateTransport: CloudHTTPTransport {
+            let resolveGate: CoreAsyncGate
+            let apiCallCount: LockedBox<Int>
+            func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
+                let url = request.url!
+                if url.path.contains("getSessionForPC.action") {
+                    let s = #"{"res_code":0,"loginName":"sf@example.invalid","sessionKey":"sk","sessionSecret":"ss","refreshToken":"rt"}"#
+                    return CloudHTTPResponse(statusCode: 200, body: Data(s.utf8), finalURL: url)
+                }
+                apiCallCount.withValue { $0 += 1 }
+                await resolveGate.enterAndWaitIfClosed()
+                let exp = Int(Date().timeIntervalSince1970) + 600
+                let body = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/shared.m4a?expired=\#(exp)"}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
+            }
+            func importCookies(_ cookies: [HTTPCookie]) async {}
+            func clearCookies() async {}
+        }
+        let sfClient = Cloud189Client(transport: SingleFlightGateTransport(resolveGate: resolveGate, apiCallCount: apiCallCount))
+        _ = try await sfClient.exchangeRedirectForSessionWithEpoch(
+            redirectURL: "https://m.cloud.189.cn/cb?paras=sf"
+        )
+        let playWaiter = Task<URL, Error> {
+            try await sfClient.resolveDownloadURL(fileId: "shared-track")
+        }
+        await resolveGate.waitUntilEntered()
+        let exportWaiter = Task<URL, Error> {
+            try await sfClient.resolveDownloadURL(fileId: "shared-track")
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        playWaiter.cancel()
+        let cancelledResult = await playWaiter.result
+        if case .success = cancelledResult {
+            Issue.record("Cancelled playWaiter must throw CancellationError")
+        }
+        await resolveGate.open()
+        let exportedURL = try await exportWaiter.value
+        #expect(exportedURL.absoluteString.hasPrefix("https://media.example.invalid/shared.m4a"))
+        #expect(apiCallCount.withValue { $0 } == 1)
+
+        // 3) StreamProxyServer.revokeSource immediately revokes active-reader MediaCacheSession when no other token references it
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-v141-core-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = try CacheStore(
+            cacheDirectory: tempDir.appendingPathComponent("cache", isDirectory: true),
+            indexURL: tempDir.appendingPathComponent("index.json", isDirectory: false)
+        )
+        let sem = GlobalTransferSemaphore(urgentPermits: 1, sharedPermits: 3)
+        let hangBodyGate = CoreAsyncGate()
+        let fetcher = MockUpstreamFetcher { _, rangeHdr in
+            let total: UInt64 = 1_048_576
+            let parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+            let resolved = parsed?.resolve(totalLength: total) ?? (0, total - 1)
+            let len = Int(resolved.end - resolved.start + 1)
+            return (
+                206,
+                [
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/\(total)",
+                    "content-length": "\(len)",
+                ],
+                AsyncThrowingStream { cont in
+                    cont.yield(Data(repeating: 0x33, count: min(16_384, len)))
+                    Task {
+                        await hangBodyGate.enterAndWaitIfClosed()
+                        cont.finish()
+                    }
+                }
+            )
+        }
+        let proxy = try StreamProxyServer(semaphore: sem, fetcher: fetcher)
+        defer { proxy.shutdownImmediate() }
+        let reg = StreamSourceRegistration(
+            token: "tok-active-revoke",
+            accountHash: "acctRev",
+            trackId: "trk-active-revoke",
+            remoteURL: URL(string: "https://cdn.example.invalid/active.m4a")!,
+            cacheDestinationURL: await store.cacheFileURL(trackId: "trk-active-revoke", originalFileName: "active.m4a"),
+            expectedSize: 1_048_576,
+            fileName: "active.m4a",
+            cacheLimitBytes: 32 * 1024 * 1024,
+            cacheThreads: 2
+        )
+        _ = await proxy.registerSource(reg, cacheStore: store)
+        let activeSession = try await proxy.obtainOrCreateSession(for: reg, cacheStore: store)
+        activeSession.attachReader(initialOffset: 0)
+        _ = try await activeSession.readThroughSession(at: 0, maxLength: 4096, windowCapEnd: 65_536)
+        #expect(activeSession.isSessionRevoked == false)
+        await proxy.revokeSource(token: reg.token)
+        #expect(activeSession.isSessionRevoked == true, "revokeSource must immediately revoke active reader session")
+        await hangBodyGate.open()
+
+        // 4) Unknown-length HTTP 200 detached/cancelled mid-transfer MUST NOT promote truncated payload + prefetch tail priority
+        let chunkDelivered = CoreAsyncGate()
+        let hold200 = CoreAsyncGate()
+        let fallbackCancelled = LockedBox(false)
+        let unknown200Fetcher = MockUpstreamFetcher { _, _ in
+            (
+                200,
+                [:],
+                AsyncThrowingStream { cont in
+                    cont.onTermination = { _ in
+                        fallbackCancelled.withValue { $0 = true }
+                    }
+                    cont.yield(Data(repeating: 0x5A, count: 32_768))
+                    Task {
+                        await chunkDelivered.open()
+                        await hold200.enterAndWaitIfClosed()
+                        cont.finish()
+                    }
+                }
+            )
+        }
+        let seqSess = try await MediaCacheSession(
+            registration: StreamSourceRegistration(
+                accountHash: "acct200",
+                trackId: "trk-200-guard",
+                remoteURL: URL(string: "https://cdn.example.invalid/live200.mp3")!,
+                cacheDestinationURL: await store.cacheFileURL(trackId: "trk-200-guard", originalFileName: "live200.mp3"),
+                expectedSize: 0,
+                fileName: "live200.mp3",
+                cacheLimitBytes: 32 * 1024 * 1024,
+                cacheThreads: 2
+            ),
+            cacheStore: store,
+            semaphore: sem,
+            fetcher: unknown200Fetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        seqSess.attachReader(initialOffset: 0)
+        let firstSlice = try await seqSess.readThroughSession(at: 0, maxLength: 16_384, windowCapEnd: 65_536)
+        #expect(firstSlice.count == 16_384)
+        await chunkDelivered.enterAndWaitIfClosed()
+        seqSess.detachReader()
+        let cancelDeadline = ContinuousClock.now + .seconds(3)
+        while !fallbackCancelled.withValue({ $0 }) && ContinuousClock.now < cancelDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(fallbackCancelled.withValue { $0 } == true, "detachReader must cancel sequentialFallbackTask")
+        #expect(await store.existingCachedFile(trackId: "trk-200-guard") == nil, "Truncated HTTP 200 stream MUST NOT promote")
+        await hold200.open()
+        seqSess.revokeAndCancelAll()
+
+        // Background prefetch tail warmup must NOT steal reserved urgentPlayback slot when shared permits are busy
+        let prioSem = GlobalTransferSemaphore(urgentPermits: 1, sharedPermits: 1)
+        let heldShared = try await prioSem.acquire(priority: .userExportDownload)
+        let urgentStolen = LockedBox(false)
+        let tailPayload = Data((0..<(2 * 1024 * 1024)).map { UInt8($0 & 0xFF) })
+        let tailFetcher = MockUpstreamFetcher { _, rangeHdr in
+            if await prioSem.activePermits > 1 {
+                urgentStolen.withValue { $0 = true }
+            }
+            let parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+            let resolved = parsed?.resolve(totalLength: UInt64(tailPayload.count)) ?? (0, UInt64(tailPayload.count - 1))
+            let sub = tailPayload.subdata(in: Int(resolved.start)..<(Int(resolved.end) + 1))
+            return (
+                206,
+                [
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/\(tailPayload.count)",
+                    "content-length": "\(sub.count)",
+                ],
+                AsyncThrowingStream { cont in
+                    cont.yield(sub)
+                    cont.finish()
+                }
+            )
+        }
+        let tailSess = try await MediaCacheSession(
+            registration: StreamSourceRegistration(
+                accountHash: "acctTail",
+                trackId: "trk-tail-prio",
+                remoteURL: URL(string: "https://cdn.example.invalid/tail.m4a")!,
+                cacheDestinationURL: await store.cacheFileURL(trackId: "trk-tail-prio", originalFileName: "tail.m4a"),
+                expectedSize: UInt64(tailPayload.count),
+                fileName: "tail.m4a",
+                cacheLimitBytes: 32 * 1024 * 1024,
+                cacheThreads: 2
+            ),
+            cacheStore: store,
+            semaphore: prioSem,
+            fetcher: tailFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        let pfTask = Task { await tailSess.startNextTrackPrefetch() }
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(urgentStolen.withValue { $0 } == false, "Prefetch tail warmup must not steal urgentPlayback slot")
+        // Dynamic promotion on playback start: while shared slot is STILL occupied by heldShared,
+        // attaching a reader & reading head + tail MUST immediately promote into the free urgentPlayback slot!
+        tailSess.attachReader(initialOffset: 0)
+        let headChunk = try await tailSess.readThroughSession(at: 0, maxLength: 4096)
+        let tailChunk = try await tailSess.readThroughSession(at: UInt64(tailPayload.count - 1024), maxLength: 1024)
+        #expect(headChunk.count == 4096)
+        #expect(tailChunk.count == 1024)
+        #expect(urgentStolen.withValue { $0 } == true, "Promoted reader must claim reserved urgentPlayback slot while shared slot is held")
+        tailSess.detachReader()
+        await prioSem.release(priority: heldShared)
+        await pfTask.value
+        await tailSess.deactivateIfIdle()
+        tailSess.revokeAndCancelAll()
+    }
+
+    @Test("Round 2: revoked detachReader metadata/owner guard, session creation coalescing, multi-URL single-flight refresh & export isolation, stale link resolution guard, failed prefetch false return, and same-token overwrite revocation")
+    func verifyRound2RevokeDetachCoalesceMultiUrlRefreshTokenOverwriteAndStaleCacheGuard() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-r2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let store = try CacheStore(cacheDirectory: tempRoot.appendingPathComponent("cache", isDirectory: true))
+        let payload = makePeriodicData(count: 2 * 1024 * 1024, mul: 13)
+        let largeTotal: UInt64 = 32 * 1024 * 1024
+        let rangeFetcher = MockUpstreamFetcher { _, rangeHdr in
+            let parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+            let resolved = parsed?.resolve(totalLength: largeTotal) ?? (0, largeTotal - 1)
+            let len = Int(resolved.end - resolved.start + 1)
+            let sub = makePeriodicData(count: len, startOffset: resolved.start, mul: 13)
+            return (
+                206,
+                [
+                    "accept-ranges": "bytes",
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/\(largeTotal)",
+                    "content-length": "\(sub.count)",
+                ],
+                AsyncThrowingStream { cont in
+                    cont.yield(sub)
+                    cont.finish()
+                }
+            )
+        }
+
+        // 1) Item 2: Revoked session's late detachReader() MUST NOT clobber reopened session's session.json or promoted owner
+        let r2Sem = GlobalTransferSemaphore(urgentPermits: 1, sharedPermits: 2)
+        let proxy = try StreamProxyServer(semaphore: r2Sem, fetcher: rangeFetcher)
+        defer { proxy.shutdownImmediate() }
+
+        let reg1 = StreamSourceRegistration(
+            token: "tok-r2-1",
+            accountHash: "acctR2",
+            trackId: "trk-detach-clobber",
+            remoteURL: URL(string: "https://cdn.example.invalid/a.m4a")!,
+            cacheDestinationURL: await store.cacheFileURL(trackId: "trk-detach-clobber", originalFileName: "a.m4a"),
+            expectedSize: largeTotal,
+            fileName: "a.m4a",
+            cacheLimitBytes: 128 * 1024 * 1024,
+            cacheThreads: 1
+        )
+        _ = await proxy.registerSource(reg1, cacheStore: store)
+        let s1 = try await proxy.obtainOrCreateSession(for: reg1, cacheStore: store)
+        s1.attachReader(initialOffset: 0)
+        let head1 = try await s1.readThroughSession(at: 0, maxLength: 4096)
+        #expect(head1.count == 4096)
+        await proxy.revokeSource(token: reg1.token)
+        try await Task.sleep(for: .milliseconds(30))
+
+        let reg2 = StreamSourceRegistration(
+            token: "tok-r2-2",
+            accountHash: "acctR2",
+            trackId: "trk-detach-clobber",
+            remoteURL: URL(string: "https://cdn.example.invalid/a.m4a")!,
+            cacheDestinationURL: await store.cacheFileURL(trackId: "trk-detach-clobber", originalFileName: "a.m4a"),
+            expectedSize: largeTotal,
+            fileName: "a.m4a",
+            cacheLimitBytes: 128 * 1024 * 1024,
+            cacheThreads: 1
+        )
+        _ = await proxy.registerSource(reg2, cacheStore: store)
+        let s2 = try await proxy.obtainOrCreateSession(for: reg2, cacheStore: store)
+        #expect(s1 !== s2)
+        s2.attachReader(initialOffset: 20_971_520)
+        let mid2 = try await s2.readThroughSession(at: 20_971_520, maxLength: 4096)
+        #expect(mid2.count == 4096)
+        try await Task.sleep(for: .milliseconds(30))
+
+        let pShared1 = try await r2Sem.acquire(priority: .userExportDownload)
+        let pShared2 = try await r2Sem.acquire(priority: .userExportDownload)
+        // Late detachReader() from already-revoked s1 arrives now (its async Task must NOT clear s2's promoted tail/window owner!)
+        s1.detachReader()
+        try await Task.sleep(for: .milliseconds(50))
+        let promotedGrant = try await r2Sem.acquire(priority: .nextTrackPrefetch, ownerKey: "session:acctR2:trk-detach-clobber:tail")
+        #expect(promotedGrant == .urgentPlayback)
+        await r2Sem.release(priority: promotedGrant)
+        await r2Sem.release(priority: pShared1)
+        await r2Sem.release(priority: pShared2)
+
+        s2.detachReader()
+        try await Task.sleep(for: .milliseconds(30))
+        let sidecarURL = await store.sessionDirectoryURL(for: "trk-detach-clobber").appendingPathComponent("session.json")
+        #expect(FileManager.default.fileExists(atPath: sidecarURL.path))
+        s1.detachReader()
+        let savedMetaText = try String(contentsOf: sidecarURL, encoding: .utf8)
+        #expect(savedMetaText.contains("20971520"), "Late revoked detachReader must NOT overwrite s2's 20971520 interval")
+
+        // 2) Item 4: Concurrent obtainOrCreateSession calls for the same key coalesce onto the exact same instance
+        let coalesceReg = StreamSourceRegistration(
+            token: "tok-coalesce",
+            accountHash: "acctR2",
+            trackId: "trk-coalesce-swift",
+            remoteURL: URL(string: "https://cdn.example.invalid/c.m4a")!,
+            cacheDestinationURL: await store.cacheFileURL(trackId: "trk-coalesce-swift", originalFileName: "c.m4a"),
+            expectedSize: UInt64(payload.count),
+            fileName: "c.m4a",
+            cacheLimitBytes: 64 * 1024 * 1024,
+            cacheThreads: 2
+        )
+        let instances = try await withThrowingTaskGroup(of: MediaCacheSession.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    try await proxy.obtainOrCreateSession(for: coalesceReg, cacheStore: store)
+                }
+            }
+            var out: [MediaCacheSession] = []
+            for try await inst in group {
+                out.append(inst)
+            }
+            return out
+        }
+        for inst in instances.dropFirst() {
+            #expect(inst === instances[0])
+        }
+        #expect(!instances[0].isSessionRevoked)
+
+        // 3) Item 5: MediaCacheSession overlapping 403 refreshes on urlA and urlB both resume cleanly without hanging
+        let urlA = URL(string: "https://cdn.example.invalid/exp-a.m4a")!
+        let urlB = URL(string: "https://cdn.example.invalid/exp-b.m4a")!
+        let urlC = URL(string: "https://cdn.example.invalid/fresh-c.m4a")!
+        let gateA = CoreAsyncGate(initiallyOpen: false)
+        let gateB = CoreAsyncGate(initiallyOpen: false)
+        let multiRefreshFetcher = MockUpstreamFetcher { reqURL, rangeHdr in
+            if reqURL == urlA || reqURL == urlB {
+                return (403, [:], AsyncThrowingStream { $0.finish() })
+            }
+            let parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+            let resolved = parsed?.resolve(totalLength: 65_536) ?? (0, 65_535)
+            let sub = payload.subdata(in: Int(resolved.start)..<(Int(resolved.end) + 1))
+            return (
+                206,
+                [
+                    "accept-ranges": "bytes",
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/65536",
+                    "content-length": "\(sub.count)",
+                ],
+                AsyncThrowingStream { cont in
+                    cont.yield(sub)
+                    cont.finish()
+                }
+            )
+        }
+        let multiRefreshReg = StreamSourceRegistration(
+            token: "tok-multi-ref",
+            accountHash: "acctR2",
+            trackId: "trk-multi-ref",
+            remoteURL: urlA,
+            cacheDestinationURL: await store.cacheFileURL(trackId: "trk-multi-ref", originalFileName: "m.m4a"),
+            expectedSize: 65_536,
+            fileName: "m.m4a",
+            cacheLimitBytes: 64 * 1024 * 1024,
+            cacheThreads: 2
+        )
+        let multiSem = GlobalTransferSemaphore(urgentPermits: 2, sharedPermits: 4)
+        let multiSess = try await MediaCacheSession(
+            registration: multiRefreshReg,
+            cacheStore: store,
+            semaphore: multiSem,
+            fetcher: multiRefreshFetcher,
+            urlRefresher: { _, failed in
+                if failed == urlA {
+                    await gateA.enterAndWaitIfClosed()
+                    return urlC
+                } else {
+                    await gateB.enterAndWaitIfClosed()
+                    return urlC
+                }
+            },
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        let openTaskA = Task { () -> Int in
+            var permit: TransferPriority?
+            defer {
+                if let p = permit {
+                    Task { await multiSem.release(priority: p) }
+                }
+            }
+            let opened = try await multiSess.openUpstreamWithRefresh(
+                rangeHeader: "bytes=0-1023",
+                priority: .urgentPlayback,
+                ownerKey: "session:acctR2:trk-multi-ref",
+                heldPermit: &permit
+            )
+            return opened.statusCode
+        }
+        await gateA.waitUntilEntered()
+        // Move session remoteURL to urlB while entry1 (urlA) is still refreshing, then trigger 403 on urlB!
+        var updatedRegB = multiRefreshReg
+        updatedRegB.remoteURL = urlB
+        multiSess.updateRegistration(updatedRegB)
+        let openTaskB = Task { () -> Int in
+            var permit: TransferPriority?
+            defer {
+                if let p = permit {
+                    Task { await multiSem.release(priority: p) }
+                }
+            }
+            let opened = try await multiSess.openUpstreamWithRefresh(
+                rangeHeader: "bytes=1024-2047",
+                priority: .urgentPlayback,
+                ownerKey: "session:acctR2:trk-multi-ref",
+                heldPermit: &permit
+            )
+            return opened.statusCode
+        }
+        await gateB.waitUntilEntered()
+        await gateB.open()
+        await gateA.open()
+        #expect(try await openTaskB.value == 206)
+        #expect(try await openTaskA.value == 206)
+        multiSess.revokeAndCancelAll()
+
+        // 4) Item 6: TransferEngine concurrent 403 refreshes on different failedURLs never cancel active export
+        let expGate = CoreAsyncGate(initiallyOpen: false)
+        let playGate = CoreAsyncGate(initiallyOpen: false)
+        let expExpiredURL = URL(string: "https://gw-expired.example.invalid/song.flac")!
+        let playExpiredURL = URL(string: "https://edge-expired.example.invalid/song.flac")!
+        let expFreshURL = URL(string: "https://edge-fresh.example.invalid/song.flac?Expires=4102444800")!
+        let teFetcher = MockUpstreamFetcher { reqURL, rangeHdr in
+            if reqURL == expExpiredURL || reqURL == playExpiredURL {
+                return (403, [:], AsyncThrowingStream { $0.finish() })
+            }
+            let parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+            let resolved = parsed?.resolve(totalLength: 65_536) ?? (0, 65_535)
+            let sub = payload.subdata(in: Int(resolved.start)..<(Int(resolved.end) + 1))
+            return (
+                206,
+                [
+                    "accept-ranges": "bytes",
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/65536",
+                    "content-length": "\(sub.count)",
+                ],
+                AsyncThrowingStream { cont in
+                    cont.yield(sub)
+                    cont.finish()
+                }
+            )
+        }
+        let resolverCounter = LockedBox(0)
+        let te = TransferEngine(
+            semaphore: multiSem,
+            fetcher: teFetcher,
+            urlRefresher: { _, failed in
+                if failed == expExpiredURL {
+                    await expGate.enterAndWaitIfClosed()
+                    return expFreshURL
+                } else {
+                    await playGate.enterAndWaitIfClosed()
+                    return expFreshURL
+                }
+            },
+            urlResolver: { _ in
+                let idx = resolverCounter.withValue {
+                    $0 += 1
+                    return $0
+                }
+                return idx == 1 ? expExpiredURL : playExpiredURL
+            }
+        )
+        let expDestURL = tempRoot.appendingPathComponent("exported-song.flac")
+        let expTrack = TrackSummary(id: "trk-te-multi403", name: "Song.flac", folderPath: "Music", sizeBytes: 65_536)
+        let expTask = Task {
+            try await te.downloadTrackToStandaloneFile(
+                track: expTrack,
+                destinationURL: expDestURL,
+                parallelThreads: 1,
+                accountHash: "acctMulti"
+            )
+        }
+        await expGate.waitUntilEntered()
+        let playTask = Task {
+            try await te.downloadTrackToCache(
+                track: expTrack,
+                cacheStore: store,
+                parallelThreads: 1,
+                cacheLimitBytes: 64 * 1024 * 1024,
+                kind: "playback",
+                accountHash: "acctMulti"
+            )
+        }
+        await playGate.waitUntilEntered()
+        playTask.cancel()
+        await playGate.open()
+        _ = try? await playTask.value
+        await expGate.open()
+        _ = try await expTask.value
+        #expect(try Data(contentsOf: expDestURL) == payload.subdata(in: 0..<65_536))
+
+        // 5) Item 7: Cloud189Client detached/cancelled single-flight finishing late must NOT overwrite newer URL or wipe edgeURL
+        actor StaleLinkTransport: CloudHTTPTransport {
+            private var callCount = 0
+            private let firstEntered = CoreAsyncGate(initiallyOpen: true)
+            private let releaseFirst = CoreAsyncGate(initiallyOpen: false)
+
+            func waitFirstEntered() async { await firstEntered.waitUntilEntered() }
+            func allowFirstFinish() async { await releaseFirst.open() }
+
+            func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
+                let u = request.url!
+                if u.path.contains("getSessionForPC.action") {
+                    let body = #"{"res_code":0,"loginName":"sf@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk","sessionSecret":"ss"}"#
+                    return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: u)
+                }
+                callCount += 1
+                if callCount == 1 {
+                    await firstEntered.enterAndWaitIfClosed()
+                    await releaseFirst.enterAndWaitIfClosed()
+                    let body = #"{"res_code":0,"fileDownloadUrl":"https://stale-gw.example.invalid/a.m4a?Expires=4102444800"}"#
+                    return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: u)
+                }
+                let body = #"{"res_code":0,"fileDownloadUrl":"https://fresh-gw2.example.invalid/a.m4a?Expires=4102444800"}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: u)
+            }
+
+            func importCookies(_ cookies: [HTTPCookie]) async {}
+            func clearCookies() async {}
+        }
+        let slTransport = StaleLinkTransport()
+        let slClient = Cloud189Client(transport: slTransport)
+        _ = try await slClient.exchangeRedirectForSessionWithEpoch(redirectURL: "https://m.cloud.189.cn/cb?paras=sl")
+        let cancelledResolve = Task { try await slClient.resolveDownloadURL(fileId: "file-sl-1") }
+        await slTransport.waitFirstEntered()
+        cancelledResolve.cancel()
+        _ = try? await cancelledResolve.value
+        let freshResolved = try await slClient.resolveDownloadURL(fileId: "file-sl-1")
+        #expect(freshResolved.absoluteString == "https://fresh-gw2.example.invalid/a.m4a?Expires=4102444800")
+        let edgeURL2 = URL(string: "https://edge2.example.invalid/a.m4a?Expires=4102444800")!
+        await slClient.recordResolvedEdgeURL(fileId: "file-sl-1", finalURL: edgeURL2)
+        await slTransport.allowFirstFinish()
+        try await Task.sleep(for: .milliseconds(50))
+        let postStale = try await slClient.resolveDownloadURL(fileId: "file-sl-1")
+        #expect(postStale == edgeURL2, "Detached single-flight must NOT overwrite edgeURL2 with stale-gw")
+
+        // Out-of-order clearPromotedOwner(transitionSeq: 10) arriving AFTER promoteOwner(transitionSeq: 11) must NOT clear active promotion
+        let seqSem = GlobalTransferSemaphore(urgentPermits: 1, sharedPermits: 1)
+        let heldSemShared = try await seqSem.acquire(priority: .userExportDownload)
+        await seqSem.promoteOwner("session:acct:seq-test:tail", to: .urgentPlayback, transitionSeq: 11)
+        await seqSem.clearPromotedOwner("session:acct:seq-test:tail", transitionSeq: 10)
+        let seqGranted = try await seqSem.acquire(priority: .nextTrackPrefetch, ownerKey: "session:acct:seq-test:tail")
+        #expect(seqGranted == .urgentPlayback)
+        await seqSem.release(priority: seqGranted)
+        await seqSem.release(priority: heldSemShared)
+
+        // 6) Item 10 & Item 11: startNextTrackPrefetch returns false on failure, and registerSource same-token overwrite revokes active connection
+        let failFetcher = MockUpstreamFetcher { _, _ in
+            throw CloudTuneError.protocolError("upstream unreachable")
+        }
+        let failSess = try await MediaCacheSession(
+            registration: StreamSourceRegistration(
+                accountHash: "acctR2",
+                trackId: "trk-pf-fail-swift",
+                remoteURL: URL(string: "https://cdn.example.invalid/fail.m4a")!,
+                cacheDestinationURL: await store.cacheFileURL(trackId: "trk-pf-fail-swift", originalFileName: "fail.m4a"),
+                expectedSize: 2_097_152,
+                fileName: "fail.m4a",
+                cacheLimitBytes: 64 * 1024 * 1024,
+                cacheThreads: 2
+            ),
+            cacheStore: store,
+            semaphore: multiSem,
+            fetcher: failFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        let pfOk = await failSess.runNextTrackPrefetch()
+        #expect(pfOk == false)
+        failSess.revokeAndCancelAll()
+
+        let overwriteHold = CoreAsyncGate(initiallyOpen: false)
+        let overwriteFetcher = MockUpstreamFetcher { reqURL, _ in
+            if reqURL.host == "slow-old.example.invalid" {
+                return (
+                    206,
+                    [
+                        "accept-ranges": "bytes",
+                        "content-range": "bytes 0-65535/65536",
+                        "content-length": "65536",
+                    ],
+                    AsyncThrowingStream { cont in
+                        cont.yield(Data(repeating: 0xAA, count: 1024))
+                        let t = Task {
+                            await overwriteHold.enterAndWaitIfClosed()
+                            cont.finish()
+                        }
+                        cont.onTermination = { _ in t.cancel() }
+                    }
+                )
+            }
+            return (
+                206,
+                [
+                    "accept-ranges": "bytes",
+                    "content-range": "bytes 0-15/16",
+                    "content-length": "16",
+                ],
+                AsyncThrowingStream { cont in
+                    cont.yield(Data(repeating: 0xBB, count: 16))
+                    cont.finish()
+                }
+            )
+        }
+        let overwriteProxy = try StreamProxyServer(semaphore: multiSem, fetcher: overwriteFetcher)
+        defer { overwriteProxy.shutdownImmediate() }
+        let oldTokenReg = StreamSourceRegistration(
+            token: "shared-tok-overwrite",
+            accountHash: "acctR2",
+            trackId: "trk-old-tok",
+            remoteURL: URL(string: "https://slow-old.example.invalid/old.mp3")!,
+            cacheDestinationURL: await store.cacheFileURL(trackId: "trk-old-tok", originalFileName: "old.mp3"),
+            expectedSize: 65_536,
+            fileName: "old.mp3",
+            cacheLimitBytes: 64 * 1024 * 1024,
+            cacheThreads: 1
+        )
+        let oldStreamURL = await overwriteProxy.registerSource(oldTokenReg, cacheStore: store)
+        let pausedClient = try await Self.openPausedRangeSocket(url: oldStreamURL, rangeSpec: "bytes=0-65535", initialBodyBytesToRead: 256)
+        defer { Darwin.close(pausedClient.fd) }
+        await overwriteHold.waitUntilEntered()
+        // Overwrite the SAME token with a new StreamSourceRegistration -> must immediately revoke & shutdown old client socket!
+        let newTokenReg = StreamSourceRegistration(
+            token: "shared-tok-overwrite",
+            accountHash: "acctR2",
+            trackId: "trk-new-tok",
+            remoteURL: URL(string: "https://fast-new.example.invalid/new.mp3")!,
+            cacheDestinationURL: await store.cacheFileURL(trackId: "trk-new-tok", originalFileName: "new.mp3"),
+            expectedSize: 16,
+            fileName: "new.mp3",
+            cacheLimitBytes: 64 * 1024 * 1024,
+            cacheThreads: 1
+        )
+        #expect(oldTokenReg.registrationID != newTokenReg.registrationID)
+        _ = await overwriteProxy.registerSource(newTokenReg, cacheStore: store)
+        let remAfterOverwrite = (try? await Self.drainSocketRemaining(fd: pausedClient.fd, prefix: pausedClient.bodyPrefix)) ?? pausedClient.bodyPrefix
+        #expect(remAfterOverwrite.count < 65_536, "Overwriting token must revoke active connection without waiting for full 65536 body")
+        await overwriteHold.open()
+
+        // Externally revoked session in sessionsByKey must be replaced on registerSource rather than kept alive
+        let extRevokedSession = try await overwriteProxy.obtainOrCreateSession(for: newTokenReg, cacheStore: store)
+        extRevokedSession.revokeAndCancelAll()
+        #expect(extRevokedSession.isSessionRevoked)
+        let reregReg = StreamSourceRegistration(
+            token: "shared-tok-overwrite-2",
+            accountHash: "acctR2",
+            trackId: "trk-new-tok",
+            remoteURL: URL(string: "https://fast-new.example.invalid/new.mp3")!,
+            cacheDestinationURL: await store.cacheFileURL(trackId: "trk-new-tok", originalFileName: "new.mp3"),
+            expectedSize: 16,
+            fileName: "new.mp3",
+            cacheLimitBytes: 64 * 1024 * 1024,
+            cacheThreads: 1
+        )
+        _ = await overwriteProxy.registerSource(reregReg, cacheStore: store)
+        let reopenedAfterExtRevoke = try await overwriteProxy.obtainOrCreateSession(for: reregReg, cacheStore: store)
+        #expect(reopenedAfterExtRevoke !== extRevokedSession)
+        #expect(!reopenedAfterExtRevoke.isSessionRevoked)
     }
 }
 

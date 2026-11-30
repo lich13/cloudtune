@@ -1,0 +1,988 @@
+package com.gosu.cloudtune.media
+
+import android.content.Context
+import android.os.Handler
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
+import androidx.media3.decoder.CryptoConfig
+import androidx.media3.decoder.DecoderException
+import androidx.media3.decoder.DecoderInputBuffer
+import androidx.media3.decoder.SimpleDecoder
+import androidx.media3.decoder.SimpleDecoderOutputBuffer
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DecoderAudioRenderer
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import java.nio.ByteOrder
+
+@OptIn(UnstableApi::class)
+class AlacDecoderException : DecoderException {
+    constructor(message: String) : super(message)
+    constructor(message: String, cause: Throwable) : super(message, cause)
+}
+
+data class AlacConfig(
+    val frameLength: Int,
+    val compatibleVersion: Int,
+    val bitDepth: Int,
+    val pb: Int,
+    val mb: Int,
+    val kb: Int,
+    val channels: Int,
+    val maxRun: Int,
+    val maxFrameBytes: Int,
+    val avgBitRate: Int,
+    val sampleRate: Int
+) {
+    val pcmEncoding: Int
+        get() = when (bitDepth) {
+            16 -> C.ENCODING_PCM_16BIT
+            20, 24 -> C.ENCODING_PCM_24BIT
+            32 -> C.ENCODING_PCM_32BIT
+            else -> C.ENCODING_INVALID
+        }
+
+    val outputBytesPerSample: Int
+        get() = when (bitDepth) {
+            16 -> 2
+            20, 24 -> 3
+            32 -> 4
+            else -> 0
+        }
+
+    companion object {
+        const val MAX_FRAME_LENGTH = 65_536
+        const val MAX_CHANNELS = 8
+        const val MAX_SAMPLE_RATE = 384_000
+        private val SUPPORTED_BIT_DEPTHS = intArrayOf(16, 20, 24, 32)
+
+        @OptIn(UnstableApi::class)
+        fun fromFormat(format: Format): AlacConfig? {
+            for (initBytes in format.initializationData) {
+                parse(initBytes, format.sampleRate)?.let { return it }
+            }
+            return null
+        }
+
+        fun parse(bytes: ByteArray, fallbackSampleRate: Int = Format.NO_VALUE): AlacConfig? {
+            val cookieOffset = when {
+                bytes.size >= 36 &&
+                    bytes[4] == 'a'.code.toByte() &&
+                    bytes[5] == 'l'.code.toByte() &&
+                    bytes[6] == 'a'.code.toByte() &&
+                    bytes[7] == 'c'.code.toByte() -> {
+                    val fullBoxVersion = bytes[8].toInt() and 0xFF
+                    if (fullBoxVersion != 0) return null
+                    12
+                }
+                bytes.size >= 24 -> 0
+                else -> return null
+            }
+            if (bytes.size - cookieOffset < 24) return null
+
+            val frameLenLong = readU32BE(bytes, cookieOffset)
+            if (frameLenLong !in 1L..MAX_FRAME_LENGTH.toLong()) return null
+            val compatVersion = bytes[cookieOffset + 4].toInt() and 0xFF
+            if (compatVersion != 0) return null
+            val bitDepth = bytes[cookieOffset + 5].toInt() and 0xFF
+            if (SUPPORTED_BIT_DEPTHS.none { it == bitDepth }) return null
+            val pb = bytes[cookieOffset + 6].toInt() and 0xFF
+            val mb = bytes[cookieOffset + 7].toInt() and 0xFF
+            val kb = bytes[cookieOffset + 8].toInt() and 0xFF
+            if (kb > 31) return null
+            val channels = bytes[cookieOffset + 9].toInt() and 0xFF
+            if (channels !in 1..MAX_CHANNELS) return null
+            val maxRun = readU16BE(bytes, cookieOffset + 10)
+            val maxFrameBytes = readU32BE(bytes, cookieOffset + 12).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val avgBitRate = readU32BE(bytes, cookieOffset + 16).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val rawSampleRate = readU32BE(bytes, cookieOffset + 20)
+            val resolvedSampleRate = when {
+                rawSampleRate in 1L..MAX_SAMPLE_RATE.toLong() -> rawSampleRate.toInt()
+                rawSampleRate == 0L && fallbackSampleRate in 1..MAX_SAMPLE_RATE -> fallbackSampleRate
+                else -> return null
+            }
+            return AlacConfig(
+                frameLength = frameLenLong.toInt(),
+                compatibleVersion = compatVersion,
+                bitDepth = bitDepth,
+                pb = pb,
+                mb = mb,
+                kb = kb,
+                channels = channels,
+                maxRun = maxRun,
+                maxFrameBytes = maxFrameBytes,
+                avgBitRate = avgBitRate,
+                sampleRate = resolvedSampleRate
+            )
+        }
+
+        private fun readU16BE(b: ByteArray, off: Int): Int =
+            ((b[off].toInt() and 0xFF) shl 8) or (b[off + 1].toInt() and 0xFF)
+
+        private fun readU32BE(b: ByteArray, off: Int): Long =
+            (((b[off].toLong() and 0xFFL) shl 24) or
+                ((b[off + 1].toLong() and 0xFFL) shl 16) or
+                ((b[off + 2].toLong() and 0xFFL) shl 8) or
+                (b[off + 3].toLong() and 0xFFL)) and 0xFFFF_FFFFL
+    }
+}
+
+internal class AlacBitReader(
+    private var data: ByteArray = ByteArray(0),
+    private var baseOffset: Int = 0,
+    private var byteLimit: Int = 0
+) {
+    var bitPosition: Long = 0L
+        private set
+    private var totalBits: Long = 0L
+
+    fun reset(bytes: ByteArray, offset: Int, length: Int) {
+        data = bytes
+        baseOffset = offset
+        byteLimit = offset + length
+        bitPosition = 0L
+        totalBits = length.toLong().coerceAtLeast(0L) * 8L
+    }
+
+    val remainingBits: Long
+        get() = totalBits - bitPosition
+
+    fun peek32(): Int {
+        val byteIdx = baseOffset + (bitPosition ushr 3).toInt()
+        val bitOff = (bitPosition and 7L).toInt()
+        val lim = byteLimit
+        val b0 = if (byteIdx < lim) (data[byteIdx].toLong() and 0xFFL) else 0L
+        val b1 = if (byteIdx + 1 < lim) (data[byteIdx + 1].toLong() and 0xFFL) else 0L
+        val b2 = if (byteIdx + 2 < lim) (data[byteIdx + 2].toLong() and 0xFFL) else 0L
+        val b3 = if (byteIdx + 3 < lim) (data[byteIdx + 3].toLong() and 0xFFL) else 0L
+        val b4 = if (byteIdx + 4 < lim) (data[byteIdx + 4].toLong() and 0xFFL) else 0L
+        val acc = (b0 shl 32) or (b1 shl 24) or (b2 shl 16) or (b3 shl 8) or b4
+        return ((acc ushr (8 - bitOff)) and 0xFFFF_FFFFL).toInt()
+    }
+
+    fun peekBits(n: Int): Int {
+        if (n == 0) return 0
+        val w = peek32()
+        return if (n == 32) w else (w ushr (32 - n))
+    }
+
+    fun skipBits(n: Int) {
+        val step = n.toLong()
+        if (n < 0 || bitPosition + step > totalBits) {
+            throw AlacDecoderException("ALAC 比特流意外截断 ($bitPosition + $n > $totalBits)")
+        }
+        bitPosition += step
+    }
+
+    fun skipBytes(byteCount: Int) {
+        if (byteCount < 0) throw AlacDecoderException("无效的 ALAC 跳过字节数: $byteCount")
+        val bits = byteCount.toLong() * 8L
+        if (bitPosition + bits > totalBits) {
+            throw AlacDecoderException("ALAC 元素越界跳过 ($byteCount 字节)")
+        }
+        bitPosition += bits
+    }
+
+    fun readBits(n: Int): Int {
+        if (n == 0) return 0
+        val v = peekBits(n)
+        skipBits(n)
+        return v
+    }
+
+    fun readSignedBits(n: Int): Int = signExtend32(readBits(n), n)
+
+    fun byteAlign() {
+        val rem = (bitPosition and 7L).toInt()
+        if (rem != 0) {
+            skipBits(8 - rem)
+        }
+    }
+
+    companion object {
+        fun signExtend32(value: Int, bits: Int): Int {
+            if (bits >= 32) return value
+            val shift = 32 - bits
+            return (value shl shift) shr shift
+        }
+
+        fun signExtend64(value: Long, bits: Int): Long {
+            if (bits >= 64) return value
+            val shift = 64 - bits
+            return (value shl shift) shr shift
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+class AlacDecoder(
+    val config: AlacConfig
+) : SimpleDecoder<DecoderInputBuffer, SimpleDecoderOutputBuffer, AlacDecoderException>(
+    Array(NUM_BUFFERS) { DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_NORMAL) },
+    arrayOfNulls(NUM_BUFFERS)
+) {
+    private val bitReader = AlacBitReader()
+    private val channelSamples = Array(config.channels) { IntArray(config.frameLength) }
+    private val predU = IntArray(config.frameLength)
+    private val predV = IntArray(config.frameLength)
+    private val shiftU = IntArray(config.frameLength)
+    private val shiftV = IntArray(config.frameLength)
+    private val coefsU = ShortArray(32)
+    private val coefsV = ShortArray(32)
+    private var scratchArray = ByteArray(0)
+
+    init {
+        val maxReasonableBytes = (config.frameLength.toLong() * config.channels.toLong() * 4L + 4096L)
+            .coerceIn(4096L, MAX_INITIAL_INPUT_BUFFER_BYTES.toLong())
+            .toInt()
+        val initialInputBytes = if (config.maxFrameBytes > 0) {
+            minOf(config.maxFrameBytes, maxReasonableBytes)
+        } else {
+            maxReasonableBytes
+        }
+        setInitialInputBufferSize(initialInputBytes)
+    }
+
+    override fun getName(): String = "CloudTuneAlacDecoder"
+
+    override fun createInputBuffer(): DecoderInputBuffer =
+        DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_NORMAL)
+
+    override fun createOutputBuffer(): SimpleDecoderOutputBuffer =
+        SimpleDecoderOutputBuffer(::releaseOutputBuffer)
+
+    override fun createUnexpectedDecodeException(error: Throwable): AlacDecoderException =
+        error as? AlacDecoderException ?: AlacDecoderException("ALAC 解码未预期异常", error)
+
+    override fun decode(
+        inputBuffer: DecoderInputBuffer,
+        outputBuffer: SimpleDecoderOutputBuffer,
+        reset: Boolean
+    ): AlacDecoderException? {
+        if (reset) {
+            coefsU.fill(0)
+            coefsV.fill(0)
+        }
+        if (inputBuffer.isEndOfStream) {
+            outputBuffer.setFlags(C.BUFFER_FLAG_END_OF_STREAM)
+            return null
+        }
+        val inData = inputBuffer.data ?: return AlacDecoderException("ALAC 输入缓冲区为空")
+        val byteLen = inData.remaining()
+        if (byteLen <= 0) {
+            outputBuffer.init(inputBuffer.timeUs, 0)
+            return null
+        }
+
+        val packetBytes: ByteArray
+        val packetOffset: Int
+        if (inData.hasArray()) {
+            packetBytes = inData.array()
+            packetOffset = inData.arrayOffset() + inData.position()
+        } else {
+            if (scratchArray.size < byteLen) {
+                scratchArray = ByteArray(byteLen)
+            }
+            val savedPos = inData.position()
+            inData.get(scratchArray, 0, byteLen)
+            inData.position(savedPos)
+            packetBytes = scratchArray
+            packetOffset = 0
+        }
+
+        return try {
+            val frameSamples = decodePacketIntoChannels(packetBytes, packetOffset, byteLen)
+            val totalOutBytes = frameSamples * config.channels * config.outputBytesPerSample
+            val outBuf = outputBuffer.init(inputBuffer.timeUs, totalOutBytes)
+            outBuf.order(ByteOrder.LITTLE_ENDIAN)
+            writeInterleavedLittleEndianPcm(frameSamples, outBuf)
+            outBuf.position(0)
+            outBuf.limit(totalOutBytes)
+            null
+        } catch (e: AlacDecoderException) {
+            e
+        } catch (t: Throwable) {
+            AlacDecoderException("ALAC 帧解码失败: ${t.message ?: t.javaClass.simpleName}", t)
+        }
+    }
+
+    internal fun decodePacketToPcmBytes(packet: ByteArray, offset: Int = 0, length: Int = packet.size): ByteArray {
+        val frameSamples = decodePacketIntoChannels(packet, offset, length)
+        val totalOutBytes = frameSamples * config.channels * config.outputBytesPerSample
+        val out = ByteArray(totalOutBytes)
+        val bb = java.nio.ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        writeInterleavedLittleEndianPcm(frameSamples, bb)
+        return out
+    }
+
+    private fun decodePacketIntoChannels(packet: ByteArray, offset: Int, length: Int): Int {
+        bitReader.reset(packet, offset, length)
+        var channelCursor = 0
+        var packetSamples = -1
+        var sawEndTag = false
+
+        loop@ while (bitReader.remainingBits >= 3L) {
+            when (val tag = bitReader.readBits(3)) {
+                ID_SCE, ID_LFE -> {
+                    if (channelCursor + 1 > config.channels) {
+                        throw AlacDecoderException("ALAC 单声道元素超出声道上限 (${config.channels})")
+                    }
+                    val n = decodeSingleChannelElement(channelSamples[channelCursor])
+                    if (packetSamples < 0) packetSamples = n
+                    else if (packetSamples != n) throw AlacDecoderException("ALAC 同包元素采样数不一致 ($packetSamples != $n)")
+                    channelCursor += 1
+                }
+                ID_CPE -> {
+                    if (channelCursor + 2 > config.channels) {
+                        throw AlacDecoderException("ALAC 双声道元素超出声道上限 (${config.channels})")
+                    }
+                    val n = decodeChannelPairElement(channelSamples[channelCursor], channelSamples[channelCursor + 1])
+                    if (packetSamples < 0) packetSamples = n
+                    else if (packetSamples != n) throw AlacDecoderException("ALAC 同包元素采样数不一致 ($packetSamples != $n)")
+                    channelCursor += 2
+                }
+                ID_DSE -> {
+                    bitReader.skipBits(4) // elementInstanceTag
+                    val alignFlag = bitReader.readBits(1)
+                    var count = bitReader.readBits(8)
+                    if (count == 255) {
+                        count += bitReader.readBits(8)
+                    }
+                    if (alignFlag != 0) {
+                        bitReader.byteAlign()
+                    }
+                    bitReader.skipBytes(count)
+                }
+                ID_FIL -> {
+                    var count = bitReader.readBits(4)
+                    if (count == 15) {
+                        count += bitReader.readBits(8) - 1
+                    }
+                    bitReader.skipBytes(count)
+                }
+                ID_END -> {
+                    bitReader.byteAlign()
+                    sawEndTag = true
+                    break@loop
+                }
+                else -> throw AlacDecoderException("不支持的 ALAC 语法元素标签: $tag")
+            }
+        }
+
+        if (!sawEndTag) {
+            throw AlacDecoderException("ALAC 数据包缺少 ID_END 终止标记")
+        }
+        if (channelCursor != config.channels) {
+            throw AlacDecoderException("ALAC 解码声道数不匹配 ($channelCursor != ${config.channels})")
+        }
+        return packetSamples.coerceAtLeast(0)
+    }
+
+    private fun decodeSingleChannelElement(dest: IntArray): Int {
+        bitReader.skipBits(4) // elementInstanceTag
+        val unusedHeader = bitReader.readBits(12)
+        if (unusedHeader != 0) throw AlacDecoderException("ALAC SCE 保留头非零: $unusedHeader")
+        val headerFlags = bitReader.readBits(4)
+        val hasSize = (headerFlags ushr 3) and 1
+        val bytesShifted = (headerFlags ushr 1) and 3
+        val escapeFlag = headerFlags and 1
+        if (bytesShifted == 3) throw AlacDecoderException("无效的 ALAC bytesShifted=3")
+        val numSamples = readFrameSampleCount(hasSize)
+
+        if (escapeFlag != 0) {
+            val bd = config.bitDepth
+            for (i in 0 until numSamples) {
+                dest[i] = bitReader.readSignedBits(bd)
+            }
+            return numSamples
+        }
+
+        bitReader.skipBits(16) // mixBits(8) + mixRes(8), unused in SCE/LFE
+        val modeU = bitReader.readBits(4)
+        val denShiftU = bitReader.readBits(4)
+        val pbFactorU = bitReader.readBits(3)
+        val numU = bitReader.readBits(5)
+        if (modeU != 0 && modeU != 15) throw AlacDecoderException("不支持的 ALAC 预测模式: $modeU")
+        for (i in 0 until numU) {
+            coefsU[i] = bitReader.readSignedBits(16).toShort()
+        }
+        if (numSamples == 0) return 0
+
+        val shiftBits = bytesShifted * 8
+        if (shiftBits >= config.bitDepth) {
+            throw AlacDecoderException("ALAC 位移位数非法 ($shiftBits >= ${config.bitDepth})")
+        }
+        if (shiftBits > 0) {
+            for (i in 0 until numSamples) {
+                shiftU[i] = bitReader.readBits(shiftBits)
+            }
+        }
+
+        val chanBits = config.bitDepth - shiftBits
+        dynDecomp(
+            pb = (config.pb * pbFactorU) ushr 2,
+            mb0 = config.mb,
+            kb = config.kb,
+            maxRun = config.maxRun,
+            bitSize = chanBits,
+            numSamples = numSamples,
+            out = predU
+        )
+        if (modeU == 15) {
+            unpcBlock(predU, predU, numSamples, coefsU, 31, chanBits, 0)
+        }
+        unpcBlock(predU, dest, numSamples, coefsU, numU, chanBits, denShiftU)
+
+        if (shiftBits > 0) {
+            val bd = config.bitDepth
+            for (i in 0 until numSamples) {
+                dest[i] = AlacBitReader.signExtend32((dest[i] shl shiftBits) or shiftU[i], bd)
+            }
+        }
+        return numSamples
+    }
+
+    private fun decodeChannelPairElement(destL: IntArray, destR: IntArray): Int {
+        bitReader.skipBits(4) // elementInstanceTag
+        val unusedHeader = bitReader.readBits(12)
+        if (unusedHeader != 0) throw AlacDecoderException("ALAC CPE 保留头非零: $unusedHeader")
+        val headerFlags = bitReader.readBits(4)
+        val hasSize = (headerFlags ushr 3) and 1
+        val bytesShifted = (headerFlags ushr 1) and 3
+        val escapeFlag = headerFlags and 1
+        if (bytesShifted == 3) throw AlacDecoderException("无效的 ALAC bytesShifted=3")
+        val numSamples = readFrameSampleCount(hasSize)
+
+        if (escapeFlag != 0) {
+            val bd = config.bitDepth
+            for (i in 0 until numSamples) {
+                destL[i] = bitReader.readSignedBits(bd)
+                destR[i] = bitReader.readSignedBits(bd)
+            }
+            return numSamples
+        }
+
+        val mixBits = bitReader.readBits(8)
+        val mixRes = bitReader.readSignedBits(8)
+        if (mixRes != 0 && mixBits > 32) {
+            throw AlacDecoderException("无效的 ALAC 立体声混合位宽: $mixBits")
+        }
+
+        val modeU = bitReader.readBits(4)
+        val denShiftU = bitReader.readBits(4)
+        val pbFactorU = bitReader.readBits(3)
+        val numU = bitReader.readBits(5)
+        if (modeU != 0 && modeU != 15) throw AlacDecoderException("不支持的 ALAC U 预测模式: $modeU")
+        for (i in 0 until numU) {
+            coefsU[i] = bitReader.readSignedBits(16).toShort()
+        }
+
+        val modeV = bitReader.readBits(4)
+        val denShiftV = bitReader.readBits(4)
+        val pbFactorV = bitReader.readBits(3)
+        val numV = bitReader.readBits(5)
+        if (modeV != 0 && modeV != 15) throw AlacDecoderException("不支持的 ALAC V 预测模式: $modeV")
+        for (i in 0 until numV) {
+            coefsV[i] = bitReader.readSignedBits(16).toShort()
+        }
+        if (numSamples == 0) return 0
+
+        val shiftBits = bytesShifted * 8
+        if (shiftBits >= config.bitDepth) {
+            throw AlacDecoderException("ALAC 位移位数非法 ($shiftBits >= ${config.bitDepth})")
+        }
+        if (shiftBits > 0) {
+            for (i in 0 until numSamples) {
+                shiftU[i] = bitReader.readBits(shiftBits)
+                shiftV[i] = bitReader.readBits(shiftBits)
+            }
+        }
+
+        val chanBits = config.bitDepth - shiftBits + 1
+        if (chanBits > 32) {
+            throw AlacDecoderException("ALAC 立体声中间位宽超限 ($chanBits > 32)")
+        }
+        dynDecomp(
+            pb = (config.pb * pbFactorU) ushr 2,
+            mb0 = config.mb,
+            kb = config.kb,
+            maxRun = config.maxRun,
+            bitSize = chanBits,
+            numSamples = numSamples,
+            out = predU
+        )
+        if (modeU == 15) {
+            unpcBlock(predU, predU, numSamples, coefsU, 31, chanBits, 0)
+        }
+        unpcBlock(predU, destL, numSamples, coefsU, numU, chanBits, denShiftU)
+
+        dynDecomp(
+            pb = (config.pb * pbFactorV) ushr 2,
+            mb0 = config.mb,
+            kb = config.kb,
+            maxRun = config.maxRun,
+            bitSize = chanBits,
+            numSamples = numSamples,
+            out = predV
+        )
+        if (modeV == 15) {
+            unpcBlock(predV, predV, numSamples, coefsV, 31, chanBits, 0)
+        }
+        unpcBlock(predV, destR, numSamples, coefsV, numV, chanBits, denShiftV)
+
+        unmixStereo(destL, destR, numSamples, mixBits, mixRes, shiftBits)
+        return numSamples
+    }
+
+    private fun readFrameSampleCount(hasSize: Int): Int {
+        if (hasSize == 0) return config.frameLength
+        val raw = bitReader.readBits(32).toLong() and 0xFFFF_FFFFL
+        if (raw > config.frameLength.toLong()) {
+            throw AlacDecoderException("ALAC 帧采样数超过配置上限 ($raw > ${config.frameLength})")
+        }
+        return raw.toInt()
+    }
+
+    private fun dynDecomp(
+        pb: Int,
+        mb0: Int,
+        kb: Int,
+        @Suppress("UNUSED_PARAMETER") maxRun: Int,
+        bitSize: Int,
+        numSamples: Int,
+        out: IntArray
+    ) {
+        var mb = mb0.toLong() and 0xFFFF_FFFFL
+        var zmode = 0
+        var c = 0
+        while (c < numSamples) {
+            val mShift = ((mb ushr QBSHIFT).toInt() + 3) or 1
+            val lg = 31 - Integer.numberOfLeadingZeros(mShift)
+            val k = minOf(lg, kb)
+            val n = dynGet(k, bitSize)
+            val ndecode = n + zmode.toLong()
+            val mag = ((ndecode + 1L) ushr 1).toInt()
+            out[c] = if ((ndecode and 1L) != 0L) -mag else mag
+            c += 1
+
+            if (ndecode > N_MAX_MEAN_CLAMP) {
+                zmode = 0
+                mb = N_MEAN_CLAMP_VAL
+                continue
+            }
+            mb = pb.toLong() * ndecode + mb - ((pb.toLong() * mb) ushr QBSHIFT)
+            zmode = 0
+            if ((mb shl MMULSHIFT) < QB && c < numSamples) {
+                val kz = minOf(
+                    kb,
+                    (Integer.numberOfLeadingZeros(mb.toInt()) - BITOFF) +
+                        ((mb + MOFF) ushr MDENSHIFT).toInt()
+                )
+                val nz = dynGet(kz, 16).toInt()
+                val runEnd = minOf(numSamples.toLong(), c.toLong() + nz.toLong()).toInt()
+                while (c < runEnd) {
+                    out[c] = 0
+                    c += 1
+                }
+                mb = 0L
+                zmode = if (nz < 65_536) 1 else 0
+            }
+        }
+    }
+
+    private fun dynGet(k: Int, maxBits: Int): Long {
+        val next32 = bitReader.peek32()
+        val offs = Integer.numberOfLeadingZeros(next32.inv())
+        if (offs >= MAX_PREFIX) {
+            bitReader.skipBits(MAX_PREFIX)
+            return bitReader.readBits(maxBits).toLong() and 0xFFFF_FFFFL
+        }
+        bitReader.skipBits(offs + 1)
+        if (k > 1) {
+            val m = (1L shl k) - 1L
+            val vTop = bitReader.peekBits(k) ushr 1
+            return if (vTop >= 1) {
+                val vFull = (bitReader.readBits(k).toLong() and 0xFFFF_FFFFL) - 1L
+                offs.toLong() * m + vFull
+            } else {
+                bitReader.skipBits(k - 1)
+                offs.toLong() * m
+            }
+        }
+        return offs.toLong()
+    }
+
+    private fun unpcBlock(
+        pc1: IntArray,
+        out: IntArray,
+        num: Int,
+        coefs: ShortArray,
+        numActive: Int,
+        chanBits: Int,
+        denShift: Int
+    ) {
+        if (num <= 0) return
+        out[0] = AlacBitReader.signExtend32(pc1[0], chanBits)
+        if (num == 1) return
+
+        when (numActive) {
+            0 -> {
+                for (j in 1 until num) {
+                    out[j] = AlacBitReader.signExtend32(pc1[j], chanBits)
+                }
+                return
+            }
+            31 -> {
+                var prev = out[0]
+                for (j in 1 until num) {
+                    prev = AlacBitReader.signExtend32(pc1[j] + prev, chanBits)
+                    out[j] = prev
+                }
+                return
+            }
+        }
+
+        val warmupLimit = minOf(num, numActive + 1)
+        for (j in 1 until warmupLimit) {
+            out[j] = AlacBitReader.signExtend32(pc1[j] + out[j - 1], chanBits)
+        }
+        if (num <= numActive + 1) return
+
+        val half = if (denShift > 0) (1 shl (denShift - 1)) else 0
+        when (numActive) {
+            4 -> unpcOrder4(pc1, out, num, coefs, chanBits, denShift, half)
+            8 -> unpcOrder8(pc1, out, num, coefs, chanBits, denShift, half)
+            else -> unpcGeneral(pc1, out, num, coefs, numActive, chanBits, denShift, half)
+        }
+    }
+
+    private fun unpcOrder4(
+        pc1: IntArray,
+        out: IntArray,
+        num: Int,
+        coefs: ShortArray,
+        chanBits: Int,
+        denShift: Int,
+        half: Int
+    ) {
+        var a0 = coefs[0].toInt()
+        var a1 = coefs[1].toInt()
+        var a2 = coefs[2].toInt()
+        var a3 = coefs[3].toInt()
+        for (j in 5 until num) {
+            val top = out[j - 5]
+            val b0 = top - out[j - 1]
+            val b1 = top - out[j - 2]
+            val b2 = top - out[j - 3]
+            val b3 = top - out[j - 4]
+            val sum1 = (half - a0 * b0 - a1 * b1 - a2 * b2 - a3 * b3) shr denShift
+            val del = pc1[j]
+            var del0 = del
+            val sg = signOf(del)
+            out[j] = AlacBitReader.signExtend32(del + top + sum1, chanBits)
+            if (sg > 0) {
+                var sgn = signOf(b3)
+                a3 = (a3 - sgn).toShort().toInt()
+                del0 -= 1 * ((sgn * b3) shr denShift)
+                if (del0 > 0) {
+                    sgn = signOf(b2)
+                    a2 = (a2 - sgn).toShort().toInt()
+                    del0 -= 2 * ((sgn * b2) shr denShift)
+                    if (del0 > 0) {
+                        sgn = signOf(b1)
+                        a1 = (a1 - sgn).toShort().toInt()
+                        del0 -= 3 * ((sgn * b1) shr denShift)
+                        if (del0 > 0) {
+                            a0 = (a0 - signOf(b0)).toShort().toInt()
+                        }
+                    }
+                }
+            } else if (sg < 0) {
+                var sgn = -signOf(b3)
+                a3 = (a3 - sgn).toShort().toInt()
+                del0 -= 1 * ((sgn * b3) shr denShift)
+                if (del0 < 0) {
+                    sgn = -signOf(b2)
+                    a2 = (a2 - sgn).toShort().toInt()
+                    del0 -= 2 * ((sgn * b2) shr denShift)
+                    if (del0 < 0) {
+                        sgn = -signOf(b1)
+                        a1 = (a1 - sgn).toShort().toInt()
+                        del0 -= 3 * ((sgn * b1) shr denShift)
+                        if (del0 < 0) {
+                            a0 = (a0 + signOf(b0)).toShort().toInt()
+                        }
+                    }
+                }
+            }
+        }
+        coefs[0] = a0.toShort()
+        coefs[1] = a1.toShort()
+        coefs[2] = a2.toShort()
+        coefs[3] = a3.toShort()
+    }
+
+    private fun unpcOrder8(
+        pc1: IntArray,
+        out: IntArray,
+        num: Int,
+        coefs: ShortArray,
+        chanBits: Int,
+        denShift: Int,
+        half: Int
+    ) {
+        unpcGeneral(pc1, out, num, coefs, 8, chanBits, denShift, half)
+    }
+
+    private fun unpcGeneral(
+        pc1: IntArray,
+        out: IntArray,
+        num: Int,
+        coefs: ShortArray,
+        numActive: Int,
+        chanBits: Int,
+        denShift: Int,
+        half: Int
+    ) {
+        val lim = numActive + 1
+        for (j in lim until num) {
+            val top = out[j - lim]
+            var sum1 = 0
+            for (k in 0 until numActive) {
+                sum1 += coefs[k].toInt() * (out[j - 1 - k] - top)
+            }
+            val del = pc1[j]
+            var del0 = del
+            val sg = signOf(del)
+            val predicted = top + ((sum1 + half) shr denShift)
+            out[j] = AlacBitReader.signExtend32(del + predicted, chanBits)
+            if (sg > 0) {
+                for (k in (numActive - 1) downTo 0) {
+                    val dd = top - out[j - 1 - k]
+                    val sgn = signOf(dd)
+                    coefs[k] = (coefs[k].toInt() - sgn).toShort()
+                    del0 -= (numActive - k) * ((sgn * dd) shr denShift)
+                    if (del0 <= 0) break
+                }
+            } else if (sg < 0) {
+                for (k in (numActive - 1) downTo 0) {
+                    val dd = top - out[j - 1 - k]
+                    val sgn = signOf(dd)
+                    coefs[k] = (coefs[k].toInt() + sgn).toShort()
+                    del0 -= (numActive - k) * (((-sgn) * dd) shr denShift)
+                    if (del0 >= 0) break
+                }
+            }
+        }
+    }
+
+    private fun unmixStereo(
+        uAndDestL: IntArray,
+        vAndDestR: IntArray,
+        numSamples: Int,
+        mixBits: Int,
+        mixRes: Int,
+        shiftBits: Int
+    ) {
+        val bd = config.bitDepth
+        if (mixRes != 0) {
+            val mixResLong = mixRes.toLong()
+            for (i in 0 until numSamples) {
+                val u = uAndDestL[i].toLong()
+                val v = vAndDestR[i].toLong()
+                var r = u - ((v * mixResLong) shr mixBits)
+                var l = r + v
+                if (shiftBits > 0) {
+                    l = (l shl shiftBits) or (shiftU[i].toLong() and 0xFFFFL)
+                    r = (r shl shiftBits) or (shiftV[i].toLong() and 0xFFFFL)
+                }
+                uAndDestL[i] = AlacBitReader.signExtend64(l, bd).toInt()
+                vAndDestR[i] = AlacBitReader.signExtend64(r, bd).toInt()
+            }
+        } else {
+            for (i in 0 until numSamples) {
+                var l = uAndDestL[i].toLong()
+                var r = vAndDestR[i].toLong()
+                if (shiftBits > 0) {
+                    l = (l shl shiftBits) or (shiftU[i].toLong() and 0xFFFFL)
+                    r = (r shl shiftBits) or (shiftV[i].toLong() and 0xFFFFL)
+                }
+                uAndDestL[i] = AlacBitReader.signExtend64(l, bd).toInt()
+                vAndDestR[i] = AlacBitReader.signExtend64(r, bd).toInt()
+            }
+        }
+    }
+
+    private fun writeInterleavedLittleEndianPcm(frameSamples: Int, outBuf: java.nio.ByteBuffer) {
+        val numCh = config.channels
+        val srcOrder = ALAC_SRC_CHANNEL_FOR_PCM_SLOT[numCh]
+        when (config.bitDepth) {
+            16 -> {
+                if (numCh == 2) {
+                    val chL = channelSamples[0]
+                    val chR = channelSamples[1]
+                    for (i in 0 until frameSamples) {
+                        outBuf.putShort(chL[i].toShort())
+                        outBuf.putShort(chR[i].toShort())
+                    }
+                } else {
+                    for (i in 0 until frameSamples) {
+                        for (slot in 0 until numCh) {
+                            outBuf.putShort(channelSamples[srcOrder[slot]][i].toShort())
+                        }
+                    }
+                }
+            }
+            20, 24 -> {
+                val leftShift = if (config.bitDepth == 20) 4 else 0
+                if (numCh == 2 && leftShift == 0) {
+                    val chL = channelSamples[0]
+                    val chR = channelSamples[1]
+                    for (i in 0 until frameSamples) {
+                        val sL = chL[i]
+                        outBuf.put((sL and 0xFF).toByte())
+                        outBuf.put(((sL ushr 8) and 0xFF).toByte())
+                        outBuf.put(((sL ushr 16) and 0xFF).toByte())
+                        val sR = chR[i]
+                        outBuf.put((sR and 0xFF).toByte())
+                        outBuf.put(((sR ushr 8) and 0xFF).toByte())
+                        outBuf.put(((sR ushr 16) and 0xFF).toByte())
+                    }
+                } else {
+                    for (i in 0 until frameSamples) {
+                        for (slot in 0 until numCh) {
+                            val s = channelSamples[srcOrder[slot]][i] shl leftShift
+                            outBuf.put((s and 0xFF).toByte())
+                            outBuf.put(((s ushr 8) and 0xFF).toByte())
+                            outBuf.put(((s ushr 16) and 0xFF).toByte())
+                        }
+                    }
+                }
+            }
+            32 -> {
+                for (i in 0 until frameSamples) {
+                    for (slot in 0 until numCh) {
+                        outBuf.putInt(channelSamples[srcOrder[slot]][i])
+                    }
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val NUM_BUFFERS = 8
+        private const val MAX_INITIAL_INPUT_BUFFER_BYTES = 2 * 1024 * 1024
+        private const val ID_SCE = 0
+        private const val ID_CPE = 1
+        private const val ID_LFE = 3
+        private const val ID_DSE = 4
+        private const val ID_FIL = 6
+        private const val ID_END = 7
+
+        private const val QBSHIFT = 9
+        private const val QB = 1L shl QBSHIFT
+        private const val MMULSHIFT = 2
+        private const val MDENSHIFT = QBSHIFT - MMULSHIFT - 1
+        private const val MOFF = 1L shl (MDENSHIFT - 2)
+        private const val BITOFF = 24
+        private const val MAX_PREFIX = 9
+        private const val N_MAX_MEAN_CLAMP = 0xFFFFL
+        private const val N_MEAN_CLAMP_VAL = 0xFFFFL
+
+        /** Maps output PCM channel slot `0 until channels` -> decoded ALAC bitstream channel index. */
+        private val ALAC_SRC_CHANNEL_FOR_PCM_SLOT: Array<IntArray> = arrayOf(
+            intArrayOf(),
+            intArrayOf(0),
+            intArrayOf(0, 1),
+            intArrayOf(1, 2, 0),
+            intArrayOf(1, 2, 0, 3),
+            intArrayOf(1, 2, 0, 3, 4),
+            intArrayOf(1, 2, 0, 5, 3, 4),
+            intArrayOf(1, 2, 0, 6, 3, 4, 5),
+            intArrayOf(3, 4, 0, 7, 5, 6, 1, 2)
+        )
+
+        private fun signOf(v: Int): Int = when {
+            v > 0 -> 1
+            v < 0 -> -1
+            else -> 0
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+class AlacAudioRenderer(
+    context: Context,
+    eventHandler: Handler? = null,
+    eventListener: AudioRendererEventListener? = null,
+    audioSink: AudioSink = DefaultAudioSink.Builder(context.applicationContext)
+        .setEnableFloatOutput(true)
+        .build()
+) : DecoderAudioRenderer<AlacDecoder>(eventHandler, eventListener, audioSink) {
+
+    override fun getName(): String = "CloudTuneAlacAudioRenderer"
+
+    override fun supportsFormatInternal(format: Format): Int {
+        if (!MimeTypes.AUDIO_ALAC.equals(format.sampleMimeType, ignoreCase = true)) {
+            return C.FORMAT_UNSUPPORTED_TYPE
+        }
+        if (format.cryptoType != C.CRYPTO_TYPE_NONE) {
+            return C.FORMAT_UNSUPPORTED_DRM
+        }
+        val cfg = AlacConfig.fromFormat(format) ?: return C.FORMAT_EXCEEDS_CAPABILITIES
+        val pcmFormat = Util.getPcmFormat(cfg.pcmEncoding, cfg.channels, cfg.sampleRate)
+        if (!sinkSupportsFormat(pcmFormat)) {
+            return C.FORMAT_EXCEEDS_CAPABILITIES
+        }
+        return C.FORMAT_HANDLED
+    }
+
+    override fun createDecoder(format: Format, cryptoConfig: CryptoConfig?): AlacDecoder {
+        if (cryptoConfig != null) {
+            throw AlacDecoderException("不支持加密的 ALAC 音频流")
+        }
+        val cfg = AlacConfig.fromFormat(format)
+            ?: throw AlacDecoderException("无效或缺失的 ALACSpecificConfig")
+        return AlacDecoder(cfg)
+    }
+
+    override fun getOutputFormat(decoder: AlacDecoder): Format {
+        val cfg = decoder.config
+        return Util.getPcmFormat(cfg.pcmEncoding, cfg.channels, cfg.sampleRate)
+    }
+}
+
+@OptIn(UnstableApi::class)
+class CloudTuneRenderersFactory(context: Context) : DefaultRenderersFactory(context.applicationContext) {
+    override fun buildAudioRenderers(
+        context: Context,
+        extensionRendererMode: Int,
+        mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean,
+        audioSink: AudioSink,
+        eventHandler: Handler,
+        eventListener: AudioRendererEventListener,
+        out: ArrayList<Renderer>
+    ) {
+        super.buildAudioRenderers(
+            context,
+            extensionRendererMode,
+            mediaCodecSelector,
+            enableDecoderFallback,
+            audioSink,
+            eventHandler,
+            eventListener,
+            out
+        )
+        // Dedicated float-output AudioSink isolated strictly inside AlacAudioRenderer so system
+        // MediaCodecAudioRenderer (24-bit FLAC/WAV/AAC/MP3) keeps its exact unmodified AudioSink.
+        out.add(AlacAudioRenderer(context, eventHandler, eventListener))
+    }
+}

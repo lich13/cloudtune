@@ -884,7 +884,7 @@ package actor StreamProxyServer {
         cacheStoresByAccount[registration.accountHash] = cacheStore
         let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
         if let existing = sessionsByKey[key] {
-            if existing.hasValidBackingOnDisk {
+            if existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
                 existing.updateRegistration(registration)
                 return existing
             }
@@ -903,7 +903,7 @@ package actor StreamProxyServer {
             onEarlyMetadata: onEarlyMetadata
         )
         if let raced = sessionsByKey[key] {
-            if raced.hasValidBackingOnDisk {
+            if raced.hasValidBackingOnDisk && raced.isCompatible(withExpectedSize: registration.expectedSize) {
                 created.revokeAndCancelAll()
                 raced.updateRegistration(registration)
                 return raced
@@ -927,7 +927,14 @@ package actor StreamProxyServer {
         tokenInsertionOrder.append(registration.token)
         cacheStoresByAccount[registration.accountHash] = cacheStore
         let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
-        sessionsByKey[key]?.updateRegistration(registration)
+        if let existing = sessionsByKey[key] {
+            if existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
+                existing.updateRegistration(registration)
+            } else {
+                sessionsByKey.removeValue(forKey: key)
+                existing.revokeAndCancelAll()
+            }
+        }
         evictInactiveSourcesIfNeeded(preservingToken: registration.token)
 
         let encodedName = Cloud189Protocol.sanitizeFileName(registration.fileName)
@@ -945,6 +952,12 @@ package actor StreamProxyServer {
                 idx += 1
                 continue
             }
+            if let reg = sourcesByToken[candidate],
+               let sess = sessionsByKey[Self.sessionKey(accountHash: reg.accountHash, trackId: reg.trackId)],
+               sess.hasActiveActivity {
+                idx += 1
+                continue
+            }
             tokenInsertionOrder.remove(at: idx)
             if let removed = sourcesByToken.removeValue(forKey: candidate) {
                 revokeOrphanedSessionIfNoOtherTokens(accountHash: removed.accountHash, trackId: removed.trackId)
@@ -958,7 +971,8 @@ package actor StreamProxyServer {
         }
         guard !stillReferenced else { return }
         let key = Self.sessionKey(accountHash: accountHash, trackId: trackId)
-        if let sess = sessionsByKey.removeValue(forKey: key) {
+        if let sess = sessionsByKey[key], !sess.hasActiveActivity {
+            sessionsByKey.removeValue(forKey: key)
             sess.revokeAndCancelAll()
         }
     }
@@ -1232,7 +1246,9 @@ package actor StreamProxyServer {
         requestedRange: ParsedByteRange?,
         wantsClose: Bool
     ) async -> (handled: Bool, keepAlive: Bool) {
-        guard let totalSize = session.knownTotalSize, totalSize > 0 else {
+        guard let totalSize = session.knownTotalSize,
+              totalSize > 0,
+              session.knownSupportsRange != nil || session.hasCachedSpan(start: 0, endExclusive: totalSize) else {
             return (false, false)
         }
         let mime = Cloud189Protocol.guessMimeType(for: source.fileName)
@@ -1510,6 +1526,9 @@ package actor StreamProxyServer {
                 return ok && !wantsClose
             }
 
+            let upstreamContentLength = opened.headers["content-length"]
+                .flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+
             let resolvedStart: UInt64
             var resolvedEnd: UInt64?
             var expectedResponseBytes: UInt64?
@@ -1536,8 +1555,7 @@ package actor StreamProxyServer {
                     expectedResponseBytes = clampedEnd - cr.start + 1
                 } else {
                     resolvedEnd = requestedRange.end
-                    expectedResponseBytes = opened.headers["content-length"]
-                        .flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                    expectedResponseBytes = upstreamContentLength
                 }
             } else {
                 guard opened.statusCode == 200 || opened.statusCode == 206 else {
@@ -1555,28 +1573,32 @@ package actor StreamProxyServer {
                         resolvedEnd = clampedEnd
                         expectedResponseBytes = isHead && requestedRange == nil ? nil : (clampedEnd - cr.start + 1)
                     } else {
-                        resolvedEnd = requestedRange?.end
-                        expectedResponseBytes = opened.headers["content-length"]
-                            .flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                        let clampedLen: UInt64? = {
+                            guard let cl = upstreamContentLength else { return nil }
+                            if let reqEnd = requestedRange?.end {
+                                return min(cl, reqEnd + 1)
+                            }
+                            return cl
+                        }()
+                        expectedResponseBytes = isHead && requestedRange == nil ? nil : clampedLen
+                        resolvedEnd = clampedLen.flatMap { $0 > 0 ? ($0 - 1) : nil }
                     }
                 } else {
-                    let cl = opened.headers["content-length"]
-                        .flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                    expectedResponseBytes = cl
-                    resolvedEnd = cl.flatMap { $0 > 0 ? ($0 - 1) : nil }
+                    expectedResponseBytes = upstreamContentLength
+                    resolvedEnd = upstreamContentLength.flatMap { $0 > 0 ? ($0 - 1) : nil }
                 }
             }
 
             let mime = Cloud189Protocol.guessMimeType(for: source.fileName)
-            let fullLength = RangeHeaderValidator.extractFullAssetLength(
+            let upstreamFullLength = RangeHeaderValidator.extractFullAssetLength(
                 statusCode: opened.statusCode,
                 requestHadRange: upstreamInitialRange != nil,
                 contentRangeHeader: opened.headers["content-range"],
                 contentLengthHeader: opened.headers["content-length"]
-            ) ?? (source.expectedSize > 0 ? source.expectedSize : nil)
-
-            try? session.applyUpstreamMetadata(
-                totalSize: fullLength,
+            )
+            let initialValidator = opened.validator
+            var directEpoch = try? session.applyUpstreamMetadata(
+                totalSize: upstreamFullLength,
                 supportsRange: opened.supportsRange,
                 validator: opened.validator
             )
@@ -1584,7 +1606,7 @@ package actor StreamProxyServer {
             let formattedContentRange: String?
             if opened.statusCode == 206 {
                 if let end = resolvedEnd {
-                    let totalText = fullLength.map(String.init) ?? "*"
+                    let totalText = upstreamFullLength.map(String.init) ?? "*"
                     formattedContentRange = "bytes \(resolvedStart)-\(end)/\(totalText)"
                 } else {
                     formattedContentRange = opened.headers["content-range"]
@@ -1595,9 +1617,10 @@ package actor StreamProxyServer {
 
             if isHead {
                 if requestedRange == nil {
+                    let headLength = upstreamFullLength ?? (source.expectedSize > 0 ? source.expectedSize : nil)
                     var headResp = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\n\(connHdr)\r\n"
-                    if let fullLength {
-                        headResp += "Content-Length: \(fullLength)\r\n"
+                    if let headLength {
+                        headResp += "Content-Length: \(headLength)\r\n"
                     }
                     headResp += "\r\n"
                     let ok = await writeSocketAsync(clientFD, Data(headResp.utf8))
@@ -1607,8 +1630,6 @@ package actor StreamProxyServer {
                 var headResp = "\(headStatus)\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\n\(connHdr)\r\n"
                 if let expectedResponseBytes {
                     headResp += "Content-Length: \(expectedResponseBytes)\r\n"
-                } else if let cl = opened.headers["content-length"] {
-                    headResp += "Content-Length: \(cl)\r\n"
                 }
                 if let formattedContentRange {
                     headResp += "Content-Range: \(formattedContentRange)\r\n"
@@ -1618,16 +1639,12 @@ package actor StreamProxyServer {
                 return ok && !wantsClose
             }
 
-            let canKeepAliveAfterBody = !wantsClose && (expectedResponseBytes != nil || (opened.statusCode == 200 && fullLength != nil))
+            let canKeepAliveAfterBody = !wantsClose && expectedResponseBytes != nil
             let effectiveConnHdr = canKeepAliveAfterBody ? connHdr : "Connection: close"
             let statusLine = opened.statusCode == 206 ? "HTTP/1.1 206 Partial Content" : "HTTP/1.1 200 OK"
             var respHeader = "\(statusLine)\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\n\(effectiveConnHdr)\r\n"
             if let expectedResponseBytes {
                 respHeader += "Content-Length: \(expectedResponseBytes)\r\n"
-            } else if let cl = opened.headers["content-length"] {
-                respHeader += "Content-Length: \(cl)\r\n"
-            } else if opened.statusCode == 200, let fullLength {
-                respHeader += "Content-Length: \(fullLength)\r\n"
             }
             if let formattedContentRange {
                 respHeader += "Content-Range: \(formattedContentRange)\r\n"
@@ -1674,13 +1691,13 @@ package actor StreamProxyServer {
                         if !conn.isRevoked, await isSourceStillRegistered(token: source.token, accountHash: source.accountHash) {
                             if isTinyProbe {
                                 // Tiny 2-byte probe records metadata without triggering early audio parse
-                                _ = try? session.applyUpstreamMetadata(
-                                    totalSize: fullLength,
+                                directEpoch = try? session.applyUpstreamMetadata(
+                                    totalSize: upstreamFullLength,
                                     supportsRange: opened.supportsRange,
                                     validator: opened.validator
                                 )
-                            } else {
-                                try? session.recordDirectStreamChunk(slice, at: resolvedStart + delivered)
+                            } else if let directEpoch {
+                                try? session.recordDirectStreamChunk(slice, at: resolvedStart + delivered, expectedEpoch: directEpoch)
                                 if isFinalChunk && resolvedStart == 0 {
                                     await session.flushPendingEarlyMetadata(forceFinal: true)
                                 }
@@ -1741,6 +1758,24 @@ package actor StreamProxyServer {
                             statusCode: nextOpened.statusCode,
                             contentRangeHeader: nextOpened.headers["content-range"]
                         )
+                        if delivered > 0,
+                           let initVal = initialValidator,
+                           let nextVal = nextOpened.validator,
+                           !initVal.matches(nextVal) {
+                            streamCompletedCleanly = false
+                            break streamLoop
+                        }
+                        let nextUpstreamFull = RangeHeaderValidator.extractFullAssetLength(
+                            statusCode: nextOpened.statusCode,
+                            requestHadRange: true,
+                            contentRangeHeader: nextOpened.headers["content-range"],
+                            contentLengthHeader: nextOpened.headers["content-length"]
+                        )
+                        directEpoch = try? session.applyUpstreamMetadata(
+                            totalSize: nextUpstreamFull,
+                            supportsRange: nextOpened.supportsRange,
+                            validator: nextOpened.validator
+                        )
                         opened = nextOpened
                     } catch {
                         streamCompletedCleanly = false
@@ -1749,6 +1784,9 @@ package actor StreamProxyServer {
                 }
             }
 
+            if streamCompletedCleanly && opened.statusCode == 200 && expectedResponseBytes == nil && resolvedStart == 0 && !isTinyProbe {
+                await session.finalizeDirectStreamAtEOF(finalBytes: delivered, expectedEpoch: directEpoch)
+            }
             if resolvedStart == 0 && !isTinyProbe && !conn.isRevoked && !Task.isCancelled {
                 await session.flushPendingEarlyMetadata(forceFinal: streamCompletedCleanly)
             }

@@ -3518,8 +3518,15 @@ class CloudTuneAppRuntime(
                         cacheLimitBytes = committedSettings.cacheLimitBytes,
                         cacheThreads = committedSettings.cacheThreads
                     )
-                    val session = withContext(ioDispatcher) { server.obtainOrCreateSession(reg, cm) }
-                    session.startNextTrackPrefetch()
+                    var prefetchSession: MediaCacheSession? = null
+                    try {
+                        val session = withContext(ioDispatcher) {
+                            server.obtainOrCreateSession(reg, cm).also { prefetchSession = it }
+                        }
+                        session.startNextTrackPrefetch()
+                    } finally {
+                        prefetchSession?.deactivateIfIdle()
+                    }
                 } else {
                     transferEngine.downloadTrackToCache(
                         track = next,

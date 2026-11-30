@@ -19,6 +19,7 @@ import java.nio.file.Files
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlinx.coroutines.cancel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -613,5 +614,182 @@ class MediaAndLyricsTest {
         val activeIdx = requireNotNull(fixtureDoc.activeLineIndex(fixture.currentTimeSeconds))
         assertTrue(fixtureDoc.lines[activeIdx].primaryText.isNotEmpty())
         assertNotNull(fixtureDoc.lines[activeIdx].secondaryText)
+    }
+
+    @Test
+    fun verifyCloudTuneCacheDataSourceMedia3EofOutOfRangeAndBoundedLengthContract() {
+        val tempDir = Files.createTempDirectory("cloudtune-ds-contract").toFile()
+        val upstreamSocket = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val assetBytes = ByteArray(1024) { ((it * 13 + 7) and 0xFF).toByte() }
+        val serverThread = Thread {
+            while (!upstreamSocket.isClosed) {
+                val client = runCatching { upstreamSocket.accept() }.getOrNull() ?: break
+                Thread {
+                    client.use { s ->
+                        val reader = s.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                        var rangeHdr: String? = null
+                        while (true) {
+                            val line = reader.readLine() ?: return@use
+                            if (line.isEmpty()) break
+                            if (line.lowercase(java.util.Locale.US).startsWith("range:")) {
+                                rangeHdr = line.substringAfter(':').trim()
+                            }
+                        }
+                        val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                        val resolved = parsed?.resolve(assetBytes.size.toLong()) ?: (0L to (assetBytes.size - 1).toLong())
+                        val slice = assetBytes.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                        val out = s.getOutputStream()
+                        val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                            "Accept-Ranges: bytes\r\n" +
+                            "Content-Range: bytes ${resolved.first}-${resolved.second}/${assetBytes.size}\r\n" +
+                            "Content-Length: ${slice.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.ISO_8859_1))
+                        out.write(slice)
+                        out.flush()
+                    }
+                }.start()
+            }
+        }.apply { isDaemon = true; start() }
+
+        val rt = com.gosu.cloudtune.ui.CloudTuneAppRuntime(
+            accountStore = com.gosu.cloudtune.data.AccountStore(tempDir),
+            credentialStore = null,
+            enableLiveLoops = true
+        )
+        try {
+            val acct = "ds-user@example.invalid"
+            val acctHash = Cloud189Protocol.accountBucketHash(acct)
+            rt.isAuthenticated = true
+            rt.accountName = acct
+            rt.accountStorageKey = acct
+            val srv = requireNotNull(rt.streamServer)
+            val cm = CacheManager(File(tempDir, "ds-cache"))
+
+            // Helper to test all 4 Media3 DataSource.open/read contract invariants on any cloudtune:// URI
+            fun assertMedia3DataSourceContract(uriString: String) {
+                val uri = android.net.Uri.parse(uriString)
+                val total = assetBytes.size.toLong()
+                val scratch = ByteArray(1024)
+
+                // (a) position == total (unbounded) -> open() returns 0L, read() returns C.RESULT_END_OF_INPUT
+                val dsExactUnbounded = com.gosu.cloudtune.media.CloudTuneCacheDataSource(rt)
+                assertEquals(
+                    0L,
+                    dsExactUnbounded.open(
+                        androidx.media3.datasource.DataSpec.Builder()
+                            .setUri(uri)
+                            .setPosition(total)
+                            .setLength(androidx.media3.common.C.LENGTH_UNSET.toLong())
+                            .build()
+                    )
+                )
+                assertEquals(androidx.media3.common.C.RESULT_END_OF_INPUT, dsExactUnbounded.read(scratch, 0, 64))
+                dsExactUnbounded.close()
+
+                // (b) position == total (bounded length = 256) -> open() returns 256L, read() returns C.RESULT_END_OF_INPUT
+                val dsExactBounded = com.gosu.cloudtune.media.CloudTuneCacheDataSource(rt)
+                assertEquals(
+                    256L,
+                    dsExactBounded.open(
+                        androidx.media3.datasource.DataSpec.Builder()
+                            .setUri(uri)
+                            .setPosition(total)
+                            .setLength(256L)
+                            .build()
+                    )
+                )
+                assertEquals(androidx.media3.common.C.RESULT_END_OF_INPUT, dsExactBounded.read(scratch, 0, 64))
+                dsExactBounded.close()
+
+                // (c) position > total -> open() throws DataSourceException(ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+                val dsBeyond = com.gosu.cloudtune.media.CloudTuneCacheDataSource(rt)
+                val thrown = runCatching {
+                    dsBeyond.open(
+                        androidx.media3.datasource.DataSpec.Builder()
+                            .setUri(uri)
+                            .setPosition(total + 1L)
+                            .setLength(androidx.media3.common.C.LENGTH_UNSET.toLong())
+                            .build()
+                    )
+                }.exceptionOrNull()
+                dsBeyond.close()
+                assertTrue("Expected DataSourceException, got $thrown", thrown is androidx.media3.datasource.DataSourceException)
+                assertEquals(
+                    androidx.media3.common.PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+                    (thrown as androidx.media3.datasource.DataSourceException).reason
+                )
+
+                // (d) Bounded request crossing EOF (position = total - 100, length = 500) -> open() returns 500L, reads 100 bytes then EOF
+                val dsCrossing = com.gosu.cloudtune.media.CloudTuneCacheDataSource(rt)
+                assertEquals(
+                    500L,
+                    dsCrossing.open(
+                        androidx.media3.datasource.DataSpec.Builder()
+                            .setUri(uri)
+                            .setPosition(total - 100L)
+                            .setLength(500L)
+                            .build()
+                    )
+                )
+                val out = ByteArrayOutputStream()
+                while (true) {
+                    val n = dsCrossing.read(scratch, 0, scratch.size)
+                    if (n == androidx.media3.common.C.RESULT_END_OF_INPUT) break
+                    assertTrue(n > 0)
+                    out.write(scratch, 0, n)
+                }
+                dsCrossing.close()
+                org.junit.Assert.assertArrayEquals(
+                    assetBytes.copyOfRange((total - 100L).toInt(), total.toInt()),
+                    out.toByteArray()
+                )
+            }
+
+            // Branch 1: Live MediaCacheSession (incomplete cache)
+            val sessionUri = srv.registerInProcessSource(
+                StreamSourceRegistration(
+                    token = "tok-live-ds",
+                    accountHash = acctHash,
+                    trackId = "track-live-ds",
+                    remoteUrl = "http://127.0.0.1:${upstreamSocket.localPort}/asset.flac",
+                    cacheDestination = cm.cacheFile("track-live-ds", "asset.flac"),
+                    expectedSize = assetBytes.size.toLong(),
+                    fileName = "asset.flac",
+                    cacheLimitBytes = 16L * 1024 * 1024,
+                    cacheThreads = 2
+                ),
+                cm
+            )
+            assertMedia3DataSourceContract(sessionUri)
+
+            // Branch 2: Completed local cache file
+            val cachedDest = cm.cacheFile("track-cached-ds", "cached.flac").apply {
+                parentFile?.mkdirs()
+                writeBytes(assetBytes)
+            }
+            cm.recordCompletedFile("track-cached-ds", cachedDest, assetBytes.size.toLong(), 16L * 1024 * 1024)
+            val cachedUri = srv.registerInProcessSource(
+                StreamSourceRegistration(
+                    token = "tok-cached-ds",
+                    accountHash = acctHash,
+                    trackId = "track-cached-ds",
+                    remoteUrl = "http://127.0.0.1:${upstreamSocket.localPort}/cached.flac",
+                    cacheDestination = cachedDest,
+                    expectedSize = assetBytes.size.toLong(),
+                    fileName = "cached.flac",
+                    cacheLimitBytes = 16L * 1024 * 1024,
+                    cacheThreads = 2
+                ),
+                cm
+            )
+            assertMedia3DataSourceContract(cachedUri)
+        } finally {
+            rt.streamServer?.close()
+            rt.scope.cancel()
+            runCatching { upstreamSocket.close() }
+            serverThread.join(1000L)
+            tempDir.deleteRecursively()
+        }
     }
 }

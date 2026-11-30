@@ -683,16 +683,27 @@ public final class CloudTuneViewModel {
             let pane = BrowserPaneState(breadcrumbs: fixture.breadcrumbs, payload: fixture.browser)
             vm.cloudBrowser = pane
             vm.videoBrowser = pane
-            vm.tracks = fixture.libraryTracks
-            let active = fixture.libraryTracks.first { $0.id == fixture.nowPlaying.trackId }
+            var seededTracks = fixture.libraryTracks
+            let fixtureArtist = fixture.nowPlaying.artist.trimmedNilIfEmpty
+            let fixtureAlbum = fixture.nowPlaying.album.trimmedNilIfEmpty
+            if let idx = seededTracks.firstIndex(where: { $0.id == fixture.nowPlaying.trackId }) {
+                if let fixtureArtist { seededTracks[idx].artist = fixtureArtist }
+                if let fixtureAlbum { seededTracks[idx].album = fixtureAlbum }
+            }
+            vm.tracks = seededTracks
+            var active = seededTracks.first { $0.id == fixture.nowPlaying.trackId }
                 ?? fixture.browser.audioFiles.first { $0.id == fixture.nowPlaying.trackId }
+            if active?.id == fixture.nowPlaying.trackId {
+                if let fixtureArtist { active?.artist = fixtureArtist }
+                if let fixtureAlbum { active?.album = fixtureAlbum }
+            }
             vm.activeTrack = active
             vm.currentTrackId = fixture.nowPlaying.trackId
             vm.shuffle = fixture.nowPlaying.shuffle
-            vm.shuffleOrderIds = fixture.libraryTracks.map(\.id)
+            vm.shuffleOrderIds = seededTracks.map(\.id)
             vm.loopMode = fixture.nowPlaying.loopMode
-            vm.upNextQueue = Array(fixture.libraryTracks.filter { $0.id != fixture.nowPlaying.trackId }.prefix(2))
-            vm.recentlyPlayedTracks = Array(fixture.libraryTracks.suffix(2))
+            vm.upNextQueue = Array(seededTracks.filter { $0.id != fixture.nowPlaying.trackId }.prefix(2))
+            vm.recentlyPlayedTracks = Array(seededTracks.suffix(2))
             vm.nowPlayingMetadata = NowPlayingMetadata(
                 title: fixture.nowPlaying.title,
                 artist: fixture.nowPlaying.artist,
@@ -3833,6 +3844,7 @@ public final class CloudTuneViewModel {
                 )
                 let session = try await streamServer.obtainOrCreateSession(for: reg, cacheStore: capturedStore)
                 await session.startNextTrackPrefetch()
+                await session.deactivateIfIdle()
             } else {
                 _ = try await self.transferEngine.downloadTrackToCache(
                     track: next,

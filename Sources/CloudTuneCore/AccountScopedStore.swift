@@ -402,25 +402,40 @@ package actor AccountScopedStore {
                 }
                 let tempName = ".cloudtune-export-\(UUID().uuidString.lowercased()).tmp"
                 let tempURL = coordinatedURL.deletingLastPathComponent().appendingPathComponent(tempName, isDirectory: false)
+                let singleStagedURL: URL? = (consumeSingleStagedFile && partURLs.count == 1) ? partURLs[0] : nil
+                var linkedSingleFileDirectly = false
+                var movedSingleFileDirectly = false
+                var exportedSuccessfully = false
                 defer {
-                    try? fm.removeItem(at: tempURL)
+                    if movedSingleFileDirectly && !exportedSuccessfully, let singleStagedURL {
+                        if fm.fileExists(atPath: tempURL.path) && !fm.fileExists(atPath: singleStagedURL.path) {
+                            try? fm.moveItem(at: tempURL, to: singleStagedURL)
+                        }
+                    }
+                    if movedSingleFileDirectly && !exportedSuccessfully,
+                       let singleStagedURL,
+                       !fm.fileExists(atPath: singleStagedURL.path) {
+                        // Preserve tempURL if rollback to singleStagedURL failed so staged bytes are not destroyed.
+                    } else {
+                        try? fm.removeItem(at: tempURL)
+                    }
                 }
 
-                var movedSingleFileDirectly = false
-                if consumeSingleStagedFile, partURLs.count == 1 {
-                    let singleURL = partURLs[0]
+                if let singleURL = singleStagedURL {
                     if let attrs = try? fm.attributesOfItem(atPath: singleURL.path),
                        let rawSize = attrs[.size] as? NSNumber {
                         let diskSize = rawSize.uint64Value
                         if expectedTotalBytes == nil || expectedTotalBytes == 0 || diskSize == expectedTotalBytes {
-                            if (try? fm.moveItem(at: singleURL, to: tempURL)) != nil {
+                            if (try? fm.linkItem(at: singleURL, to: tempURL)) != nil {
+                                linkedSingleFileDirectly = true
+                            } else if (try? fm.moveItem(at: singleURL, to: tempURL)) != nil {
                                 movedSingleFileDirectly = true
                             }
                         }
                     }
                 }
 
-                if !movedSingleFileDirectly {
+                if !linkedSingleFileDirectly && !movedSingleFileDirectly {
                     guard fm.createFile(atPath: tempURL.path, contents: nil) else {
                         throw CloudTuneError.exportPermissionRevoked("无法在导出目录中创建临时文件")
                     }
@@ -457,7 +472,6 @@ package actor AccountScopedStore {
                         )
                     }
                 } else if cancellationToken.isCancelled {
-                    try? fm.moveItem(at: tempURL, to: partURLs[0])
                     throw CancellationError()
                 }
 
@@ -469,6 +483,10 @@ package actor AccountScopedStore {
                     _ = try fm.replaceItemAt(coordinatedURL, withItemAt: tempURL)
                 } else {
                     try fm.moveItem(at: tempURL, to: coordinatedURL)
+                }
+                exportedSuccessfully = true
+                if linkedSingleFileDirectly, let singleStagedURL {
+                    try? fm.removeItem(at: singleStagedURL)
                 }
             } catch {
                 writeError = error

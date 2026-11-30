@@ -16,10 +16,12 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.FileDataSource
@@ -1325,54 +1327,75 @@ class CloudTuneCacheDataSource(
         val cached = cm.existingCachedFile(reg.trackId)
         if (cached != null && cached.isFile && cached.length() > 0L) {
             val raf = RandomAccessFile(cached, "r")
-            val fileLen = raf.length()
-            if (dataSpec.position >= fileLen) {
-                raf.close()
-                throw IOException("读取偏移超出本地缓存长度")
+            val fileLen = try {
+                raf.length()
+            } catch (t: Throwable) {
+                runCatching { raf.close() }
+                throw if (t is IOException) t else IOException(t.message ?: "读取本地缓存长度失败", t)
             }
-            raf.seek(dataSpec.position)
+            if (dataSpec.position < 0L || dataSpec.position > fileLen) {
+                runCatching { raf.close() }
+                throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+            }
+            try {
+                raf.seek(dataSpec.position)
+            } catch (t: Throwable) {
+                runCatching { raf.close() }
+                throw if (t is IOException) t else IOException(t.message ?: "定位本地缓存失败", t)
+            }
             localFileRaf = raf
             cursorOffset = dataSpec.position
-            val len = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-                minOf(dataSpec.length, fileLen - dataSpec.position)
+            val actualReadable = (fileLen - dataSpec.position).coerceAtLeast(0L)
+            val internalCap = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                minOf(dataSpec.length, actualReadable)
             } else {
-                fileLen - dataSpec.position
+                actualReadable
             }
-            endOffsetExclusive = dataSpec.position + len
+            endOffsetExclusive = dataSpec.position + internalCap
             opened = true
             transferStarted(dataSpec)
-            return len
+            return if (dataSpec.length != C.LENGTH_UNSET.toLong()) dataSpec.length else actualReadable
         }
 
+        if (dataSpec.position < 0L) {
+            throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+        }
         session.attachReader(dataSpec.position)
         activeSession = session
         try {
             if (session.knownTotalSize == null || session.knownSupportsRange == null) {
                 session.ensureMetadataProbedBlocking()
             }
-            if (dataSpec.position > 0L && session.knownSupportsRange == false) {
+            val total = session.knownTotalSize
+            if (total != null && dataSpec.position > total) {
+                throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+            }
+            if (dataSpec.position > 0L && session.knownSupportsRange == false && (total == null || dataSpec.position < total)) {
                 throw IOException("上游不支持非零偏移拖动")
             }
-            val total = session.knownTotalSize ?: reg.expectedSize.takeIf { it > 0L }
-            if (total != null && dataSpec.position >= total) {
-                throw IOException("读取偏移超出媒体总长")
-            }
             cursorOffset = dataSpec.position
-            val resolvedLen: Long = when {
-                dataSpec.length != C.LENGTH_UNSET.toLong() -> {
-                    if (total != null) minOf(dataSpec.length, total - dataSpec.position) else dataSpec.length
+            val boundedEnd = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                if (Long.MAX_VALUE - dataSpec.position < dataSpec.length) {
+                    Long.MAX_VALUE
+                } else {
+                    dataSpec.position + dataSpec.length
                 }
-                total != null -> total - dataSpec.position
-                else -> C.LENGTH_UNSET.toLong()
-            }
-            endOffsetExclusive = if (resolvedLen != C.LENGTH_UNSET.toLong()) {
-                dataSpec.position + resolvedLen
             } else {
-                total
+                null
+            }
+            endOffsetExclusive = when {
+                boundedEnd != null && total != null -> minOf(boundedEnd, total)
+                boundedEnd != null -> boundedEnd
+                else -> total
+            }
+            val returnLen: Long = when {
+                dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
+                total != null -> (total - dataSpec.position).coerceAtLeast(0L)
+                else -> C.LENGTH_UNSET.toLong()
             }
             opened = true
             transferStarted(dataSpec)
-            return resolvedLen
+            return returnLen
         } catch (t: Throwable) {
             activeSession = null
             session.detachReader()

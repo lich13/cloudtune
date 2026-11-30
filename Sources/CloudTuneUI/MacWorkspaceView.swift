@@ -901,7 +901,11 @@ package struct MacWorkspaceView: View {
                     .width(min: 220, ideal: 340)
 
                     TableColumn("歌手", value: \.artistSortKey) { track in
-                        Text(track.displayArtist ?? "—")
+                        let isCurrent = track.id == viewModel.currentTrackId
+                        let artistText = (isCurrent ? viewModel.nowPlayingMetadata?.artist?.trimmedNilIfEmpty : nil)
+                            ?? track.displayArtist
+                            ?? "—"
+                        Text(artistText)
                             .font(.system(size: 12.5))
                             .foregroundStyle(palette.inkSecondary)
                             .lineLimit(1)

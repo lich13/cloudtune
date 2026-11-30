@@ -2990,6 +2990,507 @@ struct CloudTuneCoreTests {
         }
         return mp3
     }
+
+    @Test
+    func storageEpochIsolationStagedExportRollbackSizeConflictSparseQuotaIdleOversizedAndPrefetchDeactivation() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cloudtune-fix10-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // 1) Storage epoch isolation: stale concurrent v1 slice MUST NOT write or register intervals after v2 ETag reset
+        let v1Asset = Data(repeating: 0x11, count: 1_200_000)
+        let v2Asset = Data((0..<1_200_000).map { UInt8(($0 * 37 + 13) & 0xFF) })
+        let useV2Box = LockedBox(false)
+        let v1SliceGate = CoreAsyncGate()
+        let v1EnteredBox = LockedBox(false)
+        let epochStore = try CacheStore(cacheDirectory: root.appendingPathComponent("epoch-cache", isDirectory: true))
+        let epochSem = GlobalTransferSemaphore(maxPermits: 8)
+        let epochFetcher = MockUpstreamFetcher { _, rangeHdr in
+            let parsed = rangeHdr.flatMap { RangeHeaderValidator.parseRequestRange($0) }
+            let isV2 = useV2Box.withValue { $0 }
+            let sourceData = isV2 ? v2Asset : v1Asset
+            let etag = isV2 ? "\"v2\"" : "\"v1\""
+            let resolved = parsed?.resolve(totalLength: UInt64(sourceData.count))
+                ?? (start: 0, end: UInt64(sourceData.count - 1))
+            let slice = sourceData.subdata(in: Int(resolved.start)..<(Int(resolved.end) + 1))
+            if !isV2 && resolved.start == 0 && slice.count > 1 {
+                return (
+                    206,
+                    [
+                        "content-range": "bytes \(resolved.start)-\(resolved.end)/\(sourceData.count)",
+                        "content-length": "\(slice.count)",
+                        "etag": etag
+                    ],
+                    AsyncThrowingStream { cont in
+                        let _ = Task<Void, Never> {
+                            cont.yield(slice.prefix(65_536))
+                            v1EnteredBox.withValue { $0 = true }
+                            await v1SliceGate.enterAndWaitIfClosed()
+                            cont.yield(slice.dropFirst(65_536))
+                            cont.finish()
+                        }
+                    }
+                )
+            }
+            return (
+                206,
+                [
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/\(sourceData.count)",
+                    "content-length": "\(slice.count)",
+                    "etag": etag
+                ],
+                AsyncThrowingStream { cont in
+                    cont.yield(slice)
+                    cont.finish()
+                }
+            )
+        }
+        let epochReg = StreamSourceRegistration(
+            accountHash: "acctEpoch",
+            trackId: "track-epoch",
+            remoteURL: URL(string: "https://cdn.example.invalid/epoch.flac")!,
+            cacheDestinationURL: await epochStore.cacheFileURL(trackId: "track-epoch", originalFileName: "epoch.flac"),
+            expectedSize: UInt64(v2Asset.count),
+            fileName: "epoch.flac",
+            cacheLimitBytes: 64 * 1024 * 1024,
+            cacheThreads: 1
+        )
+        let epochSession = try await MediaCacheSession(
+            registration: epochReg,
+            cacheStore: epochStore,
+            semaphore: epochSem,
+            fetcher: epochFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        epochSession.attachReader(initialOffset: 0)
+        let headTask = Task<Data, Error> {
+            try await epochSession.readThroughSession(at: 0, maxLength: 65_536)
+        }
+        _ = try await headTask.value
+        for _ in 0..<50 {
+            if v1EnteredBox.withValue({ $0 }) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let oldEpoch = epochSession.currentStorageEpoch
+        // Switch upstream to v2; reading offset 600_000 triggers v2 ETag reset while v1 [0, 524288) slice is still paused mid-body!
+        useV2Box.withValue { $0 = true }
+        let midChunk = try await epochSession.readThroughSession(at: 600_000, maxLength: 65_536)
+        #expect(midChunk == v2Asset.subdata(in: 600_000..<665_536))
+        #expect(epochSession.currentStorageEpoch > oldEpoch)
+        // Direct stale-epoch write MUST throw and leave intervals untouched
+        #expect(throws: Error.self) {
+            try epochSession.recordDirectStreamChunk(Data(repeating: 0xEE, count: 4096), at: 200_000, expectedEpoch: oldEpoch)
+        }
+        #expect(!epochSession.hasCachedSpan(start: 200_000, endExclusive: 204_096))
+        // Release paused v1 slice: it catches StaleStorageEpochError, restarts from 0 against v2, and completes pure v2!
+        await v1SliceGate.open()
+        var fullV2Read = Data()
+        var readCur: UInt64 = 0
+        while readCur < UInt64(v2Asset.count) {
+            let ch = try await epochSession.readThroughSession(at: readCur, maxLength: 131_072)
+            if ch.isEmpty { break }
+            fullV2Read.append(ch)
+            readCur += UInt64(ch.count)
+        }
+        epochSession.detachReader()
+        #expect(fullV2Read == v2Asset)
+        for _ in 0..<40 {
+            if await epochStore.existingCachedFile(trackId: "track-epoch") != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let promotedEpochURL = try #require(await epochStore.existingCachedFile(trackId: "track-epoch"))
+        #expect(try Data(contentsOf: promotedEpochURL) == v2Asset)
+        epochSession.revokeAndCancelAll()
+
+        // 2) Single-file staged export failure (target is directory OR immutable file) MUST preserve partURLs[0]
+        let expStore = try AccountScopedStore(rootDirectory: root.appendingPathComponent("acct-exp", isDirectory: true))
+        let stagingDir = root.appendingPathComponent("staging-exp", isDirectory: true)
+        let exportDestDir = root.appendingPathComponent("dest-exp", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: exportDestDir, withIntermediateDirectories: true)
+        let stagedSingle = stagingDir.appendingPathComponent("single-complete.part")
+        let stagedBytes = Data((0..<98_304).map { UInt8(($0 * 7 + 1) & 0xFF) })
+        try stagedBytes.write(to: stagedSingle, options: .atomic)
+        // Colliding directory at target leaf forces export failure
+        let collidingDir = exportDestDir.appendingPathComponent("song.flac", isDirectory: true)
+        try FileManager.default.createDirectory(at: collidingDir, withIntermediateDirectories: true)
+        await #expect(throws: Error.self) {
+            _ = try await expStore.exportStagedParts(
+                partURLs: [stagedSingle],
+                expectedTotalBytes: UInt64(stagedBytes.count),
+                relativeSubpath: "song.flac",
+                explicitDirectoryURL: exportDestDir,
+                consumeSingleStagedFile: true,
+                for: "acct-exp-user"
+            )
+        }
+        #expect(FileManager.default.fileExists(atPath: stagedSingle.path))
+        #expect(try Data(contentsOf: stagedSingle) == stagedBytes)
+        // Also test UF_IMMUTABLE existing target file causing replaceItemAt to throw
+        let lockedLeaf = exportDestDir.appendingPathComponent("locked.flac", isDirectory: false)
+        try Data("old".utf8).write(to: lockedLeaf)
+        _ = Darwin.chflags(lockedLeaf.path, UInt32(UF_IMMUTABLE))
+        defer { _ = Darwin.chflags(lockedLeaf.path, 0) }
+        await #expect(throws: Error.self) {
+            _ = try await expStore.exportStagedParts(
+                partURLs: [stagedSingle],
+                expectedTotalBytes: UInt64(stagedBytes.count),
+                relativeSubpath: "locked.flac",
+                explicitDirectoryURL: exportDestDir,
+                consumeSingleStagedFile: true,
+                for: "acct-exp-user"
+            )
+        }
+        #expect(FileManager.default.fileExists(atPath: stagedSingle.path))
+        #expect(try Data(contentsOf: stagedSingle) == stagedBytes)
+
+        // 3) Persisted resume & updateRegistration with conflicting expectedSize resets stale intervals/payload and re-probes
+        let conflictStore = try CacheStore(cacheDirectory: root.appendingPathComponent("conflict-cache", isDirectory: true))
+        let oldConflictDir = await conflictStore.markSessionActive(trackId: "track-size-chg", countsTowardQuota: true)
+        try FileManager.default.createDirectory(at: oldConflictDir, withIntermediateDirectories: true)
+        try Data(repeating: 0x99, count: 131_072).write(to: oldConflictDir.appendingPathComponent("payload.part"))
+        var staleSpans = DisjointByteIntervals()
+        staleSpans.insert(start: 0, endExclusive: 131_072)
+        let staleMeta = MediaCacheSessionMetadata(
+            trackId: "track-size-chg",
+            fileName: "remaster.flac",
+            totalSize: 1_100_000,
+            supportsRange: true,
+            validator: AssetVersionValidator(etag: "\"old-size\"", lastModified: nil),
+            lastAccessedMs: 10,
+            countsTowardQuota: true,
+            isOversizedBlockPool: false,
+            intervals: staleSpans
+        )
+        try JSONEncoder().encode(staleMeta).write(to: oldConflictDir.appendingPathComponent("session.json"))
+        let newSizedAsset = Data((0..<1_350_000).map { UInt8(($0 * 23 + 5) & 0xFF) })
+        let sizeProbeCount = LockedBox(0)
+        let sizeFetcher = MockUpstreamFetcher { _, rangeHdr in
+            if rangeHdr == "bytes=0-0" {
+                sizeProbeCount.withValue { $0 += 1 }
+            }
+            let parsed = rangeHdr.flatMap { RangeHeaderValidator.parseRequestRange($0) }
+            let resolved = parsed?.resolve(totalLength: UInt64(newSizedAsset.count))
+                ?? (start: 0, end: UInt64(newSizedAsset.count - 1))
+            let slice = newSizedAsset.subdata(in: Int(resolved.start)..<(Int(resolved.end) + 1))
+            return (
+                206,
+                [
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/\(newSizedAsset.count)",
+                    "content-length": "\(slice.count)",
+                    "etag": "\"new-size\""
+                ],
+                AsyncThrowingStream { cont in
+                    cont.yield(slice)
+                    cont.finish()
+                }
+            )
+        }
+        let newSizeReg = StreamSourceRegistration(
+            accountHash: "acctChg",
+            trackId: "track-size-chg",
+            remoteURL: URL(string: "https://cdn.example.invalid/remaster-v2.flac")!,
+            cacheDestinationURL: await conflictStore.cacheFileURL(trackId: "track-size-chg", originalFileName: "remaster.flac"),
+            expectedSize: UInt64(newSizedAsset.count),
+            fileName: "remaster.flac",
+            cacheLimitBytes: 64 * 1024 * 1024,
+            cacheThreads: 4
+        )
+        let resumedChgSession = try await MediaCacheSession(
+            registration: newSizeReg,
+            cacheStore: conflictStore,
+            semaphore: epochSem,
+            fetcher: sizeFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        #expect(resumedChgSession.currentCoveredIntervals.isEmpty)
+        #expect(resumedChgSession.knownTotalSize == nil)
+        try await resumedChgSession.ensureMetadataProbed()
+        #expect(sizeProbeCount.withValue { $0 } == 1)
+        #expect(resumedChgSession.knownTotalSize == UInt64(newSizedAsset.count))
+        try resumedChgSession.recordDirectStreamChunk(Data(repeating: 0x77, count: 32_768), at: 0, expectedEpoch: resumedChgSession.currentStorageEpoch)
+        #expect(!resumedChgSession.currentCoveredIntervals.isEmpty)
+        // Now trigger updateRegistration with a third expectedSize -> must wipe intervals & force re-probe!
+        let thirdReg = StreamSourceRegistration(
+            accountHash: "acctChg",
+            trackId: "track-size-chg",
+            remoteURL: URL(string: "https://cdn.example.invalid/remaster-v3.flac")!,
+            cacheDestinationURL: await conflictStore.cacheFileURL(trackId: "track-size-chg", originalFileName: "remaster.flac"),
+            expectedSize: 1_500_000,
+            fileName: "remaster.flac",
+            cacheLimitBytes: 64 * 1024 * 1024,
+            cacheThreads: 4
+        )
+        resumedChgSession.updateRegistration(thirdReg)
+        #expect(resumedChgSession.currentCoveredIntervals.isEmpty)
+        #expect(resumedChgSession.knownTotalSize == nil)
+        #expect(resumedChgSession.knownSupportsRange == nil)
+        resumedChgSession.revokeAndCancelAll()
+
+        // 4) StreamProxyServer direct 200 OK without Content-Length omits Content-Length, sends Connection: close, and never corrupts framing when actual bytes != expectedSize
+        let actualBody = Data((0..<74_500).map { UInt8(($0 * 11 + 3) & 0xFF) })
+        let clLessFetcher = MockUpstreamFetcher { _, _ in
+            (
+                200,
+                [:], // Missing Content-Length!
+                AsyncThrowingStream { cont in
+                    cont.yield(actualBody.prefix(30_000))
+                    cont.yield(actualBody.dropFirst(30_000))
+                    cont.finish()
+                }
+            )
+        }
+        let clLessStore = try CacheStore(cacheDirectory: root.appendingPathComponent("clless-cache", isDirectory: true))
+        let clLessProxy = try StreamProxyServer(semaphore: epochSem, fetcher: clLessFetcher)
+        let clLessURL = await clLessProxy.registerSource(
+            StreamSourceRegistration(
+                token: "tok-clless",
+                accountHash: "acctCl",
+                trackId: "track-clless",
+                remoteURL: URL(string: "https://cdn.example.invalid/clless.mp3")!,
+                cacheDestinationURL: await clLessStore.cacheFileURL(trackId: "track-clless", originalFileName: "clless.mp3"),
+                expectedSize: 120_000, // Stale library size != 74_500!
+                fileName: "clless.mp3",
+                cacheLimitBytes: 64 * 1024 * 1024,
+                cacheThreads: 2
+            ),
+            cacheStore: clLessStore
+        )
+        let rawWire = try Self.fetchRawHTTPWireResponse(url: clLessURL)
+        let headerSep = try #require(rawWire.range(of: Data("\r\n\r\n".utf8)))
+        let headerString = String(decoding: rawWire[..<headerSep.lowerBound], as: UTF8.self).lowercased()
+        let wireBody = rawWire.subdata(in: headerSep.upperBound..<rawWire.count)
+        #expect(headerString.contains("200 ok"))
+        #expect(!headerString.contains("content-length:"))
+        #expect(headerString.contains("connection: close"))
+        #expect(wireBody == actualBody)
+        await clLessProxy.shutdown()
+
+        // 5) Sparse payload.part restart scan charges intervals.totalCoveredBytes (not logical st_size) + purges idle oversized pool
+        let sparseCacheDir = root.appendingPathComponent("sparse-cache", isDirectory: true)
+        do {
+            let storeInit = try CacheStore(cacheDirectory: sparseCacheDir)
+            let songURL = await storeInit.cacheFileURL(trackId: "keep-song", originalFileName: "keep.flac")
+            let songData = Data(repeating: 0x5A, count: 2_000_000)
+            try songData.write(to: songURL)
+            _ = try await storeInit.recordCompletedFile(trackId: "keep-song", fileURL: songURL, sizeBytes: UInt64(songData.count), limitBytes: 10 * 1024 * 1024)
+
+            let sparseDir = await storeInit.markSessionActive(trackId: "sparse-m4a", countsTowardQuota: true)
+            try FileManager.default.createDirectory(at: sparseDir, withIntermediateDirectories: true)
+            let sparsePayload = sparseDir.appendingPathComponent("payload.part")
+            FileManager.default.createFile(atPath: sparsePayload.path, contents: nil)
+            let fh = try FileHandle(forUpdating: sparsePayload)
+            try fh.write(contentsOf: Data(repeating: 0x21, count: 65_536))
+            try fh.seek(toOffset: 30 * 1024 * 1024) // 30 MiB sparse jump!
+            try fh.write(contentsOf: Data(repeating: 0x22, count: 65_536))
+            try fh.close()
+            var sparseIntervals = DisjointByteIntervals()
+            sparseIntervals.insert(start: 0, endExclusive: 65_536)
+            sparseIntervals.insert(start: 30 * 1024 * 1024, endExclusive: 30 * 1024 * 1024 + 65_536)
+            let sparseMeta = MediaCacheSessionMetadata(
+                trackId: "sparse-m4a",
+                fileName: "sparse.m4a",
+                totalSize: 30 * 1024 * 1024 + 65_536,
+                supportsRange: true,
+                validator: nil,
+                lastAccessedMs: 500,
+                countsTowardQuota: true,
+                isOversizedBlockPool: false,
+                intervals: sparseIntervals
+            )
+            try JSONEncoder().encode(sparseMeta).write(to: sparseDir.appendingPathComponent("session.json"))
+
+            // Seed an orphaned oversized video session on disk before restart
+            let overDir = await storeInit.markSessionActive(trackId: "idle-big-vid", countsTowardQuota: false)
+            try FileManager.default.createDirectory(at: overDir, withIntermediateDirectories: true)
+            try Data(repeating: 0x33, count: 262_144).write(to: overDir.appendingPathComponent("block-000000.bin"))
+            let overMeta = MediaCacheSessionMetadata(
+                trackId: "idle-big-vid",
+                fileName: "movie.mp4",
+                totalSize: 500 * 1024 * 1024,
+                supportsRange: true,
+                validator: nil,
+                lastAccessedMs: 500,
+                countsTowardQuota: false,
+                isOversizedBlockPool: true,
+                intervals: DisjointByteIntervals(intervals: [ByteInterval(start: 0, endExclusive: 262_144)])
+            )
+            try JSONEncoder().encode(overMeta).write(to: overDir.appendingPathComponent("session.json"))
+        }
+        let restartedStore = try CacheStore(cacheDirectory: sparseCacheDir)
+        #expect(await restartedStore.usageBytes() == UInt64(2_000_000 + 131_072))
+        let idleVidDir = await restartedStore.sessionDirectoryURL(for: "idle-big-vid")
+        #expect(!FileManager.default.fileExists(atPath: idleVidDir.path))
+        _ = try await restartedStore.pruneToLimit(limitBytes: 8 * 1024 * 1024)
+        #expect(await restartedStore.existingCachedFile(trackId: "keep-song") != nil)
+
+        // 6) Oversized video session detachReader immediately deletes 4 MiB block-*.bin files; prefetch marks session inactive on finish & reactivates on attachReader
+        let liveVidSession = try await MediaCacheSession(
+            registration: StreamSourceRegistration(
+                accountHash: "acctVid2",
+                trackId: "live-big-vid",
+                remoteURL: URL(string: "https://cdn.example.invalid/live.mp4")!,
+                cacheDestinationURL: await restartedStore.cacheFileURL(trackId: "live-big-vid", originalFileName: "live.mp4"),
+                expectedSize: 40 * 1024 * 1024,
+                fileName: "live.mp4",
+                cacheLimitBytes: 16 * 1024 * 1024,
+                cacheThreads: 2
+            ),
+            cacheStore: restartedStore,
+            semaphore: epochSem,
+            fetcher: sizeFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        liveVidSession.attachReader(initialOffset: 0)
+        _ = try await liveVidSession.readThroughSession(at: 0, maxLength: 65_536, windowCapEnd: 65_536)
+        #expect(liveVidSession.residentOversizedBlockCount >= 1)
+        liveVidSession.detachReader()
+        #expect(liveVidSession.residentOversizedBlockCount == 0)
+        let liveVidDir = await restartedStore.sessionDirectoryURL(for: "live-big-vid")
+        for _ in 0..<30 {
+            if !FileManager.default.fileExists(atPath: liveVidDir.path) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!FileManager.default.fileExists(atPath: liveVidDir.path))
+        liveVidSession.revokeAndCancelAll()
+
+        // Prefetch deactivation & attachReader reactivation (28 MiB > 16 MiB window + 8 MiB tail threshold so prefetch stays incomplete at 16 MiB)
+        let bigPrefetchTotal: UInt64 = 28 * 1024 * 1024
+        let pfFetcher = MockUpstreamFetcher { _, rangeHdr in
+            let parsed = rangeHdr.flatMap { RangeHeaderValidator.parseRequestRange($0) }
+            let resolved = parsed?.resolve(totalLength: bigPrefetchTotal) ?? (start: 0, end: bigPrefetchTotal - 1)
+            let len = Int(resolved.end - resolved.start + 1)
+            return (
+                206,
+                [
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/\(bigPrefetchTotal)",
+                    "content-length": "\(len)"
+                ],
+                AsyncThrowingStream { cont in
+                    cont.yield(Data(repeating: 0x44, count: len))
+                    cont.finish()
+                }
+            )
+        }
+        let pfStore = try CacheStore(cacheDirectory: root.appendingPathComponent("pf-cache", isDirectory: true))
+        let pfSongURL = await pfStore.cacheFileURL(trackId: "pf-keep-song", originalFileName: "keep.flac")
+        try Data(repeating: 0x66, count: 4_000_000).write(to: pfSongURL)
+        _ = try await pfStore.recordCompletedFile(trackId: "pf-keep-song", fileURL: pfSongURL, sizeBytes: 4_000_000, limitBytes: 32 * 1024 * 1024)
+        let pfSession = try await MediaCacheSession(
+            registration: StreamSourceRegistration(
+                accountHash: "acctPf",
+                trackId: "pf-skipped",
+                remoteURL: URL(string: "https://cdn.example.invalid/pf.flac")!,
+                cacheDestinationURL: await pfStore.cacheFileURL(trackId: "pf-skipped", originalFileName: "pf.flac"),
+                expectedSize: bigPrefetchTotal,
+                fileName: "pf.flac",
+                cacheLimitBytes: 32 * 1024 * 1024,
+                cacheThreads: 2
+            ),
+            cacheStore: pfStore,
+            semaphore: epochSem,
+            fetcher: pfFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        await pfSession.startNextTrackPrefetch()
+        // Prefetch cached 16 MiB window (< 24 MiB total) and exited with activeReaderCount == 0 -> must be INACTIVE!
+        #expect(await pfStore.isSessionActive(trackId: "pf-skipped") == false)
+        pfSession.attachReader(initialOffset: 0)
+        for _ in 0..<30 {
+            if await pfStore.isSessionActive(trackId: "pf-skipped") { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await pfStore.isSessionActive(trackId: "pf-skipped") == true)
+        pfSession.detachReader()
+        for _ in 0..<30 {
+            if !(await pfStore.isSessionActive(trackId: "pf-skipped")) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await pfStore.isSessionActive(trackId: "pf-skipped") == false)
+        // Pruning to 6 MiB must evict the inactive 16 MiB skipped prefetch session and KEEP the 4 MiB completed song!
+        _ = try await pfStore.pruneToLimit(limitBytes: 6 * 1024 * 1024)
+        #expect(await pfStore.existingCachedFile(trackId: "pf-keep-song") != nil)
+        #expect(await pfStore.hasIncompleteSession(trackId: "pf-skipped") == false)
+        pfSession.revokeAndCancelAll()
+    }
+
+    private static func fetchRawHTTPWireResponse(url: URL) throws -> Data {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw CloudTuneError.storageError("socket failed") }
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(url.port ?? 80).bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let connRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connRes == 0 else { throw CloudTuneError.storageError("connect failed") }
+        let reqText = "GET \(url.path) HTTP/1.1\r\nHost: 127.0.0.1:\(url.port ?? 80)\r\nConnection: keep-alive\r\n\r\n"
+        try reqText.utf8CString.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let count = raw.count - 1
+            var sent = 0
+            while sent < count {
+                let n = Darwin.send(fd, base.advanced(by: sent), count - sent, 0)
+                if n <= 0 { throw CloudTuneError.storageError("send failed") }
+                sent += n
+            }
+        }
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n <= 0 { break }
+            out.append(buf, count: n)
+        }
+        return out
+    }
+}
+
+private actor CoreAsyncGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func enterAndWaitIfClosed() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { cont in
+            if isOpen {
+                cont.resume()
+            } else {
+                waiters.append(cont)
+            }
+        }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for w in pending {
+            w.resume()
+        }
+    }
 }
 
 private final class LockedBox<T>: @unchecked Sendable {

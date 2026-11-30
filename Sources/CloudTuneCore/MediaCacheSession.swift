@@ -77,6 +77,8 @@ package final class MediaCacheSession: @unchecked Sendable {
         let continuation: CheckedContinuation<Void, Error>
     }
 
+    private struct StaleStorageEpochError: Error {}
+
     private let lock = NSLock()
     private let sidecarLock = NSLock()
     private var storageRWLock = pthread_rwlock_t()
@@ -85,6 +87,7 @@ package final class MediaCacheSession: @unchecked Sendable {
     private let metadataURL: URL
 
     private var remoteURL: URL
+    private var registeredExpectedSize: UInt64
     private var cacheThreads: Int
     private var payloadFD: Int32 = -1
     private var promotedFD: Int32 = -1
@@ -94,6 +97,8 @@ package final class MediaCacheSession: @unchecked Sendable {
     private var isRevoked = false
     private var eofReachedForUnknownTotal = false
 
+    private var storageEpoch: UInt64 = 0
+    private var activityTransitionSeq: UInt64 = 0
     private var intervals = DisjointByteIntervals()
     private var residentBlockAccessSeq: [UInt64: UInt64] = [:]
     private var blockAccessClock: UInt64 = 0
@@ -149,6 +154,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         self.trackId = registration.trackId
         self.fileName = registration.fileName
         self.remoteURL = registration.remoteURL
+        self.registeredExpectedSize = registration.expectedSize
         self.cacheDestinationURL = registration.cacheDestinationURL
         self.cacheLimitBytes = registration.cacheLimitBytes
         self.cacheThreads = max(1, min(registration.cacheThreads, AccountSettings.maxCacheThreads))
@@ -168,9 +174,6 @@ package final class MediaCacheSession: @unchecked Sendable {
         )
         self.isOversizedBlockPool = initialOversized
         self.countsTowardQuota = !initialOversized
-        if registration.expectedSize > 0 {
-            self.totalSize = registration.expectedSize
-        }
 
         let dirURL = await cacheStore.markSessionActive(
             trackId: registration.trackId,
@@ -181,21 +184,47 @@ package final class MediaCacheSession: @unchecked Sendable {
         self.metadataURL = dirURL.appendingPathComponent("session.json", isDirectory: false)
         try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
 
+        var hadConflictingSavedSize = false
         if let raw = try? Data(contentsOf: metadataURL),
            let saved = try? JSONDecoder().decode(MediaCacheSessionMetadata.self, from: raw),
            saved.trackId == registration.trackId {
-            if let savedTotal = saved.totalSize, savedTotal > 0 {
-                self.totalSize = savedTotal
+            if let savedTotal = saved.totalSize, savedTotal > 0,
+               registration.expectedSize > 0,
+               savedTotal != registration.expectedSize {
+                hadConflictingSavedSize = true
+            } else {
+                if let savedTotal = saved.totalSize, savedTotal > 0 {
+                    self.totalSize = savedTotal
+                }
+                self.supportsRange = saved.supportsRange
+                self.validator = saved.validator
+                self.isOversizedBlockPool = Self.shouldUseOversizedBlockPool(
+                    fileName: registration.fileName,
+                    totalSize: self.totalSize ?? (registration.expectedSize > 0 ? registration.expectedSize : nil),
+                    cacheLimitBytes: registration.cacheLimitBytes
+                )
+                self.countsTowardQuota = !self.isOversizedBlockPool
+                self.intervals = saved.intervals
             }
-            self.supportsRange = saved.supportsRange
-            self.validator = saved.validator
-            self.isOversizedBlockPool = Self.shouldUseOversizedBlockPool(
-                fileName: registration.fileName,
-                totalSize: self.totalSize,
-                cacheLimitBytes: registration.cacheLimitBytes
+        }
+
+        if hadConflictingSavedSize {
+            try? FileManager.default.removeItem(at: metadataURL)
+            Self.removeOversizedBlockFiles(in: dirURL)
+            try? FileManager.default.removeItem(at: payloadURL)
+        }
+        if self.countsTowardQuota != (!initialOversized) {
+            _ = await cacheStore.markSessionActive(
+                trackId: registration.trackId,
+                countsTowardQuota: self.countsTowardQuota
             )
-            self.countsTowardQuota = !self.isOversizedBlockPool
-            self.intervals = saved.intervals
+        } else if hadConflictingSavedSize && self.countsTowardQuota {
+            _ = await cacheStore.reserveSessionBytes(
+                trackId: registration.trackId,
+                allocatedBytes: 0,
+                limitBytes: registration.cacheLimitBytes,
+                countsTowardQuota: true
+            )
         }
 
         if self.isOversizedBlockPool {
@@ -241,6 +270,36 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     package var isSessionRevoked: Bool {
         lock.withLock { isRevoked }
+    }
+
+    package var currentStorageEpoch: UInt64 {
+        lock.withLock { storageEpoch }
+    }
+
+    package var hasActiveActivity: Bool {
+        lock.withLock { !isRevoked && (activeReaderCount > 0 || isPrefetching) }
+    }
+
+    package func isCompatible(withExpectedSize expectedSize: UInt64) -> Bool {
+        lock.withLock {
+            if isRevoked { return false }
+            if isPromoted, expectedSize > 0, let known = totalSize, known > 0, known != expectedSize {
+                return false
+            }
+            return true
+        }
+    }
+
+    private static func removeOversizedBlockFiles(in dirURL: URL) {
+        guard let children = try? FileManager.default.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for url in children {
+            let name = url.lastPathComponent
+            if (name.hasPrefix("block-") && name.hasSuffix(".bin")) || name.hasSuffix(".tmp") {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     package var hasValidBackingOnDisk: Bool {
@@ -293,9 +352,137 @@ package final class MediaCacheSession: @unchecked Sendable {
     }
 
     package func updateRegistration(_ registration: StreamSourceRegistration) {
-        lock.withLock {
-            self.remoteURL = registration.remoteURL
-            self.cacheThreads = max(1, min(registration.cacheThreads, AccountSettings.maxCacheThreads))
+        let clampedThreads = max(1, min(registration.cacheThreads, AccountSettings.maxCacheThreads))
+        let fastHandled: Bool = lock.withLock {
+            if isRevoked || isPromoted {
+                self.remoteURL = registration.remoteURL
+                self.cacheThreads = clampedThreads
+                self.registeredExpectedSize = registration.expectedSize
+                return true
+            }
+            let incomingExp = registration.expectedSize
+            let sizeConflict = incomingExp > 0 && (
+                (totalSize != nil && totalSize! > 0 && totalSize! != incomingExp) ||
+                (registeredExpectedSize > 0 && registeredExpectedSize != incomingExp && !intervals.isEmpty)
+            )
+            if !sizeConflict {
+                self.remoteURL = registration.remoteURL
+                self.cacheThreads = clampedThreads
+                self.registeredExpectedSize = incomingExp
+                return true
+            }
+            return false
+        }
+        if fastHandled { return }
+
+        var tasksToCancel: [Task<Void, Never>] = []
+        var waitersToWake: [ReaderWaiter] = []
+        var newCountsTowardQuota = true
+        var didReset = false
+
+        withStorageWriteLock {
+            var closeOldPayloadFD: Int32 = -1
+            var reopenPayload = false
+            var shouldTruncateExisting = false
+            lock.withLock {
+                self.remoteURL = registration.remoteURL
+                self.cacheThreads = clampedThreads
+                let incomingExp = registration.expectedSize
+                let sizeConflict = !isRevoked && !isPromoted && incomingExp > 0 && (
+                    (totalSize != nil && totalSize! > 0 && totalSize! != incomingExp) ||
+                    (registeredExpectedSize > 0 && registeredExpectedSize != incomingExp && !intervals.isEmpty)
+                )
+                self.registeredExpectedSize = incomingExp
+                guard sizeConflict else { return }
+
+                didReset = true
+                storageEpoch &+= 1
+                totalSize = nil
+                supportsRange = nil
+                validator = nil
+                intervals = DisjointByteIntervals()
+                residentBlockAccessSeq.removeAll()
+                eofReachedForUnknownTotal = false
+                tailWarmupScheduled = false
+                lastReservedQuotaBytes = 0
+                dirtySidecarBytes = 0
+                mutationSeq &+= 1
+                didAttemptInitialHeaderPass = false
+                nextEarlyMetadataThreshold = Self.earlyMetadataInitialBytes
+                lastEmittedMetadata = nil
+                earlyMetadataComplete = !Cloud189Protocol.isAudioFile(fileName) || onEarlyMetadata == nil
+
+                pendingWindowSlices.removeAll()
+                tasksToCancel.append(contentsOf: activeWindowWorkers.values)
+                activeWindowWorkers.removeAll()
+                waitersToWake = Array(waiters.values)
+                waiters.removeAll()
+
+                let wantOversized = Self.shouldUseOversizedBlockPool(
+                    fileName: fileName,
+                    totalSize: incomingExp > 0 ? incomingExp : nil,
+                    cacheLimitBytes: cacheLimitBytes
+                )
+                if wantOversized && !isOversizedBlockPool {
+                    isOversizedBlockPool = true
+                    countsTowardQuota = false
+                    closeOldPayloadFD = payloadFD
+                    payloadFD = -1
+                } else if !wantOversized && isOversizedBlockPool {
+                    isOversizedBlockPool = false
+                    countsTowardQuota = true
+                    reopenPayload = true
+                } else if !isOversizedBlockPool {
+                    shouldTruncateExisting = true
+                }
+                newCountsTowardQuota = countsTowardQuota
+            }
+            guard didReset else { return }
+            if closeOldPayloadFD >= 0 {
+                _ = Darwin.close(closeOldPayloadFD)
+                try? FileManager.default.removeItem(at: payloadURL)
+            }
+            Self.removeOversizedBlockFiles(in: sessionDirURL)
+            try? FileManager.default.removeItem(at: metadataURL)
+            if reopenPayload {
+                try? FileManager.default.createDirectory(at: sessionDirURL, withIntermediateDirectories: true)
+                let newFD = Darwin.open(payloadURL.path, O_CREAT | O_RDWR | O_TRUNC, S_IRUSR | S_IWUSR)
+                if newFD >= 0 {
+                    let closeDup = lock.withLock { () -> Bool in
+                        if !isRevoked && payloadFD < 0 && !isOversizedBlockPool {
+                            payloadFD = newFD
+                            return false
+                        }
+                        return true
+                    }
+                    if closeDup { _ = Darwin.close(newFD) }
+                }
+            } else if shouldTruncateExisting {
+                let fd = lock.withLock { payloadFD }
+                if fd >= 0 {
+                    _ = Darwin.ftruncate(fd, 0)
+                }
+            }
+        }
+
+        for t in tasksToCancel {
+            t.cancel()
+        }
+        for w in waitersToWake {
+            w.continuation.resume(returning: ())
+        }
+        if didReset {
+            let store = cacheStore
+            let tid = trackId
+            let limit = cacheLimitBytes
+            let counts = newCountsTowardQuota
+            Task {
+                if counts {
+                    _ = await store.reserveSessionBytes(trackId: tid, allocatedBytes: 0, limitBytes: limit, countsTowardQuota: true)
+                } else {
+                    _ = await store.markSessionActive(trackId: tid, countsTowardQuota: false)
+                }
+            }
         }
     }
 
@@ -304,17 +491,50 @@ package final class MediaCacheSession: @unchecked Sendable {
         Task { await semaphore.promoteOwner(key, to: .activeStreamWindow) }
     }
 
+    private func purgeOversizedPoolIfIdleOrRevoked() -> [Task<Void, Never>] {
+        var cancelled: [Task<Void, Never>] = []
+        withStorageWriteLock {
+            let shouldPurge: Bool = lock.withLock {
+                guard isOversizedBlockPool, (isRevoked || (activeReaderCount == 0 && !isPrefetching)) else {
+                    return false
+                }
+                storageEpoch &+= 1
+                intervals = DisjointByteIntervals()
+                residentBlockAccessSeq.removeAll()
+                pendingWindowSlices.removeAll()
+                cancelled.append(contentsOf: inFlightSlices.values)
+                inFlightSlices.removeAll()
+                cancelled.append(contentsOf: activeWindowWorkers.values)
+                activeWindowWorkers.removeAll()
+                if let seq = sequentialFallbackTask {
+                    cancelled.append(seq)
+                    sequentialFallbackTask = nil
+                }
+                mutationSeq &+= 1
+                return true
+            }
+            if shouldPurge {
+                Self.removeOversizedBlockFiles(in: sessionDirURL)
+                try? FileManager.default.removeItem(at: metadataURL)
+            }
+        }
+        return cancelled
+    }
+
     package func revokeAndCancelAll() {
         var waitersToFail: [ReaderWaiter] = []
         var tasksToCancel: [Task<Void, Never>] = []
         var earlyTask: Task<Void, Never>?
         var shouldClearStatus = false
+        var wasOversized = false
 
         lock.withLock {
             guard !isRevoked else { return }
             isRevoked = true
             isPrefetching = false
             activeReaderCount = 0
+            activityTransitionSeq &+= 1
+            wasOversized = isOversizedBlockPool
             waitersToFail = Array(waiters.values)
             waiters.removeAll()
             tasksToCancel.append(contentsOf: inFlightSlices.values)
@@ -339,19 +559,27 @@ package final class MediaCacheSession: @unchecked Sendable {
             t.cancel()
         }
         earlyTask?.cancel()
-        persistMetadataIfNeeded(force: true)
+        if wasOversized {
+            for t in purgeOversizedPoolIfIdleOrRevoked() {
+                t.cancel()
+            }
+        } else {
+            persistMetadataIfNeeded(force: true)
+        }
         closeFDs()
 
-        let allocated = lock.withLock { isPromoted ? UInt64(0) : intervals.totalCoveredBytes }
+        let (allocated, seq) = lock.withLock {
+            (isPromoted ? UInt64(0) : intervals.totalCoveredBytes, activityTransitionSeq)
+        }
         let store = cacheStore
         let tid = trackId
         let acct = accountHash
         let statusCB = onStatusUpdate
         Task {
             if allocated > 0 {
-                await store.markSessionInactive(trackId: tid, allocatedBytes: allocated)
+                await store.markSessionInactive(trackId: tid, allocatedBytes: allocated, transitionSeq: seq)
             } else {
-                await store.markSessionInactive(trackId: tid)
+                await store.markSessionInactive(trackId: tid, transitionSeq: seq)
             }
             if shouldClearStatus, let statusCB {
                 await statusCB("stream:\(tid)", acct, nil)
@@ -360,17 +588,35 @@ package final class MediaCacheSession: @unchecked Sendable {
     }
 
     package func attachReader(initialOffset: UInt64) {
-        lock.withLock {
+        let reactivate: (seq: UInt64, counts: Bool, oversized: Bool)? = lock.withLock {
+            let wasIdle = (activeReaderCount == 0 && !isPrefetching && !isRevoked && !isPromoted)
             activeReaderCount += 1
             playheadOffset = initialOffset
             lastWorkerError = nil
+            guard wasIdle else { return nil }
+            activityTransitionSeq &+= 1
+            return (activityTransitionSeq, countsTowardQuota, isOversizedBlockPool)
+        }
+        if let reactivate {
+            if reactivate.oversized {
+                try? FileManager.default.createDirectory(at: sessionDirURL, withIntermediateDirectories: true)
+            }
+            let store = cacheStore
+            let tid = trackId
+            Task {
+                _ = await store.markSessionActive(
+                    trackId: tid,
+                    countsTowardQuota: reactivate.counts,
+                    transitionSeq: reactivate.seq
+                )
+            }
         }
     }
 
     package func detachReader() {
         var idleWindowTasks: [Task<Void, Never>] = []
         var shouldClearStatus = false
-        var allocated: UInt64?
+        var idleInfo: (allocated: UInt64?, seq: UInt64, oversized: Bool)?
 
         lock.withLock {
             activeReaderCount = max(0, activeReaderCount - 1)
@@ -382,19 +628,30 @@ package final class MediaCacheSession: @unchecked Sendable {
                     didPublishRunningStatus = false
                     shouldClearStatus = true
                 }
-                if !isPromoted {
-                    allocated = intervals.totalCoveredBytes
-                }
+                activityTransitionSeq &+= 1
+                let alloc: UInt64? = (!isPromoted && !isRevoked) ? intervals.totalCoveredBytes : nil
+                idleInfo = (alloc, activityTransitionSeq, isOversizedBlockPool && !isRevoked)
             }
         }
         for t in idleWindowTasks {
             t.cancel()
         }
-        persistMetadataIfNeeded(force: true)
-        if let allocated {
-            let store = cacheStore
-            let tid = trackId
-            Task { await store.markSessionInactive(trackId: tid, allocatedBytes: allocated) }
+        if let idleInfo {
+            if idleInfo.oversized {
+                for t in purgeOversizedPoolIfIdleOrRevoked() {
+                    t.cancel()
+                }
+            } else {
+                persistMetadataIfNeeded(force: true)
+            }
+            if let allocated = idleInfo.allocated {
+                let store = cacheStore
+                let tid = trackId
+                let seq = idleInfo.seq
+                Task { await store.markSessionInactive(trackId: tid, allocatedBytes: allocated, transitionSeq: seq) }
+            }
+        } else {
+            persistMetadataIfNeeded(force: true)
         }
         if shouldClearStatus, let onStatusUpdate {
             let tid = trackId
@@ -403,34 +660,81 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
     }
 
-    package func startNextTrackPrefetch() async {
-        let alreadyDone = lock.withLock { () -> Bool in
-            if isRevoked || isPromoted { return true }
-            if let total = totalSize, total > 0, intervals.isComplete(totalSize: total) {
-                return true
+    package func deactivateIfIdle() async {
+        var tasksToCancel: [Task<Void, Never>] = []
+        var shouldClearStatus = false
+        var idleInfo: (allocated: UInt64, seq: UInt64, oversized: Bool)?
+
+        lock.withLock {
+            guard !isRevoked, !isPromoted, activeReaderCount == 0, !isPrefetching else { return }
+            pendingWindowSlices.removeAll()
+            tasksToCancel.append(contentsOf: activeWindowWorkers.values)
+            activeWindowWorkers.removeAll()
+            tasksToCancel.append(contentsOf: inFlightSlices.values)
+            inFlightSlices.removeAll()
+            if let seqTask = sequentialFallbackTask {
+                tasksToCancel.append(seqTask)
+                sequentialFallbackTask = nil
             }
-            isPrefetching = true
-            return false
+            if didPublishRunningStatus {
+                didPublishRunningStatus = false
+                shouldClearStatus = true
+            }
+            activityTransitionSeq &+= 1
+            idleInfo = (intervals.totalCoveredBytes, activityTransitionSeq, isOversizedBlockPool)
         }
-        if alreadyDone { return }
-        defer {
-            let stopStatus = lock.withLock { () -> Bool in
-                isPrefetching = false
-                if activeReaderCount == 0 {
-                    pendingWindowSlices.removeAll()
-                }
-                if activeReaderCount == 0 && inFlightSlices.isEmpty && activeWindowWorkers.isEmpty && sequentialFallbackTask == nil && didPublishRunningStatus {
-                    didPublishRunningStatus = false
-                    return true
-                }
-                return false
+        for t in tasksToCancel {
+            t.cancel()
+        }
+        guard let idleInfo else { return }
+        if idleInfo.oversized {
+            for t in purgeOversizedPoolIfIdleOrRevoked() {
+                t.cancel()
             }
+        } else {
             persistMetadataIfNeeded(force: true)
-            if stopStatus, let onStatusUpdate {
-                let tid = trackId
-                let acct = accountHash
-                Task { await onStatusUpdate("stream:\(tid)", acct, nil) }
+        }
+        await cacheStore.markSessionInactive(
+            trackId: trackId,
+            allocatedBytes: idleInfo.allocated,
+            transitionSeq: idleInfo.seq
+        )
+        if shouldClearStatus, let onStatusUpdate {
+            await onStatusUpdate("stream:\(trackId)", accountHash, nil)
+        }
+    }
+
+    package func startNextTrackPrefetch() async {
+        if Task.isCancelled {
+            await deactivateIfIdle()
+            return
+        }
+        let startAction: (alreadyDone: Bool, activate: (seq: UInt64, counts: Bool, oversized: Bool)?) = lock.withLock {
+            if isRevoked || isPromoted { return (true, nil) }
+            if let total = totalSize, total > 0, intervals.isComplete(totalSize: total) {
+                return (true, nil)
             }
+            let wasIdle = (activeReaderCount == 0 && !isPrefetching)
+            isPrefetching = true
+            if wasIdle {
+                activityTransitionSeq &+= 1
+                return (false, (activityTransitionSeq, countsTowardQuota, isOversizedBlockPool))
+            }
+            return (false, nil)
+        }
+        if startAction.alreadyDone {
+            await deactivateIfIdle()
+            return
+        }
+        if let act = startAction.activate {
+            if act.oversized {
+                try? FileManager.default.createDirectory(at: sessionDirURL, withIntermediateDirectories: true)
+            }
+            _ = await cacheStore.markSessionActive(
+                trackId: trackId,
+                countsTowardQuota: act.counts,
+                transitionSeq: act.seq
+            )
         }
         do {
             try await ensureMetadataProbed(priority: .nextTrackPrefetch)
@@ -444,6 +748,54 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
         } catch {
             // Best-effort prefetch
+        }
+
+        var tasksToCancel: [Task<Void, Never>] = []
+        var stopStatus = false
+        var idleInfo: (allocated: UInt64, seq: UInt64, oversized: Bool)?
+        lock.withLock {
+            isPrefetching = false
+            if activeReaderCount == 0 {
+                pendingWindowSlices.removeAll()
+                tasksToCancel.append(contentsOf: activeWindowWorkers.values)
+                activeWindowWorkers.removeAll()
+                tasksToCancel.append(contentsOf: inFlightSlices.values)
+                inFlightSlices.removeAll()
+                if let seqTask = sequentialFallbackTask {
+                    tasksToCancel.append(seqTask)
+                    sequentialFallbackTask = nil
+                }
+                if didPublishRunningStatus {
+                    didPublishRunningStatus = false
+                    stopStatus = true
+                }
+                if !isRevoked && !isPromoted {
+                    activityTransitionSeq &+= 1
+                    idleInfo = (intervals.totalCoveredBytes, activityTransitionSeq, isOversizedBlockPool)
+                }
+            }
+        }
+        for t in tasksToCancel {
+            t.cancel()
+        }
+        if let idleInfo {
+            if idleInfo.oversized {
+                for t in purgeOversizedPoolIfIdleOrRevoked() {
+                    t.cancel()
+                }
+            } else {
+                persistMetadataIfNeeded(force: true)
+            }
+            await cacheStore.markSessionInactive(
+                trackId: trackId,
+                allocatedBytes: idleInfo.allocated,
+                transitionSeq: idleInfo.seq
+            )
+        } else {
+            persistMetadataIfNeeded(force: true)
+        }
+        if stopStatus, let onStatusUpdate {
+            await onStatusUpdate("stream:\(trackId)", accountHash, nil)
         }
     }
 
@@ -484,14 +836,33 @@ package final class MediaCacheSession: @unchecked Sendable {
         sessionDirURL.appendingPathComponent(String(format: "block-%06llu.bin", index), isDirectory: false)
     }
 
-    private func writeBytesToStorage(_ data: Data, at offset: UInt64) throws {
+    private func writeBytesToStorage(_ data: Data, at offset: UInt64, expectedEpoch: UInt64? = nil) throws {
         guard !data.isEmpty else { return }
-        let useBlockPool = lock.withLock { isOversizedBlockPool }
-        if useBlockPool {
-            try writeBytesToOversizedPool(data, at: offset)
-        } else {
-            try withStorageReadLock {
-                let fd = lock.withLock { payloadFD }
+
+        var waitersToWake: [ReaderWaiter] = []
+        var shouldFlushMeta = false
+        var reserveRequest: (UInt64, Bool)?
+        var shouldPromote = false
+        var promoteSize: UInt64 = 0
+        var promoteEpoch: UInt64 = 0
+        var triggerEarlyMeta = false
+
+        try withStorageReadLock {
+            let precheck: (aborted: Bool, useBlockPool: Bool, fd: Int32) = try lock.withLock {
+                if isRevoked || isPromoted {
+                    return (true, false, -1)
+                }
+                if let expectedEpoch, storageEpoch != expectedEpoch {
+                    throw StaleStorageEpochError()
+                }
+                return (false, isOversizedBlockPool, payloadFD)
+            }
+            if precheck.aborted { return }
+
+            if precheck.useBlockPool {
+                try writeBytesToOversizedPoolLockedStorage(data, at: offset, expectedEpoch: expectedEpoch)
+            } else {
+                let fd = precheck.fd
                 guard fd >= 0 else {
                     throw CloudTuneError.storageError("流缓存文件已关闭")
                 }
@@ -513,44 +884,42 @@ package final class MediaCacheSession: @unchecked Sendable {
                     }
                 }
             }
-        }
 
-        var waitersToWake: [ReaderWaiter] = []
-        var shouldFlushMeta = false
-        var reserveRequest: (UInt64, Bool)?
-        var shouldPromote = false
-        var promoteSize: UInt64 = 0
-        var triggerEarlyMeta = false
-
-        lock.withLock {
-            let wasEmpty = intervals.isEmpty
-            intervals.insert(start: offset, length: UInt64(data.count))
-            mutationSeq &+= 1
-            dirtySidecarBytes += UInt64(data.count)
-            if wasEmpty || dirtySidecarBytes >= 65_536 {
-                dirtySidecarBytes = 0
-                shouldFlushMeta = true
-            }
-            let covered = intervals.totalCoveredBytes
-            if countsTowardQuota && (covered >= lastReservedQuotaBytes + 524_288 || (totalSize != nil && covered == totalSize)) {
-                lastReservedQuotaBytes = covered
-                reserveRequest = (covered, countsTowardQuota)
-            }
-            if !isOversizedBlockPool, !isPromoted, !isPromoting, let total = totalSize, total > 0, intervals.isComplete(totalSize: total) {
-                shouldPromote = true
-                promoteSize = total
-            }
-            if !earlyMetadataComplete {
-                let prefixAvail = intervals.contiguousAvailable(from: 0)
-                let targetCap = min(totalSize ?? Self.earlyMetadataMaxBytes, Self.earlyMetadataMaxBytes)
-                if prefixAvail >= nextEarlyMetadataThreshold || (prefixAvail >= targetCap && prefixAvail > 0) {
-                    triggerEarlyMeta = true
+            try lock.withLock {
+                if isRevoked || isPromoted { return }
+                if let expectedEpoch, storageEpoch != expectedEpoch {
+                    throw StaleStorageEpochError()
                 }
-            }
-            for (id, waiter) in waiters {
-                if intervals.contiguousAvailable(from: waiter.offset) > 0 {
-                    waiters.removeValue(forKey: id)
-                    waitersToWake.append(waiter)
+                let wasEmpty = intervals.isEmpty
+                intervals.insert(start: offset, length: UInt64(data.count))
+                mutationSeq &+= 1
+                dirtySidecarBytes += UInt64(data.count)
+                if wasEmpty || dirtySidecarBytes >= 65_536 {
+                    dirtySidecarBytes = 0
+                    shouldFlushMeta = true
+                }
+                let covered = intervals.totalCoveredBytes
+                if countsTowardQuota && (covered >= lastReservedQuotaBytes + 524_288 || (totalSize != nil && covered == totalSize)) {
+                    lastReservedQuotaBytes = covered
+                    reserveRequest = (covered, countsTowardQuota)
+                }
+                if !isOversizedBlockPool, !isPromoted, !isPromoting, let total = totalSize, total > 0, intervals.isComplete(totalSize: total) {
+                    shouldPromote = true
+                    promoteSize = total
+                    promoteEpoch = storageEpoch
+                }
+                if !earlyMetadataComplete {
+                    let prefixAvail = intervals.contiguousAvailable(from: 0)
+                    let targetCap = min(totalSize ?? Self.earlyMetadataMaxBytes, Self.earlyMetadataMaxBytes)
+                    if prefixAvail >= nextEarlyMetadataThreshold || (prefixAvail >= targetCap && prefixAvail > 0) {
+                        triggerEarlyMeta = true
+                    }
+                }
+                for (id, waiter) in waiters {
+                    if intervals.contiguousAvailable(from: waiter.offset) > 0 {
+                        waiters.removeValue(forKey: id)
+                        waitersToWake.append(waiter)
+                    }
                 }
             }
         }
@@ -571,11 +940,15 @@ package final class MediaCacheSession: @unchecked Sendable {
             scheduleEarlyMetadataEvaluation()
         }
         if shouldPromote {
-            Task { await self.promoteCompletedPayloadIfReady(expectedSize: promoteSize) }
+            let epochForPromote = promoteEpoch
+            Task { await self.promoteCompletedPayloadIfReady(expectedSize: promoteSize, expectedEpoch: epochForPromote) }
         }
     }
 
-    private func writeBytesToOversizedPool(_ data: Data, at offset: UInt64) throws {
+    private func writeBytesToOversizedPoolLockedStorage(_ data: Data, at offset: UInt64, expectedEpoch: UInt64?) throws {
+        if !FileManager.default.fileExists(atPath: sessionDirURL.path) {
+            try FileManager.default.createDirectory(at: sessionDirURL, withIntermediateDirectories: true)
+        }
         var remaining = data[...]
         var cursor = offset
         while !remaining.isEmpty {
@@ -604,7 +977,10 @@ package final class MediaCacheSession: @unchecked Sendable {
                 }
             }
             var evictedBlocks: [UInt64] = []
-            lock.withLock {
+            try lock.withLock {
+                if let expectedEpoch, storageEpoch != expectedEpoch {
+                    throw StaleStorageEpochError()
+                }
                 blockAccessClock &+= 1
                 residentBlockAccessSeq[blockIdx] = blockAccessClock
                 if residentBlockAccessSeq.count > Self.oversizedMaxResidentBlocks {
@@ -750,9 +1126,10 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
     }
 
-    private func promoteCompletedPayloadIfReady(expectedSize: UInt64) async {
+    private func promoteCompletedPayloadIfReady(expectedSize: UInt64, expectedEpoch: UInt64) async {
         let shouldBegin: Bool = lock.withLock {
             guard !isRevoked, !isPromoted, !isPromoting, !isOversizedBlockPool,
+                  storageEpoch == expectedEpoch,
                   expectedSize > 0,
                   intervals.isComplete(totalSize: expectedSize),
                   payloadFD >= 0 else {
@@ -764,7 +1141,12 @@ package final class MediaCacheSession: @unchecked Sendable {
         guard shouldBegin else { return }
 
         let syncedOK: Bool = withStorageReadLock {
-            let fd = lock.withLock { payloadFD }
+            let fd: Int32 = lock.withLock {
+                guard !isRevoked, storageEpoch == expectedEpoch, intervals.isComplete(totalSize: expectedSize) else {
+                    return -1
+                }
+                return payloadFD
+            }
             guard fd >= 0 else { return false }
             _ = Darwin.ftruncate(fd, off_t(expectedSize))
             _ = Darwin.fsync(fd)
@@ -962,22 +1344,30 @@ package final class MediaCacheSession: @unchecked Sendable {
         return try readBytesFromStorage(at: offset, maxLength: take)
     }
 
+    @discardableResult
     package func applyUpstreamMetadata(
         totalSize newTotal: UInt64?,
         supportsRange newSupportsRange: Bool,
         validator incomingValidator: AssetVersionValidator?
-    ) throws {
-        var resetStorage = false
-        var switchToOversized = false
-        lock.withLock {
+    ) throws -> UInt64 {
+        let fastEpoch: UInt64? = lock.withLock {
+            var needsReset = false
             if let existingVal = self.validator, let inc = incomingValidator, !existingVal.matches(inc) {
-                resetStorage = true
+                needsReset = true
             }
             if let existingTotal = self.totalSize, existingTotal > 0,
                let nt = newTotal, nt > 0,
-               existingTotal != nt,
-               !intervals.isEmpty {
-                resetStorage = true
+               existingTotal != nt {
+                needsReset = true
+            }
+            let resolvedTotal = (newTotal != nil && newTotal! > 0) ? newTotal : self.totalSize
+            let wantOversized = Self.shouldUseOversizedBlockPool(
+                fileName: fileName,
+                totalSize: resolvedTotal,
+                cacheLimitBytes: cacheLimitBytes
+            )
+            if needsReset || (wantOversized && !isOversizedBlockPool) {
+                return nil
             }
             if let nt = newTotal, nt > 0 {
                 self.totalSize = nt
@@ -990,48 +1380,108 @@ package final class MediaCacheSession: @unchecked Sendable {
             if let inc = incomingValidator {
                 self.validator = inc
             }
-            let wantOversized = Self.shouldUseOversizedBlockPool(
-                fileName: fileName,
-                totalSize: self.totalSize,
-                cacheLimitBytes: cacheLimitBytes
-            )
-            if wantOversized && !isOversizedBlockPool {
-                isOversizedBlockPool = true
-                countsTowardQuota = false
-                switchToOversized = true
-            }
-            if resetStorage {
-                intervals = DisjointByteIntervals()
-                residentBlockAccessSeq.removeAll()
-                eofReachedForUnknownTotal = false
-                mutationSeq &+= 1
-            }
+            return storageEpoch
         }
-        if switchToOversized {
-            withStorageWriteLock {
-                let oldFD = lock.withLock { () -> Int32 in
-                    let cur = payloadFD
-                    payloadFD = -1
-                    return cur
+        if let fastEpoch {
+            return fastEpoch
+        }
+
+        var didSwitchToOversized = false
+        var didResetQuota = false
+        let updatedEpoch: UInt64 = withStorageWriteLock {
+            var oldFDToClose: Int32 = -1
+            var shouldTruncate = false
+            var shouldDeleteBlocksAndMeta = false
+            let epochOut: UInt64 = lock.withLock {
+                var resetStorage = false
+                if let existingVal = self.validator, let inc = incomingValidator, !existingVal.matches(inc) {
+                    resetStorage = true
                 }
-                if oldFD >= 0 { _ = Darwin.close(oldFD) }
+                if let existingTotal = self.totalSize, existingTotal > 0,
+                   let nt = newTotal, nt > 0,
+                   existingTotal != nt {
+                    resetStorage = true
+                }
+                if let nt = newTotal, nt > 0 {
+                    self.totalSize = nt
+                }
+                if newSupportsRange {
+                    self.supportsRange = true
+                } else if self.supportsRange == nil {
+                    self.supportsRange = false
+                }
+                if let inc = incomingValidator {
+                    self.validator = inc
+                }
+                let wantOversized = Self.shouldUseOversizedBlockPool(
+                    fileName: fileName,
+                    totalSize: self.totalSize,
+                    cacheLimitBytes: cacheLimitBytes
+                )
+                var switchToOversized = false
+                if wantOversized && !isOversizedBlockPool && !isPromoted {
+                    isOversizedBlockPool = true
+                    countsTowardQuota = false
+                    switchToOversized = true
+                    didSwitchToOversized = true
+                    oldFDToClose = payloadFD
+                    payloadFD = -1
+                }
+                if (resetStorage || switchToOversized) && !isPromoted {
+                    storageEpoch &+= 1
+                    intervals = DisjointByteIntervals()
+                    residentBlockAccessSeq.removeAll()
+                    eofReachedForUnknownTotal = false
+                    tailWarmupScheduled = false
+                    lastReservedQuotaBytes = 0
+                    dirtySidecarBytes = 0
+                    mutationSeq &+= 1
+                    if resetStorage {
+                        didAttemptInitialHeaderPass = false
+                        nextEarlyMetadataThreshold = Self.earlyMetadataInitialBytes
+                        lastEmittedMetadata = nil
+                        earlyMetadataComplete = !Cloud189Protocol.isAudioFile(fileName) || onEarlyMetadata == nil
+                    }
+                    shouldDeleteBlocksAndMeta = true
+                    if !isOversizedBlockPool {
+                        shouldTruncate = true
+                        didResetQuota = countsTowardQuota
+                    }
+                }
+                return storageEpoch
             }
-            try? FileManager.default.removeItem(at: payloadURL)
-            let store = cacheStore
-            let tid = trackId
-            Task { _ = await store.markSessionActive(trackId: tid, countsTowardQuota: false) }
-        } else if resetStorage {
-            withStorageWriteLock {
+            if oldFDToClose >= 0 {
+                _ = Darwin.close(oldFDToClose)
+                try? FileManager.default.removeItem(at: payloadURL)
+            }
+            if shouldDeleteBlocksAndMeta {
+                Self.removeOversizedBlockFiles(in: sessionDirURL)
+                try? FileManager.default.removeItem(at: metadataURL)
+            }
+            if shouldTruncate {
                 let fd = lock.withLock { payloadFD }
                 if fd >= 0 {
                     _ = Darwin.ftruncate(fd, 0)
                 }
             }
+            return epochOut
         }
+
+        if didSwitchToOversized {
+            let store = cacheStore
+            let tid = trackId
+            Task { _ = await store.markSessionActive(trackId: tid, countsTowardQuota: false) }
+        } else if didResetQuota {
+            let store = cacheStore
+            let tid = trackId
+            let limit = cacheLimitBytes
+            Task { _ = await store.reserveSessionBytes(trackId: tid, allocatedBytes: 0, limitBytes: limit, countsTowardQuota: true) }
+        }
+        return updatedEpoch
     }
 
-    package func recordDirectStreamChunk(_ data: Data, at offset: UInt64) throws {
-        try writeBytesToStorage(data, at: offset)
+    package func recordDirectStreamChunk(_ data: Data, at offset: UInt64, expectedEpoch: UInt64? = nil) throws {
+        try writeBytesToStorage(data, at: offset, expectedEpoch: expectedEpoch)
         recordTransferredWindowBytes(UInt64(data.count), currentOffset: offset + UInt64(data.count))
     }
 
@@ -1098,7 +1548,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             guard let cr, cr.start == 0 else {
                 throw CloudTuneError.protocolError("上游 206 Content-Range 头无效")
             }
-            try applyUpstreamMetadata(
+            let probeEpoch = try applyUpstreamMetadata(
                 totalSize: cr.totalLength ?? opened.totalSize,
                 supportsRange: true,
                 validator: opened.validator
@@ -1111,10 +1561,10 @@ package final class MediaCacheSession: @unchecked Sendable {
                 if !probeByte.isEmpty { break }
             }
             if !probeByte.isEmpty {
-                try? writeBytesToStorage(probeByte, at: 0)
+                try? writeBytesToStorage(probeByte, at: 0, expectedEpoch: probeEpoch)
             }
         } else if opened.statusCode == 200 {
-            try applyUpstreamMetadata(
+            _ = try applyUpstreamMetadata(
                 totalSize: opened.totalSize,
                 supportsRange: opened.supportsRange,
                 validator: opened.validator
@@ -1443,6 +1893,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         var cursor = slice.start
         let targetEndExclusive = slice.endExclusive
         var attempt = 0
+        var epochResetCount = 0
 
         while cursor < targetEndExclusive && !Task.isCancelled {
             let skipAvail = lock.withLock { () -> UInt64? in
@@ -1458,8 +1909,9 @@ package final class MediaCacheSession: @unchecked Sendable {
             let knownTotal = lock.withLock { totalSize }
             let rangeSpec: String
             if let knownTotal, knownTotal > 0 {
-                let endInclusive = min(targetEndExclusive, knownTotal) - 1
-                if cursor > endInclusive { return }
+                let clampedEndExclusive = min(targetEndExclusive, knownTotal)
+                if cursor >= clampedEndExclusive { return }
+                let endInclusive = clampedEndExclusive - 1
                 rangeSpec = ParsedByteRange(start: cursor, end: endInclusive).headerValue
             } else {
                 rangeSpec = ParsedByteRange(start: cursor, end: targetEndExclusive - 1).headerValue
@@ -1481,7 +1933,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                         heldPermit: &heldPermit
                     )
                     if opened.statusCode == 200 && cursor == 0 {
-                        try applyUpstreamMetadata(
+                        let streamEpoch = try applyUpstreamMetadata(
                             totalSize: opened.totalSize,
                             supportsRange: false,
                             validator: opened.validator
@@ -1495,12 +1947,12 @@ package final class MediaCacheSession: @unchecked Sendable {
                                 break
                             }
                             guard !chunk.isEmpty else { continue }
-                            try recordDirectStreamChunk(chunk, at: seqOffset)
+                            try recordDirectStreamChunk(chunk, at: seqOffset, expectedEpoch: streamEpoch)
                             seqOffset += UInt64(chunk.count)
                         }
                         await releaseHeldPermit()
                         if !stoppedEarly && !Task.isCancelled {
-                            await finalizeUnknownLengthStreamAtEOF(finalBytes: seqOffset)
+                            await finalizeUnknownLengthStreamAtEOF(finalBytes: seqOffset, expectedEpoch: streamEpoch)
                         }
                         return
                     }
@@ -1511,7 +1963,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                         contentRangeHeader: opened.headers["content-range"]
                     )
                     let parsedCR = RangeHeaderValidator.parseContentRange(opened.headers["content-range"])
-                    try applyUpstreamMetadata(
+                    let streamEpoch = try applyUpstreamMetadata(
                         totalSize: parsedCR?.totalLength ?? opened.totalSize,
                         supportsRange: true,
                         validator: opened.validator
@@ -1532,7 +1984,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                         if cursor >= clampedStopExclusive { break }
                         let maxTake = Int(min(UInt64(chunk.count), clampedStopExclusive - cursor))
                         let sliceData = maxTake < chunk.count ? chunk.prefix(maxTake) : chunk
-                        try recordDirectStreamChunk(sliceData, at: cursor)
+                        try recordDirectStreamChunk(sliceData, at: cursor, expectedEpoch: streamEpoch)
                         let written = UInt64(sliceData.count)
                         cursor += written
                         bytesReadThisOpen += written
@@ -1550,6 +2002,14 @@ package final class MediaCacheSession: @unchecked Sendable {
                 }
             } catch is CancellationError {
                 return
+            } catch is StaleStorageEpochError {
+                epochResetCount += 1
+                if epochResetCount > 4 {
+                    lock.withLock { lastWorkerError = CloudTuneError.protocolError("上游媒体版本频繁变更") }
+                    return
+                }
+                cursor = slice.start
+                continue
             } catch {
                 attempt += 1
                 if attempt > 4 {
@@ -1616,7 +2076,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             guard (200..<300).contains(opened.statusCode) else {
                 throw CloudTuneError.httpStatus(opened.statusCode, "顺序回退媒体流响应失败")
             }
-            try applyUpstreamMetadata(
+            let streamEpoch = try applyUpstreamMetadata(
                 totalSize: opened.totalSize,
                 supportsRange: opened.supportsRange,
                 validator: opened.validator
@@ -1630,33 +2090,40 @@ package final class MediaCacheSession: @unchecked Sendable {
                     break
                 }
                 guard !chunk.isEmpty else { continue }
-                try recordDirectStreamChunk(chunk, at: seqCursor)
+                try recordDirectStreamChunk(chunk, at: seqCursor, expectedEpoch: streamEpoch)
                 seqCursor += UInt64(chunk.count)
             }
             if !stoppedEarly && !Task.isCancelled {
-                await finalizeUnknownLengthStreamAtEOF(finalBytes: seqCursor)
+                await finalizeUnknownLengthStreamAtEOF(finalBytes: seqCursor, expectedEpoch: streamEpoch)
             }
         } catch is CancellationError {
+            return
+        } catch is StaleStorageEpochError {
             return
         } catch {
             lock.withLock { lastWorkerError = error }
         }
     }
 
-    private func finalizeUnknownLengthStreamAtEOF(finalBytes: UInt64) async {
+    package func finalizeDirectStreamAtEOF(finalBytes: UInt64, expectedEpoch: UInt64?) async {
+        await finalizeUnknownLengthStreamAtEOF(finalBytes: finalBytes, expectedEpoch: expectedEpoch)
+    }
+
+    private func finalizeUnknownLengthStreamAtEOF(finalBytes: UInt64, expectedEpoch: UInt64? = nil) async {
         var eofWaiters: [ReaderWaiter] = []
-        var promoteTarget: UInt64?
+        var promoteTarget: (size: UInt64, epoch: UInt64)?
         lock.withLock {
             guard !isRevoked else { return }
+            if let expectedEpoch, storageEpoch != expectedEpoch { return }
             if totalSize == nil {
                 if finalBytes > 0 {
                     totalSize = finalBytes
-                    promoteTarget = finalBytes
+                    promoteTarget = (finalBytes, storageEpoch)
                 } else {
                     eofReachedForUnknownTotal = true
                 }
             } else if let known = totalSize, known > 0, finalBytes >= known {
-                promoteTarget = known
+                promoteTarget = (known, storageEpoch)
             }
             for (id, waiter) in waiters where waiter.offset >= finalBytes {
                 waiters.removeValue(forKey: id)
@@ -1666,8 +2133,8 @@ package final class MediaCacheSession: @unchecked Sendable {
         for w in eofWaiters {
             w.continuation.resume(returning: ())
         }
-        if let promoteTarget, promoteTarget > 0 {
-            await promoteCompletedPayloadIfReady(expectedSize: promoteTarget)
+        if let promoteTarget, promoteTarget.size > 0 {
+            await promoteCompletedPayloadIfReady(expectedSize: promoteTarget.size, expectedEpoch: promoteTarget.epoch)
         }
     }
 

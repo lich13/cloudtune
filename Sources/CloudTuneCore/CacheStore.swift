@@ -19,6 +19,7 @@ package actor CacheStore {
         var lastAccessedMs: Int64
         var isActive: Bool
         var countsTowardQuota: Bool
+        var transitionSeq: UInt64 = 0
     }
 
     private static let flushDirtyThreshold = 16
@@ -191,10 +192,18 @@ package actor CacheStore {
         return sessionsRootDirectory.appendingPathComponent(dirName, isDirectory: true)
     }
 
-    package func markSessionActive(trackId: String, countsTowardQuota: Bool) -> URL {
+    @discardableResult
+    package func markSessionActive(
+        trackId: String,
+        countsTowardQuota: Bool,
+        transitionSeq: UInt64? = nil
+    ) -> URL {
         let dirName = Self.sessionDirName(for: trackId)
         let now = Self.nowMs()
         if var existing = sessionLedger[trackId] {
+            if let transitionSeq, transitionSeq < existing.transitionSeq {
+                return sessionsRootDirectory.appendingPathComponent(existing.dirName, isDirectory: true)
+            }
             if existing.countsTowardQuota && !countsTowardQuota {
                 sessionQuotaBytes = sessionQuotaBytes >= existing.allocatedBytes ? (sessionQuotaBytes - existing.allocatedBytes) : 0
             } else if !existing.countsTowardQuota && countsTowardQuota {
@@ -203,6 +212,9 @@ package actor CacheStore {
             existing.isActive = true
             existing.countsTowardQuota = countsTowardQuota
             existing.lastAccessedMs = now
+            if let transitionSeq {
+                existing.transitionSeq = transitionSeq
+            }
             sessionLedger[trackId] = existing
         } else {
             sessionLedger[trackId] = SessionLedgerEntry(
@@ -210,14 +222,33 @@ package actor CacheStore {
                 allocatedBytes: 0,
                 lastAccessedMs: now,
                 isActive: true,
-                countsTowardQuota: countsTowardQuota
+                countsTowardQuota: countsTowardQuota,
+                transitionSeq: transitionSeq ?? 0
             )
         }
         return sessionsRootDirectory.appendingPathComponent(dirName, isDirectory: true)
     }
 
-    package func markSessionInactive(trackId: String, allocatedBytes: UInt64? = nil) {
-        guard var existing = sessionLedger[trackId] else { return }
+    package func markSessionInactive(
+        trackId: String,
+        allocatedBytes: UInt64? = nil,
+        transitionSeq: UInt64? = nil
+    ) {
+        guard var existing = sessionLedger[trackId] else {
+            if allocatedBytes == 0 {
+                let dirName = Self.sessionDirName(for: trackId)
+                try? fm.removeItem(at: sessionsRootDirectory.appendingPathComponent(dirName, isDirectory: true))
+            }
+            return
+        }
+        if let transitionSeq, transitionSeq < existing.transitionSeq {
+            return
+        }
+        if !existing.countsTowardQuota {
+            sessionLedger.removeValue(forKey: trackId)
+            try? fm.removeItem(at: sessionsRootDirectory.appendingPathComponent(existing.dirName, isDirectory: true))
+            return
+        }
         if let allocatedBytes {
             if existing.countsTowardQuota {
                 sessionQuotaBytes = (sessionQuotaBytes >= existing.allocatedBytes ? (sessionQuotaBytes - existing.allocatedBytes) : 0) + allocatedBytes
@@ -226,7 +257,14 @@ package actor CacheStore {
         }
         existing.isActive = false
         existing.lastAccessedMs = Self.nowMs()
+        if let transitionSeq {
+            existing.transitionSeq = transitionSeq
+        }
         sessionLedger[trackId] = existing
+    }
+
+    package func isSessionActive(trackId: String) -> Bool {
+        sessionLedger[trackId]?.isActive == true
     }
 
     package func removeSession(trackId: String) {
@@ -365,6 +403,13 @@ package actor CacheStore {
         limitBytes: UInt64,
         extraProtected: Set<String>
     ) -> (usageBytes: UInt64, didEvictCompletedEntries: Bool) {
+        // Always purge any idle oversized block-pool sessions (countsTowardQuota == false) so temporary video blocks never linger on disk.
+        let idleOversized = sessionLedger.filter { !$0.value.isActive && !$0.value.countsTowardQuota }
+        for (sid, sess) in idleOversized {
+            try? fm.removeItem(at: sessionsRootDirectory.appendingPathComponent(sess.dirName, isDirectory: true))
+            sessionLedger.removeValue(forKey: sid)
+        }
+
         guard (totalBytes + sessionQuotaBytes) > limitBytes else {
             return (totalBytes + sessionQuotaBytes, false)
         }
@@ -408,6 +453,8 @@ package actor CacheStore {
         var trackId: String
         var lastAccessedMs: Int64?
         var countsTowardQuota: Bool?
+        var isOversizedBlockPool: Bool?
+        var intervals: DisjointByteIntervals?
     }
 
     private static func scanPersistedSessions(
@@ -439,31 +486,44 @@ package actor CacheStore {
                 try? fm.removeItem(at: dirURL)
                 continue
             }
-            var dirBytes: UInt64 = 0
-            if let files = try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: [.fileSizeKey]) {
-                for f in files where f.lastPathComponent != "session.json" && !f.lastPathComponent.hasSuffix(".tmp") {
-                    if let attrs = try? fm.attributesOfItem(atPath: f.path),
-                       let sz = attrs[.size] as? NSNumber {
-                        dirBytes += sz.uint64Value
-                    }
-                }
-            }
-            guard dirBytes > 0 else {
+            let counts = header.countsTowardQuota ?? true
+            if header.isOversizedBlockPool == true || !counts {
                 try? fm.removeItem(at: dirURL)
                 continue
             }
-            let counts = header.countsTowardQuota ?? true
+            if let files = try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil) {
+                for f in files where f.lastPathComponent.hasSuffix(".tmp") {
+                    try? fm.removeItem(at: f)
+                }
+            }
+            let payloadURL = dirURL.appendingPathComponent("payload.part")
+            let payloadBytes: UInt64 = (try? fm.attributesOfItem(atPath: payloadURL.path))
+                .flatMap { $0[.size] as? NSNumber }?
+                .uint64Value ?? 0
+            guard payloadBytes > 0 else {
+                try? fm.removeItem(at: dirURL)
+                continue
+            }
+            let coveredBytes: UInt64
+            if var savedIntervals = header.intervals {
+                savedIntervals.clamp(to: payloadBytes)
+                coveredBytes = savedIntervals.totalCoveredBytes
+            } else {
+                coveredBytes = payloadBytes
+            }
+            guard coveredBytes > 0 else {
+                try? fm.removeItem(at: dirURL)
+                continue
+            }
             let accessed = header.lastAccessedMs ?? fallbackNow
             ledger[header.trackId] = SessionLedgerEntry(
                 dirName: dirURL.lastPathComponent,
-                allocatedBytes: dirBytes,
+                allocatedBytes: coveredBytes,
                 lastAccessedMs: accessed,
                 isActive: false,
-                countsTowardQuota: counts
+                countsTowardQuota: true
             )
-            if counts {
-                quotaSum += dirBytes
-            }
+            quotaSum += coveredBytes
         }
         return (ledger, quotaSum)
     }

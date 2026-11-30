@@ -19,7 +19,8 @@ class CacheManager(
         var allocatedBytes: Long,
         var lastAccessedMs: Long,
         var isActive: Boolean,
-        var countsTowardQuota: Boolean
+        var countsTowardQuota: Boolean,
+        var transitionSeq: Long = 0L
     )
 
     val sessionsRootDir: File = File(cacheDir, SESSIONS_DIR_NAME)
@@ -186,11 +187,18 @@ class CacheManager(
     fun sessionDir(trackId: String): File =
         File(sessionsRootDir, sessionDirName(trackId))
 
-    fun markSessionActive(trackId: String, countsTowardQuota: Boolean): File = synchronized(lock) {
+    fun markSessionActive(
+        trackId: String,
+        countsTowardQuota: Boolean,
+        transitionSeq: Long? = null
+    ): File = synchronized(lock) {
         val dirName = sessionDirName(trackId)
         val now = clockMs()
         val existing = sessionLedger[trackId]
         if (existing != null) {
+            if (transitionSeq != null && transitionSeq < existing.transitionSeq) {
+                return@synchronized File(sessionsRootDir, existing.dirName)
+            }
             if (existing.countsTowardQuota && !countsTowardQuota) {
                 sessionQuotaBytes = (sessionQuotaBytes - existing.allocatedBytes).coerceAtLeast(0L)
             } else if (!existing.countsTowardQuota && countsTowardQuota) {
@@ -199,20 +207,42 @@ class CacheManager(
             existing.isActive = true
             existing.countsTowardQuota = countsTowardQuota
             existing.lastAccessedMs = now
+            if (transitionSeq != null) {
+                existing.transitionSeq = transitionSeq
+            }
         } else {
             sessionLedger[trackId] = SessionLedgerEntry(
                 dirName = dirName,
                 allocatedBytes = 0L,
                 lastAccessedMs = now,
                 isActive = true,
-                countsTowardQuota = countsTowardQuota
+                countsTowardQuota = countsTowardQuota,
+                transitionSeq = transitionSeq ?: 0L
             )
         }
         File(sessionsRootDir, dirName)
     }
 
-    fun markSessionInactive(trackId: String, allocatedBytes: Long? = null) = synchronized(lock) {
-        val existing = sessionLedger[trackId] ?: return@synchronized
+    fun markSessionInactive(
+        trackId: String,
+        allocatedBytes: Long? = null,
+        transitionSeq: Long? = null
+    ) = synchronized(lock) {
+        val existing = sessionLedger[trackId]
+        if (existing == null) {
+            if (allocatedBytes == 0L) {
+                File(sessionsRootDir, sessionDirName(trackId)).deleteRecursively()
+            }
+            return@synchronized
+        }
+        if (transitionSeq != null && transitionSeq < existing.transitionSeq) {
+            return@synchronized
+        }
+        if (!existing.countsTowardQuota) {
+            sessionLedger.remove(trackId)
+            File(sessionsRootDir, existing.dirName).deleteRecursively()
+            return@synchronized
+        }
         if (allocatedBytes != null) {
             val safeAlloc = allocatedBytes.coerceAtLeast(0L)
             if (existing.countsTowardQuota) {
@@ -222,6 +252,13 @@ class CacheManager(
         }
         existing.isActive = false
         existing.lastAccessedMs = clockMs()
+        if (transitionSeq != null) {
+            existing.transitionSeq = transitionSeq
+        }
+    }
+
+    fun isSessionActive(trackId: String): Boolean = synchronized(lock) {
+        sessionLedger[trackId]?.isActive == true
     }
 
     fun reserveSessionBytes(
@@ -326,6 +363,12 @@ class CacheManager(
     }
 
     private fun evictIfNeededLocked(limitBytes: Long, extraProtected: Set<String>): Pair<Long, Boolean> {
+        val idleOversized = sessionLedger.entries.filter { !it.value.isActive && !it.value.countsTowardQuota }
+        for ((sid, sess) in idleOversized) {
+            File(sessionsRootDir, sess.dirName).deleteRecursively()
+            sessionLedger.remove(sid)
+        }
+
         if ((totalBytes + sessionQuotaBytes) <= limitBytes) {
             return (totalBytes + sessionQuotaBytes) to false
         }
@@ -376,32 +419,61 @@ class CacheManager(
                 val tid = obj.optString("trackId").trim()
                 val accessed = obj.optLong("lastAccessedMs", fallbackNow)
                 val counts = obj.optBoolean("countsTowardQuota", true)
-                Triple(tid, accessed, counts)
+                val oversized = obj.optBoolean("isOversizedBlockPool", false)
+                val intervalsArr = obj.optJSONArray("intervals")
+                var savedIntervals: DisjointByteIntervals? = null
+                if (intervalsArr != null) {
+                    val rebuilt = DisjointByteIntervals()
+                    for (i in 0 until intervalsArr.length()) {
+                        val item = intervalsArr.optJSONObject(i) ?: continue
+                        val s = item.optLong("start", -1L)
+                        val e = item.optLong("endExclusive", -1L)
+                        if (s >= 0L && e > s) {
+                            rebuilt.insert(s, e)
+                        }
+                    }
+                    savedIntervals = rebuilt
+                }
+                Triple(tid, accessed, Triple(counts, oversized, savedIntervals))
             }.getOrNull()
             if (parsed == null || parsed.first.isEmpty() || entries.containsKey(parsed.first)) {
                 dir.deleteRecursively()
                 continue
             }
-            var dirBytes = 0L
+            val (counts, oversized, savedIntervals) = parsed.third
+            if (oversized || !counts) {
+                dir.deleteRecursively()
+                continue
+            }
             for (f in dir.listFiles().orEmpty()) {
-                if (f.isFile && f.name != "session.json" && !f.name.endsWith(".tmp")) {
-                    dirBytes += f.length().coerceAtLeast(0L)
+                if (f.name.endsWith(".tmp")) {
+                    f.deleteRecursively()
                 }
             }
-            if (dirBytes <= 0L) {
+            val payloadFile = File(dir, "payload.part")
+            val payloadLen = if (payloadFile.isFile) payloadFile.length().coerceAtLeast(0L) else 0L
+            if (payloadLen <= 0L) {
+                dir.deleteRecursively()
+                continue
+            }
+            val coveredBytes = if (savedIntervals != null) {
+                savedIntervals.clamp(payloadLen)
+                savedIntervals.totalCoveredBytes
+            } else {
+                payloadLen
+            }
+            if (coveredBytes <= 0L) {
                 dir.deleteRecursively()
                 continue
             }
             sessionLedger[parsed.first] = SessionLedgerEntry(
                 dirName = dir.name,
-                allocatedBytes = dirBytes,
+                allocatedBytes = coveredBytes,
                 lastAccessedMs = parsed.second,
                 isActive = false,
-                countsTowardQuota = parsed.third
+                countsTowardQuota = true
             )
-            if (parsed.third) {
-                sessionQuotaBytes += dirBytes
-            }
+            sessionQuotaBytes += coveredBytes
         }
     }
 

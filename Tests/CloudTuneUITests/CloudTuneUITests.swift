@@ -1145,12 +1145,21 @@ struct CloudTuneUITests {
         #expect(timelineFlag.fired == true)
         #expect(workspaceFlag.fired == false)
 
-        // 2) O(1) tracksById / trackIndexById & memoized visibleTracks
+        // 2) O(1) tracksById / trackIndexById, fixture nowPlaying artist/album backfill, & memoized visibleTracks
         #expect(vm.tracksById.count == fixture.libraryTracks.count)
-        for (idx, item) in fixture.libraryTracks.enumerated() {
+        for (idx, item) in vm.tracks.enumerated() {
             #expect(vm.tracksById[item.id] == item)
             #expect(vm.trackIndexById[item.id] == idx)
+            if item.id == fixture.nowPlaying.trackId {
+                #expect(item.artist == fixture.nowPlaying.artist)
+                #expect(item.album == fixture.nowPlaying.album)
+                #expect(item.displayArtist == fixture.nowPlaying.artist)
+            } else {
+                #expect(item == fixture.libraryTracks[idx])
+            }
         }
+        #expect(vm.activeTrack?.displayArtist == fixture.nowPlaying.artist)
+        #expect(vm.activeTrack?.displayAlbum == fixture.nowPlaying.album)
         vm.searchQuery = "   "
         #expect(vm.visibleTracks.count == fixture.libraryTracks.count)
         let visibleQueryFlag = FlagBox()
@@ -1815,6 +1824,44 @@ struct CloudTuneUITests {
         timeline.currentTime = 11.2
         #expect(crossedLineFired.withValue { $0 } == true)
         #expect(timeline.activeLyricLineIndex == 1)
+
+        // MacWorkspaceView music table "歌手" column fallback to nowPlayingMetadata?.artist when track.artist is nil
+        let backfilledVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
+        backfilledVM.appearancePreference = .light
+        let fallbackOnlyVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
+        fallbackOnlyVM.appearancePreference = .light
+        var stripped = fallbackOnlyVM.tracks
+        if let activeIdx = stripped.firstIndex(where: { $0.id == fixture.nowPlaying.trackId }) {
+            stripped[activeIdx].artist = nil
+        }
+        fallbackOnlyVM.tracks = stripped
+        #expect(fallbackOnlyVM.tracks.first(where: { $0.id == fixture.nowPlaying.trackId })?.displayArtist == nil)
+
+        let backfilledPNG = try SnapshotRenderer.renderMacCustomViewPNG(
+            MacWorkspaceView(viewModel: backfilledVM),
+            isDark: false,
+            size: CGSize(width: 1280, height: 820)
+        )
+        let fallbackPNG = try SnapshotRenderer.renderMacCustomViewPNG(
+            MacWorkspaceView(viewModel: fallbackOnlyVM),
+            isDark: false,
+            size: CGSize(width: 1280, height: 820)
+        )
+        #expect(fallbackPNG == backfilledPNG)
+
+        fallbackOnlyVM.nowPlayingMetadata = NowPlayingMetadata(
+            title: fixture.nowPlaying.title,
+            artist: nil,
+            album: fixture.nowPlaying.album,
+            artworkData: nil,
+            qualityBadge: fixture.nowPlaying.qualityBadge
+        )
+        let dashPNG = try SnapshotRenderer.renderMacCustomViewPNG(
+            MacWorkspaceView(viewModel: fallbackOnlyVM),
+            isDark: false,
+            size: CGSize(width: 1280, height: 820)
+        )
+        #expect(fallbackPNG != dashPNG)
     }
     #endif
 }

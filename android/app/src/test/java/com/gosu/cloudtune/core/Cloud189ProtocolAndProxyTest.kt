@@ -2878,4 +2878,345 @@ class Cloud189ProtocolAndProxyTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun verifyStorageEpochIsolationSizeConflictDirectClLessSparseQuotaOversizedIdlePrefetchAndOrphanRevoke() = kotlinx.coroutines.runBlocking {
+        val tempRoot = java.nio.file.Files.createTempDirectory("cloudtune-fix10-kt").toFile()
+        try {
+            val limiter = GlobalTransferLimiter(8)
+
+            // 1) Storage epoch isolation: stale v1 slice paused mid-body MUST NOT corrupt v2 after ETag reset
+            val v1Bytes = ByteArray(1_200_000) { 0x11 }
+            val v2Bytes = ByteArray(1_200_000) { ((it * 37 + 13) and 0xFF).toByte() }
+            val useV2 = java.util.concurrent.atomic.AtomicBoolean(false)
+            val v1PausedLatch = java.util.concurrent.CountDownLatch(1)
+            val releaseV1Latch = java.util.concurrent.CountDownLatch(1)
+            val epochCm = CacheManager(File(tempRoot, "epoch-cache"))
+            val epochOpener: UpstreamStreamOpener = { _, rangeHdr ->
+                val isV2 = useV2.get()
+                val src = if (isV2) v2Bytes else v1Bytes
+                val etag = if (isV2) "\"v2\"" else "\"v1\""
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                val resolved = parsed?.resolve(src.size.toLong()) ?: (0L to (src.size - 1).toLong())
+                val slice = src.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                val stream = if (!isV2 && resolved.first == 0L && slice.size > 1) {
+                    object : java.io.InputStream() {
+                        private var pos = 0
+                        private var pausedOnce = false
+                        override fun read(): Int {
+                            val one = ByteArray(1)
+                            val n = read(one, 0, 1)
+                            return if (n == 1) (one[0].toInt() and 0xFF) else -1
+                        }
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            if (pos >= slice.size) return -1
+                            if (pos >= 65_536 && !pausedOnce) {
+                                pausedOnce = true
+                                v1PausedLatch.countDown()
+                                releaseV1Latch.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                            }
+                            val cap = if (!pausedOnce) minOf(len, 65_536 - pos) else minOf(len, slice.size - pos)
+                            System.arraycopy(slice, pos, b, off, cap)
+                            pos += cap
+                            return cap
+                        }
+                    }
+                } else {
+                    ByteArrayInputStream(slice)
+                }
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "content-range" to "bytes ${resolved.first}-${resolved.second}/${src.size}",
+                        "content-length" to slice.size.toString(),
+                        "etag" to etag
+                    ),
+                    bodyStream = stream,
+                    totalSize = src.size.toLong(),
+                    supportsRange = true,
+                    validator = AssetVersionValidator(etag, null)
+                )
+            }
+            val epochReg = StreamSourceRegistration(
+                accountHash = "acctEpoch",
+                trackId = "track-epoch",
+                remoteUrl = "https://cdn.example.invalid/epoch.flac",
+                cacheDestination = epochCm.cacheFile("track-epoch", "epoch.flac"),
+                expectedSize = v2Bytes.size.toLong(),
+                fileName = "epoch.flac",
+                cacheLimitBytes = 64L * 1024 * 1024,
+                cacheThreads = 1
+            )
+            MediaCacheSession(epochReg, epochCm, limiter, epochOpener).use { sess ->
+                sess.attachReader(0L)
+                val headBuf = ByteArray(65_536)
+                assertEquals(65_536, sess.readThroughSession(0L, headBuf, 0, headBuf.size))
+                assertTrue(v1PausedLatch.await(3L, java.util.concurrent.TimeUnit.SECONDS))
+                val oldEpoch = sess.currentStorageEpoch
+                useV2.set(true)
+                val midBuf = ByteArray(65_536)
+                assertEquals(65_536, sess.readThroughSession(600_000L, midBuf, 0, midBuf.size))
+                assertArrayEquals(v2Bytes.copyOfRange(600_000, 665_536), midBuf)
+                assertTrue(sess.currentStorageEpoch > oldEpoch)
+                val threwStale = runCatching {
+                    sess.recordDirectStreamChunk(ByteArray(4096) { 0x7E }, 0, 4096, 200_000L, oldEpoch)
+                }.isFailure
+                assertTrue("Stale epoch chunk write must throw", threwStale)
+                assertFalse(sess.hasCachedSpan(200_000L, 204_096L))
+                releaseV1Latch.countDown()
+                val fullOut = java.io.ByteArrayOutputStream(v2Bytes.size)
+                val readChunk = ByteArray(131_072)
+                var cur = 0L
+                while (cur < v2Bytes.size.toLong()) {
+                    val n = sess.readThroughSession(cur, readChunk, 0, readChunk.size)
+                    if (n < 0) break
+                    fullOut.write(readChunk, 0, n)
+                    cur += n.toLong()
+                }
+                sess.detachReader()
+                assertArrayEquals(v2Bytes, fullOut.toByteArray())
+                awaitUntil { epochCm.existingCachedFile("track-epoch") != null }
+                assertArrayEquals(v2Bytes, epochCm.existingCachedFile("track-epoch")!!.readBytes())
+            }
+
+            // 2) Persisted resume & updateRegistration with conflicting expectedSize resets stale intervals and re-probes
+            val chgCm = CacheManager(File(tempRoot, "chg-cache"))
+            val chgDir = chgCm.markSessionActive("track-chg", countsTowardQuota = true).apply { mkdirs() }
+            File(chgDir, "payload.part").writeBytes(ByteArray(131_072) { 0x45 })
+            File(chgDir, "session.json").writeText(
+                """{"trackId":"track-chg","fileName":"chg.flac","totalSize":1100000,"supportsRange":true,"etag":"\"v-old\"","countsTowardQuota":true,"isOversizedBlockPool":false,"intervals":[{"start":0,"endExclusive":131072}]}""",
+                Charsets.UTF_8
+            )
+            val newAsset = ByteArray(1_350_000) { ((it * 23 + 5) and 0xFF).toByte() }
+            val probeCalls = AtomicInteger(0)
+            val chgOpener: UpstreamStreamOpener = { _, rangeHdr ->
+                if (rangeHdr == "bytes=0-0") probeCalls.incrementAndGet()
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                val resolved = parsed?.resolve(newAsset.size.toLong()) ?: (0L to (newAsset.size - 1).toLong())
+                val slice = newAsset.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "content-range" to "bytes ${resolved.first}-${resolved.second}/${newAsset.size}",
+                        "content-length" to slice.size.toString(),
+                        "etag" to "\"v-new\""
+                    ),
+                    bodyStream = ByteArrayInputStream(slice),
+                    totalSize = newAsset.size.toLong(),
+                    supportsRange = true,
+                    validator = AssetVersionValidator("\"v-new\"", null)
+                )
+            }
+            val chgReg = StreamSourceRegistration(
+                accountHash = "acctChg",
+                trackId = "track-chg",
+                remoteUrl = "https://cdn.example.invalid/chg-v2.flac",
+                cacheDestination = chgCm.cacheFile("track-chg", "chg.flac"),
+                expectedSize = newAsset.size.toLong(),
+                fileName = "chg.flac",
+                cacheLimitBytes = 64L * 1024 * 1024,
+                cacheThreads = 4
+            )
+            MediaCacheSession(chgReg, chgCm, limiter, chgOpener).use { chgSess ->
+                assertTrue(chgSess.currentCoveredIntervals().isEmpty)
+                assertNull(chgSess.knownTotalSize)
+                chgSess.ensureMetadataProbed()
+                assertEquals(1, probeCalls.get())
+                assertEquals(newAsset.size.toLong(), chgSess.knownTotalSize)
+                chgSess.recordDirectStreamChunk(ByteArray(16_384) { 0x33 }, 0, 16_384, 0L, chgSess.currentStorageEpoch)
+                assertFalse(chgSess.currentCoveredIntervals().isEmpty)
+                chgSess.updateRegistration(chgReg.copy(expectedSize = 1_600_000L))
+                assertTrue(chgSess.currentCoveredIntervals().isEmpty)
+                assertNull(chgSess.knownTotalSize)
+                assertNull(chgSess.knownSupportsRange)
+            }
+
+            // 3) LocalStreamServer direct 200 OK without Content-Length omits Content-Length and delivers exact body when expectedSize != actual
+            val actualDirect = ByteArray(74_500) { ((it * 11 + 3) and 0xFF).toByte() }
+            val clLessOpener: UpstreamStreamOpener = { _, _ ->
+                OpenedUpstreamStream(
+                    statusCode = 200,
+                    headers = emptyMap(),
+                    bodyStream = ByteArrayInputStream(actualDirect),
+                    totalSize = null,
+                    supportsRange = false
+                )
+            }
+            val clLessCm = CacheManager(File(tempRoot, "clless-cache"))
+            LocalStreamServer(limiter = limiter, opener = clLessOpener).use { srv ->
+                val urlStr = srv.registerSource(
+                    StreamSourceRegistration(
+                        token = "tok-clless",
+                        accountHash = "acctCl",
+                        trackId = "track-clless",
+                        remoteUrl = "https://cdn.example.invalid/clless.mp3",
+                        cacheDestination = clLessCm.cacheFile("track-clless", "clless.mp3"),
+                        expectedSize = 120_000L,
+                        fileName = "clless.mp3",
+                        cacheLimitBytes = 64L * 1024 * 1024,
+                        cacheThreads = 2
+                    ),
+                    clLessCm
+                )
+                val u = java.net.URI(urlStr)
+                java.net.Socket("127.0.0.1", u.port).use { sock ->
+                    sock.getOutputStream().write("GET ${u.rawPath} HTTP/1.1\r\nHost: 127.0.0.1:${u.port}\r\n\r\n".toByteArray())
+                    sock.getOutputStream().flush()
+                    val rawBytes = sock.getInputStream().readBytes()
+                    val rawStr = String(rawBytes, 0, minOf(rawBytes.size, 512), Charsets.ISO_8859_1)
+                    val sepIdx = rawStr.indexOf("\r\n\r\n")
+                    assertTrue(sepIdx > 0)
+                    val hdrLower = rawStr.substring(0, sepIdx).lowercase(java.util.Locale.US)
+                    assertTrue(hdrLower.contains("200 ok"))
+                    assertFalse("Content-Length must be omitted when upstream 200 OK has no Content-Length", hdrLower.contains("content-length:"))
+                    val bodyBytes = rawBytes.copyOfRange(sepIdx + 4, rawBytes.size)
+                    assertArrayEquals(actualDirect, bodyBytes)
+                }
+            }
+
+            // 4) Sparse payload.part restart scan charges intervals.totalCoveredBytes + purges idle oversized video pool
+            val sparseDirRoot = File(tempRoot, "sparse-cache")
+            run {
+                val cmInit = CacheManager(sparseDirRoot)
+                val songFile = cmInit.cacheFile("keep-song", "keep.flac").apply {
+                    parentFile?.mkdirs()
+                    writeBytes(ByteArray(2_000_000) { 0x5A })
+                }
+                cmInit.recordCompletedFile("keep-song", songFile, 2_000_000L, 10L * 1024 * 1024)
+
+                val spSess = cmInit.markSessionActive("sparse-m4a", countsTowardQuota = true).apply { mkdirs() }
+                java.io.RandomAccessFile(File(spSess, "payload.part"), "rw").use { raf ->
+                    raf.write(ByteArray(65_536) { 0x21 })
+                    raf.seek(30L * 1024 * 1024)
+                    raf.write(ByteArray(65_536) { 0x22 })
+                }
+                val tailStart = 30L * 1024 * 1024
+                File(spSess, "session.json").writeText(
+                    """{"trackId":"sparse-m4a","fileName":"sparse.m4a","countsTowardQuota":true,"isOversizedBlockPool":false,"intervals":[{"start":0,"endExclusive":65536},{"start":$tailStart,"endExclusive":${tailStart + 65_536}}]}""",
+                    Charsets.UTF_8
+                )
+
+                val overSess = cmInit.markSessionActive("idle-big-vid", countsTowardQuota = false).apply { mkdirs() }
+                File(overSess, "block-000000.bin").writeBytes(ByteArray(262_144) { 0x33 })
+                File(overSess, "session.json").writeText(
+                    """{"trackId":"idle-big-vid","fileName":"movie.mp4","countsTowardQuota":false,"isOversizedBlockPool":true,"intervals":[{"start":0,"endExclusive":262144}]}""",
+                    Charsets.UTF_8
+                )
+            }
+            val restartedCm = CacheManager(sparseDirRoot)
+            assertEquals(2_000_000L + 131_072L, restartedCm.usageBytes())
+            assertFalse(restartedCm.sessionDir("idle-big-vid").exists())
+            restartedCm.pruneToLimit(8L * 1024 * 1024)
+            org.junit.Assert.assertNotNull(restartedCm.existingCachedFile("keep-song"))
+
+            // 5) Oversized video detachReader purges blocks; prefetch deactivates on completion & reactivates on attachReader
+            MediaCacheSession(
+                StreamSourceRegistration(
+                    accountHash = "acctVid2",
+                    trackId = "live-big-vid",
+                    remoteUrl = "https://cdn.example.invalid/live.mp4",
+                    cacheDestination = restartedCm.cacheFile("live-big-vid", "live.mp4"),
+                    expectedSize = 40L * 1024 * 1024,
+                    fileName = "live.mp4",
+                    cacheLimitBytes = 16L * 1024 * 1024,
+                    cacheThreads = 2
+                ),
+                restartedCm,
+                limiter,
+                chgOpener
+            ).use { vidSess ->
+                vidSess.attachReader(0L)
+                val vbuf = ByteArray(65_536)
+                assertTrue(vidSess.readThroughSession(0L, vbuf, 0, vbuf.size, 65_536L) > 0)
+                assertTrue(vidSess.residentOversizedBlockCount >= 1)
+                vidSess.detachReader()
+                assertEquals(0, vidSess.residentOversizedBlockCount)
+                assertFalse(restartedCm.sessionDir("live-big-vid").exists())
+            }
+
+            val pfTotal = 28L * 1024 * 1024
+            val pfOpener: UpstreamStreamOpener = { _, rangeHdr ->
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                val resolved = parsed?.resolve(pfTotal) ?: (0L to (pfTotal - 1L))
+                val len = (resolved.second - resolved.first + 1L).toInt()
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "content-range" to "bytes ${resolved.first}-${resolved.second}/$pfTotal",
+                        "content-length" to len.toString()
+                    ),
+                    bodyStream = ByteArrayInputStream(ByteArray(len) { 0x44 }),
+                    totalSize = pfTotal,
+                    supportsRange = true
+                )
+            }
+            val pfCm = CacheManager(File(tempRoot, "pf-cache"))
+            val pfKeep = pfCm.cacheFile("pf-keep", "keep.flac").apply {
+                parentFile?.mkdirs()
+                writeBytes(ByteArray(4_000_000) { 0x66 })
+            }
+            pfCm.recordCompletedFile("pf-keep", pfKeep, 4_000_000L, 32L * 1024 * 1024)
+            MediaCacheSession(
+                StreamSourceRegistration(
+                    accountHash = "acctPf",
+                    trackId = "pf-skipped",
+                    remoteUrl = "https://cdn.example.invalid/pf.flac",
+                    cacheDestination = pfCm.cacheFile("pf-skipped", "pf.flac"),
+                    expectedSize = pfTotal,
+                    fileName = "pf.flac",
+                    cacheLimitBytes = 32L * 1024 * 1024,
+                    cacheThreads = 2
+                ),
+                pfCm,
+                limiter,
+                pfOpener
+            ).use { pfSess ->
+                pfSess.startNextTrackPrefetch()
+                assertFalse("Completed prefetch with 0 readers must mark session inactive", pfCm.isSessionActive("pf-skipped"))
+                pfSess.attachReader(0L)
+                assertTrue("attachReader must reactivate session", pfCm.isSessionActive("pf-skipped"))
+                pfSess.detachReader()
+                assertFalse(pfCm.isSessionActive("pf-skipped"))
+                pfCm.pruneToLimit(6L * 1024 * 1024)
+                org.junit.Assert.assertNotNull("Completed song must survive eviction of skipped prefetch", pfCm.existingCachedFile("pf-keep"))
+                assertFalse(pfCm.hasIncompleteSession("pf-skipped"))
+            }
+
+            // 6) LocalStreamServer registerInProcessSource & registerSource revoke orphaned MediaCacheSession on source cap eviction
+            val orphanCm = CacheManager(File(tempRoot, "orphan-cache"))
+            LocalStreamServer(limiter = limiter, opener = pfOpener, maxRegisteredSources = 2).use { srv ->
+                val reg1 = StreamSourceRegistration(
+                    token = "tok-1",
+                    accountHash = "acctOrph",
+                    trackId = "track-orph-1",
+                    remoteUrl = "https://cdn.example.invalid/o1.flac",
+                    cacheDestination = orphanCm.cacheFile("track-orph-1", "o1.flac"),
+                    expectedSize = pfTotal,
+                    fileName = "o1.flac",
+                    cacheLimitBytes = 32L * 1024 * 1024,
+                    cacheThreads = 2
+                )
+                srv.registerInProcessSource(reg1, orphanCm)
+                val orphSess1 = srv.obtainOrCreateSession(reg1, orphanCm)
+                assertTrue(orphanCm.isSessionActive("track-orph-1"))
+
+                val reg2 = reg1.copy(token = "tok-2", trackId = "track-orph-2", cacheDestination = orphanCm.cacheFile("track-orph-2", "o2.flac"))
+                srv.registerSource(reg2, orphanCm)
+                val orphSess2 = srv.obtainOrCreateSession(reg2, orphanCm)
+                assertTrue(orphanCm.isSessionActive("track-orph-2"))
+
+                val reg3 = reg1.copy(token = "tok-3", trackId = "track-orph-3", cacheDestination = orphanCm.cacheFile("track-orph-3", "o3.flac"))
+                srv.registerInProcessSource(reg3, orphanCm)
+                assertTrue("Orphaned session evicted by registerInProcessSource must be revoked", orphSess1.isSessionRevoked)
+                assertFalse("Revoked orphaned session must be marked inactive in CacheManager", orphanCm.isSessionActive("track-orph-1"))
+
+                val reg4 = reg1.copy(token = "tok-4", trackId = "track-orph-4", cacheDestination = orphanCm.cacheFile("track-orph-4", "o4.flac"))
+                srv.registerSource(reg4, orphanCm)
+                assertTrue("Orphaned session evicted by registerSource must be revoked", orphSess2.isSessionRevoked)
+                assertFalse("Revoked orphaned session must be marked inactive in CacheManager", orphanCm.isSessionActive("track-orph-2"))
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

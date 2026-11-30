@@ -347,8 +347,7 @@ class LocalStreamServer(
         var validExisting: MediaCacheSession? = null
         synchronized(stateLock) {
             cacheSessionsByKey[key]?.let { existing ->
-                if (existing.hasValidBackingOnDisk) {
-                    existing.updateRegistration(reg)
+                if (existing.hasValidBackingOnDisk && existing.isCompatibleWithExpectedSize(reg.expectedSize)) {
                     validExisting = existing
                 } else {
                     cacheSessionsByKey.remove(key)
@@ -357,7 +356,10 @@ class LocalStreamServer(
             }
         }
         staleExisting?.revokeAndCancelAll()
-        validExisting?.let { return it }
+        validExisting?.let {
+            it.updateRegistration(reg)
+            return it
+        }
 
         val created = MediaCacheSession(
             registration = reg,
@@ -374,8 +376,7 @@ class LocalStreamServer(
         var racedStale: MediaCacheSession? = null
         synchronized(stateLock) {
             val raced = cacheSessionsByKey[key]
-            if (raced != null && raced.hasValidBackingOnDisk) {
-                raced.updateRegistration(reg)
+            if (raced != null && raced.hasValidBackingOnDisk && raced.isCompatibleWithExpectedSize(reg.expectedSize)) {
                 racedValid = raced
             } else {
                 racedStale = raced
@@ -386,6 +387,7 @@ class LocalStreamServer(
         val racedWinner = racedValid
         if (racedWinner != null) {
             created.revokeAndCancelAll()
+            racedWinner.updateRegistration(reg)
             return racedWinner
         }
         return created
@@ -410,27 +412,42 @@ class LocalStreamServer(
     }
 
     fun registerInProcessSource(reg: StreamSourceRegistration, cacheManager: CacheManager): String {
-        synchronized(stateLock) {
-            sources.remove(reg.token)
-            sources[reg.token] = reg to cacheManager
-            cacheSessionsByKey[sessionKey(reg.accountHash, reg.trackId)]?.updateRegistration(reg)
-            evictInactiveSourcesLocked(preservingToken = reg.token)
-        }
+        registerSourceInternal(reg, cacheManager)
         val encoded = URLEncoder.encode(Cloud189Protocol.sanitizeFileName(reg.fileName), "UTF-8")
             .replace("+", "%20")
         return "cloudtune://stream/${reg.accountHash}/${reg.token}/$encoded"
     }
 
     fun registerSource(reg: StreamSourceRegistration, cacheManager: CacheManager): String {
-        synchronized(stateLock) {
-            sources.remove(reg.token)
-            sources[reg.token] = reg to cacheManager
-            cacheSessionsByKey[sessionKey(reg.accountHash, reg.trackId)]?.updateRegistration(reg)
-            evictInactiveSourcesLocked(preservingToken = reg.token)
-        }
+        registerSourceInternal(reg, cacheManager)
         val encoded = URLEncoder.encode(Cloud189Protocol.sanitizeFileName(reg.fileName), "UTF-8")
             .replace("+", "%20")
         return "http://127.0.0.1:$port/stream/${reg.token}/$encoded"
+    }
+
+    private fun registerSourceInternal(reg: StreamSourceRegistration, cacheManager: CacheManager) {
+        var existingToUpdate: MediaCacheSession? = null
+        var staleExisting: MediaCacheSession? = null
+        val orphaned: List<MediaCacheSession>
+        synchronized(stateLock) {
+            sources.remove(reg.token)
+            sources[reg.token] = reg to cacheManager
+            val key = sessionKey(reg.accountHash, reg.trackId)
+            cacheSessionsByKey[key]?.let { existing ->
+                if (existing.hasValidBackingOnDisk && existing.isCompatibleWithExpectedSize(reg.expectedSize)) {
+                    existingToUpdate = existing
+                } else {
+                    cacheSessionsByKey.remove(key)
+                    staleExisting = existing
+                }
+            }
+            orphaned = evictInactiveSourcesLocked(preservingToken = reg.token)
+        }
+        staleExisting?.revokeAndCancelAll()
+        existingToUpdate?.updateRegistration(reg)
+        for (ms in orphaned) {
+            ms.revokeAndCancelAll()
+        }
     }
 
     private fun evictInactiveSourcesLocked(preservingToken: String? = null): List<MediaCacheSession> {
@@ -445,12 +462,13 @@ class LocalStreamServer(
         val iter = sources.entries.iterator()
         while (sources.size > cap && iter.hasNext()) {
             val entry = iter.next()
-            if (entry.key !in activeTokens) {
-                val removedReg = entry.value.first
-                iter.remove()
-                collectOrphanedSessionLocked(removedReg.accountHash, removedReg.trackId)?.let {
-                    orphanedSessions.add(it)
-                }
+            if (entry.key in activeTokens) continue
+            val candidateReg = entry.value.first
+            val boundSession = cacheSessionsByKey[sessionKey(candidateReg.accountHash, candidateReg.trackId)]
+            if (boundSession != null && boundSession.hasActiveActivity) continue
+            iter.remove()
+            collectOrphanedSessionLocked(candidateReg.accountHash, candidateReg.trackId)?.let {
+                orphanedSessions.add(it)
             }
         }
         return orphanedSessions
@@ -459,7 +477,10 @@ class LocalStreamServer(
     private fun collectOrphanedSessionLocked(accountHash: String, trackId: String): MediaCacheSession? {
         val stillUsed = sources.values.any { it.first.accountHash == accountHash && it.first.trackId == trackId }
         if (stillUsed) return null
-        return cacheSessionsByKey.remove(sessionKey(accountHash, trackId))
+        val key = sessionKey(accountHash, trackId)
+        val existing = cacheSessionsByKey[key] ?: return null
+        if (existing.hasActiveActivity) return null
+        return cacheSessionsByKey.remove(key)
     }
 
     fun revokeSource(token: String) {
@@ -693,6 +714,7 @@ class LocalStreamServer(
     ): Boolean {
         val totalLen = mediaSession.knownTotalSize ?: return false
         if (totalLen <= 0L) return false
+        if (mediaSession.knownSupportsRange == null && !mediaSession.hasCachedSpan(0L, totalLen)) return false
         val mime = Cloud189Protocol.guessMimeType(source.fileName)
 
         if (isHead && !hasRangeHeader) {
@@ -955,27 +977,30 @@ class LocalStreamServer(
                         }
 
                         val mime = Cloud189Protocol.guessMimeType(source.fileName)
-                        val fullLength = RangeHeaderValidator.extractFullAssetLength(
+                        val upstreamFullLength = RangeHeaderValidator.extractFullAssetLength(
                             statusCode = currentUpstream.statusCode,
                             requestHadRange = upstreamRange != null,
                             contentRangeHeader = currentUpstream.headers["content-range"],
                             contentLengthHeader = currentUpstream.headers["content-length"]
-                        ) ?: source.expectedSize.takeIf { it > 0L }
+                        )
+                        val headFallbackFullLength = upstreamFullLength ?: source.expectedSize.takeIf { it > 0L }
 
                         if (isHead) {
                             if (currentUpstream.statusCode == 206 && currentUpstream.headers["content-length"]?.trim() == "1") {
                                 runCatching { while (currentUpstream.bodyStream.read() >= 0) { /* drain 1-byte probe */ } }
                             }
-                            mediaSession.applyUpstreamMetadata(fullLength, currentUpstream.supportsRange, currentUpstream.validator)
+                            mediaSession.applyUpstreamMetadata(upstreamFullLength, currentUpstream.supportsRange, currentUpstream.validator)
                             val sb = StringBuilder("HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nAccept-Ranges: bytes\r\nConnection: close\r\n")
-                            if (fullLength != null) sb.append("Content-Length: $fullLength\r\n")
+                            if (headFallbackFullLength != null) sb.append("Content-Length: $headFallbackFullLength\r\n")
                             sb.append("\r\n")
                             runCatching { out.write(sb.toString().toByteArray()) }
                             return
                         }
 
+                        val clHeader = currentUpstream.headers["content-length"]?.trim()?.toLongOrNull()?.takeIf { it >= 0L }
                         var resolvedStart: Long
                         var resolvedEnd: Long?
+                        var expectedSliceBytes: Long?
                         val parsedCr = RangeHeaderValidator.parseContentRange(currentUpstream.headers["content-range"])
                         try {
                             when {
@@ -987,6 +1012,7 @@ class LocalStreamServer(
                                     )
                                     resolvedStart = cr.start
                                     resolvedEnd = cr.end
+                                    expectedSliceBytes = cr.end - cr.start + 1L
                                 }
                                 requestedRange != null && requestedRange.start > 0L -> {
                                     RangeHeaderValidator.validateResumeResponse(
@@ -995,11 +1021,13 @@ class LocalStreamServer(
                                         contentRangeHeader = currentUpstream.headers["content-range"]
                                     )
                                     resolvedStart = requestedRange.start
-                                    val rawEnd = parsedCr?.end ?: requestedRange.end ?: fullLength?.let { it - 1L }
-                                    resolvedEnd = if (requestedRange.end != null && rawEnd != null) {
-                                        minOf(rawEnd, requestedRange.end)
+                                    if (parsedCr != null) {
+                                        val clampedEnd = if (requestedRange.end != null) minOf(parsedCr.end, requestedRange.end) else parsedCr.end
+                                        resolvedEnd = clampedEnd
+                                        expectedSliceBytes = clampedEnd - parsedCr.start + 1L
                                     } else {
-                                        rawEnd
+                                        resolvedEnd = requestedRange.end
+                                        expectedSliceBytes = clHeader
                                     }
                                 }
                                 else -> {
@@ -1009,11 +1037,23 @@ class LocalStreamServer(
                                         contentRangeHeader = currentUpstream.headers["content-range"]
                                     )
                                     resolvedStart = 0L
-                                    val rawEnd = parsedCr?.end ?: requestedRange?.end ?: fullLength?.let { it - 1L }
-                                    resolvedEnd = if (requestedRange?.end != null && rawEnd != null) {
-                                        minOf(rawEnd, requestedRange.end)
+                                    if (currentUpstream.statusCode == 206) {
+                                        if (parsedCr != null) {
+                                            val clampedEnd = if (requestedRange?.end != null) minOf(parsedCr.end, requestedRange.end) else parsedCr.end
+                                            resolvedEnd = clampedEnd
+                                            expectedSliceBytes = clampedEnd - parsedCr.start + 1L
+                                        } else {
+                                            val clampedLen = if (clHeader != null && requestedRange?.end != null) {
+                                                minOf(clHeader, requestedRange.end + 1L)
+                                            } else {
+                                                clHeader
+                                            }
+                                            expectedSliceBytes = clampedLen
+                                            resolvedEnd = clampedLen?.let { if (it > 0L) it - 1L else null }
+                                        }
                                     } else {
-                                        rawEnd
+                                        expectedSliceBytes = clHeader
+                                        resolvedEnd = clHeader?.let { if (it > 0L) it - 1L else null }
                                     }
                                 }
                             }
@@ -1024,18 +1064,16 @@ class LocalStreamServer(
                             return
                         }
 
-                        mediaSession.applyUpstreamMetadata(fullLength, currentUpstream.supportsRange, currentUpstream.validator)
-
-                        val clHeader = currentUpstream.headers["content-length"]?.trim()?.toLongOrNull()
-                        val expectedSliceBytes: Long? = if (resolvedEnd != null && resolvedEnd >= resolvedStart) {
-                            resolvedEnd - resolvedStart + 1L
-                        } else {
-                            clHeader ?: fullLength
-                        }
+                        val initialValidator = currentUpstream.validator
+                        var directEpoch = mediaSession.applyUpstreamMetadata(
+                            upstreamFullLength,
+                            currentUpstream.supportsRange,
+                            currentUpstream.validator
+                        )
 
                         val formattedContentRange: String? = if (currentUpstream.statusCode == 206) {
                             if (resolvedEnd != null) {
-                                val totalText = fullLength?.toString() ?: "*"
+                                val totalText = upstreamFullLength?.toString() ?: "*"
                                 "bytes $resolvedStart-$resolvedEnd/$totalText"
                             } else {
                                 currentUpstream.headers["content-range"]
@@ -1061,6 +1099,7 @@ class LocalStreamServer(
                             beginDirectStreamStatus(source.accountHash, source.trackId)
                         }
 
+                        val initialStatusCode = currentUpstream.statusCode
                         var delivered = 0L
                         var completedCleanly = false
                         var resumeAttempts = initialOpenRetries
@@ -1096,7 +1135,13 @@ class LocalStreamServer(
                                         if (!session.revoked.get() && isSourceStillRegistered(source.token, source.accountHash)) {
                                             if (!isTinyProbe) {
                                                 runCatching {
-                                                    mediaSession.recordDirectStreamChunk(buf, 0, toDeliver, resolvedStart + delivered)
+                                                    mediaSession.recordDirectStreamChunk(
+                                                        buf,
+                                                        0,
+                                                        toDeliver,
+                                                        resolvedStart + delivered,
+                                                        directEpoch
+                                                    )
                                                 }
                                                 if (isFinalChunk && resolvedStart == 0L) {
                                                     mediaSession.flushPendingEarlyMetadata(forceFinal = true)
@@ -1166,14 +1211,30 @@ class LocalStreamServer(
                                             contentRangeHeader = nextOpened.headers["content-range"]
                                         )
                                     }.isSuccess
-                                    if (!valid || session.revoked.get()) {
+                                    if (!valid || session.revoked.get() ||
+                                        (delivered > 0L && initialValidator != null && nextOpened.validator != null && !initialValidator.matches(nextOpened.validator))
+                                    ) {
                                         runCatching { nextOpened.bodyStream.close(); nextOpened.onClose() }
                                         completedCleanly = false
                                         break@streamLoop
                                     }
+                                    val nextUpstreamFull = RangeHeaderValidator.extractFullAssetLength(
+                                        statusCode = nextOpened.statusCode,
+                                        requestHadRange = true,
+                                        contentRangeHeader = nextOpened.headers["content-range"],
+                                        contentLengthHeader = nextOpened.headers["content-length"]
+                                    )
+                                    directEpoch = mediaSession.applyUpstreamMetadata(
+                                        nextUpstreamFull,
+                                        nextOpened.supportsRange,
+                                        nextOpened.validator
+                                    )
                                     currentUpstream = nextOpened
                                     session.activeUpstream = nextOpened
                                 }
+                            }
+                            if (completedCleanly && initialStatusCode == 200 && expectedSliceBytes == null && resolvedStart == 0L && !isTinyProbe) {
+                                mediaSession.finalizeDirectStreamAtEof(delivered, directEpoch)
                             }
                             if (resolvedStart == 0L && !isTinyProbe && !session.revoked.get()) {
                                 mediaSession.flushPendingEarlyMetadata(forceFinal = completedCleanly)

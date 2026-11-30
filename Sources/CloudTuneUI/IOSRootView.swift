@@ -1362,73 +1362,20 @@ public struct IOSRootView: View {
 
     @ViewBuilder
     private func iosTransfersContent(palette: CloudTunePalette) -> some View {
-        List {
-            iosStatusRow(palette: palette)
-
-            Section {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("总速率 \(CloudTuneFormatters.formatBytes(viewModel.transferSnapshot.totalSpeedBytesPerSecond))/s")
-                            .font(.system(size: 14.5, weight: .bold).monospacedDigit())
-                            .foregroundStyle(palette.inkPrimary)
-                        Text("导出文件夹：\(viewModel.committedSettings.exportFolderDisplayName ?? "尚未授权")")
-                            .font(.system(size: 12))
-                            .foregroundStyle(palette.inkSecondary)
-                    }
-                    Spacer()
-                    SecondaryActionButton("选导出目录", systemImage: "folder", palette: palette) {
-                        isShowingFolderPicker = true
-                    }
-                }
-                .padding(.vertical, 4)
-                .listRowBackground(palette.surfacePrimary)
-            }
-
-            if viewModel.transferSnapshot.items.isEmpty {
-                Section {
-                    Text("当前没有传输任务。可在「曲库」左滑曲目或在「云盘」点击整夹下载。")
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.inkTertiary)
-                        .padding(.vertical, 8)
-                        .listRowBackground(palette.surfacePrimary)
-                }
-            } else {
-                Section {
-                    ForEach(viewModel.transferSnapshot.items) { item in
-                        TransferRowCardView(
-                            item: item,
-                            palette: palette,
-                            onPause: { Task { await viewModel.pauseTransfer(item.id) } },
-                            onResume: { Task { await viewModel.resumeTransfer(item.id) } },
-                            onPickDirectoryAndResume: {
-                                pendingResumeTransferId = item.id
-                                isShowingFolderPicker = true
-                            },
-                            onDelete: { Task { await viewModel.deleteTransfer(item.id) } }
-                        )
-                        .listRowInsets(EdgeInsets(top: 5, leading: 14, bottom: 5, trailing: 14))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        .swipeActions(edge: .trailing) {
-                            if item.canDelete {
-                                Button(role: .destructive) {
-                                    Task { await viewModel.deleteTransfer(item.id) }
-                                } label: {
-                                    Label("移除", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                } header: {
-                    Text("队列明细 (\(viewModel.transferSnapshot.items.count))")
-                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(palette.inkTertiary)
-                }
-            }
-        }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(palette.canvasBackground)
+        IOSTransfersContentView(
+            progress: viewModel.transferProgress,
+            exportFolderDisplayName: viewModel.committedSettings.exportFolderDisplayName,
+            palette: palette,
+            statusRow: { iosStatusRow(palette: palette) },
+            onPickExportFolder: { isShowingFolderPicker = true },
+            onPause: { id in Task { await viewModel.pauseTransfer(id) } },
+            onResume: { id in Task { await viewModel.resumeTransfer(id) } },
+            onPickDirectoryAndResume: { id in
+                pendingResumeTransferId = id
+                isShowingFolderPicker = true
+            },
+            onDelete: { id in Task { await viewModel.deleteTransfer(id) } }
+        )
     }
 
     @ViewBuilder
@@ -2870,6 +2817,84 @@ package struct IOSFullPlayerView: View {
                 .font(.system(size: 12))
                 .foregroundStyle(palette.inkTertiary)
         }
+    }
+}
+
+private struct IOSTransfersContentView<StatusRow: View>: View {
+    let progress: TransferProgressState
+    let exportFolderDisplayName: String?
+    let palette: CloudTunePalette
+    @ViewBuilder let statusRow: () -> StatusRow
+    let onPickExportFolder: () -> Void
+    let onPause: (String) -> Void
+    let onResume: (String) -> Void
+    let onPickDirectoryAndResume: (String) -> Void
+    let onDelete: (String) -> Void
+
+    var body: some View {
+        let snapshot = progress.snapshot
+        List {
+            statusRow()
+
+            Section {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("总速率 \(CloudTuneFormatters.formatBytes(snapshot.totalSpeedBytesPerSecond))/s")
+                            .font(.system(size: 14.5, weight: .bold).monospacedDigit())
+                            .foregroundStyle(palette.inkPrimary)
+                        Text("导出文件夹：\(exportFolderDisplayName ?? "尚未授权")")
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.inkSecondary)
+                    }
+                    Spacer()
+                    SecondaryActionButton("选导出目录", systemImage: "folder", palette: palette, action: onPickExportFolder)
+                }
+                .padding(.vertical, 4)
+                .listRowBackground(palette.surfacePrimary)
+            }
+
+            if snapshot.items.isEmpty {
+                Section {
+                    Text("当前没有传输任务。可在「曲库」左滑曲目或在「云盘」点击整夹下载。")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.inkTertiary)
+                        .padding(.vertical, 8)
+                        .listRowBackground(palette.surfacePrimary)
+                }
+            } else {
+                Section {
+                    ForEach(snapshot.items) { item in
+                        TransferRowCardView(
+                            item: item,
+                            palette: palette,
+                            onPause: { onPause(item.id) },
+                            onResume: { onResume(item.id) },
+                            onPickDirectoryAndResume: { onPickDirectoryAndResume(item.id) },
+                            onDelete: { onDelete(item.id) }
+                        )
+                        .listRowInsets(EdgeInsets(top: 5, leading: 14, bottom: 5, trailing: 14))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .swipeActions(edge: .trailing) {
+                            if item.canDelete {
+                                Button(role: .destructive) {
+                                    onDelete(item.id)
+                                } label: {
+                                    Label("移除", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("队列明细 (\(snapshot.items.count))")
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(palette.inkTertiary)
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(palette.canvasBackground)
     }
 }
 #endif

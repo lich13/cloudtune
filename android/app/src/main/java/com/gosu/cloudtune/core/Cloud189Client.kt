@@ -144,8 +144,28 @@ class HttpUrlConnectionTransport : CloudHttpTransport {
                     }
                 }
 
+                val flatHeaders = mutableMapOf<String, String>()
+                for ((k, v) in rawHeaders) {
+                    if (k != null && !v.isNullOrEmpty()) {
+                        flatHeaders[k.lowercase(Locale.US)] = v.last()
+                    }
+                }
+
                 val bytes = if (status in 200..299) {
                     val payloadBytes = conn.inputStream?.use { it.readBytes() } ?: ByteArray(0)
+                    val declaredLength = flatHeaders["content-length"]?.trim()?.toLongOrNull()
+                    val contentEncoding = flatHeaders["content-encoding"]?.trim()?.lowercase(Locale.US)
+                    if (!currentMethod.equals("HEAD", ignoreCase = true) &&
+                        status != 204 &&
+                        status != 205 &&
+                        declaredLength != null &&
+                        declaredLength > 0L &&
+                        (contentEncoding.isNullOrEmpty() || contentEncoding == "identity") &&
+                        payloadBytes.size.toLong() < declaredLength
+                    ) {
+                        keepAliveReusable = false
+                        throw java.io.IOException("HTTP 响应体提前截断 (${payloadBytes.size}/$declaredLength 字节)")
+                    }
                     keepAliveReusable = true
                     payloadBytes
                 } else if (status in 300..399) {
@@ -163,12 +183,6 @@ class HttpUrlConnectionTransport : CloudHttpTransport {
                     }.getOrDefault(ByteArray(0))
                 }
 
-                val flatHeaders = mutableMapOf<String, String>()
-                for ((k, v) in rawHeaders) {
-                    if (k != null && !v.isNullOrEmpty()) {
-                        flatHeaders[k.lowercase(Locale.US)] = v.last()
-                    }
-                }
                 return@withContext CloudHttpResponse(status, flatHeaders, bytes)
             } finally {
                 if (!keepAliveReusable) {
@@ -334,13 +348,6 @@ class Cloud189Client(
 
     fun importWebCookies(domainUrl: String, cookieHeader: String?) {
         transport.importCookieHeader(domainUrl, cookieHeader)
-    }
-
-    suspend fun restoreFromRefreshCredentialWithEpoch(
-        credential: PersistedRefreshCredential
-    ): Pair<Cloud189Protocol.ParsedSessionPayload, Int> {
-        val res = restoreSessionProgressive(credential)
-        return res.payload to res.epoch
     }
 
     suspend fun restoreSessionProgressive(

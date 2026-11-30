@@ -1465,11 +1465,11 @@ struct CloudTuneCoreTests {
 
         let staleCred = try #require(PersistedRefreshCredential(refreshToken: "rt_stale", accountName: "stale_restore@example.invalid"))
         let restoreTask = Task {
-            try await client.restoreSessionWithEpoch(staleCred)
+            try await client.restoreSessionProgressive(staleCred)
         }
         await transport.waitUntilEnteredRefresh()
 
-        // Newer interactive web login completes while restoreSessionWithEpoch is suspended
+        // Newer interactive web login completes while restoreSessionProgressive is suspended
         _ = try await client.exchangeRedirectForSessionWithEpoch(redirectURL: "https://m.cloud.189.cn/cb?paras=fresh")
         let freshEpoch = await client.currentSessionEpoch
         #expect(freshEpoch == 1)
@@ -2671,6 +2671,244 @@ struct CloudTuneCoreTests {
         vidSession.detachReader()
         vidSession.revokeAndCancelAll()
         #expect(await quotaStore.existingCachedFile(trackId: "music-keep") != nil)
+    }
+
+    @Test
+    func mediaCacheSessionPromotionRaceLengthlessStreamStaleEvictionOddLeaseAndPoolMetrics() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cloudtune-boost-core-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // 1) Concurrent reader loop + completion promotion race (storageRWLock & isPromoting guard)
+        let raceCacheStore = try CacheStore(cacheDirectory: root.appendingPathComponent("race-cache", isDirectory: true))
+        let raceAsset = Data((0..<1_572_864).map { UInt8(($0 * 31 + 7) & 0xFF) })
+        let raceFetcher = MockUpstreamFetcher { _, rangeHdr in
+            let parsed = rangeHdr.flatMap { RangeHeaderValidator.parseRequestRange($0) }
+            let resolved = parsed?.resolve(totalLength: UInt64(raceAsset.count))
+                ?? (start: 0, end: UInt64(raceAsset.count - 1))
+            let slice = raceAsset.subdata(in: Int(resolved.start)..<(Int(resolved.end) + 1))
+            return (
+                206,
+                [
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/\(raceAsset.count)",
+                    "content-length": "\(slice.count)"
+                ],
+                AsyncThrowingStream { cont in
+                    let _ = Task<Void, Never> {
+                        var off = 0
+                        while off < slice.count {
+                            let end = min(slice.count, off + 65_536)
+                            cont.yield(slice.subdata(in: off..<end))
+                            off = end
+                            try? await Task.sleep(for: .milliseconds(2))
+                        }
+                        cont.finish()
+                    }
+                }
+            )
+        }
+        let raceSem = GlobalTransferSemaphore(maxPermits: 8)
+        let raceReg = StreamSourceRegistration(
+            accountHash: "acctRace",
+            trackId: "track-race",
+            remoteURL: URL(string: "https://cdn.example.invalid/race.flac")!,
+            cacheDestinationURL: await raceCacheStore.cacheFileURL(trackId: "track-race", originalFileName: "race.flac"),
+            expectedSize: UInt64(raceAsset.count),
+            fileName: "race.flac",
+            cacheLimitBytes: 64 * 1024 * 1024,
+            cacheThreads: 6
+        )
+        let raceSession = try await MediaCacheSession(
+            registration: raceReg,
+            cacheStore: raceCacheStore,
+            semaphore: raceSem,
+            fetcher: raceFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        try await withThrowingTaskGroup(of: Data.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    raceSession.attachReader(initialOffset: 0)
+                    defer { raceSession.detachReader() }
+                    var acc = Data()
+                    acc.reserveCapacity(raceAsset.count)
+                    var off: UInt64 = 0
+                    while off < UInt64(raceAsset.count) {
+                        let chunk = try await raceSession.readThroughSession(
+                            at: off,
+                            maxLength: 32_768,
+                            windowCapEnd: UInt64(raceAsset.count)
+                        )
+                        if chunk.isEmpty { break }
+                        acc.append(chunk)
+                        off += UInt64(chunk.count)
+                    }
+                    return acc
+                }
+            }
+            for try await collected in group {
+                #expect(collected == raceAsset)
+            }
+        }
+        for _ in 0..<40 {
+            if await raceCacheStore.existingCachedFile(trackId: "track-race") != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let promotedRaceURL = try #require(await raceCacheStore.existingCachedFile(trackId: "track-race"))
+        #expect(try Data(contentsOf: promotedRaceURL) == raceAsset)
+        let postPromoSlice = try raceSession.readCachedImmediate(at: 524_288, maxLength: 4096)
+        #expect(postPromoSlice == raceAsset.subdata(in: 524_288..<(524_288 + 4096)))
+        raceSession.revokeAndCancelAll()
+
+        // 2) Unknown-length (no Content-Length) 200 OK EOF wakes suspended reader & promotes to CacheStore
+        let unknownAsset = Data((0..<180_000).map { UInt8(($0 * 19 + 5) & 0xFF) })
+        let unknownFetcher = MockUpstreamFetcher { _, _ in
+            (
+                200,
+                [:], // No Content-Length / Accept-Ranges
+                AsyncThrowingStream { cont in
+                    let _ = Task<Void, Never> {
+                        cont.yield(unknownAsset.prefix(90_000))
+                        try? await Task.sleep(for: .milliseconds(25))
+                        cont.yield(unknownAsset.suffix(90_000))
+                        try? await Task.sleep(for: .milliseconds(25))
+                        cont.finish()
+                    }
+                }
+            )
+        }
+        let unknownStore = try CacheStore(cacheDirectory: root.appendingPathComponent("unknown-cache", isDirectory: true))
+        let unknownReg = StreamSourceRegistration(
+            accountHash: "acctUnk",
+            trackId: "track-unknown-len",
+            remoteURL: URL(string: "https://cdn.example.invalid/live.mp3")!,
+            cacheDestinationURL: await unknownStore.cacheFileURL(trackId: "track-unknown-len", originalFileName: "live.mp3"),
+            expectedSize: 0,
+            fileName: "live.mp3",
+            cacheLimitBytes: 64 * 1024 * 1024,
+            cacheThreads: 2
+        )
+        let unknownSession = try await MediaCacheSession(
+            registration: unknownReg,
+            cacheStore: unknownStore,
+            semaphore: raceSem,
+            fetcher: unknownFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        unknownSession.attachReader(initialOffset: 0)
+        var readUnknown = Data()
+        var unkCursor: UInt64 = 0
+        while true {
+            let chunk = try await unknownSession.readThroughSession(at: unkCursor, maxLength: 65_536)
+            if chunk.isEmpty { break }
+            readUnknown.append(chunk)
+            unkCursor += UInt64(chunk.count)
+        }
+        unknownSession.detachReader()
+        #expect(readUnknown == unknownAsset)
+        for _ in 0..<40 {
+            if await unknownStore.existingCachedFile(trackId: "track-unknown-len") != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await unknownStore.existingCachedFile(trackId: "track-unknown-len") != nil)
+        unknownSession.revokeAndCancelAll()
+
+        // 3) Stale MediaCacheSession recovery after CacheStore quota evicts .sessions/<trackId>/
+        let evictStore = try CacheStore(cacheDirectory: root.appendingPathComponent("evict-cache", isDirectory: true))
+        let server = try StreamProxyServer(semaphore: raceSem, fetcher: raceFetcher)
+        let staleReg = StreamSourceRegistration(
+            token: "tok-stale",
+            accountHash: "acctStale",
+            trackId: "track-stale",
+            remoteURL: URL(string: "https://cdn.example.invalid/stale.flac")!,
+            cacheDestinationURL: await evictStore.cacheFileURL(trackId: "track-stale", originalFileName: "stale.flac"),
+            expectedSize: UInt64(raceAsset.count),
+            fileName: "stale.flac",
+            cacheLimitBytes: 2 * 1024 * 1024,
+            cacheThreads: 2
+        )
+        let s1 = try await server.obtainOrCreateSession(for: staleReg, cacheStore: evictStore)
+        try s1.recordDirectStreamChunk(Data(repeating: 0xAA, count: 65_536), at: 0)
+        await evictStore.markSessionInactive(trackId: "track-stale", allocatedBytes: 65_536)
+        // Force quota eviction of inactive .sessions/track-stale
+        _ = await evictStore.reserveSessionBytes(
+            trackId: "other-active",
+            allocatedBytes: 2 * 1024 * 1024,
+            limitBytes: 2 * 1024 * 1024,
+            countsTowardQuota: true
+        )
+        #expect(!s1.hasValidBackingOnDisk)
+        let s2 = try await server.obtainOrCreateSession(for: staleReg, cacheStore: evictStore)
+        #expect(s2 !== s1)
+        #expect(s1.isSessionRevoked)
+        #expect(s2.hasValidBackingOnDisk)
+        s2.revokeAndCancelAll()
+        await server.shutdown()
+
+        // 4) Odd-size (3_145_731 B) DynamicLeaseCoordinator work-stealing + URLSession pool transaction metrics
+        let oddAsset = Data((0..<3_145_731).map { UInt8(($0 * 43 + 9) & 0xFF) })
+        let baselineMetrics = URLSessionUpstreamStreamFetcher.connectionMetricsSnapshot()
+        let loopback = try OneShotLoopbackServer { reqText in
+            let parsed = reqText
+                .split(separator: "\r\n")
+                .first { $0.lowercased().hasPrefix("range:") }
+                .flatMap { line -> ParsedByteRange? in
+                    let raw = line.dropFirst("range:".count).trimmingCharacters(in: .whitespaces)
+                    return RangeHeaderValidator.parseRequestRange(raw)
+                }
+            let resolved = parsed?.resolve(totalLength: UInt64(oddAsset.count))
+                ?? (start: 0, end: UInt64(oddAsset.count - 1))
+            let slice = oddAsset.subdata(in: Int(resolved.start)..<(Int(resolved.end) + 1))
+            let hdr = "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(resolved.start)-\(resolved.end)/\(oddAsset.count)\r\nContent-Length: \(slice.count)\r\nConnection: close\r\n\r\n"
+            var resp = Data(hdr.utf8)
+            resp.append(slice)
+            return resp
+        }
+        defer { loopback.close() }
+
+        let realPoolFetcher = URLSessionUpstreamStreamFetcher()
+        let oddEngine = TransferEngine(
+            semaphore: GlobalTransferSemaphore(maxPermits: 12),
+            fetcher: realPoolFetcher
+        ) { _ in
+            URL(string: "http://127.0.0.1:\(loopback.port)/odd.flac")!
+        }
+        let accountStore = try AccountScopedStore(rootDirectory: root.appendingPathComponent("acct-odd", isDirectory: true))
+        let exportDir = root.appendingPathComponent("exported-odd", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        let oddTrack = TrackSummary(
+            id: "odd-track",
+            name: "odd.flac",
+            folderPath: "/Music",
+            sizeBytes: UInt64(oddAsset.count)
+        )
+        _ = try await oddEngine.enqueueExportDownload(
+            accountId: "user-odd",
+            track: oddTrack,
+            relativeExportSubpath: "odd.flac",
+            parallelThreads: 6,
+            explicitDirectoryURL: exportDir,
+            accountStore: accountStore
+        )
+        let exportedOddFile = exportDir.appendingPathComponent("odd.flac")
+        for _ in 0..<150 {
+            if FileManager.default.fileExists(atPath: exportedOddFile.path) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(try Data(contentsOf: exportedOddFile) == oddAsset)
+        let metrics = URLSessionUpstreamStreamFetcher.connectionMetricsSnapshot()
+        let deltaTx = (metrics.reusedConnectionCount + metrics.freshConnectionCount) -
+            (baselineMetrics.reusedConnectionCount + baselineMetrics.freshConnectionCount)
+        #expect(deltaTx >= 2)
     }
 
     private static func makeSyntheticPNGData(width: Int, height: Int, includeAlpha: Bool) throws -> Data {

@@ -150,6 +150,7 @@ class HttpUrlConnectionStreamOpener : UpstreamStreamOpener {
                     }
                     val reachedEof = AtomicBoolean(rawStream == null || contentLength == 0L)
                     val rawBytesCounter = java.util.concurrent.atomic.AtomicLong(0L)
+                    val closedOnce = AtomicBoolean(rawStream == null)
                     val stream: InputStream = if (rawStream != null) {
                         BufferedInputStream(
                             object : FilterInputStream(rawStream) {
@@ -188,6 +189,38 @@ class HttpUrlConnectionStreamOpener : UpstreamStreamOpener {
                                         throw t
                                     }
                                 }
+
+                                override fun close() {
+                                    if (!closedOnce.compareAndSet(false, true)) return
+                                    if (!reachedEof.get()) {
+                                        val remaining = if (contentLength != null && contentLength >= 0L) {
+                                            contentLength - rawBytesCounter.get()
+                                        } else {
+                                            Long.MAX_VALUE
+                                        }
+                                        if (remaining in 1L..SMALL_DRAIN_MAX_BYTES) {
+                                            val drained = runCatching {
+                                                val scratch = ByteArray(4096)
+                                                var left = remaining
+                                                while (left > 0L) {
+                                                    val n = `in`.read(scratch, 0, minOf(scratch.size.toLong(), left).toInt())
+                                                    if (n <= 0) break
+                                                    rawBytesCounter.addAndGet(n.toLong())
+                                                    left -= n.toLong()
+                                                }
+                                                left <= 0L
+                                            }.getOrDefault(false)
+                                            if (drained) {
+                                                reachedEof.set(true)
+                                            } else {
+                                                runCatching { conn.disconnect() }
+                                            }
+                                        } else {
+                                            runCatching { conn.disconnect() }
+                                        }
+                                    }
+                                    runCatching { super.close() }
+                                }
                             },
                             UPSTREAM_READ_BUFFER_BYTES
                         )
@@ -199,32 +232,14 @@ class HttpUrlConnectionStreamOpener : UpstreamStreamOpener {
                         headers = headers,
                         bodyStream = stream,
                         onClose = {
-                            if (!reachedEof.get()) {
-                                val remaining = if (contentLength != null && contentLength >= 0L) {
-                                    contentLength - rawBytesCounter.get()
-                                } else {
-                                    Long.MAX_VALUE
-                                }
-                                if (rawStream != null && remaining in 1L..SMALL_DRAIN_MAX_BYTES) {
-                                    val drained = runCatching {
-                                        val scratch = ByteArray(4096)
-                                        var left = remaining
-                                        while (left > 0L) {
-                                            val n = rawStream.read(scratch, 0, minOf(scratch.size.toLong(), left).toInt())
-                                            if (n < 0) break
-                                            if (n == 0) break
-                                            left -= n.toLong()
-                                        }
-                                        left <= 0L
-                                    }.getOrDefault(false)
-                                    if (drained) {
-                                        reachedEof.set(true)
-                                    } else {
-                                        runCatching { conn.disconnect() }
-                                    }
-                                } else {
+                            if (closedOnce.compareAndSet(false, true)) {
+                                // Abrupt abort called before bodyStream.close(): disconnect immediately without draining
+                                if (!reachedEof.get()) {
                                     runCatching { conn.disconnect() }
                                 }
+                                runCatching { rawStream?.close() }
+                            } else if (!reachedEof.get()) {
+                                runCatching { conn.disconnect() }
                             }
                         },
                         finalUrl = resolvedFinalUrl,
@@ -328,12 +343,22 @@ class LocalStreamServer(
 
     fun obtainOrCreateSession(reg: StreamSourceRegistration, cacheManager: CacheManager): MediaCacheSession {
         val key = sessionKey(reg.accountHash, reg.trackId)
+        var staleExisting: MediaCacheSession? = null
+        var validExisting: MediaCacheSession? = null
         synchronized(stateLock) {
             cacheSessionsByKey[key]?.let { existing ->
-                existing.updateRegistration(reg)
-                return existing
+                if (existing.hasValidBackingOnDisk) {
+                    existing.updateRegistration(reg)
+                    validExisting = existing
+                } else {
+                    cacheSessionsByKey.remove(key)
+                    staleExisting = existing
+                }
             }
         }
+        staleExisting?.revokeAndCancelAll()
+        validExisting?.let { return it }
+
         val created = MediaCacheSession(
             registration = reg,
             cacheManager = cacheManager,
@@ -345,16 +370,25 @@ class LocalStreamServer(
             onWriteThroughCompleted = onWriteThroughCompleted,
             onEarlyMetadata = onEarlyMetadata
         )
+        var racedValid: MediaCacheSession? = null
+        var racedStale: MediaCacheSession? = null
         synchronized(stateLock) {
             val raced = cacheSessionsByKey[key]
-            if (raced != null) {
-                created.revokeAndCancelAll()
+            if (raced != null && raced.hasValidBackingOnDisk) {
                 raced.updateRegistration(reg)
-                return raced
+                racedValid = raced
+            } else {
+                racedStale = raced
+                cacheSessionsByKey[key] = created
             }
-            cacheSessionsByKey[key] = created
-            return created
         }
+        racedStale?.revokeAndCancelAll()
+        val racedWinner = racedValid
+        if (racedWinner != null) {
+            created.revokeAndCancelAll()
+            return racedWinner
+        }
+        return created
     }
 
     fun promoteSessionIfPresent(accountHash: String, trackId: String) {
@@ -788,6 +822,7 @@ class LocalStreamServer(
                 ) {
                     val reqStart = requestedRange?.start ?: 0L
                     mediaSession.attachReader(reqStart)
+                    var headersSent = false
                     try {
                         if (mediaSession.knownTotalSize == null || mediaSession.knownSupportsRange == null) {
                             mediaSession.ensureMetadataProbed(TransferPriority.URGENT_PLAYBACK)
@@ -833,6 +868,7 @@ class LocalStreamServer(
                                 out.flush()
                             }.isSuccess
                             if (!wroteHeaders || session.revoked.get()) return
+                            headersSent = true
 
                             val buf = ByteArray(LOCAL_CACHE_BUFFER_BYTES)
                             var cursor = sliceStart
@@ -853,7 +889,7 @@ class LocalStreamServer(
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (_: Throwable) {
-                        if (!session.revoked.get()) {
+                        if (!headersSent && !session.revoked.get()) {
                             runCatching {
                                 out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                             }

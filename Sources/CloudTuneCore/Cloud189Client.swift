@@ -306,13 +306,6 @@ package actor Cloud189Client {
         await transport.importCookies(cookies)
     }
 
-    package func restoreSessionWithEpoch(
-        _ credential: PersistedRefreshCredential
-    ) async throws -> (payload: Cloud189Protocol.ParsedSessionPayload, epoch: UInt64) {
-        let res = try await restoreSessionProgressive(credential)
-        return (res.payload, res.epoch)
-    }
-
     package func restoreSessionProgressive(
         _ credential: PersistedRefreshCredential,
         onIntermediateCredentialPersisted: (@Sendable (PersistedRefreshCredential) async -> Void)? = nil

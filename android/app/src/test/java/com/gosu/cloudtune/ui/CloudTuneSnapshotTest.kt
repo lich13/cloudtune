@@ -1169,16 +1169,28 @@ class CloudTuneSnapshotTest {
     @Test
     @Config(qualifiers = "w412dp-h915dp-xxhdpi")
     fun verifyPureKotlinQrRoundTripZeroSheetRecompositionSortAndPipRatio() {
-        // 1) Pure-Kotlin ISO/IEC 18004 QR encoder round-trip decoded via ZXing QRCodeReader across versions 2..15+ & UTF-8
+        // 1) Pure-Kotlin ISO/IEC 18004 QR encoder round-trip decoded via ZXing QRCodeReader across versions 1..40 & UTF-8
+        val v40Prefix = "https://open.e.189.cn/api/logbox/oauth2/wap/qrcodeLogin.do?scene=天翼云盘无损音乐极速流式播放&blob="
+        val v40PrefixUtf8Len = v40Prefix.toByteArray(Charsets.UTF_8).size
+        val v40ExactMaxPayload = v40Prefix + "Q".repeat(2331 - v40PrefixUtf8Len)
+        assertEquals(2331, v40ExactMaxPayload.toByteArray(Charsets.UTF_8).size)
+        org.junit.Assert.assertNull(
+            "Payloads > 2331 UTF-8 bytes must exceed Version 40-M Byte capacity cleanly",
+            com.gosu.cloudtune.media.QrCodeHelper.generateQrBitmap(v40ExactMaxPayload + "X", 512)
+        )
         val payloads = listOf(
-            "https://cloud.189.cn/t/short123",
-            "https://open.e.189.cn/api/logbox/oauth2/wap/qrcodeLogin.do?uuid=7d8e9a0b-1234-4c5d-8e9f-001122334455&appKey=cloud&clientType=10020&returnUrl=https%3A%2F%2Fcloud.189.cn",
-            "https://open.e.189.cn/api/logbox/oauth2/wap/qrcodeLogin.do?scene=天翼云盘无损音乐测试&token=" + "a1b2c3d4e5f6".repeat(28)
+            "https://189.cn", // Version 1
+            "https://cloud.189.cn/t/short123", // Version 3
+            "https://open.e.189.cn/api/logbox/oauth2/wap/qrcodeLogin.do?uuid=7d8e9a0b-1234-4c5d-8e9f-001122334455&appKey=cloud&clientType=10020", // Version 7 (18-bit version info)
+            "https://open.e.189.cn/api/logbox/oauth2/wap/qrcodeLogin.do?scene=天翼云盘无损音乐测试&token=" + "a1b2c3d4e5f6".repeat(28), // Version 15
+            "https://open.e.189.cn/api/logbox/oauth2/wap/qrcodeLogin.do?v25=" + "0123456789abcdef".repeat(60), // Version 25 (unequal g1/g2 block interleaving)
+            v40ExactMaxPayload // Version 40 exact max capacity (2331 UTF-8 bytes, 81 RS blocks)
         )
         val reader = com.google.zxing.qrcode.QRCodeReader()
         val decodeHints = mapOf(com.google.zxing.DecodeHintType.CHARACTER_SET to "UTF-8")
         for (expectedText in payloads) {
-            val qrBmp = com.gosu.cloudtune.media.QrCodeHelper.generateQrBitmap(expectedText, 512)
+            val renderPx = if (expectedText.length > 900) 1024 else 512
+            val qrBmp = com.gosu.cloudtune.media.QrCodeHelper.generateQrBitmap(expectedText, renderPx)
             org.junit.Assert.assertNotNull("QR bitmap must not be null", qrBmp)
             val bmp = qrBmp!!
             val px = IntArray(bmp.width * bmp.height)
@@ -1186,7 +1198,7 @@ class CloudTuneSnapshotTest {
             val source = com.google.zxing.RGBLuminanceSource(bmp.width, bmp.height, px)
             val binary = com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(source))
             val decoded = reader.decode(binary, decodeHints)
-            assertEquals("QR round-trip decoded payload mismatch", expectedText, decoded.text)
+            assertEquals("QR round-trip decoded payload mismatch (len=${expectedText.length})", expectedText, decoded.text)
             bmp.recycle()
         }
 

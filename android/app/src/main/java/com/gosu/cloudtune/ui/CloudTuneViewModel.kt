@@ -1250,7 +1250,11 @@ class CloudTuneAppRuntime(
         }
     }
 
-    fun completeEmbeddedWebLogin(callbackUrl: String, cookiesByOrigin: Map<String, String?>) {
+    fun completeEmbeddedWebLogin(
+        callbackUrl: String,
+        cookiesByOrigin: Map<String, String?>,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
         val loginEpoch: Int
         val pendingCleanup: Deferred<Unit>?
         val myBusyToken: Int
@@ -1267,6 +1271,7 @@ class CloudTuneAppRuntime(
         scope.launch {
             val assignedBusy = "正在验证天翼登录会话..."
             busyLabel = assignedBusy
+            var didAuthenticateThisRun = false
             try {
                 if (pendingCleanup != null) {
                     try {
@@ -1328,6 +1333,7 @@ class CloudTuneAppRuntime(
                 }
                 browseToSuspend(BrowserScope.CLOUD, null, listOf(BreadcrumbItem.ROOT), showBusy = false)
                 if (authEpoch == loginEpoch && isAuthenticated && activeAccountKey == identity.storageKey) {
+                    didAuthenticateThisRun = true
                     if (credentialWarning != null) {
                         setStatus("天翼官方网页一键登录成功（$credentialWarning）", StatusKind.ERROR)
                     } else {
@@ -1349,6 +1355,7 @@ class CloudTuneAppRuntime(
                 if (operationBusyToken == myBusyToken && busyLabel == assignedBusy) {
                     busyLabel = null
                 }
+                onComplete?.invoke(didAuthenticateThisRun || isAuthenticated)
             }
         }
     }
@@ -2902,6 +2909,11 @@ class CloudTuneAppRuntime(
                                 videoWidth = (videoSize.width * pixelRatio).toInt().coerceAtLeast(1)
                                 videoHeight = videoSize.height
                             }
+                        }
+
+                        override fun onPlayerError(error: PlaybackException) {
+                            isVideoPlaying = false
+                            setStatus("视频播放失败：${error.localizedMessage ?: error.errorCodeName}", StatusKind.ERROR)
                         }
                     })
                     videoPlayer = created

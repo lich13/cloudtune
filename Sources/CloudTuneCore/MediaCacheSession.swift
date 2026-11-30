@@ -79,6 +79,7 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     private let lock = NSLock()
     private let sidecarLock = NSLock()
+    private var storageRWLock = pthread_rwlock_t()
     private let sessionDirURL: URL
     private let payloadURL: URL
     private let metadataURL: URL
@@ -89,7 +90,9 @@ package final class MediaCacheSession: @unchecked Sendable {
     private var promotedFD: Int32 = -1
     private var promotedURL: URL?
     private var isPromoted = false
+    private var isPromoting = false
     private var isRevoked = false
+    private var eofReachedForUnknownTotal = false
 
     private var intervals = DisjointByteIntervals()
     private var residentBlockAccessSeq: [UInt64: UInt64] = [:]
@@ -216,10 +219,44 @@ package final class MediaCacheSession: @unchecked Sendable {
         if !Cloud189Protocol.isAudioFile(registration.fileName) || onEarlyMetadata == nil {
             self.earlyMetadataComplete = true
         }
+        pthread_rwlock_init(&self.storageRWLock, nil)
     }
 
     deinit {
         closeFDs()
+        pthread_rwlock_destroy(&storageRWLock)
+    }
+
+    private func withStorageReadLock<T>(_ body: () throws -> T) rethrows -> T {
+        pthread_rwlock_rdlock(&storageRWLock)
+        defer { pthread_rwlock_unlock(&storageRWLock) }
+        return try body()
+    }
+
+    private func withStorageWriteLock<T>(_ body: () throws -> T) rethrows -> T {
+        pthread_rwlock_wrlock(&storageRWLock)
+        defer { pthread_rwlock_unlock(&storageRWLock) }
+        return try body()
+    }
+
+    package var isSessionRevoked: Bool {
+        lock.withLock { isRevoked }
+    }
+
+    package var hasValidBackingOnDisk: Bool {
+        let (revoked, promoted, promotedPath, oversized) = lock.withLock {
+            (isRevoked, isPromoted, promotedURL, isOversizedBlockPool)
+        }
+        if revoked { return false }
+        let fm = FileManager.default
+        if promoted {
+            let url = promotedPath ?? cacheDestinationURL
+            return fm.fileExists(atPath: url.path)
+        }
+        if oversized {
+            return fm.fileExists(atPath: sessionDirURL.path)
+        }
+        return fm.fileExists(atPath: payloadURL.path)
     }
 
     private static func shouldUseOversizedBlockPool(
@@ -242,15 +279,17 @@ package final class MediaCacheSession: @unchecked Sendable {
     }
 
     private func closeFDs() {
-        let (pfd, cfd) = lock.withLock { () -> (Int32, Int32) in
-            let a = payloadFD
-            let b = promotedFD
-            payloadFD = -1
-            promotedFD = -1
-            return (a, b)
+        withStorageWriteLock {
+            let (pfd, cfd) = lock.withLock { () -> (Int32, Int32) in
+                let a = payloadFD
+                let b = promotedFD
+                payloadFD = -1
+                promotedFD = -1
+                return (a, b)
+            }
+            if pfd >= 0 { _ = Darwin.close(pfd) }
+            if cfd >= 0 { _ = Darwin.close(cfd) }
         }
-        if pfd >= 0 { _ = Darwin.close(pfd) }
-        if cfd >= 0 { _ = Darwin.close(cfd) }
     }
 
     package func updateRegistration(_ registration: StreamSourceRegistration) {
@@ -451,25 +490,27 @@ package final class MediaCacheSession: @unchecked Sendable {
         if useBlockPool {
             try writeBytesToOversizedPool(data, at: offset)
         } else {
-            let fd = lock.withLock { payloadFD }
-            guard fd >= 0 else {
-                throw CloudTuneError.storageError("流缓存文件已关闭")
-            }
-            try data.withUnsafeBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else { return }
-                var rem = rawBuf.count
-                var localOff = 0
-                while rem > 0 {
-                    let n = Darwin.pwrite(fd, base.advanced(by: localOff), rem, off_t(offset + UInt64(localOff)))
-                    if n < 0 {
-                        if errno == EINTR { continue }
-                        throw CloudTuneError.storageError("写入流缓存失败 (errno=\(errno))")
+            try withStorageReadLock {
+                let fd = lock.withLock { payloadFD }
+                guard fd >= 0 else {
+                    throw CloudTuneError.storageError("流缓存文件已关闭")
+                }
+                try data.withUnsafeBytes { rawBuf in
+                    guard let base = rawBuf.baseAddress else { return }
+                    var rem = rawBuf.count
+                    var localOff = 0
+                    while rem > 0 {
+                        let n = Darwin.pwrite(fd, base.advanced(by: localOff), rem, off_t(offset + UInt64(localOff)))
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            throw CloudTuneError.storageError("写入流缓存失败 (errno=\(errno))")
+                        }
+                        if n == 0 {
+                            throw CloudTuneError.storageError("写入流缓存返回 0 字节")
+                        }
+                        localOff += n
+                        rem -= n
                     }
-                    if n == 0 {
-                        throw CloudTuneError.storageError("写入流缓存返回 0 字节")
-                    }
-                    localOff += n
-                    rem -= n
                 }
             }
         }
@@ -495,7 +536,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                 lastReservedQuotaBytes = covered
                 reserveRequest = (covered, countsTowardQuota)
             }
-            if !isOversizedBlockPool, !isPromoted, let total = totalSize, total > 0, intervals.isComplete(totalSize: total) {
+            if !isOversizedBlockPool, !isPromoted, !isPromoting, let total = totalSize, total > 0, intervals.isComplete(totalSize: total) {
                 shouldPromote = true
                 promoteSize = total
             }
@@ -612,9 +653,7 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     private func readBytesFromStorage(at offset: UInt64, maxLength: Int) throws -> Data {
         guard maxLength > 0 else { return Data() }
-        let (useBlockPool, pfd, cfd, promotedPath) = lock.withLock {
-            (isOversizedBlockPool, payloadFD, promotedFD, promotedURL)
-        }
+        let useBlockPool = lock.withLock { isOversizedBlockPool }
         if useBlockPool {
             let blockIdx = offset / Self.oversizedBlockBytes
             let offsetInBlock = offset % Self.oversizedBlockBytes
@@ -632,27 +671,32 @@ package final class MediaCacheSession: @unchecked Sendable {
             return try Self.preadBytes(fd: fd, offset: offsetInBlock, length: toRead)
         }
 
-        var activeFD = cfd >= 0 ? cfd : pfd
-        if activeFD < 0, let promotedPath {
-            let reopened = Darwin.open(promotedPath.path, O_RDONLY)
-            if reopened >= 0 {
-                lock.withLock {
-                    if promotedFD < 0 && !isRevoked {
-                        promotedFD = reopened
-                        activeFD = reopened
-                    } else {
-                        activeFD = promotedFD
+        return try withStorageReadLock {
+            let (pfd, cfd, promotedPath) = lock.withLock {
+                (payloadFD, promotedFD, promotedURL)
+            }
+            var activeFD = cfd >= 0 ? cfd : pfd
+            if activeFD < 0, let promotedPath {
+                let reopened = Darwin.open(promotedPath.path, O_RDONLY)
+                if reopened >= 0 {
+                    lock.withLock {
+                        if promotedFD < 0 && !isRevoked {
+                            promotedFD = reopened
+                            activeFD = reopened
+                        } else {
+                            activeFD = promotedFD
+                        }
+                    }
+                    if activeFD != reopened {
+                        _ = Darwin.close(reopened)
                     }
                 }
-                if activeFD != reopened {
-                    _ = Darwin.close(reopened)
-                }
             }
+            guard activeFD >= 0 else {
+                throw CloudTuneError.storageError("缓存会话文件句柄不可用")
+            }
+            return try Self.preadBytes(fd: activeFD, offset: offset, length: maxLength)
         }
-        guard activeFD >= 0 else {
-            throw CloudTuneError.storageError("缓存会话文件句柄不可用")
-        }
-        return try Self.preadBytes(fd: activeFD, offset: offset, length: maxLength)
     }
 
     private static func preadBytes(fd: Int32, offset: UInt64, length: Int) throws -> Data {
@@ -707,18 +751,29 @@ package final class MediaCacheSession: @unchecked Sendable {
     }
 
     private func promoteCompletedPayloadIfReady(expectedSize: UInt64) async {
-        let fdToSync: Int32? = lock.withLock {
-            guard !isRevoked, !isPromoted, !isOversizedBlockPool,
+        let shouldBegin: Bool = lock.withLock {
+            guard !isRevoked, !isPromoted, !isPromoting, !isOversizedBlockPool,
+                  expectedSize > 0,
                   intervals.isComplete(totalSize: expectedSize),
                   payloadFD >= 0 else {
-                return nil
+                return false
             }
-            isPromoted = true
-            return payloadFD
+            isPromoting = true
+            return true
         }
-        guard let fd = fdToSync else { return }
-        _ = Darwin.ftruncate(fd, off_t(expectedSize))
-        _ = Darwin.fsync(fd)
+        guard shouldBegin else { return }
+
+        let syncedOK: Bool = withStorageReadLock {
+            let fd = lock.withLock { payloadFD }
+            guard fd >= 0 else { return false }
+            _ = Darwin.ftruncate(fd, off_t(expectedSize))
+            _ = Darwin.fsync(fd)
+            return true
+        }
+        guard syncedOK else {
+            lock.withLock { isPromoting = false }
+            return
+        }
 
         do {
             _ = try await cacheStore.promoteSessionPayloadToCache(
@@ -729,27 +784,34 @@ package final class MediaCacheSession: @unchecked Sendable {
                 limitBytes: cacheLimitBytes
             )
             let readFD = Darwin.open(cacheDestinationURL.path, O_RDONLY)
-            let oldFD = lock.withLock { () -> Int32 in
-                promotedURL = cacheDestinationURL
-                if readFD >= 0 && !isRevoked {
-                    promotedFD = readFD
+            withStorageWriteLock {
+                let (oldFD, closeExtra) = lock.withLock { () -> (Int32, Bool) in
+                    isPromoting = false
+                    isPromoted = true
+                    promotedURL = cacheDestinationURL
+                    var extra = false
+                    if readFD >= 0 && !isRevoked {
+                        promotedFD = readFD
+                    } else if readFD >= 0 {
+                        extra = true
+                    }
+                    let prev = payloadFD
+                    payloadFD = -1
+                    return (prev, extra)
                 }
-                let prev = payloadFD
-                payloadFD = -1
-                return prev
-            }
-            if readFD >= 0 && lock.withLock({ promotedFD != readFD }) {
-                _ = Darwin.close(readFD)
-            }
-            if oldFD >= 0 {
-                _ = Darwin.close(oldFD)
+                if closeExtra {
+                    _ = Darwin.close(readFD)
+                }
+                if oldFD >= 0 {
+                    _ = Darwin.close(oldFD)
+                }
             }
             if let onWriteThroughCompleted, !lock.withLock({ isRevoked }) {
                 await onWriteThroughCompleted(accountHash, trackId, cacheDestinationURL)
             }
         } catch {
             lock.withLock {
-                isPromoted = false
+                isPromoting = false
             }
         }
     }
@@ -941,24 +1003,29 @@ package final class MediaCacheSession: @unchecked Sendable {
             if resetStorage {
                 intervals = DisjointByteIntervals()
                 residentBlockAccessSeq.removeAll()
+                eofReachedForUnknownTotal = false
                 mutationSeq &+= 1
             }
         }
         if switchToOversized {
-            let oldFD = lock.withLock { () -> Int32 in
-                let cur = payloadFD
-                payloadFD = -1
-                return cur
+            withStorageWriteLock {
+                let oldFD = lock.withLock { () -> Int32 in
+                    let cur = payloadFD
+                    payloadFD = -1
+                    return cur
+                }
+                if oldFD >= 0 { _ = Darwin.close(oldFD) }
             }
-            if oldFD >= 0 { _ = Darwin.close(oldFD) }
             try? FileManager.default.removeItem(at: payloadURL)
             let store = cacheStore
             let tid = trackId
             Task { _ = await store.markSessionActive(trackId: tid, countsTowardQuota: false) }
         } else if resetStorage {
-            let fd = lock.withLock { payloadFD }
-            if fd >= 0 {
-                _ = Darwin.ftruncate(fd, 0)
+            withStorageWriteLock {
+                let fd = lock.withLock { payloadFD }
+                if fd >= 0 {
+                    _ = Darwin.ftruncate(fd, 0)
+                }
             }
         }
     }
@@ -1065,7 +1132,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         guard maxLength > 0 else { return Data() }
         while true {
             try Task.checkCancellation()
-            let checkState = lock.withLock { () -> (revoked: Bool, total: UInt64?, avail: UInt64, err: Error?, supports: Bool?) in
+            let checkState = lock.withLock { () -> (revoked: Bool, total: UInt64?, avail: UInt64, err: Error?, supports: Bool?, eofUnknown: Bool) in
                 playheadOffset = offset
                 let avail: UInt64
                 if isPromoted, let t = totalSize, offset < t {
@@ -1073,7 +1140,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                 } else {
                     avail = intervals.contiguousAvailable(from: offset)
                 }
-                return (isRevoked, totalSize, avail, lastWorkerError, supportsRange)
+                return (isRevoked, totalSize, avail, lastWorkerError, supportsRange, eofReachedForUnknownTotal)
             }
             if checkState.revoked {
                 throw CancellationError()
@@ -1090,6 +1157,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                     scheduleSlidingWindowIfNeeded(around: offset + UInt64(chunk.count))
                 }
                 return chunk
+            }
+            if checkState.eofUnknown {
+                return Data()
             }
             if let err = checkState.err {
                 let noActiveWorkers = lock.withLock {
@@ -1117,7 +1187,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                             immediateResume = .failure(CancellationError())
                             return
                         }
-                        if isPromoted || intervals.contiguousAvailable(from: offset) > 0 {
+                        if isPromoted || intervals.contiguousAvailable(from: offset) > 0 || eofReachedForUnknownTotal {
                             immediateResume = .success(())
                             return
                         }
@@ -1216,26 +1286,25 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
             guard windowEnd > cursor else { return }
 
-            let missing = intervals.missingRanges(in: cursor, endExclusive: windowEnd)
+            var effectiveCovered = intervals
+            for inflightSpan in inFlightSlices.keys {
+                effectiveCovered.insert(start: inflightSpan.start, endExclusive: inflightSpan.endExclusive)
+            }
+            let missing = effectiveCovered.missingRanges(in: cursor, endExclusive: windowEnd)
             var desiredSlices: [ByteInterval] = []
             for span in missing {
                 var pos = span.start
                 while pos < span.endExclusive {
                     let gridEnd = ((pos / Self.windowSliceBytes) + 1) * Self.windowSliceBytes
                     let nextEnd = min(span.endExclusive, max(pos + 1, gridEnd))
-                    let candidate = ByteInterval(start: pos, endExclusive: nextEnd)
-                    let inFlightHit = inFlightSlices.keys.contains {
-                        $0.start <= candidate.start && $0.endExclusive >= candidate.endExclusive
-                    }
-                    if !inFlightHit {
-                        desiredSlices.append(candidate)
-                    }
+                    desiredSlices.append(ByteInterval(start: pos, endExclusive: nextEnd))
                     pos = nextEnd
                 }
             }
             pendingWindowSlices = desiredSlices
 
-            let maxWorkers = max(1, min(cacheThreads - 1, 8))
+            let nonWindowInFlight = max(0, inFlightSlices.count - activeWindowWorkers.count)
+            let maxWorkers = max(0, min(cacheThreads, AccountSettings.maxCacheThreads) - nonWindowInFlight)
             let effectivePriority: TransferPriority = priorityOverride
                 ?? (activeReaderCount > 0 ? .activeStreamWindow : .nextTrackPrefetch)
             while activeWindowWorkers.count < maxWorkers && !pendingWindowSlices.isEmpty {
@@ -1338,8 +1407,12 @@ package final class MediaCacheSession: @unchecked Sendable {
             if removeFromInFlightOnExit {
                 var waitersToWake: [ReaderWaiter] = []
                 var clearStatus = false
+                var refreshWindowHead: UInt64?
                 lock.withLock {
                     inFlightSlices.removeValue(forKey: slice)
+                    if priority == .urgentPlayback, !isRevoked, !isPromoted, supportsRange == true, (activeReaderCount > 0 || isPrefetching) {
+                        refreshWindowHead = playheadOffset
+                    }
                     if inFlightSlices.isEmpty && activeWindowWorkers.isEmpty && sequentialFallbackTask == nil {
                         if lastWorkerError != nil {
                             waitersToWake = Array(waiters.values)
@@ -1350,6 +1423,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                             clearStatus = true
                         }
                     }
+                }
+                if let head = refreshWindowHead {
+                    scheduleSlidingWindowIfNeeded(around: head)
                 }
                 if !waitersToWake.isEmpty, let err = lock.withLock({ lastWorkerError }) {
                     for w in waitersToWake {
@@ -1411,14 +1487,21 @@ package final class MediaCacheSession: @unchecked Sendable {
                             validator: opened.validator
                         )
                         var seqOffset: UInt64 = 0
+                        var stoppedEarly = false
                         for try await chunk in opened.chunks {
                             try Task.checkCancellation()
-                            if lock.withLock({ isRevoked }) { break }
+                            if lock.withLock({ isRevoked }) {
+                                stoppedEarly = true
+                                break
+                            }
                             guard !chunk.isEmpty else { continue }
                             try recordDirectStreamChunk(chunk, at: seqOffset)
                             seqOffset += UInt64(chunk.count)
                         }
                         await releaseHeldPermit()
+                        if !stoppedEarly && !Task.isCancelled {
+                            await finalizeUnknownLengthStreamAtEOF(finalBytes: seqOffset)
+                        }
                         return
                     }
 
@@ -1539,21 +1622,52 @@ package final class MediaCacheSession: @unchecked Sendable {
                 validator: opened.validator
             )
             var seqCursor: UInt64 = 0
+            var stoppedEarly = false
             for try await chunk in opened.chunks {
                 try Task.checkCancellation()
-                if lock.withLock({ isRevoked }) { break }
+                if lock.withLock({ isRevoked }) {
+                    stoppedEarly = true
+                    break
+                }
                 guard !chunk.isEmpty else { continue }
                 try recordDirectStreamChunk(chunk, at: seqCursor)
                 seqCursor += UInt64(chunk.count)
             }
-            if lock.withLock({ totalSize == nil && seqCursor > 0 }) {
-                lock.withLock { totalSize = seqCursor }
-                await promoteCompletedPayloadIfReady(expectedSize: seqCursor)
+            if !stoppedEarly && !Task.isCancelled {
+                await finalizeUnknownLengthStreamAtEOF(finalBytes: seqCursor)
             }
         } catch is CancellationError {
             return
         } catch {
             lock.withLock { lastWorkerError = error }
+        }
+    }
+
+    private func finalizeUnknownLengthStreamAtEOF(finalBytes: UInt64) async {
+        var eofWaiters: [ReaderWaiter] = []
+        var promoteTarget: UInt64?
+        lock.withLock {
+            guard !isRevoked else { return }
+            if totalSize == nil {
+                if finalBytes > 0 {
+                    totalSize = finalBytes
+                    promoteTarget = finalBytes
+                } else {
+                    eofReachedForUnknownTotal = true
+                }
+            } else if let known = totalSize, known > 0, finalBytes >= known {
+                promoteTarget = known
+            }
+            for (id, waiter) in waiters where waiter.offset >= finalBytes {
+                waiters.removeValue(forKey: id)
+                eofWaiters.append(waiter)
+            }
+        }
+        for w in eofWaiters {
+            w.continuation.resume(returning: ())
+        }
+        if let promoteTarget, promoteTarget > 0 {
+            await promoteCompletedPayloadIfReady(expectedSize: promoteTarget)
         }
     }
 

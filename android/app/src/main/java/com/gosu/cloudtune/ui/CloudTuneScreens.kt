@@ -29,6 +29,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -3665,7 +3666,12 @@ private fun TianyiOfficialWebLoginDialog(runtime: CloudTuneAppRuntime) {
                                                     "https://api.cloud.189.cn" to cookieMgr.getCookie("https://api.cloud.189.cn"),
                                                     "https://m.cloud.189.cn" to cookieMgr.getCookie("https://m.cloud.189.cn")
                                                 )
-                                                runtime.completeEmbeddedWebLogin(url, cookiesByOrigin)
+                                                runtime.completeEmbeddedWebLogin(url, cookiesByOrigin) { succeeded ->
+                                                    if (!succeeded) {
+                                                        isSubmittingCallback = false
+                                                        intercepted = false
+                                                    }
+                                                }
                                                 return true
                                             }
                                             return false
@@ -3808,17 +3814,29 @@ private fun InAppVideoOverlay(
                 }
             }
 
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .clickable(enabled = !isInPipMode) { showControls = !showControls },
                 contentAlignment = Alignment.Center
             ) {
-                AndroidView(
-                    modifier = Modifier
+                val containerRatio = if (maxWidth > 0.dp && maxHeight > 0.dp) {
+                    maxWidth.value / maxHeight.value
+                } else {
+                    aspectRatio
+                }
+                val videoModifier = if (containerRatio > aspectRatio) {
+                    Modifier
+                        .fillMaxHeight()
+                        .aspectRatio(aspectRatio, matchHeightConstraintsFirst = true)
+                } else {
+                    Modifier
                         .fillMaxWidth()
-                        .aspectRatio(aspectRatio, matchHeightConstraintsFirst = false),
+                        .aspectRatio(aspectRatio, matchHeightConstraintsFirst = false)
+                }
+                AndroidView(
+                    modifier = videoModifier,
                     factory = { ctx ->
                         SurfaceView(ctx).apply {
                             keepScreenOn = true

@@ -2629,4 +2629,253 @@ class Cloud189ProtocolAndProxyTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun verifyMediaCacheSessionPromotionRaceLengthlessStreamStaleEvictionKeepAliveDrainAndOddLeases() = kotlinx.coroutines.runBlocking {
+        val tempRoot = java.nio.file.Files.createTempDirectory("cloudtune-boost-kt").toFile()
+        try {
+            val limiter = GlobalTransferLimiter(12)
+
+            // 1) Concurrent readThroughSessionBlocking + completion promotion race (zero ClosedChannelException)
+            val raceAsset = ByteArray(1_572_864) { ((it * 31 + 7) and 0xFF).toByte() }
+            val raceCm = CacheManager(File(tempRoot, "race-cache"))
+            val raceOpener: UpstreamStreamOpener = { _, rangeHdr ->
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                val resolved = parsed?.resolve(raceAsset.size.toLong()) ?: (0L to (raceAsset.size - 1).toLong())
+                val slice = raceAsset.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "content-range" to "bytes ${resolved.first}-${resolved.second}/${raceAsset.size}",
+                        "content-length" to slice.size.toString()
+                    ),
+                    bodyStream = object : ByteArrayInputStream(slice) {
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            Thread.sleep(1L)
+                            return super.read(b, off, minOf(len, 65_536))
+                        }
+                    },
+                    totalSize = raceAsset.size.toLong(),
+                    supportsRange = true
+                )
+            }
+            val raceReg = StreamSourceRegistration(
+                accountHash = "acctRace",
+                trackId = "track-race",
+                remoteUrl = "https://cdn.example.invalid/race.flac",
+                cacheDestination = raceCm.cacheFile("track-race", "race.flac"),
+                expectedSize = raceAsset.size.toLong(),
+                fileName = "race.flac",
+                cacheLimitBytes = 64L * 1024 * 1024,
+                cacheThreads = 6
+            )
+            MediaCacheSession(raceReg, raceCm, limiter, raceOpener).use { session ->
+                val readerResults = (0 until 4).map {
+                    async(Dispatchers.IO) {
+                        session.attachReader(0L)
+                        try {
+                            val out = java.io.ByteArrayOutputStream(raceAsset.size)
+                            val buf = ByteArray(32_768)
+                            var off = 0L
+                            while (off < raceAsset.size.toLong()) {
+                                val n = session.readThroughSessionBlocking(off, buf, 0, buf.size, raceAsset.size.toLong())
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                off += n.toLong()
+                            }
+                            out.toByteArray()
+                        } finally {
+                            session.detachReader()
+                        }
+                    }
+                }
+                for (deferred in readerResults) {
+                    assertArrayEquals(raceAsset, deferred.await())
+                }
+                awaitUntil { raceCm.existingCachedFile("track-race") != null }
+                assertArrayEquals(raceAsset, raceCm.existingCachedFile("track-race")!!.readBytes())
+                val checkPostPromo = ByteArray(4096)
+                val postN = session.readCachedImmediate(524_288L, checkPostPromo, 0, checkPostPromo.size)
+                assertEquals(4096, postN)
+                assertArrayEquals(raceAsset.copyOfRange(524_288, 524_288 + 4096), checkPostPromo)
+            }
+
+            // 2) Unknown-length (no Content-Length) 200 OK EOF wakes reader & promotes to CacheManager
+            val unkAsset = ByteArray(180_000) { ((it * 19 + 5) and 0xFF).toByte() }
+            val unkCm = CacheManager(File(tempRoot, "unk-cache"))
+            val unkOpener: UpstreamStreamOpener = { _, _ ->
+                OpenedUpstreamStream(
+                    statusCode = 200,
+                    headers = emptyMap(),
+                    bodyStream = object : ByteArrayInputStream(unkAsset) {
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            Thread.sleep(2L)
+                            return super.read(b, off, minOf(len, 45_000))
+                        }
+                    },
+                    totalSize = null,
+                    supportsRange = false
+                )
+            }
+            val unkReg = StreamSourceRegistration(
+                accountHash = "acctUnk",
+                trackId = "track-unk",
+                remoteUrl = "https://cdn.example.invalid/live.mp3",
+                cacheDestination = unkCm.cacheFile("track-unk", "live.mp3"),
+                expectedSize = 0L,
+                fileName = "live.mp3",
+                cacheLimitBytes = 64L * 1024 * 1024,
+                cacheThreads = 2
+            )
+            MediaCacheSession(unkReg, unkCm, limiter, unkOpener).use { unkSession ->
+                unkSession.attachReader(0L)
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(65_536)
+                var cur = 0L
+                while (true) {
+                    val n = unkSession.readThroughSession(cur, buf, 0, buf.size)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    cur += n.toLong()
+                }
+                unkSession.detachReader()
+                assertArrayEquals(unkAsset, out.toByteArray())
+                awaitUntil { unkCm.existingCachedFile("track-unk") != null }
+                assertArrayEquals(unkAsset, unkCm.existingCachedFile("track-unk")!!.readBytes())
+            }
+
+            // 3) Stale MediaCacheSession recovery after CacheManager evicts .sessions/<trackId>/
+            val staleCm = CacheManager(File(tempRoot, "stale-cache"))
+            LocalStreamServer(limiter = limiter, opener = raceOpener).use { srv ->
+                val staleReg = StreamSourceRegistration(
+                    token = "tok-stale",
+                    accountHash = "acctStale",
+                    trackId = "track-stale",
+                    remoteUrl = "https://cdn.example.invalid/stale.flac",
+                    cacheDestination = staleCm.cacheFile("track-stale", "stale.flac"),
+                    expectedSize = raceAsset.size.toLong(),
+                    fileName = "stale.flac",
+                    cacheLimitBytes = 2L * 1024 * 1024,
+                    cacheThreads = 2
+                )
+                val s1 = srv.obtainOrCreateSession(staleReg, staleCm)
+                val dummyChunk = ByteArray(65_536) { 0x33 }
+                s1.recordDirectStreamChunk(dummyChunk, 0, dummyChunk.size, 0L)
+                staleCm.markSessionInactive("track-stale", 65_536L)
+                staleCm.reserveSessionBytes("evictor", 2L * 1024 * 1024, 2L * 1024 * 1024, countsTowardQuota = true)
+                assertFalse("Evicted session must report invalid backing on disk", s1.hasValidBackingOnDisk)
+                val s2 = srv.obtainOrCreateSession(staleReg, staleCm)
+                assertTrue("LocalStreamServer must replace stale session after eviction", s2 !== s1)
+                assertTrue(s1.isSessionRevoked)
+                assertTrue(s2.hasValidBackingOnDisk)
+            }
+
+            // 4) HttpUrlConnectionStreamOpener <= 32 KiB residual drain before close preserves HTTP/1.1 Keep-Alive socket reuse
+            val acceptedSockets = java.util.concurrent.atomic.AtomicInteger(0)
+            val kaPayload = ByteArray(48_000) { (it and 0xFF).toByte() }
+            java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1")).use { kaServer ->
+                val kaThread = Thread {
+                    while (!kaServer.isClosed) {
+                        val sock = runCatching { kaServer.accept() }.getOrNull() ?: break
+                        acceptedSockets.incrementAndGet()
+                        Thread {
+                            sock.use { s ->
+                                val inp = s.getInputStream()
+                                val out = s.getOutputStream()
+                                while (true) {
+                                    // Read HTTP request header up to \r\n\r\n
+                                    var state = 0
+                                    var sawByte = false
+                                    while (state < 4) {
+                                        val b = runCatching { inp.read() }.getOrDefault(-1)
+                                        if (b < 0) return@use
+                                        sawByte = true
+                                        state = when {
+                                            (state == 0 || state == 2) && b == '\r'.code -> state + 1
+                                            (state == 1 || state == 3) && b == '\n'.code -> state + 1
+                                            b == '\r'.code -> 1
+                                            else -> 0
+                                        }
+                                    }
+                                    if (!sawByte) break
+                                    val hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${kaPayload.size}\r\nConnection: keep-alive\r\n\r\n"
+                                    out.write(hdr.toByteArray())
+                                    out.write(kaPayload)
+                                    out.flush()
+                                }
+                            }
+                        }.start()
+                    }
+                }.apply { isDaemon = true; start() }
+                val kaOpener = HttpUrlConnectionStreamOpener()
+                val targetUrl = "http://127.0.0.1:${kaServer.localPort}/keepalive.bin"
+                val firstOpen = kaOpener.open(targetUrl, null)
+                val partialRead = ByteArray(24_000) // Leaves 24,000 bytes (<= 32 KiB) unread!
+                var got = 0
+                while (got < partialRead.size) {
+                    val r = firstOpen.bodyStream.read(partialRead, got, partialRead.size - got)
+                    if (r <= 0) break
+                    got += r
+                }
+                assertEquals(24_000, got)
+                firstOpen.bodyStream.close()
+                firstOpen.onClose()
+
+                val secondOpen = kaOpener.open(targetUrl, null)
+                val fullSecond = secondOpen.bodyStream.use { it.readBytes() }
+                secondOpen.onClose()
+                assertArrayEquals(kaPayload, fullSecond)
+                assertEquals("<= 32 KiB early close must drain and reuse single Keep-Alive TCP socket", 1, acceptedSockets.get())
+                kaServer.close()
+                kaThread.join(1000L)
+            }
+
+            // 5) Odd-size (3_145_731 B) TransferEngine dynamic lease work-stealing
+            val oddAsset = ByteArray(3_145_731) { ((it * 43 + 9) and 0xFF).toByte() }
+            val oddOpener: UpstreamStreamOpener = { _, rangeHdr ->
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                val resolved = parsed?.resolve(oddAsset.size.toLong()) ?: (0L to (oddAsset.size - 1).toLong())
+                val slice = oddAsset.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "content-range" to "bytes ${resolved.first}-${resolved.second}/${oddAsset.size}",
+                        "content-length" to slice.size.toString()
+                    ),
+                    bodyStream = ByteArrayInputStream(slice),
+                    totalSize = oddAsset.size.toLong(),
+                    supportsRange = true
+                )
+            }
+            val oddExportDir = File(tempRoot, "odd-exported").apply { mkdirs() }
+            val oddStagingDir = File(tempRoot, "odd-staging").apply { mkdirs() }
+            val oddManifestsFile = File(tempRoot, "odd-transfers.json")
+            val oddEngine = TransferEngine(limiter = limiter, opener = oddOpener) { "https://cdn.example.invalid/odd.flac" }
+            val oddExporter = StagedFileExporter { stagedFile, relativeSubpath, _, _ ->
+                val dest = File(oddExportDir, relativeSubpath)
+                dest.parentFile?.mkdirs()
+                stagedFile.copyTo(dest, overwrite = true)
+                dest.absolutePath
+            }
+            oddEngine.enqueueExportDownloads(
+                accountId = "acct-odd",
+                items = listOf(
+                    ExportDownloadItem(
+                        track = TrackSummary(id = "odd-1", name = "odd.flac", folderPath = "/Music", sizeBytes = oddAsset.size.toLong()),
+                        relativeSubpath = "odd.flac"
+                    )
+                ),
+                parallelThreads = 6,
+                exportTreeUri = null,
+                stagingRootDir = oddStagingDir,
+                manifestsFile = oddManifestsFile,
+                exporter = oddExporter
+            )
+            val oddDest = File(oddExportDir, "odd.flac")
+            awaitUntil { oddDest.isFile && oddDest.length() == oddAsset.size.toLong() }
+            assertArrayEquals(oddAsset, oddDest.readBytes())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

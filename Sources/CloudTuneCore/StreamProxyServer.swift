@@ -884,8 +884,12 @@ package actor StreamProxyServer {
         cacheStoresByAccount[registration.accountHash] = cacheStore
         let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
         if let existing = sessionsByKey[key] {
-            existing.updateRegistration(registration)
-            return existing
+            if existing.hasValidBackingOnDisk {
+                existing.updateRegistration(registration)
+                return existing
+            }
+            sessionsByKey.removeValue(forKey: key)
+            existing.revokeAndCancelAll()
         }
         let created = try await MediaCacheSession(
             registration: registration,
@@ -899,9 +903,12 @@ package actor StreamProxyServer {
             onEarlyMetadata: onEarlyMetadata
         )
         if let raced = sessionsByKey[key] {
-            created.revokeAndCancelAll()
-            raced.updateRegistration(registration)
-            return raced
+            if raced.hasValidBackingOnDisk {
+                created.revokeAndCancelAll()
+                raced.updateRegistration(registration)
+                return raced
+            }
+            raced.revokeAndCancelAll()
         }
         sessionsByKey[key] = created
         return created
@@ -1366,6 +1373,7 @@ package actor StreamProxyServer {
             session.attachReader(initialOffset: initialOffset)
             defer { session.detachReader() }
 
+            var headersSent = false
             do {
                 if session.knownTotalSize == nil || session.knownSupportsRange == nil {
                     try await session.ensureMetadataProbed(priority: .urgentPlayback)
@@ -1406,6 +1414,7 @@ package actor StreamProxyServer {
                     guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, Data(respHeader.utf8)) else {
                         return false
                     }
+                    headersSent = true
 
                     var cursor = sliceStart
                     while cursor <= sliceEnd && !conn.isRevoked && !Task.isCancelled {
@@ -1433,7 +1442,7 @@ package actor StreamProxyServer {
             } catch is CancellationError {
                 return false
             } catch {
-                if !conn.isRevoked {
+                if !headersSent && !conn.isRevoked {
                     _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
                 }
                 return false
@@ -1463,6 +1472,7 @@ package actor StreamProxyServer {
         }
         guard !conn.isRevoked, !Task.isCancelled else { return false }
 
+        var directHeadersSent = false
         do {
             let maxRetries = 4
             var resumeAttempt = 0
@@ -1624,6 +1634,7 @@ package actor StreamProxyServer {
             }
             respHeader += "\r\n"
             guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, Data(respHeader.utf8)) else { return false }
+            directHeadersSent = true
 
             let trackStatusTracked = !isTinyProbe && onAccountStreamStatusUpdate != nil
             if trackStatusTracked {
@@ -1743,7 +1754,7 @@ package actor StreamProxyServer {
             }
             return streamCompletedCleanly && canKeepAliveAfterBody && !conn.isRevoked
         } catch {
-            if !conn.isRevoked {
+            if !directHeadersSent && !conn.isRevoked {
                 _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
             }
             return false

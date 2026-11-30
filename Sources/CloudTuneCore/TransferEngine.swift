@@ -240,6 +240,12 @@ private final class PositionedStagingFile: @unchecked Sendable {
 }
 
 private final class DynamicLeaseCoordinator: @unchecked Sendable {
+    enum LeaseClaimOutcome {
+        case claimed(ByteInterval)
+        case waitForCooldown(Duration)
+        case exhausted
+    }
+
     private static let minSplitRemainingBytes: UInt64 = 1_048_576
     private static let splitCooldownDuration: Duration = .milliseconds(250)
     private static let maxSplitsPerTask: Int = 32
@@ -270,7 +276,11 @@ private final class DynamicLeaseCoordinator: @unchecked Sendable {
         self.pendingLeases = sliced
     }
 
-    func claimNextLease(workerID: Int) -> ByteInterval? {
+    func hasPendingLeases() -> Bool {
+        lock.withLock { !pendingLeases.isEmpty }
+    }
+
+    func claimNextLease(workerID: Int, allowStealing: Bool) -> LeaseClaimOutcome {
         lock.withLock {
             activeWorkers.removeValue(forKey: workerID)
             if !pendingLeases.isEmpty {
@@ -280,31 +290,44 @@ private final class DynamicLeaseCoordinator: @unchecked Sendable {
                     endExclusive: next.endExclusive,
                     lastSplitInstant: .now
                 )
-                return next
+                return .claimed(next)
             }
 
-            guard splitCount < Self.maxSplitsPerTask else {
-                return nil
+            guard allowStealing, splitCount < Self.maxSplitsPerTask else {
+                return .exhausted
             }
             let now = ContinuousClock.now
             var candidateWorker: Int?
             var largestRemaining: UInt64 = 0
+            var shortestCooldownRemaining: Duration?
             for (otherID, state) in activeWorkers where state.endExclusive > state.cursor {
                 let rem = state.endExclusive - state.cursor
                 guard rem >= Self.minSplitRemainingBytes else { continue }
-                guard state.lastSplitInstant.duration(to: now) >= Self.splitCooldownDuration else { continue }
+                let elapsed = state.lastSplitInstant.duration(to: now)
+                if elapsed < Self.splitCooldownDuration {
+                    let waitRem = Self.splitCooldownDuration - elapsed
+                    if let curMin = shortestCooldownRemaining {
+                        if waitRem < curMin { shortestCooldownRemaining = waitRem }
+                    } else {
+                        shortestCooldownRemaining = waitRem
+                    }
+                    continue
+                }
                 if rem > largestRemaining {
                     largestRemaining = rem
                     candidateWorker = otherID
                 }
             }
             guard let targetID = candidateWorker, var victim = activeWorkers[targetID] else {
-                return nil
+                if let waitDur = shortestCooldownRemaining {
+                    return .waitForCooldown(max(.milliseconds(10), waitDur))
+                }
+                return .exhausted
             }
             let remaining = victim.endExclusive - victim.cursor
             let midpoint = victim.cursor + (remaining / 2)
             guard midpoint > victim.cursor, midpoint < victim.endExclusive else {
-                return nil
+                return .exhausted
             }
             let stolen = ByteInterval(start: midpoint, endExclusive: victim.endExclusive)
             victim.endExclusive = midpoint
@@ -317,7 +340,7 @@ private final class DynamicLeaseCoordinator: @unchecked Sendable {
                 endExclusive: stolen.endExclusive,
                 lastSplitInstant: now
             )
-            return stolen
+            return .claimed(stolen)
         }
     }
 
@@ -1643,19 +1666,34 @@ package actor TransferEngine {
         try await withThrowingTaskGroup(of: Void.self) { group in
             for workerIdx in 0..<clampedWorkers {
                 group.addTask {
-                    while let lease = coordinator.claimNextLease(workerID: workerIdx) {
+                    while true {
                         try Task.checkCancellation()
-                        try await self.executeDynamicLease(
-                            workerID: workerIdx,
-                            lease: lease,
-                            coordinator: coordinator,
-                            taskId: taskId,
-                            trackId: trackId,
-                            initialURL: initialURL,
-                            priority: priority,
-                            ownerKey: ownerKey,
-                            stagingFile: stagingFile
-                        )
+                        let allowSteal: Bool
+                        if coordinator.hasPendingLeases() {
+                            allowSteal = false
+                        } else {
+                            let freePermits = await self.semaphore.availableSharedPermits()
+                            let higherWaiting = await self.semaphore.hasHigherPriorityWaiters(than: priority)
+                            allowSteal = freePermits > 0 && !higherWaiting
+                        }
+                        switch coordinator.claimNextLease(workerID: workerIdx, allowStealing: allowSteal) {
+                        case .claimed(let lease):
+                            try await self.executeDynamicLease(
+                                workerID: workerIdx,
+                                lease: lease,
+                                coordinator: coordinator,
+                                taskId: taskId,
+                                trackId: trackId,
+                                initialURL: initialURL,
+                                priority: priority,
+                                ownerKey: ownerKey,
+                                stagingFile: stagingFile
+                            )
+                        case .waitForCooldown(let delayDuration):
+                            try await Task.sleep(for: delayDuration)
+                        case .exhausted:
+                            return
+                        }
                     }
                 }
             }
@@ -1742,6 +1780,11 @@ package actor TransferEngine {
                                 windowStart = .now
                             }
                             if cursor >= min(sliceEndExclusive, updatedEnd) {
+                                break
+                            }
+                            if priority == .userExportDownload,
+                               bytesThisAttempt >= 524_288,
+                               await semaphore.hasHigherPriorityWaiters(than: priority) {
                                 break
                             }
                         }

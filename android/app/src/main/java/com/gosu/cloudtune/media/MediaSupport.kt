@@ -1437,10 +1437,12 @@ class CloudTuneMediaDataSourceFactory(
     private val defaultFactory = DefaultDataSource.Factory(context.applicationContext)
 
     override fun createDataSource(): DataSource = object : DataSource {
+        private val transferListeners = ArrayList<androidx.media3.datasource.TransferListener>(2)
         private var activeDelegate: DataSource? = null
 
         override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) {
-            // Listeners attached per delegate if needed
+            transferListeners.add(transferListener)
+            activeDelegate?.addTransferListener(transferListener)
         }
 
         override fun open(dataSpec: DataSpec): Long {
@@ -1449,6 +1451,9 @@ class CloudTuneMediaDataSourceFactory(
                 "cloudtune" -> CloudTuneCacheDataSource(runtime)
                 "file", null, "" -> FileDataSource()
                 else -> defaultFactory.createDataSource()
+            }
+            for (listener in transferListeners) {
+                delegate.addTransferListener(listener)
             }
             activeDelegate = delegate
             return delegate.open(dataSpec)

@@ -219,6 +219,12 @@ private class DynamicLeaseCoordinator(
     leaseSize: Long,
     private val nanoClock: () -> Long
 ) {
+    sealed interface LeaseClaimOutcome {
+        data class Claimed(val interval: ByteInterval) : LeaseClaimOutcome
+        data class WaitForCooldown(val delayMs: Long) : LeaseClaimOutcome
+        data object Exhausted : LeaseClaimOutcome
+    }
+
     private class ActiveWorkerLease(
         var cursor: Long,
         var endExclusive: Long,
@@ -244,36 +250,51 @@ private class DynamicLeaseCoordinator(
         }
     }
 
-    fun claimNextLease(workerId: Int): ByteInterval? = synchronized(lock) {
+    fun hasPendingLeases(): Boolean = synchronized(lock) { pendingLeases.isNotEmpty() }
+
+    fun claimNextLease(workerId: Int, allowStealing: Boolean): LeaseClaimOutcome = synchronized(lock) {
         activeWorkers.remove(workerId)
         if (pendingLeases.isNotEmpty()) {
             val next = pendingLeases.removeFirst()
             activeWorkers[workerId] = ActiveWorkerLease(next.start, next.endExclusive, nanoClock())
-            return next
+            return LeaseClaimOutcome.Claimed(next)
         }
-        if (splitCount >= MAX_SPLITS_PER_TASK) return null
+        if (!allowStealing || splitCount >= MAX_SPLITS_PER_TASK) return LeaseClaimOutcome.Exhausted
         val nowNs = nanoClock()
         var targetId: Int? = null
         var largestRemaining = 0L
+        var shortestCooldownNs = Long.MAX_VALUE
         for ((otherId, state) in activeWorkers) {
             val rem = state.endExclusive - state.cursor
             if (rem < MIN_SPLIT_REMAINING_BYTES) continue
-            if (nowNs - state.lastSplitNs < SPLIT_COOLDOWN_NS) continue
+            val elapsedNs = (nowNs - state.lastSplitNs).coerceAtLeast(0L)
+            if (elapsedNs < SPLIT_COOLDOWN_NS) {
+                val remNs = SPLIT_COOLDOWN_NS - elapsedNs
+                if (remNs < shortestCooldownNs) shortestCooldownNs = remNs
+                continue
+            }
             if (rem > largestRemaining) {
                 largestRemaining = rem
                 targetId = otherId
             }
         }
-        val victim = targetId?.let { activeWorkers[it] } ?: return null
+        val victim = targetId?.let { activeWorkers[it] }
+        if (victim == null) {
+            if (shortestCooldownNs < Long.MAX_VALUE) {
+                val waitMs = ((shortestCooldownNs + 999_999L) / 1_000_000L).coerceIn(10L, 250L)
+                return LeaseClaimOutcome.WaitForCooldown(waitMs)
+            }
+            return LeaseClaimOutcome.Exhausted
+        }
         val rem = victim.endExclusive - victim.cursor
         val mid = victim.cursor + (rem / 2L)
-        if (mid <= victim.cursor || mid >= victim.endExclusive) return null
+        if (mid <= victim.cursor || mid >= victim.endExclusive) return LeaseClaimOutcome.Exhausted
         val stolen = ByteInterval(mid, victim.endExclusive)
         victim.endExclusive = mid
         victim.lastSplitNs = nowNs
         splitCount += 1
         activeWorkers[workerId] = ActiveWorkerLease(stolen.start, stolen.endExclusive, nowNs)
-        stolen
+        LeaseClaimOutcome.Claimed(stolen)
     }
 
     fun advanceAndReadLimit(workerId: Int, newCursor: Long): Long = synchronized(lock) {
@@ -1100,7 +1121,6 @@ class TransferEngine(
                             ensureExportPumpRunning()
                         }
                     }
-                    var launchedRef: Job? = null
                     val taskJob = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                         runExportWorkflow(
                             manifest = activeManifest,
@@ -1110,12 +1130,9 @@ class TransferEngine(
                             exporter = next.exporter
                         )
                     }
-                    launchedRef = taskJob
                     taskJob.invokeOnCompletion {
                         speedCounters.remove(next.taskId)
-                        if (launchedRef != null) {
-                            jobs.remove(next.taskId, launchedRef)
-                        }
+                        jobs.remove(next.taskId, taskJob)
                         releaseExportPermitOnce()
                     }
                     jobs[next.taskId] = taskJob
@@ -1457,18 +1474,30 @@ class TransferEngine(
                 async(Dispatchers.IO) {
                     while (true) {
                         ensureActive()
-                        val lease = coordinator.claimNextLease(workerId) ?: break
-                        executeDynamicLease(
-                            workerId = workerId,
-                            lease = lease,
-                            coordinator = coordinator,
-                            taskId = taskId,
-                            trackId = trackId,
-                            initialUrl = initialUrl,
-                            priority = priority,
-                            ownerKey = ownerKey,
-                            stagingFile = stagingFile
-                        )
+                        val allowSteal = if (coordinator.hasPendingLeases()) {
+                            false
+                        } else {
+                            limiter.availableSharedPermits() > 0 && !limiter.hasHigherPriorityWaiters(priority)
+                        }
+                        when (val outcome = coordinator.claimNextLease(workerId, allowSteal)) {
+                            is DynamicLeaseCoordinator.LeaseClaimOutcome.Claimed -> {
+                                executeDynamicLease(
+                                    workerId = workerId,
+                                    lease = outcome.interval,
+                                    coordinator = coordinator,
+                                    taskId = taskId,
+                                    trackId = trackId,
+                                    initialUrl = initialUrl,
+                                    priority = priority,
+                                    ownerKey = ownerKey,
+                                    stagingFile = stagingFile
+                                )
+                            }
+                            is DynamicLeaseCoordinator.LeaseClaimOutcome.WaitForCooldown -> {
+                                delay(outcome.delayMs)
+                            }
+                            DynamicLeaseCoordinator.LeaseClaimOutcome.Exhausted -> break
+                        }
                     }
                 }
             }.awaitAll()
@@ -1552,6 +1581,12 @@ class TransferEngine(
                                 recordProgressDelta(taskId, toWrite.toLong())
                                 attempt = 0
                                 if (cursor >= minOf(sliceEndExclusive, updatedEnd)) {
+                                    break
+                                }
+                                if (priority == TransferPriority.USER_EXPORT_DOWNLOAD &&
+                                    bytesThisSlice >= 524_288L &&
+                                    limiter.hasHigherPriorityWaiters(priority)
+                                ) {
                                     break
                                 }
                             }

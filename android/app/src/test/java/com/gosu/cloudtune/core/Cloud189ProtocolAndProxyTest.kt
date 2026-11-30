@@ -41,6 +41,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Cloud189ProtocolAndProxyTest {
+    private fun makePeriodicBytes(count: Int, startOffset: Long = 0L, mul: Long, add: Long = 0L): ByteArray {
+        if (count <= 0) return ByteArray(0)
+        val out = ByteArray(count)
+        val seedLen = minOf(count, 256)
+        for (i in 0 until seedLen) {
+            out[i] = (((startOffset + i.toLong()) * mul + add) and 0xFFL).toByte()
+        }
+        var filled = seedLen
+        while (filled < count) {
+            val copyLen = minOf(filled, count - filled)
+            System.arraycopy(out, 0, out, filled, copyLen)
+            filled += copyLen
+        }
+        return out
+    }
+
     private fun locateContractsFile(name: String): File {
         var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         while (dir != null) {
@@ -2582,7 +2598,9 @@ class Cloud189ProtocolAndProxyTest {
             qcm.markSessionInactive("active-music", 0L)
 
             val bigVideoSize = 40L * 1024 * 1024 // 40 MiB > 12 MiB / 2 -> 4 MiB block pool!
+            val videoUpstreamRequests = java.util.concurrent.atomic.AtomicInteger(0)
             val videoOpener: UpstreamStreamOpener = { _, rangeHdr ->
+                videoUpstreamRequests.incrementAndGet()
                 val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)!!
                 val resolved = parsed.resolve(bigVideoSize)!!
                 val len = (resolved.second - resolved.first + 1L).toInt()
@@ -2611,8 +2629,17 @@ class Cloud189ProtocolAndProxyTest {
             MediaCacheSession(videoReg, qcm, limiter, videoOpener).use { vidSession ->
                 vidSession.attachReader(0L)
                 val readBuf = ByteArray(131_072)
-                // Read across 10 distinct 4 MiB blocks to force sliding eviction while keeping <= 8 resident blocks
-                for (blk in 0 until 10) {
+                val headN = vidSession.readThroughSession(0L, readBuf, 0, readBuf.size, readBuf.size.toLong())
+                assertTrue(headN > 0)
+                assertEquals(0.toByte(), readBuf[0])
+                val settleDeadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3)
+                while (vidSession.hasInFlightTransferWork && System.nanoTime() < settleDeadlineNs) {
+                    kotlinx.coroutines.delay(10)
+                }
+                assertFalse("Oversized video window workers must settle to idle without eviction-refetch thrashing", vidSession.hasInFlightTransferWork)
+                assertTrue(vidSession.residentOversizedBlockCount <= MediaCacheSession.OVERSIZED_MAX_RESIDENT_BLOCKS)
+                // Read across remaining distinct 4 MiB blocks to force sliding eviction while keeping <= 8 resident blocks
+                for (blk in 1 until 10) {
                     val off = blk * (4L * 1024 * 1024)
                     val n = vidSession.readThroughSession(off, readBuf, 0, readBuf.size, off + readBuf.size)
                     assertTrue(n > 0)
@@ -2622,7 +2649,83 @@ class Cloud189ProtocolAndProxyTest {
                     "Oversized video block pool must cap resident blocks at <= 8 (got ${vidSession.residentOversizedBlockCount})",
                     vidSession.residentOversizedBlockCount <= MediaCacheSession.OVERSIZED_MAX_RESIDENT_BLOCKS
                 )
+                assertTrue(
+                    "Oversized video upstream slice count must stay bounded without thrashing (got ${videoUpstreamRequests.get()})",
+                    videoUpstreamRequests.get() <= 64
+                )
                 vidSession.detachReader()
+            }
+
+            // Cross-boundary tailUrgentSlice (totalSize % 4 MiB < 262_144), multi-block eviction invariant, and rapid backward seeks
+            val boundaryVideoSize = 10L * (4L * 1024 * 1024) + 65_536L
+            val boundaryOpener: UpstreamStreamOpener = { _, rangeHdr ->
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)!!
+                val resolved = parsed.resolve(boundaryVideoSize)!!
+                val len = (resolved.second - resolved.first + 1L).toInt()
+                val chunk = makePeriodicBytes(len, startOffset = resolved.first, mul = 19L, add = 5L)
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "content-range" to "bytes ${resolved.first}-${resolved.second}/$boundaryVideoSize",
+                        "content-length" to len.toString()
+                    ),
+                    bodyStream = ByteArrayInputStream(chunk),
+                    totalSize = boundaryVideoSize,
+                    supportsRange = true
+                )
+            }
+            val boundaryReg = StreamSourceRegistration(
+                accountHash = "acctVid",
+                trackId = "oversized-boundary-video",
+                remoteUrl = "https://cdn.example.invalid/concert-boundary.mp4",
+                cacheDestination = qcm.cacheFile("oversized-boundary-video", "concert-boundary.mp4"),
+                expectedSize = boundaryVideoSize,
+                fileName = "concert-boundary.mp4",
+                cacheLimitBytes = quotaLimit,
+                cacheThreads = 4
+            )
+            MediaCacheSession(boundaryReg, qcm, limiter, boundaryOpener).use { boundarySession ->
+                boundarySession.attachReader(0L)
+                val nineBlocks = makePeriodicBytes(9 * 4 * 1024 * 1024, startOffset = 0L, mul = 19L, add = 5L)
+                boundarySession.recordDirectStreamChunk(nineBlocks, 0, nineBlocks.size, 0L)
+                assertTrue(boundarySession.residentOversizedBlockCount <= MediaCacheSession.OVERSIZED_MAX_RESIDENT_BLOCKS)
+                val evictedCheckBuf = ByteArray(4096)
+                assertEquals(0, boundarySession.readCachedImmediate(5L * 4L * 1024 * 1024, evictedCheckBuf, 0, evictedCheckBuf.size))
+                val seekBuf = ByteArray(65_536)
+                for (seekBlock in intArrayOf(5, 9, 2, 8, 1, 0, 7, 3)) {
+                    val seekOff = seekBlock.toLong() * (4L * 1024 * 1024) + if (seekBlock == 5) (4L * 1024 * 1024 - 65_536L) else 0L
+                    val got = boundarySession.readThroughSession(seekOff, seekBuf, 0, seekBuf.size, seekOff + seekBuf.size)
+                    assertEquals(65_536, got)
+                    assertEquals((((seekOff * 19L) + 5L) and 0xFFL).toByte(), seekBuf[0])
+                }
+                boundarySession.attachReader(0L)
+                val r1 = async(Dispatchers.IO) {
+                    val buf1 = ByteArray(32_768)
+                    for (blk in intArrayOf(1, 3, 2, 4, 1, 5, 2, 3)) {
+                        val off = blk.toLong() * (4L * 1024 * 1024)
+                        val got = boundarySession.readThroughSession(off, buf1, 0, buf1.size, off + buf1.size)
+                        assertEquals(32_768, got)
+                        assertEquals((((off * 19L) + 5L) and 0xFFL).toByte(), buf1[0])
+                    }
+                }
+                val r2 = async(Dispatchers.IO) {
+                    val buf2 = ByteArray(32_768)
+                    for (blk in intArrayOf(9, 7, 8, 6, 9, 5, 8, 7)) {
+                        val off = blk.toLong() * (4L * 1024 * 1024)
+                        val got = boundarySession.readThroughSession(off, buf2, 0, buf2.size, off + buf2.size)
+                        assertEquals(32_768, got)
+                        assertEquals((((off * 19L) + 5L) and 0xFFL).toByte(), buf2[0])
+                    }
+                }
+                awaitAll(r1, r2)
+                boundarySession.detachReader()
+                val boundaryDeadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3)
+                while (boundarySession.hasInFlightTransferWork && System.nanoTime() < boundaryDeadlineNs) {
+                    delay(10)
+                }
+                assertFalse(boundarySession.hasInFlightTransferWork)
+                assertTrue(boundarySession.residentOversizedBlockCount <= MediaCacheSession.OVERSIZED_MAX_RESIDENT_BLOCKS)
+                boundarySession.detachReader()
             }
             org.junit.Assert.assertNotNull("Oversized streaming video must NOT evict completed music cache", qcm.existingCachedFile("music-keep"))
         } finally {

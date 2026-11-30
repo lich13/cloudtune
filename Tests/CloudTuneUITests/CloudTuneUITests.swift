@@ -106,7 +106,7 @@ private final class MutableTestState<Value>: @unchecked Sendable {
     }
 }
 
-@Suite("CloudTuneUI Draft Isolation & Offscreen Light/Dark Snapshot Verification")
+@Suite("CloudTuneUI Draft Isolation & Offscreen Light/Dark Snapshot Verification", .timeLimit(.minutes(3)))
 struct CloudTuneUITests {
     @Test("Settings draft edits stay isolated from committedSettings across module switches and validate on commit")
     @MainActor

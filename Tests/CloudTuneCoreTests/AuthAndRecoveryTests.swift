@@ -38,7 +38,7 @@ private actor ScriptedCloudTransport: CloudHTTPTransport {
     }
 }
 
-@Suite("v1.3 Auth, File Credential Backend, Progressive Session Recovery & Sidecar Tests")
+@Suite("v1.3 Auth, File Credential Backend, Progressive Session Recovery & Sidecar Tests", .timeLimit(.minutes(3)))
 struct AuthAndRecoveryTests {
     @Test("MacFileCredentialBackend enforces 0700/0600 POSIX permissions, atomic overwrite, backup exclusion, and verified delete")
     func verifyMacFileCredentialBackendPermissionsAndAtomicity() throws {

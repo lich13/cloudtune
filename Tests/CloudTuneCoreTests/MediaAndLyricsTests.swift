@@ -41,7 +41,7 @@ private func mediaTestsRepoRootURL() -> URL {
         .deletingLastPathComponent()
 }
 
-@Suite("CloudTune v1.3 Media Prefix Parser, Early Stream Metadata, LRC Lyrics & Palette Tests")
+@Suite("CloudTune v1.3 Media Prefix Parser, Early Stream Metadata, LRC Lyrics & Palette Tests", .timeLimit(.minutes(3)))
 struct MediaAndLyricsTests {
     // MARK: - Binary Fixture Builders
 

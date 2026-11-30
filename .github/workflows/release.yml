@@ -1,22 +1,60 @@
-name: CI & Release
+name: Release
 
 on:
   push:
-    branches: [main, rewrite-candidate]
     tags: ['v*']
-  pull_request:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
 jobs:
+  guard:
+    name: Release boundary guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate tag, signing secrets, contracts, and Python verifiers
+        id: meta
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.CLOUDTUNE_ANDROID_KEYSTORE }}
+          SIGNING_PROPERTIES: ${{ secrets.CLOUDTUNE_ANDROID_SIGNING }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "${tag}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "Invalid release tag format: ${tag}" >&2
+            exit 1
+          fi
+          version="${tag#v}"
+          test -n "${SIGNING_KEY}" && test -n "${SIGNING_PROPERTIES}"
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for p in [Path("contracts/protocol-vectors.json"), Path("contracts/representative-state.json")]:
+              data = json.loads(p.read_text(encoding="utf-8"))
+              assert isinstance(data, dict) and data, f"Invalid contract JSON: {p}"
+          PY
+          git diff --check
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
   macos:
+    name: macOS ARM64 DMG
+    needs: guard
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 22
     steps:
       - uses: actions/checkout@v4
 
@@ -30,31 +68,46 @@ jobs:
           fi
           swift --version
 
-      - name: Run Python verification suite
-        run: python3 -m unittest discover -s scripts -p 'test_*.py'
-
       - name: Run Swift tests and render macOS Light/Dark snapshots
+        timeout-minutes: 10
         env:
           CLOUDTUNE_RENDER_SNAPSHOTS: '1'
         run: swift test
 
       - name: Build macOS .app bundle and DMG
+        timeout-minutes: 10
         env:
+          APP_VERSION: ${{ needs.guard.outputs.version }}
           PACKAGE_DMG: '1'
+        run: ./scripts/build-macos.sh release
+
+      - name: Verify mounted DMG bundle version, architecture, and signature
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.guard.outputs.version }}
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="1.0.0-ci"
-          fi
-          APP_VERSION="${VERSION}" ./scripts/build-macos.sh release
+          set -euo pipefail
+          dmg="$(find dist -maxdepth 1 -name '*.dmg' -print -quit)"
+          test -n "${dmg}"
+          mount_dir="${RUNNER_TEMP}/cloudtune-dmg-check"
+          mkdir -p "${mount_dir}"
+          trap 'hdiutil detach "${mount_dir}" -quiet >/dev/null 2>&1 || true' EXIT
+          hdiutil attach "${dmg}" -readonly -nobrowse -quiet -mountpoint "${mount_dir}"
+          app_path="${mount_dir}/CloudTune.app"
+          test -d "${app_path}"
+          actual_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${app_path}/Contents/Info.plist")"
+          test "${actual_ver}" = "${EXPECTED_VERSION}"
+          test "$(lipo -archs "${app_path}/Contents/MacOS/CloudTune")" = "arm64"
+          codesign --verify --deep --strict "${app_path}"
+          hdiutil detach "${mount_dir}" -quiet
 
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CloudTune-macos
+          name: CloudTune-release-macos
           path: dist/*.dmg
           if-no-files-found: error
+          compression-level: 0
 
       - name: Upload macOS Light/Dark snapshots
         uses: actions/upload-artifact@v4
@@ -62,14 +115,17 @@ jobs:
           name: CloudTune-snapshots-macos
           path: artifacts/snapshots/macos/**/*.png
           if-no-files-found: error
+          retention-days: 7
 
   ios:
+    name: iOS ARM64 IPA
+    needs: guard
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select Swift 6 Xcode with iOS SDK & Simulator runtime
+      - name: Select Swift 6 Xcode & pre-boot iOS Simulator
         run: |
           if ! swift --version | grep -q 'Swift version 6'; then
             XCODE16=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)
@@ -78,52 +134,60 @@ jobs:
             fi
           fi
           xcodebuild -version
-          xcodebuild -showsdks
-
-      - name: Build unsigned iOS ARM64 IPA and verify platform IOS
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="1.0.0-ci"
-          fi
-          APP_VERSION="${VERSION}" ./scripts/build-ios.sh release
-          python3 scripts/verify_ipa.py "dist/CloudTune-${VERSION}-ios-arm64.ipa"
-
-      - name: Run iPhone & iPad Simulator Light/Dark snapshot tests
-        run: |
           SIM_UDID=$(python3 - <<'PY'
-          import json, subprocess
+          import json, re, subprocess
           raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"], text=True)
           devices = json.loads(raw).get("devices", {})
           candidates = []
-          for runtime, items in sorted(devices.items(), reverse=True):
+          for runtime, items in devices.items():
               if "iOS-" not in runtime:
                   continue
+              ver = tuple(int(x) for x in re.findall(r"\d+", runtime.split("iOS-", 1)[1]))
               for dev in items:
-                  if dev.get("isAvailable") and "iPhone" in dev.get("name", ""):
-                      candidates.append(dev["udid"])
+                  name = dev.get("name", "")
+                  if dev.get("isAvailable") and "iPhone" in name:
+                      candidates.append((ver, 1 if "SE" not in name else 0, dev["udid"]))
           if not candidates:
               raise SystemExit("No available iPhone Simulator found")
-          print(candidates[0])
+          candidates.sort(reverse=True)
+          print(candidates[0][2])
           PY
           )
           echo "Selected iOS Simulator UDID: ${SIM_UDID}"
+          echo "SIM_UDID=${SIM_UDID}" >> "${GITHUB_ENV}"
           xcrun simctl boot "${SIM_UDID}" || true
+
+      - name: Build unsigned iOS ARM64 IPA and verify platform IOS
+        timeout-minutes: 8
+        env:
+          APP_VERSION: ${{ needs.guard.outputs.version }}
+        run: ./scripts/build-ios.sh release
+
+      - name: Run iPhone & iPad Simulator Light/Dark snapshot tests
+        timeout-minutes: 12
+        run: |
+          xcrun simctl bootstatus "${SIM_UDID}" -b
           TEST_RUNNER_CLOUDTUNE_IOS_SNAPSHOT_DIR="/tmp/cloudtune-ios-snapshots" \
             xcodebuild test \
             -project ios/CloudTuneIOS.xcodeproj \
             -scheme CloudTuneIOS \
             -configuration Debug \
+            -derivedDataPath DerivedData/ios-sim \
             -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -parallel-testing-enabled NO \
+            -disable-concurrent-destination-testing \
+            -test-timeouts-enabled YES \
+            -maximum-test-execution-time-allowance 300 \
+            -collect-test-diagnostics never \
             CODE_SIGNING_ALLOWED=NO
 
       - name: Upload iOS ARM64 IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CloudTune-ios-arm64
+          name: CloudTune-release-ios
           path: dist/*.ipa
           if-no-files-found: error
+          compression-level: 0
 
       - name: Upload iPhone & iPad Light/Dark snapshots
         uses: actions/upload-artifact@v4
@@ -131,10 +195,17 @@ jobs:
           name: CloudTune-snapshots-ios
           path: /tmp/cloudtune-ios-snapshots/**/*.png
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Shutdown iOS Simulators
+        if: always()
+        run: xcrun simctl shutdown all || true
 
   android:
+    name: Android ARM64 APK
+    needs: guard
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -148,17 +219,22 @@ jobs:
           distribution: temurin
           java-version: '27'
 
+      - name: Restore Gradle cache from main
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: ${{ runner.os }}-gradle-
+
       - uses: android-actions/setup-android@v4
         with:
           cmdline-tools-version: '15859902'
           log-accepted-android-sdk-licenses: false
           packages: 'platform-tools platforms;android-37.2 platforms;android-36 build-tools;37.0.0'
 
-      - name: Run Python verification tests
-        run: python3 -m unittest discover -s scripts -p 'test_*.py'
-
       - name: Configure Android release signing
-        if: github.event_name != 'pull_request'
         env:
           SIGNING_KEY: ${{ secrets.CLOUDTUNE_ANDROID_KEYSTORE }}
           SIGNING_PROPERTIES: ${{ secrets.CLOUDTUNE_ANDROID_SIGNING }}
@@ -170,29 +246,16 @@ jobs:
           echo 'CLOUDTUNE_ANDROID_SIGNING_PROPERTIES=/tmp/cloudtune-android-release.properties' >> "$GITHUB_ENV"
 
       - name: Run JUnit + Robolectric snapshots, Lint, and build ARM64 APK
+        timeout-minutes: 15
         working-directory: android
         env:
           CLOUDTUNE_RENDER_SNAPSHOTS: '1'
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="1.0.0-ci"
-          fi
-          ./gradlew testDebugUnitTest lintRelease --no-daemon -PappVersion="${VERSION}"
-          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
-            ./gradlew assembleDebug --no-daemon -PappVersion="${VERSION}"
-          else
-            ./gradlew assembleRelease --no-daemon -PappVersion="${VERSION}"
-          fi
+        run: ./gradlew testDebugUnitTest lintRelease assembleRelease --no-daemon -PappVersion="${{ needs.guard.outputs.version }}"
 
       - name: Verify and package ARM64 APK
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="1.0.0-ci"
-          fi
           mkdir -p artifacts
           APK=$(find android/app/build/outputs/apk -name '*.apk' ! -name '*unsigned*' -print -quit)
           test -n "$APK"
@@ -202,9 +265,10 @@ jobs:
       - name: Upload Android ARM64 APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CloudTune-android-arm64
+          name: CloudTune-release-android
           path: artifacts/*.apk
           if-no-files-found: error
+          compression-level: 0
 
       - name: Upload Android Phone & Tablet Light/Dark snapshots
         uses: actions/upload-artifact@v4
@@ -212,14 +276,15 @@ jobs:
           name: CloudTune-snapshots-android
           path: android/app/build/outputs/snapshots/**/*.png
           if-no-files-found: error
+          retention-days: 7
 
       - name: Remove signing material
         if: always()
         run: rm -f -- /tmp/cloudtune-android-release.p12 /tmp/cloudtune-android-release.properties
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos, ios, android]
+    name: Publish GitHub Release
+    needs: [guard, macos, ios, android]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -229,28 +294,45 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: CloudTune-macos
-          path: artifacts
+          pattern: CloudTune-release-*
+          merge-multiple: true
+          path: release-assets
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: CloudTune-ios-arm64
-          path: artifacts
+      - name: Verify asset boundary and generate SHA256SUMS
+        working-directory: release-assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(find . -maxdepth 1 -type f | wc -l | tr -d ' ')" = "3"
+          test "$(find . -maxdepth 1 -type f -name '*.dmg' | wc -l | tr -d ' ')" = "1"
+          test "$(find . -maxdepth 1 -type f -name '*.ipa' | wc -l | tr -d ' ')" = "1"
+          test "$(find . -maxdepth 1 -type f -name '*.apk' | wc -l | tr -d ' ')" = "1"
+          sha256sum *.dmg *.ipa *.apk > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          test "$(find . -maxdepth 1 -type f | wc -l | tr -d ' ')" = "4"
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: CloudTune-android-arm64
-          path: artifacts
-
-      - name: Generate SHA256SUMS
-        working-directory: artifacts
-        run: sha256sum *.dmg *.ipa *.apk > SHA256SUMS
-
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          VERSION: ${{ needs.guard.outputs.version }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" artifacts/* \
-            --verify-tag \
-            --title "CloudTune ${GITHUB_REF_NAME#v}" \
-            --generate-notes
+          set -euo pipefail
+          if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+            expected_names="$(find release-assets -maxdepth 1 -type f -exec basename {} \;)"
+            while IFS= read -r existing_name; do
+              [[ -n "${existing_name}" ]] || continue
+              if ! grep -qxF "${existing_name}" <<<"${expected_names}"; then
+                gh release delete-asset "${TAG_NAME}" "${existing_name}" --yes --repo "${GITHUB_REPOSITORY}"
+              fi
+            done < <(gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')
+            gh release edit "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false --title "CloudTune ${VERSION}"
+          else
+            gh release create "${TAG_NAME}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --verify-tag \
+              --title "CloudTune ${VERSION}" \
+              --generate-notes
+          fi

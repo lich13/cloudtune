@@ -53,6 +53,9 @@ package final class MediaCacheSession: @unchecked Sendable {
     package static let seekTailWarmupBytes: UInt64 = 262_144
     package static let oversizedBlockBytes: UInt64 = 4 * 1024 * 1024
     package static let oversizedMaxResidentBlocks: Int = 8
+    package static var oversizedVideoWindowBlocks: UInt64 {
+        UInt64(max(2, oversizedMaxResidentBlocks - 3))
+    }
     private static let earlyMetadataInitialBytes: UInt64 = 65_536
     private static let earlyMetadataStepBytes: UInt64 = 131_072
     private static let earlyMetadataMaxBytes: UInt64 = 1_572_864
@@ -91,6 +94,7 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     private let lock = NSLock()
     private let sidecarLock = NSLock()
+    private let blockPoolFileLock = NSLock()
     private var storageRWLock = pthread_rwlock_t()
     private let sessionDirURL: URL
     private let payloadURL: URL
@@ -902,7 +906,12 @@ package final class MediaCacheSession: @unchecked Sendable {
             if precheck.aborted { return }
 
             if precheck.useBlockPool {
-                try writeBytesToOversizedPoolLockedStorage(data, at: offset, expectedEpoch: expectedEpoch)
+                try writeBytesToOversizedPoolLockedStorage(
+                    data,
+                    at: offset,
+                    expectedEpoch: expectedEpoch,
+                    waitersToWake: &waitersToWake
+                )
             } else {
                 let fd = precheck.fd
                 guard fd >= 0 else {
@@ -925,42 +934,42 @@ package final class MediaCacheSession: @unchecked Sendable {
                         rem -= n
                     }
                 }
-            }
 
-            try lock.withLock {
-                if isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount == 0 && !isPrefetching) { return }
-                if let expectedEpoch, storageEpoch != expectedEpoch {
-                    throw StaleStorageEpochError()
-                }
-                let wasEmpty = intervals.isEmpty
-                intervals.insert(start: offset, length: UInt64(data.count))
-                mutationSeq &+= 1
-                dirtySidecarBytes += UInt64(data.count)
-                if wasEmpty || dirtySidecarBytes >= 65_536 {
-                    dirtySidecarBytes = 0
-                    shouldFlushMeta = true
-                }
-                let covered = intervals.totalCoveredBytes
-                if countsTowardQuota && (covered >= lastReservedQuotaBytes + 524_288 || (totalSize != nil && covered == totalSize)) {
-                    lastReservedQuotaBytes = covered
-                    reserveRequest = (covered, countsTowardQuota)
-                }
-                if !isOversizedBlockPool, !isPromoted, !isPromoting, let total = totalSize, total > 0, intervals.isComplete(totalSize: total) {
-                    shouldPromote = true
-                    promoteSize = total
-                    promoteEpoch = storageEpoch
-                }
-                if !earlyMetadataComplete {
-                    let prefixAvail = intervals.contiguousAvailable(from: 0)
-                    let targetCap = min(totalSize ?? Self.earlyMetadataMaxBytes, Self.earlyMetadataMaxBytes)
-                    if prefixAvail >= nextEarlyMetadataThreshold || (prefixAvail >= targetCap && prefixAvail > 0) {
-                        triggerEarlyMeta = true
+                try lock.withLock {
+                    if isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount == 0 && !isPrefetching) { return }
+                    if let expectedEpoch, storageEpoch != expectedEpoch {
+                        throw StaleStorageEpochError()
                     }
-                }
-                for (id, waiter) in waiters {
-                    if intervals.contiguousAvailable(from: waiter.offset) > 0 {
-                        waiters.removeValue(forKey: id)
-                        waitersToWake.append(waiter)
+                    let wasEmpty = intervals.isEmpty
+                    intervals.insert(start: offset, length: UInt64(data.count))
+                    mutationSeq &+= 1
+                    dirtySidecarBytes += UInt64(data.count)
+                    if wasEmpty || dirtySidecarBytes >= 65_536 {
+                        dirtySidecarBytes = 0
+                        shouldFlushMeta = true
+                    }
+                    let covered = intervals.totalCoveredBytes
+                    if countsTowardQuota && (covered >= lastReservedQuotaBytes + 524_288 || (totalSize != nil && covered == totalSize)) {
+                        lastReservedQuotaBytes = covered
+                        reserveRequest = (covered, countsTowardQuota)
+                    }
+                    if !isOversizedBlockPool, !isPromoted, !isPromoting, let total = totalSize, total > 0, intervals.isComplete(totalSize: total) {
+                        shouldPromote = true
+                        promoteSize = total
+                        promoteEpoch = storageEpoch
+                    }
+                    if !earlyMetadataComplete {
+                        let prefixAvail = intervals.contiguousAvailable(from: 0)
+                        let targetCap = min(totalSize ?? Self.earlyMetadataMaxBytes, Self.earlyMetadataMaxBytes)
+                        if prefixAvail >= nextEarlyMetadataThreshold || (prefixAvail >= targetCap && prefixAvail > 0) {
+                            triggerEarlyMeta = true
+                        }
+                    }
+                    for (id, waiter) in waiters {
+                        if intervals.contiguousAvailable(from: waiter.offset) > 0 {
+                            waiters.removeValue(forKey: id)
+                            waitersToWake.append(waiter)
+                        }
                     }
                 }
             }
@@ -987,109 +996,168 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
     }
 
-    private func writeBytesToOversizedPoolLockedStorage(_ data: Data, at offset: UInt64, expectedEpoch: UInt64?) throws {
-        if !FileManager.default.fileExists(atPath: sessionDirURL.path) {
-            try FileManager.default.createDirectory(at: sessionDirURL, withIntermediateDirectories: true)
+    private static func removeBlockInterval(_ intervals: inout DisjointByteIntervals, blockIndex: UInt64) {
+        let vStart = blockIndex * oversizedBlockBytes
+        let vEnd = vStart + oversizedBlockBytes
+        var kept = DisjointByteIntervals()
+        for span in intervals.intervals {
+            if span.endExclusive <= vStart || span.start >= vEnd {
+                kept.insert(start: span.start, endExclusive: span.endExclusive)
+            } else {
+                if span.start < vStart {
+                    kept.insert(start: span.start, endExclusive: vStart)
+                }
+                if span.endExclusive > vEnd {
+                    kept.insert(start: vEnd, endExclusive: span.endExclusive)
+                }
+            }
         }
-        var remaining = data[...]
-        var cursor = offset
-        while !remaining.isEmpty {
-            let blockIdx = cursor / Self.oversizedBlockBytes
-            let offsetInBlock = cursor % Self.oversizedBlockBytes
-            let take = min(remaining.count, Int(Self.oversizedBlockBytes - offsetInBlock))
-            let slice = remaining.prefix(take)
-            let url = blockFileURL(index: blockIdx)
-            let fd = Darwin.open(url.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
-            guard fd >= 0 else {
-                throw CloudTuneError.storageError("无法创建大视频滑动分块文件")
+        intervals = kept
+    }
+
+    private func writeBytesToOversizedPoolLockedStorage(
+        _ data: Data,
+        at offset: UInt64,
+        expectedEpoch: UInt64?,
+        waitersToWake: inout [ReaderWaiter]
+    ) throws {
+        try blockPoolFileLock.withLock {
+            if !FileManager.default.fileExists(atPath: sessionDirURL.path) {
+                try FileManager.default.createDirectory(at: sessionDirURL, withIntermediateDirectories: true)
             }
-            defer { _ = Darwin.close(fd) }
-            try slice.withUnsafeBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else { return }
-                var rem = rawBuf.count
-                var localOff = 0
-                while rem > 0 {
-                    let n = Darwin.pwrite(fd, base.advanced(by: localOff), rem, off_t(offsetInBlock + UInt64(localOff)))
-                    if n < 0 {
-                        if errno == EINTR { continue }
-                        throw CloudTuneError.storageError("写入大视频分块失败")
-                    }
-                    localOff += n
-                    rem -= n
+            var remaining = data[...]
+            var cursor = offset
+            while !remaining.isEmpty {
+                let blockIdx = cursor / Self.oversizedBlockBytes
+                let offsetInBlock = cursor % Self.oversizedBlockBytes
+                let take = min(remaining.count, Int(Self.oversizedBlockBytes - offsetInBlock))
+                let slice = remaining.prefix(take)
+                let url = blockFileURL(index: blockIdx)
+                let fd = Darwin.open(url.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+                guard fd >= 0 else {
+                    throw CloudTuneError.storageError("无法创建大视频滑动分块文件")
                 }
-            }
-            var evictedBlocks: [UInt64] = []
-            try lock.withLock {
-                if let expectedEpoch, storageEpoch != expectedEpoch {
-                    throw StaleStorageEpochError()
-                }
-                blockAccessClock &+= 1
-                residentBlockAccessSeq[blockIdx] = blockAccessClock
-                if residentBlockAccessSeq.count > Self.oversizedMaxResidentBlocks {
-                    let tailBlock = totalSize.map { $0 > 0 ? (($0 - 1) / Self.oversizedBlockBytes) : 0 } ?? 0
-                    let currentBlock = playheadOffset / Self.oversizedBlockBytes
-                    let candidates = residentBlockAccessSeq
-                        .filter { idx, _ in idx != 0 && idx != tailBlock && idx != blockIdx && idx != currentBlock && idx != (currentBlock + 1) }
-                        .sorted { a, b in
-                            let aBehind = a.key < currentBlock
-                            let bBehind = b.key < currentBlock
-                            if aBehind != bBehind { return aBehind }
-                            return a.value < b.value
+                do {
+                    try slice.withUnsafeBytes { rawBuf in
+                        guard let base = rawBuf.baseAddress else { return }
+                        var rem = rawBuf.count
+                        var localOff = 0
+                        while rem > 0 {
+                            let n = Darwin.pwrite(fd, base.advanced(by: localOff), rem, off_t(offsetInBlock + UInt64(localOff)))
+                            if n < 0 {
+                                if errno == EINTR { continue }
+                                throw CloudTuneError.storageError("写入大视频分块失败")
+                            }
+                            localOff += n
+                            rem -= n
                         }
-                    for (victimIdx, _) in candidates {
-                        if residentBlockAccessSeq.count <= Self.oversizedMaxResidentBlocks { break }
-                        residentBlockAccessSeq.removeValue(forKey: victimIdx)
-                        evictedBlocks.append(victimIdx)
                     }
+                    _ = Darwin.close(fd)
+                } catch {
+                    _ = Darwin.close(fd)
+                    throw error
+                }
+                var evictedBlocks: [UInt64] = []
+                var abortedInactive = false
+                var cleanupUntrackedWrite = false
+                try lock.withLock {
+                    if let expectedEpoch, storageEpoch != expectedEpoch {
+                        throw StaleStorageEpochError()
+                    }
+                    if isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount == 0 && !isPrefetching) {
+                        abortedInactive = true
+                        cleanupUntrackedWrite = (residentBlockAccessSeq[blockIdx] == nil)
+                        return
+                    }
+                    blockAccessClock &+= 1
+                    residentBlockAccessSeq[blockIdx] = blockAccessClock
+                    intervals.insert(start: cursor, length: UInt64(take))
+                    mutationSeq &+= 1
+                    if residentBlockAccessSeq.count > Self.oversizedMaxResidentBlocks {
+                        let tailBlock = totalSize.map { $0 > 0 ? (($0 - 1) / Self.oversizedBlockBytes) : 0 } ?? 0
+                        let currentBlock = playheadOffset / Self.oversizedBlockBytes
+                        let windowUpperExclusive = currentBlock + Self.oversizedVideoWindowBlocks
+                        let candidates = residentBlockAccessSeq
+                            .filter { idx, _ in idx != 0 && idx != tailBlock && idx != blockIdx && idx != currentBlock && idx != (currentBlock + 1) }
+                            .sorted { a, b in
+                                let aBehind = a.key < currentBlock
+                                let bBehind = b.key < currentBlock
+                                if aBehind != bBehind { return aBehind }
+                                let aOutsideWindow = a.key >= windowUpperExclusive
+                                let bOutsideWindow = b.key >= windowUpperExclusive
+                                if aOutsideWindow != bOutsideWindow { return aOutsideWindow }
+                                return a.value < b.value
+                            }
+                        for (victimIdx, _) in candidates {
+                            if residentBlockAccessSeq.count <= Self.oversizedMaxResidentBlocks { break }
+                            residentBlockAccessSeq.removeValue(forKey: victimIdx)
+                            evictedBlocks.append(victimIdx)
+                        }
+                    }
+                    for victim in evictedBlocks {
+                        Self.removeBlockInterval(&intervals, blockIndex: victim)
+                    }
+                }
+                if abortedInactive {
+                    if cleanupUntrackedWrite {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                    return
                 }
                 for victim in evictedBlocks {
-                    let vStart = victim * Self.oversizedBlockBytes
-                    let vEnd = vStart + Self.oversizedBlockBytes
-                    var kept = DisjointByteIntervals()
-                    for span in intervals.intervals {
-                        if span.endExclusive <= vStart || span.start >= vEnd {
-                            kept.insert(start: span.start, endExclusive: span.endExclusive)
-                        } else {
-                            if span.start < vStart {
-                                kept.insert(start: span.start, endExclusive: vStart)
-                            }
-                            if span.endExclusive > vEnd {
-                                kept.insert(start: vEnd, endExclusive: span.endExclusive)
-                            }
-                        }
+                    try? FileManager.default.removeItem(at: blockFileURL(index: victim))
+                }
+                cursor += UInt64(take)
+                remaining = remaining.dropFirst(take)
+            }
+            lock.withLock {
+                guard !isRevoked else { return }
+                for (id, waiter) in waiters {
+                    if intervals.contiguousAvailable(from: waiter.offset) > 0 {
+                        waiters.removeValue(forKey: id)
+                        waitersToWake.append(waiter)
                     }
-                    intervals = kept
                 }
             }
-            for victim in evictedBlocks {
-                try? FileManager.default.removeItem(at: blockFileURL(index: victim))
-            }
-            cursor += UInt64(take)
-            remaining = remaining.dropFirst(take)
         }
     }
 
-    private func readBytesFromStorage(at offset: UInt64, maxLength: Int) throws -> Data {
+    private func readBytesFromStorage(at offset: UInt64, maxLength: Int) throws -> Data? {
         guard maxLength > 0 else { return Data() }
-        let useBlockPool = lock.withLock { isOversizedBlockPool }
-        if useBlockPool {
-            let blockIdx = offset / Self.oversizedBlockBytes
-            let offsetInBlock = offset % Self.oversizedBlockBytes
-            let toRead = min(maxLength, Int(Self.oversizedBlockBytes - offsetInBlock))
-            let url = blockFileURL(index: blockIdx)
-            let fd = Darwin.open(url.path, O_RDONLY)
-            guard fd >= 0 else {
-                throw CloudTuneError.storageError("大视频分块读取失败")
-            }
-            defer { _ = Darwin.close(fd) }
-            lock.withLock {
-                blockAccessClock &+= 1
-                residentBlockAccessSeq[blockIdx] = blockAccessClock
-            }
-            return try Self.preadBytes(fd: fd, offset: offsetInBlock, length: toRead)
-        }
-
         return try withStorageReadLock {
+            let useBlockPool = lock.withLock { isOversizedBlockPool }
+            if useBlockPool {
+                return try blockPoolFileLock.withLock {
+                    let blockIdx = offset / Self.oversizedBlockBytes
+                    let offsetInBlock = offset % Self.oversizedBlockBytes
+                    let maxInBlock = min(maxLength, Int(Self.oversizedBlockBytes - offsetInBlock))
+                    let allowedToRead: Int = lock.withLock {
+                        let avail = intervals.contiguousAvailable(from: offset)
+                        guard avail > 0, residentBlockAccessSeq[blockIdx] != nil else { return 0 }
+                        blockAccessClock &+= 1
+                        residentBlockAccessSeq[blockIdx] = blockAccessClock
+                        return min(maxInBlock, Int(min(avail, UInt64(Int.max))))
+                    }
+                    guard allowedToRead > 0 else {
+                        return nil
+                    }
+                    let url = blockFileURL(index: blockIdx)
+                    let fd = Darwin.open(url.path, O_RDONLY)
+                    guard fd >= 0 else {
+                        if errno == ENOENT {
+                            lock.withLock {
+                                residentBlockAccessSeq.removeValue(forKey: blockIdx)
+                                Self.removeBlockInterval(&intervals, blockIndex: blockIdx)
+                            }
+                            return nil
+                        }
+                        throw CloudTuneError.storageError("大视频分块读取失败")
+                    }
+                    defer { _ = Darwin.close(fd) }
+                    return try Self.preadBytes(fd: fd, offset: offsetInBlock, length: allowedToRead)
+                }
+            }
+
             let (pfd, cfd, promotedPath) = lock.withLock {
                 (payloadFD, promotedFD, promotedURL)
             }
@@ -1393,6 +1461,12 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     package var residentOversizedBlockCount: Int {
         lock.withLock { residentBlockAccessSeq.count }
+    }
+
+    package var hasInFlightTransferWork: Bool {
+        lock.withLock {
+            !inFlightSlices.isEmpty || !activeWindowWorkers.isEmpty || sequentialFallbackTask != nil
+        }
     }
 
     package func hasCachedSpan(start: UInt64, endExclusive: UInt64) -> Bool {
@@ -1706,7 +1780,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                 let capRemaining = windowCapEnd.map { $0 > offset ? ($0 - offset) : 0 } ?? UInt64.max
                 let toRead = Int(min(UInt64(maxLength), min(checkState.avail, capRemaining)))
                 guard toRead > 0 else { return Data() }
-                let chunk = try readBytesFromStorage(at: offset, maxLength: toRead)
+                guard let chunk = try readBytesFromStorage(at: offset, maxLength: toRead) else {
+                    continue
+                }
                 if checkState.supports == true {
                     scheduleSlidingWindowIfNeeded(around: offset + UInt64(chunk.count))
                 }
@@ -1833,10 +1909,16 @@ package final class MediaCacheSession: @unchecked Sendable {
                 }
             }
 
-            let baseWindow = Cloud189Protocol.isVideoFile(fileName) ? Self.videoWindowBytes : Self.audioWindowBytes
-            var windowEnd = min(total, cursor + baseWindow)
-            if !isOversizedBlockPool && total > windowEnd && (total - windowEnd) <= Self.tailExtendThresholdBytes {
-                windowEnd = total
+            var windowEnd: UInt64
+            if isOversizedBlockPool {
+                let cursorBlock = cursor / Self.oversizedBlockBytes
+                windowEnd = min(total, (cursorBlock + Self.oversizedVideoWindowBlocks) * Self.oversizedBlockBytes)
+            } else {
+                let baseWindow = Cloud189Protocol.isVideoFile(fileName) ? Self.videoWindowBytes : Self.audioWindowBytes
+                windowEnd = min(total, cursor + baseWindow)
+                if total > windowEnd && (total - windowEnd) <= Self.tailExtendThresholdBytes {
+                    windowEnd = total
+                }
             }
             guard windowEnd > cursor else { return }
 
@@ -1940,14 +2022,10 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
             guard let (slice, prio) = claimed else { break }
             await runRangeSlice(slice, priority: prio, ownerKey: ownerKey, removeFromInFlightOnExit: true)
-            lock.withLock {
-                if activeReaderCount > 0 {
-                    // Refresh window if playhead moved forward while this slice ran
-                }
-            }
             if lock.withLock({ activeReaderCount > 0 }) {
                 scheduleSlidingWindowIfNeeded(around: lock.withLock { playheadOffset })
             }
+            await Task.yield()
         }
     }
 

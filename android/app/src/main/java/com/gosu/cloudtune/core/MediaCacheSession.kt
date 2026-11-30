@@ -3,6 +3,7 @@ package com.gosu.cloudtune.core
 import com.gosu.cloudtune.media.AudioMetadataHelper
 import com.gosu.cloudtune.media.ExtractedAudioMetadata
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.io.RandomAccessFile
@@ -22,6 +23,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.yield
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import org.json.JSONArray
@@ -56,6 +58,7 @@ class MediaCacheSession(
     @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private val lock = Object()
     private val sidecarLock = Any()
+    private val blockPoolFileLock = Any()
     private val storageRwLock = java.util.concurrent.locks.ReentrantReadWriteLock()
     private val sessionDir: File
     private val payloadFile: File
@@ -207,6 +210,10 @@ class MediaCacheSession(
     val currentStorageEpoch: Long get() = synchronized(lock) { storageEpoch }
     val hasActiveActivity: Boolean get() = synchronized(lock) { !isRevoked && (activeReaderCount > 0 || isPrefetching) }
     val residentOversizedBlockCount: Int get() = synchronized(lock) { residentBlockAccessSeq.size }
+    val hasInFlightTransferWork: Boolean
+        get() = synchronized(lock) {
+            inFlightSlices.isNotEmpty() || activeWindowWorkers.isNotEmpty() || sequentialFallbackJob != null
+        }
     fun currentCoveredIntervals(): DisjointByteIntervals = synchronized(lock) { intervals.copy() }
 
     fun isCompatibleWithExpectedSize(expectedSize: Long): Boolean = synchronized(lock) {
@@ -809,7 +816,14 @@ class MediaCacheSession(
             if (aborted) return
 
             if (useBlockPool) {
-                writeBytesToOversizedPoolLockedStorage(bytes, offsetInBuf, length, fileOffset, expectedEpoch)
+                writeBytesToOversizedPoolLockedStorage(
+                    bytes,
+                    offsetInBuf,
+                    length,
+                    fileOffset,
+                    expectedEpoch,
+                    waitersToWake
+                )
             } else {
                 val activeCh = ch ?: throw IOException("流缓存会话文件已关闭")
                 val buf = ByteBuffer.wrap(bytes, offsetInBuf, length)
@@ -819,46 +833,46 @@ class MediaCacheSession(
                     if (n <= 0) throw IOException("写入流缓存返回 $n 字节")
                     pos += n.toLong()
                 }
-            }
 
-            synchronized(lock) {
-                if (isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching)) return
-                if (expectedEpoch != null && storageEpoch != expectedEpoch) {
-                    throw StaleStorageEpochException()
-                }
-                val wasEmpty = intervals.isEmpty
-                intervals.insertLength(fileOffset, length.toLong())
-                mutationSeq += 1L
-                dirtySidecarBytes += length.toLong()
-                if (wasEmpty || dirtySidecarBytes >= 65_536L) {
-                    dirtySidecarBytes = 0L
-                    shouldFlushMeta = true
-                }
-                val covered = intervals.totalCoveredBytes
-                if (countsTowardQuota && (covered >= lastReservedQuotaBytes + 524_288L || (totalSize != null && covered == totalSize))) {
-                    lastReservedQuotaBytes = covered
-                    reserveRequest = covered to countsTowardQuota
-                }
-                val knownTotal = totalSize
-                if (!isOversizedBlockPool && !isPromoted && !isPromoting && knownTotal != null && knownTotal > 0L && intervals.isComplete(knownTotal)) {
-                    shouldPromote = knownTotal to storageEpoch
-                }
-                if (!earlyMetadataComplete) {
-                    val prefixAvail = intervals.contiguousAvailableFrom(0L)
-                    val cap = minOf(knownTotal ?: EARLY_METADATA_MAX_BYTES, EARLY_METADATA_MAX_BYTES)
-                    if (prefixAvail >= nextEarlyMetadataThreshold || (prefixAvail >= cap && prefixAvail > 0L)) {
-                        triggerEarlyMeta = true
+                synchronized(lock) {
+                    if (isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching)) return
+                    if (expectedEpoch != null && storageEpoch != expectedEpoch) {
+                        throw StaleStorageEpochException()
                     }
-                }
-                val iter = coroutineWaiters.entries.iterator()
-                while (iter.hasNext()) {
-                    val entry = iter.next()
-                    if (intervals.contiguousAvailableFrom(entry.value.offset) > 0L) {
-                        waitersToWake.add(entry.value)
-                        iter.remove()
+                    val wasEmpty = intervals.isEmpty
+                    intervals.insertLength(fileOffset, length.toLong())
+                    mutationSeq += 1L
+                    dirtySidecarBytes += length.toLong()
+                    if (wasEmpty || dirtySidecarBytes >= 65_536L) {
+                        dirtySidecarBytes = 0L
+                        shouldFlushMeta = true
                     }
+                    val covered = intervals.totalCoveredBytes
+                    if (countsTowardQuota && (covered >= lastReservedQuotaBytes + 524_288L || (totalSize != null && covered == totalSize))) {
+                        lastReservedQuotaBytes = covered
+                        reserveRequest = covered to countsTowardQuota
+                    }
+                    val knownTotal = totalSize
+                    if (!isOversizedBlockPool && !isPromoted && !isPromoting && knownTotal != null && knownTotal > 0L && intervals.isComplete(knownTotal)) {
+                        shouldPromote = knownTotal to storageEpoch
+                    }
+                    if (!earlyMetadataComplete) {
+                        val prefixAvail = intervals.contiguousAvailableFrom(0L)
+                        val cap = minOf(knownTotal ?: EARLY_METADATA_MAX_BYTES, EARLY_METADATA_MAX_BYTES)
+                        if (prefixAvail >= nextEarlyMetadataThreshold || (prefixAvail >= cap && prefixAvail > 0L)) {
+                            triggerEarlyMeta = true
+                        }
+                    }
+                    val iter = coroutineWaiters.entries.iterator()
+                    while (iter.hasNext()) {
+                        val entry = iter.next()
+                        if (intervals.contiguousAvailableFrom(entry.value.offset) > 0L) {
+                            waitersToWake.add(entry.value)
+                            iter.remove()
+                        }
+                    }
+                    lock.notifyAll()
                 }
-                lock.notifyAll()
             }
         } finally {
             rl.unlock()
@@ -886,77 +900,104 @@ class MediaCacheSession(
         offsetInBuf: Int,
         length: Int,
         fileOffset: Long,
-        expectedEpoch: Long?
+        expectedEpoch: Long?,
+        waitersToWake: ArrayList<CoroutineWaiter>
     ) {
-        if (!sessionDir.isDirectory) {
-            sessionDir.mkdirs()
-        }
-        var rem = length
-        var bufOff = offsetInBuf
-        var cursor = fileOffset
-        while (rem > 0) {
-            val blockIdx = cursor / OVERSIZED_BLOCK_BYTES
-            val offsetInBlock = cursor % OVERSIZED_BLOCK_BYTES
-            val take = minOf(rem.toLong(), OVERSIZED_BLOCK_BYTES - offsetInBlock).toInt()
-            val bf = blockFile(blockIdx)
-            RandomAccessFile(bf, "rw").use { raf ->
-                val ch = raf.channel
-                val bb = ByteBuffer.wrap(bytes, bufOff, take)
-                var pos = offsetInBlock
-                while (bb.hasRemaining()) {
-                    val n = ch.write(bb, pos)
-                    if (n <= 0) throw IOException("写入大视频分块返回 $n 字节")
-                    pos += n.toLong()
-                }
+        synchronized(blockPoolFileLock) {
+            if (!sessionDir.isDirectory) {
+                sessionDir.mkdirs()
             }
-            val evicted = ArrayList<Long>()
-            synchronized(lock) {
-                if (expectedEpoch != null && storageEpoch != expectedEpoch) {
-                    throw StaleStorageEpochException()
-                }
-                blockAccessClock += 1L
-                residentBlockAccessSeq[blockIdx] = blockAccessClock
-                if (residentBlockAccessSeq.size > OVERSIZED_MAX_RESIDENT_BLOCKS) {
-                    val tailBlock = totalSize?.let { if (it > 0L) (it - 1L) / OVERSIZED_BLOCK_BYTES else 0L } ?: 0L
-                    val currentBlock = playheadOffset / OVERSIZED_BLOCK_BYTES
-                    val candidates = residentBlockAccessSeq.entries
-                        .filter { (idx, _) -> idx != 0L && idx != tailBlock && idx != blockIdx && idx != currentBlock && idx != currentBlock + 1L }
-                        .sortedWith { a, b ->
-                            val aBehind = a.key < currentBlock
-                            val bBehind = b.key < currentBlock
-                            if (aBehind != bBehind) {
-                                if (aBehind) -1 else 1
-                            } else {
-                                a.value.compareTo(b.value)
-                            }
-                        }
-                    for ((victimIdx, _) in candidates) {
-                        if (residentBlockAccessSeq.size <= OVERSIZED_MAX_RESIDENT_BLOCKS) break
-                        residentBlockAccessSeq.remove(victimIdx)
-                        evicted.add(victimIdx)
+            var rem = length
+            var bufOff = offsetInBuf
+            var cursor = fileOffset
+            while (rem > 0) {
+                val blockIdx = cursor / OVERSIZED_BLOCK_BYTES
+                val offsetInBlock = cursor % OVERSIZED_BLOCK_BYTES
+                val take = minOf(rem.toLong(), OVERSIZED_BLOCK_BYTES - offsetInBlock).toInt()
+                val bf = blockFile(blockIdx)
+                RandomAccessFile(bf, "rw").use { raf ->
+                    val ch = raf.channel
+                    val bb = ByteBuffer.wrap(bytes, bufOff, take)
+                    var pos = offsetInBlock
+                    while (bb.hasRemaining()) {
+                        val n = ch.write(bb, pos)
+                        if (n <= 0) throw IOException("写入大视频分块返回 $n 字节")
+                        pos += n.toLong()
                     }
+                }
+                val evicted = ArrayList<Long>()
+                var abortedInactive = false
+                var cleanupUntrackedWrite = false
+                synchronized(lock) {
+                    if (expectedEpoch != null && storageEpoch != expectedEpoch) {
+                        throw StaleStorageEpochException()
+                    }
+                    if (isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching)) {
+                        abortedInactive = true
+                        cleanupUntrackedWrite = !residentBlockAccessSeq.containsKey(blockIdx)
+                        return@synchronized
+                    }
+                    blockAccessClock += 1L
+                    residentBlockAccessSeq[blockIdx] = blockAccessClock
+                    intervals.insertLength(cursor, take.toLong())
+                    mutationSeq += 1L
+                    if (residentBlockAccessSeq.size > OVERSIZED_MAX_RESIDENT_BLOCKS) {
+                        val tailBlock = totalSize?.let { if (it > 0L) (it - 1L) / OVERSIZED_BLOCK_BYTES else 0L } ?: 0L
+                        val currentBlock = playheadOffset / OVERSIZED_BLOCK_BYTES
+                        val windowUpperExclusive = currentBlock + OVERSIZED_VIDEO_WINDOW_BLOCKS
+                        val candidates = residentBlockAccessSeq.entries
+                            .filter { (idx, _) -> idx != 0L && idx != tailBlock && idx != blockIdx && idx != currentBlock && idx != currentBlock + 1L }
+                            .sortedWith { a, b ->
+                                val aBehind = a.key < currentBlock
+                                val bBehind = b.key < currentBlock
+                                if (aBehind != bBehind) {
+                                    if (aBehind) -1 else 1
+                                } else {
+                                    val aOutsideWindow = a.key >= windowUpperExclusive
+                                    val bOutsideWindow = b.key >= windowUpperExclusive
+                                    if (aOutsideWindow != bOutsideWindow) {
+                                        if (aOutsideWindow) -1 else 1
+                                    } else {
+                                        a.value.compareTo(b.value)
+                                    }
+                                }
+                            }
+                        for ((victimIdx, _) in candidates) {
+                            if (residentBlockAccessSeq.size <= OVERSIZED_MAX_RESIDENT_BLOCKS) break
+                            residentBlockAccessSeq.remove(victimIdx)
+                            evicted.add(victimIdx)
+                        }
+                    }
+                    for (victim in evicted) {
+                        intervals = removeBlockInterval(intervals, victim)
+                    }
+                }
+                if (abortedInactive) {
+                    if (cleanupUntrackedWrite) {
+                        bf.delete()
+                    }
+                    return
                 }
                 for (victim in evicted) {
-                    val vStart = victim * OVERSIZED_BLOCK_BYTES
-                    val vEnd = vStart + OVERSIZED_BLOCK_BYTES
-                    val kept = DisjointByteIntervals()
-                    for (span in intervals.intervals) {
-                        if (span.endExclusive <= vStart || span.start >= vEnd) {
-                            kept.insert(span.start, span.endExclusive)
-                        } else {
-                            if (span.start < vStart) kept.insert(span.start, vStart)
-                            if (span.endExclusive > vEnd) kept.insert(vEnd, span.endExclusive)
+                    blockFile(victim).delete()
+                }
+                cursor += take.toLong()
+                bufOff += take
+                rem -= take
+            }
+            synchronized(lock) {
+                if (!isRevoked) {
+                    val iter = coroutineWaiters.entries.iterator()
+                    while (iter.hasNext()) {
+                        val entry = iter.next()
+                        if (intervals.contiguousAvailableFrom(entry.value.offset) > 0L) {
+                            waitersToWake.add(entry.value)
+                            iter.remove()
                         }
                     }
-                    intervals = kept
+                    lock.notifyAll()
                 }
             }
-            for (victim in evicted) {
-                blockFile(victim).delete()
-            }
-            cursor += take.toLong()
-            bufOff += take
-            rem -= take
         }
     }
 
@@ -964,33 +1005,51 @@ class MediaCacheSession(
 
     private fun readBytesFromStorage(fileOffset: Long, dest: ByteArray, destOffset: Int, maxLength: Int): Int {
         if (maxLength <= 0) return 0
-        val useBlockPool = synchronized(lock) { isOversizedBlockPool }
-        if (useBlockPool) {
-            val blockIdx = fileOffset / OVERSIZED_BLOCK_BYTES
-            val offsetInBlock = fileOffset % OVERSIZED_BLOCK_BYTES
-            val toRead = minOf(maxLength.toLong(), OVERSIZED_BLOCK_BYTES - offsetInBlock).toInt()
-            val bf = blockFile(blockIdx)
-            RandomAccessFile(bf, "r").use { raf ->
-                val bb = ByteBuffer.wrap(dest, destOffset, toRead)
-                var total = 0
-                var pos = offsetInBlock
-                while (bb.hasRemaining()) {
-                    val n = raf.channel.read(bb, pos)
-                    if (n <= 0) break
-                    total += n
-                    pos += n.toLong()
-                }
-                synchronized(lock) {
-                    blockAccessClock += 1L
-                    residentBlockAccessSeq[blockIdx] = blockAccessClock
-                }
-                return total
-            }
-        }
-
         val rl = storageRwLock.readLock()
         rl.lock()
         try {
+            val useBlockPool = synchronized(lock) { isOversizedBlockPool }
+            if (useBlockPool) {
+                return synchronized(blockPoolFileLock) {
+                    val blockIdx = fileOffset / OVERSIZED_BLOCK_BYTES
+                    val offsetInBlock = fileOffset % OVERSIZED_BLOCK_BYTES
+                    val maxInBlock = minOf(maxLength.toLong(), OVERSIZED_BLOCK_BYTES - offsetInBlock).toInt()
+                    val allowedToRead: Int = synchronized(lock) {
+                        val avail = intervals.contiguousAvailableFrom(fileOffset)
+                        if (avail <= 0L || !residentBlockAccessSeq.containsKey(blockIdx)) {
+                            0
+                        } else {
+                            blockAccessClock += 1L
+                            residentBlockAccessSeq[blockIdx] = blockAccessClock
+                            minOf(maxInBlock.toLong(), avail).toInt()
+                        }
+                    }
+                    if (allowedToRead <= 0) {
+                        return@synchronized OVERSIZED_BLOCK_EVICTED_RETRY
+                    }
+                    val bf = blockFile(blockIdx)
+                    try {
+                        RandomAccessFile(bf, "r").use { raf ->
+                            val bb = ByteBuffer.wrap(dest, destOffset, allowedToRead)
+                            var total = 0
+                            var pos = offsetInBlock
+                            while (bb.hasRemaining()) {
+                                val n = raf.channel.read(bb, pos)
+                                if (n <= 0) break
+                                total += n
+                                pos += n.toLong()
+                            }
+                            total
+                        }
+                    } catch (_: FileNotFoundException) {
+                        synchronized(lock) {
+                            residentBlockAccessSeq.remove(blockIdx)
+                            intervals = removeBlockInterval(intervals, blockIdx)
+                        }
+                        OVERSIZED_BLOCK_EVICTED_RETRY
+                    }
+                }
+            }
             var activeCh: FileChannel?
             val promotedPath: File?
             synchronized(lock) {
@@ -1315,7 +1374,8 @@ class MediaCacheSession(
         }
         if (avail <= 0L) return 0
         val take = minOf(maxLength.toLong(), avail).toInt()
-        return readBytesFromStorage(fileOffset, dest, destOffset, take)
+        val n = readBytesFromStorage(fileOffset, dest, destOffset, take)
+        return if (n == OVERSIZED_BLOCK_EVICTED_RETRY) 0 else n
     }
 
     fun applyUpstreamMetadata(
@@ -1667,6 +1727,7 @@ class MediaCacheSession(
                 val toRead = minOf(maxLength.toLong(), minOf(immediateAvail, capRem)).toInt()
                 if (toRead <= 0) return -1
                 val actual = readBytesFromStorage(offset, dest, destOffset, toRead)
+                if (actual == OVERSIZED_BLOCK_EVICTED_RETRY) continue
                 if (actual > 0 && supports == true) {
                     scheduleSlidingWindowIfNeeded(offset + actual.toLong(), null)
                 }
@@ -1763,6 +1824,7 @@ class MediaCacheSession(
                 val toRead = minOf(maxLength.toLong(), minOf(avail, capRem)).toInt()
                 if (toRead <= 0) return -1
                 val n = readBytesFromStorage(offset, dest, destOffset, toRead)
+                if (n == OVERSIZED_BLOCK_EVICTED_RETRY) continue
                 if (n > 0 && supports == true) {
                     scheduleSlidingWindowIfNeeded(offset + n.toLong(), null)
                 }
@@ -1850,10 +1912,13 @@ class MediaCacheSession(
                 }
             }
 
-            val baseWindow = if (Cloud189Protocol.isVideoFile(fileName)) VIDEO_WINDOW_BYTES else AUDIO_WINDOW_BYTES
-            var windowEnd = minOf(total, cursor + baseWindow)
-            if (!isOversizedBlockPool && total > windowEnd && (total - windowEnd) <= TAIL_EXTEND_THRESHOLD_BYTES) {
-                windowEnd = total
+            val windowEnd: Long = if (isOversizedBlockPool) {
+                val cursorBlock = cursor / OVERSIZED_BLOCK_BYTES
+                minOf(total, (cursorBlock + OVERSIZED_VIDEO_WINDOW_BLOCKS) * OVERSIZED_BLOCK_BYTES)
+            } else {
+                val baseWindow = if (Cloud189Protocol.isVideoFile(fileName)) VIDEO_WINDOW_BYTES else AUDIO_WINDOW_BYTES
+                val rawEnd = minOf(total, cursor + baseWindow)
+                if (total > rawEnd && (total - rawEnd) <= TAIL_EXTEND_THRESHOLD_BYTES) total else rawEnd
             }
             if (windowEnd <= cursor) return
 
@@ -1946,6 +2011,7 @@ class MediaCacheSession(
                 if (head >= 0L) {
                     scheduleSlidingWindowIfNeeded(head, null)
                 }
+                yield()
             }
         } finally {
             var clearStatus = false
@@ -2352,9 +2418,26 @@ class MediaCacheSession(
         const val SEEK_TAIL_WARMUP_BYTES = 262_144L
         const val OVERSIZED_BLOCK_BYTES = 4L * 1024L * 1024L
         const val OVERSIZED_MAX_RESIDENT_BLOCKS = 8
+        val OVERSIZED_VIDEO_WINDOW_BLOCKS: Long = maxOf(2, OVERSIZED_MAX_RESIDENT_BLOCKS - 3).toLong()
+        private const val OVERSIZED_BLOCK_EVICTED_RETRY = -2
         private const val EARLY_METADATA_INITIAL_BYTES = 65_536L
         private const val EARLY_METADATA_STEP_BYTES = 131_072L
         private const val EARLY_METADATA_MAX_BYTES = 1_572_864L
+
+        private fun removeBlockInterval(intervals: DisjointByteIntervals, blockIndex: Long): DisjointByteIntervals {
+            val vStart = blockIndex * OVERSIZED_BLOCK_BYTES
+            val vEnd = vStart + OVERSIZED_BLOCK_BYTES
+            val kept = DisjointByteIntervals()
+            for (span in intervals.intervals) {
+                if (span.endExclusive <= vStart || span.start >= vEnd) {
+                    kept.insert(span.start, span.endExclusive)
+                } else {
+                    if (span.start < vStart) kept.insert(span.start, vStart)
+                    if (span.endExclusive > vEnd) kept.insert(vEnd, span.endExclusive)
+                }
+            }
+            return kept
+        }
 
         fun shouldUseOversizedBlockPool(
             fileName: String,

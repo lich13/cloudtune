@@ -9,12 +9,14 @@ import java.io.InterruptedIOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.file.Files
 import java.util.UUID
 import kotlin.math.exp
 import kotlin.math.roundToLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -208,6 +210,7 @@ class MediaCacheSession(
     val knownSupportsRange: Boolean? get() = synchronized(lock) { supportsRange }
     val isSessionRevoked: Boolean get() = synchronized(lock) { isRevoked }
     val currentStorageEpoch: Long get() = synchronized(lock) { storageEpoch }
+    val usesOversizedBlockPool: Boolean get() = synchronized(lock) { isOversizedBlockPool }
     val hasActiveActivity: Boolean get() = synchronized(lock) { !isRevoked && (activeReaderCount > 0 || isPrefetching) }
     val residentOversizedBlockCount: Int get() = synchronized(lock) { residentBlockAccessSeq.size }
     val hasInFlightTransferWork: Boolean
@@ -1041,12 +1044,16 @@ class MediaCacheSession(
                             }
                             total
                         }
-                    } catch (_: FileNotFoundException) {
-                        synchronized(lock) {
-                            residentBlockAccessSeq.remove(blockIdx)
-                            intervals = removeBlockInterval(intervals, blockIdx)
+                    } catch (fnf: FileNotFoundException) {
+                        if (!bf.exists() && Files.notExists(bf.toPath())) {
+                            synchronized(lock) {
+                                residentBlockAccessSeq.remove(blockIdx)
+                                intervals = removeBlockInterval(intervals, blockIdx)
+                            }
+                            OVERSIZED_BLOCK_EVICTED_RETRY
+                        } else {
+                            throw fnf
                         }
-                        OVERSIZED_BLOCK_EVICTED_RETRY
                     }
                 }
             }
@@ -1862,37 +1869,27 @@ class MediaCacheSession(
     }
 
     private fun scheduleUrgentSliceIfNeeded(offset: Long) {
-        var sliceToSpawn: ByteInterval? = null
-        synchronized(lock) {
-            if (isRevoked || isPromoted || supportsRange == false) return
-            if (intervals.contiguousAvailableFrom(offset) > 0L) return
+        val jobToStart: Job? = synchronized(lock) {
+            if (isRevoked || isPromoted || supportsRange == false) return@synchronized null
+            if (intervals.contiguousAvailableFrom(offset) > 0L) return@synchronized null
             val total = totalSize ?: Long.MAX_VALUE
-            if (offset >= total) return
+            if (offset >= total) return@synchronized null
             val rawEnd = if (Long.MAX_VALUE - offset < URGENT_SLICE_BYTES) total else minOf(total, offset + URGENT_SLICE_BYTES)
-            val firstMissing = intervals.missingRanges(offset, rawEnd).firstOrNull() ?: return
+            val firstMissing = intervals.missingRanges(offset, rawEnd).firstOrNull() ?: return@synchronized null
             val covered = inFlightSlices.keys.any { it.start <= firstMissing.start && it.endExclusive > firstMissing.start }
-            if (covered) return
+            if (covered) return@synchronized null
             pendingWindowSlices.removeAll { it.start >= firstMissing.start && it.endExclusive <= firstMissing.endExclusive }
-            sliceToSpawn = firstMissing
-            inFlightSlices[firstMissing] = Job()
-        }
-        val slice = sliceToSpawn ?: return
-        val job = scope.launch {
-            runRangeSlice(slice, TransferPriority.URGENT_PLAYBACK, removeOnExit = true)
-        }
-        synchronized(lock) {
-            if (isRevoked) {
-                inFlightSlices.remove(slice)
-                job.cancel()
-            } else {
-                inFlightSlices[slice] = job
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                runRangeSlice(firstMissing, TransferPriority.URGENT_PLAYBACK, removeOnExit = true)
             }
+            inFlightSlices[firstMissing] = job
+            job
         }
+        jobToStart?.start()
     }
 
     private fun scheduleSlidingWindowIfNeeded(cursor: Long, priorityOverride: TransferPriority?) {
-        val workersToStart = ArrayList<Pair<Int, TransferPriority>>()
-        var tailUrgentSlice: ByteInterval? = null
+        val jobsToStart = ArrayList<Job>()
 
         synchronized(lock) {
             if (isRevoked || isPromoted || supportsRange != true) return
@@ -1906,8 +1903,11 @@ class MediaCacheSession(
                 if (!intervals.contains(tailStart, total)) {
                     val lastSpan = intervals.missingRanges(tailStart, total).lastOrNull()
                     if (lastSpan != null && inFlightSlices.keys.none { it.start <= lastSpan.start && it.endExclusive >= lastSpan.endExclusive }) {
-                        tailUrgentSlice = lastSpan
-                        inFlightSlices[lastSpan] = Job()
+                        val tailJob = scope.launch(start = CoroutineStart.LAZY) {
+                            runRangeSlice(lastSpan, TransferPriority.URGENT_PLAYBACK, removeOnExit = true)
+                        }
+                        inFlightSlices[lastSpan] = tailJob
+                        jobsToStart.add(tailJob)
                     }
                 }
             }
@@ -1920,70 +1920,49 @@ class MediaCacheSession(
                 val rawEnd = minOf(total, cursor + baseWindow)
                 if (total > rawEnd && (total - rawEnd) <= TAIL_EXTEND_THRESHOLD_BYTES) total else rawEnd
             }
-            if (windowEnd <= cursor) return
-
-            val effectiveCovered = intervals.copy()
-            for (inflight in inFlightSlices.keys) {
-                effectiveCovered.insert(inflight.start, inflight.endExclusive)
-            }
-            val missing = effectiveCovered.missingRanges(cursor, windowEnd)
-            val desired = ArrayList<ByteInterval>()
-            for (span in missing) {
-                var pos = span.start
-                while (pos < span.endExclusive) {
-                    val gridEnd = ((pos / WINDOW_SLICE_BYTES) + 1L) * WINDOW_SLICE_BYTES
-                    val nextEnd = minOf(span.endExclusive, maxOf(pos + 1L, gridEnd))
-                    val cand = ByteInterval(pos, nextEnd)
-                    if (inFlightSlices.keys.none { it.start <= cand.start && it.endExclusive >= cand.endExclusive }) {
-                        desired.add(cand)
+            if (windowEnd > cursor) {
+                val effectiveCovered = intervals.copy()
+                for (inflight in inFlightSlices.keys) {
+                    effectiveCovered.insert(inflight.start, inflight.endExclusive)
+                }
+                val missing = effectiveCovered.missingRanges(cursor, windowEnd)
+                val desired = ArrayList<ByteInterval>()
+                for (span in missing) {
+                    var pos = span.start
+                    while (pos < span.endExclusive) {
+                        val gridEnd = ((pos / WINDOW_SLICE_BYTES) + 1L) * WINDOW_SLICE_BYTES
+                        val nextEnd = minOf(span.endExclusive, maxOf(pos + 1L, gridEnd))
+                        val cand = ByteInterval(pos, nextEnd)
+                        if (inFlightSlices.keys.none { it.start <= cand.start && it.endExclusive >= cand.endExclusive }) {
+                            desired.add(cand)
+                        }
+                        pos = nextEnd
                     }
-                    pos = nextEnd
                 }
-            }
-            pendingWindowSlices.clear()
-            pendingWindowSlices.addAll(desired)
+                pendingWindowSlices.clear()
+                pendingWindowSlices.addAll(desired)
 
-            val nonWindowInFlight = (inFlightSlices.size - activeWindowWorkers.size).coerceAtLeast(0)
-            val maxWorkers = (cacheThreads.coerceIn(1, AccountSettings.MAX_CACHE_THREADS) - nonWindowInFlight).coerceAtLeast(0)
-            val effectivePrio = priorityOverride ?: if (activeReaderCount > 0) {
-                TransferPriority.ACTIVE_STREAM_WINDOW
-            } else {
-                TransferPriority.NEXT_TRACK_PREFETCH
-            }
-            while (activeWindowWorkers.size < maxWorkers && pendingWindowSlices.isNotEmpty()) {
-                nextWindowWorkerId += 1
-                val wid = nextWindowWorkerId
-                activeWindowWorkers[wid] = Job()
-                workersToStart.add(wid to effectivePrio)
-            }
-        }
-
-        tailUrgentSlice?.let { tailSlice ->
-            val tailJob = scope.launch {
-                runRangeSlice(tailSlice, TransferPriority.URGENT_PLAYBACK, removeOnExit = true)
-            }
-            synchronized(lock) {
-                if (isRevoked) {
-                    inFlightSlices.remove(tailSlice)
-                    tailJob.cancel()
+                val nonWindowInFlight = (inFlightSlices.size - activeWindowWorkers.size).coerceAtLeast(0)
+                val maxWorkers = (cacheThreads.coerceIn(1, AccountSettings.MAX_CACHE_THREADS) - nonWindowInFlight).coerceAtLeast(0)
+                val effectivePrio = priorityOverride ?: if (activeReaderCount > 0) {
+                    TransferPriority.ACTIVE_STREAM_WINDOW
                 } else {
-                    inFlightSlices[tailSlice] = tailJob
+                    TransferPriority.NEXT_TRACK_PREFETCH
                 }
-            }
-        }
-
-        for ((wid, prio) in workersToStart) {
-            val wJob = scope.launch {
-                runWindowWorkerLoop(wid, prio)
-            }
-            synchronized(lock) {
-                if (isRevoked) {
-                    activeWindowWorkers.remove(wid)
-                    wJob.cancel()
-                } else {
+                while (activeWindowWorkers.size < maxWorkers && pendingWindowSlices.isNotEmpty()) {
+                    nextWindowWorkerId += 1
+                    val wid = nextWindowWorkerId
+                    val wJob = scope.launch(start = CoroutineStart.LAZY) {
+                        runWindowWorkerLoop(wid, effectivePrio)
+                    }
                     activeWindowWorkers[wid] = wJob
+                    jobsToStart.add(wJob)
                 }
             }
+        }
+
+        for (j in jobsToStart) {
+            j.start()
         }
     }
 
@@ -1996,11 +1975,12 @@ class MediaCacheSession(
                         pendingWindowSlices.clear()
                         return@synchronized null
                     }
+                    val selfJob = activeWindowWorkers[workerId] ?: return@synchronized null
                     while (pendingWindowSlices.isNotEmpty()) {
                         val next = pendingWindowSlices.removeFirst()
                         if (intervals.contains(next.start, next.endExclusive)) continue
                         val prio = if (activeReaderCount > 0) TransferPriority.ACTIVE_STREAM_WINDOW else defaultPriority
-                        activeWindowWorkers[workerId]?.let { inFlightSlices[next] = it }
+                        inFlightSlices[next] = selfJob
                         return@synchronized next to prio
                     }
                     null
@@ -2156,12 +2136,13 @@ class MediaCacheSession(
             if (removeOnExit) {
                 var waitersToFail: List<CoroutineWaiter> = emptyList()
                 var failErr: Throwable? = null
+                val retryWaiters = ArrayList<CoroutineWaiter>()
                 var clearStatus = false
                 var headForWindowRefill = -1L
                 synchronized(lock) {
                     inFlightSlices.remove(slice)
                     if (priority == TransferPriority.URGENT_PLAYBACK &&
-                        !isRevoked && !isPromoted && supportsRange == true && activeReaderCount > 0
+                        !isRevoked && !isPromoted && supportsRange == true && (activeReaderCount > 0 || isPrefetching)
                     ) {
                         headForWindowRefill = playheadOffset
                     }
@@ -2176,6 +2157,20 @@ class MediaCacheSession(
                             clearStatus = true
                         }
                     }
+                    if (!isRevoked && !isPromoted && coroutineWaiters.isNotEmpty()) {
+                        val iter = coroutineWaiters.entries.iterator()
+                        while (iter.hasNext()) {
+                            val w = iter.next().value
+                            if (w.offset >= slice.start &&
+                                w.offset < slice.endExclusive &&
+                                intervals.contiguousAvailableFrom(w.offset) <= 0L &&
+                                inFlightSlices.keys.none { it.start <= w.offset && it.endExclusive > w.offset }
+                            ) {
+                                retryWaiters.add(w)
+                                iter.remove()
+                            }
+                        }
+                    }
                     lock.notifyAll()
                 }
                 val errObj = failErr
@@ -2184,6 +2179,9 @@ class MediaCacheSession(
                     for (w in waitersToFail) {
                         w.cont.resumeWithException(ioErr)
                     }
+                }
+                for (w in retryWaiters) {
+                    w.cont.resume(Unit)
                 }
                 if (headForWindowRefill >= 0L) {
                     scheduleSlidingWindowIfNeeded(headForWindowRefill, null)
@@ -2242,23 +2240,15 @@ class MediaCacheSession(
     }
 
     private fun ensureSequentialFallbackRunning() {
-        val shouldStart = synchronized(lock) {
-            if (isRevoked || isPromoted || sequentialFallbackJob != null) return@synchronized false
-            sequentialFallbackJob = Job()
-            true
-        }
-        if (!shouldStart) return
-        val job = scope.launch {
-            runSequentialFallback()
-        }
-        synchronized(lock) {
-            if (isRevoked) {
-                sequentialFallbackJob = null
-                job.cancel()
-            } else {
-                sequentialFallbackJob = job
+        val jobToStart: Job? = synchronized(lock) {
+            if (isRevoked || isPromoted || sequentialFallbackJob != null) return@synchronized null
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                runSequentialFallback()
             }
+            sequentialFallbackJob = job
+            job
         }
+        jobToStart?.start()
     }
 
     private suspend fun runSequentialFallback() {

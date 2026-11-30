@@ -12,6 +12,7 @@ from verify_android import (
     ELF_MAGIC,
     EM_AARCH64,
     PT_LOAD,
+    verify as verify_android_apk,
     verify_apk_archive_and_manifest,
 )
 from verify_icons import (
@@ -176,6 +177,31 @@ class VerifierSuiteTests(unittest.TestCase):
                 badging,
                 good_xmltree + "  A: android:usesCleartextTraffic(0x010104ec)=(type 0x12)0xffffffff\n",
             )
+
+        apk_debug_dex_path = self._build_zip(".apk", {
+            "classes.dex": b"dex\n039\x00/home/fixture-secret/workspace/MainActivity.kt\x00",
+            "lib/arm64-v8a/libandroidx.graphics.path.so": make_elf64_so(0x4000),
+            "res/mipmap-hdpi-v4/ic_launcher.png": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 72, 72) + b"\x08\x06\x00\x00\x00",
+        })
+        with self.assertRaisesRegex(ValueError, "home path"):
+            verify_apk_archive_and_manifest(apk_debug_dex_path, badging, good_xmltree)
+
+        invoked_tools: list[str] = []
+
+        def fake_runner(tool: Path, *args: object) -> str:
+            invoked_tools.append(Path(tool).name)
+            if Path(tool).name == "aapt2" and args and args[0] == "dump" and args[1] == "badging":
+                return badging
+            if Path(tool).name == "aapt2" and args and args[0] == "dump" and args[1] == "xmltree":
+                return good_xmltree
+            return ""
+
+        verify_android_apk(apk_ok, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=False)
+        self.assertEqual(invoked_tools, ["apksigner", "zipalign", "aapt2", "aapt2"])
+
+        invoked_tools.clear()
+        verify_android_apk(apk_debug_dex_path, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=True)
+        self.assertEqual(invoked_tools, ["aapt2", "aapt2"])
 
     def _write_temp_file(self, suffix: str, content: bytes) -> Path:
         tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)

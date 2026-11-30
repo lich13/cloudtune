@@ -29,6 +29,14 @@ private func repoRootURL() -> URL {
         .deletingLastPathComponent()
 }
 
+private let periodicDataPrimeModulus: UInt64 = 4093
+
+@inline(__always)
+private func periodicByte(at offset: UInt64, mul: UInt64, add: UInt64 = 0) -> UInt8 {
+    let phase = offset % periodicDataPrimeModulus
+    return UInt8(((phase &* mul) &+ (phase >> 5) &+ add) & 0xFF)
+}
+
 private func makePeriodicData(
     count: Int,
     startOffset: UInt64 = 0,
@@ -39,10 +47,10 @@ private func makePeriodicData(
     var out = Data(count: count)
     out.withUnsafeMutableBytes { raw in
         guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-        let seedLen = min(count, 256)
+        let seedLen = min(count, Int(periodicDataPrimeModulus))
         var idx = 0
         while idx < seedLen {
-            base[idx] = UInt8(((startOffset &+ UInt64(idx)) &* mul &+ add) & 0xFF)
+            base[idx] = periodicByte(at: startOffset &+ UInt64(idx), mul: mul, add: add)
             idx += 1
         }
         var filled = seedLen
@@ -2685,8 +2693,10 @@ struct CloudTuneCoreTests {
         )
         vidSession.attachReader(initialOffset: 0)
         let headData = try await vidSession.readThroughSession(at: 0, maxLength: 131_072, windowCapEnd: 131_072)
-        #expect(!headData.isEmpty)
-        #expect(headData[0] == 0)
+        #expect(headData.count == 131_072)
+        #expect(headData[0] == periodicByte(at: 0, mul: 13))
+        #expect(headData[headData.count / 2] == periodicByte(at: UInt64(headData.count / 2), mul: 13))
+        #expect(headData[headData.count - 1] == periodicByte(at: UInt64(headData.count - 1), mul: 13))
         // Oversized video sliding window MUST fit within oversizedMaxResidentBlocks and settle to idle without eviction-refetch thrashing
         let settleDeadline = ContinuousClock.now + .seconds(3)
         while vidSession.hasInFlightTransferWork && ContinuousClock.now < settleDeadline {
@@ -2697,8 +2707,10 @@ struct CloudTuneCoreTests {
         for blk in 1..<10 {
             let off = UInt64(blk) * (4 * 1024 * 1024)
             let data = try await vidSession.readThroughSession(at: off, maxLength: 131_072, windowCapEnd: off + 131_072)
-            #expect(!data.isEmpty)
-            #expect(data[0] == UInt8((off * 13) & 0xFF))
+            #expect(data.count == 131_072)
+            #expect(data[0] == periodicByte(at: off, mul: 13))
+            #expect(data[data.count / 2] == periodicByte(at: off + UInt64(data.count / 2), mul: 13))
+            #expect(data[data.count - 1] == periodicByte(at: off + UInt64(data.count - 1), mul: 13))
         }
         #expect(vidSession.residentOversizedBlockCount <= MediaCacheSession.oversizedMaxResidentBlocks)
         #expect(videoUpstreamRequests.withValue { $0 } <= 64)
@@ -2759,7 +2771,9 @@ struct CloudTuneCoreTests {
             let seekOff = UInt64(seekBlock) * (4 * 1024 * 1024) + (seekBlock == 5 ? (4 * 1024 * 1024 - 65_536) : 0)
             let chunk = try await boundarySession.readThroughSession(at: seekOff, maxLength: 65_536, windowCapEnd: seekOff + 65_536)
             #expect(chunk.count == 65_536)
-            #expect(chunk[0] == UInt8(((seekOff &* 19) &+ 5) & 0xFF))
+            #expect(chunk[0] == periodicByte(at: seekOff, mul: 19, add: 5))
+            #expect(chunk[chunk.count / 2] == periodicByte(at: seekOff + UInt64(chunk.count / 2), mul: 19, add: 5))
+            #expect(chunk[chunk.count - 1] == periodicByte(at: seekOff + UInt64(chunk.count - 1), mul: 19, add: 5))
         }
         // Concurrent dual-reader forward/backward seeks racing with block-pool eviction must never throw ENOENT
         boundarySession.attachReader(initialOffset: 0)
@@ -2769,7 +2783,9 @@ struct CloudTuneCoreTests {
                     let off = UInt64(blk) * (4 * 1024 * 1024)
                     let data = try await boundarySession.readThroughSession(at: off, maxLength: 32_768, windowCapEnd: off + 32_768)
                     #expect(data.count == 32_768)
-                    #expect(data[0] == UInt8(((off &* 19) &+ 5) & 0xFF))
+                    #expect(data[0] == periodicByte(at: off, mul: 19, add: 5))
+                    #expect(data[data.count / 2] == periodicByte(at: off + UInt64(data.count / 2), mul: 19, add: 5))
+                    #expect(data[data.count - 1] == periodicByte(at: off + UInt64(data.count - 1), mul: 19, add: 5))
                 }
             }
             group.addTask {
@@ -2777,7 +2793,9 @@ struct CloudTuneCoreTests {
                     let off = UInt64(blk) * (4 * 1024 * 1024)
                     let data = try await boundarySession.readThroughSession(at: off, maxLength: 32_768, windowCapEnd: off + 32_768)
                     #expect(data.count == 32_768)
-                    #expect(data[0] == UInt8(((off &* 19) &+ 5) & 0xFF))
+                    #expect(data[0] == periodicByte(at: off, mul: 19, add: 5))
+                    #expect(data[data.count / 2] == periodicByte(at: off + UInt64(data.count / 2), mul: 19, add: 5))
+                    #expect(data[data.count - 1] == periodicByte(at: off + UInt64(data.count - 1), mul: 19, add: 5))
                 }
             }
             try await group.waitForAll()
@@ -2791,6 +2809,146 @@ struct CloudTuneCoreTests {
         #expect(boundarySession.residentOversizedBlockCount <= MediaCacheSession.oversizedMaxResidentBlocks)
         boundarySession.detachReader()
         boundarySession.revokeAndCancelAll()
+
+        // In-flight slice prefix eviction MUST wake parked waiters upon slice exit so readThroughSession re-enters urgent fetch
+        let prefixTargetOff: UInt64 = 4 * 1024 * 1024 // Block 1 (non-pinned; block 0 & tailBlock are pinned)
+        let prefixGate = CoreAsyncGate()
+        let prefixPausedAt64K = LockedBox(false)
+        let prefixPauseOnce = LockedBox(true)
+        let prefixEvictFetcher = MockUpstreamFetcher { _, rangeHdr in
+            let parsed = try #require(RangeHeaderValidator.parseRequestRange(rangeHdr))
+            let resolved = try #require(parsed.resolve(totalLength: boundaryVideoSize))
+            let len = Int(resolved.end - resolved.start + 1)
+            let chunk = makePeriodicData(count: len, startOffset: resolved.start, mul: 23, add: 11)
+            let shouldGate = resolved.start == prefixTargetOff && len > 65_536 && prefixPauseOnce.withValue { flag in
+                let cur = flag
+                flag = false
+                return cur
+            }
+            return (
+                206,
+                [
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/\(boundaryVideoSize)",
+                    "content-length": "\(len)",
+                ],
+                AsyncThrowingStream { cont in
+                    if shouldGate {
+                        Task {
+                            cont.yield(chunk.prefix(65_536))
+                            prefixPausedAt64K.withValue { $0 = true }
+                            await prefixGate.enterAndWaitIfClosed()
+                            cont.yield(chunk.dropFirst(65_536))
+                            cont.finish()
+                        }
+                    } else {
+                        cont.yield(chunk)
+                        cont.finish()
+                    }
+                }
+            )
+        }
+        let prefixReg = StreamSourceRegistration(
+            accountHash: "acctVid",
+            trackId: "oversized-prefix-wake",
+            remoteURL: URL(string: "https://cdn.example.invalid/prefix-wake.mp4")!,
+            cacheDestinationURL: await quotaStore.cacheFileURL(trackId: "oversized-prefix-wake", originalFileName: "prefix-wake.mp4"),
+            expectedSize: boundaryVideoSize,
+            fileName: "prefix-wake.mp4",
+            cacheLimitBytes: quotaLimit,
+            cacheThreads: 1
+        )
+        let prefixSession = try await MediaCacheSession(
+            registration: prefixReg,
+            cacheStore: quotaStore,
+            semaphore: sem,
+            fetcher: prefixEvictFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        _ = try prefixSession.applyUpstreamMetadata(totalSize: boundaryVideoSize, supportsRange: true, validator: nil)
+        prefixSession.attachReader(initialOffset: prefixTargetOff)
+        let firstPrefix = try await prefixSession.readThroughSession(at: prefixTargetOff, maxLength: 65_536, windowCapEnd: prefixTargetOff + 65_536)
+        #expect(firstPrefix.count == 65_536)
+        for _ in 0..<60 {
+            if prefixPausedAt64K.withValue({ $0 }) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        // Move playhead to block 9 and write blocks 2..9 (8 blocks) so block 1 is evicted while [4 MiB, 4.5 MiB) is still in-flight!
+        prefixSession.attachReader(initialOffset: 9 * 4 * 1024 * 1024)
+        let eightOtherBlocks = 8 * 4 * 1024 * 1024
+        try prefixSession.recordDirectStreamChunk(
+            makePeriodicData(count: eightOtherBlocks, startOffset: 2 * 4 * 1024 * 1024, mul: 23, add: 11),
+            at: 2 * 4 * 1024 * 1024
+        )
+        #expect(try prefixSession.readCachedImmediate(at: prefixTargetOff, maxLength: 4096) == nil)
+        let parkedBlockOneTask = Task<Data, Error> {
+            try await prefixSession.readThroughSession(at: prefixTargetOff, maxLength: 65_536, windowCapEnd: prefixTargetOff + 65_536)
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        await prefixGate.open()
+        let recoveredBlockOne = try await parkedBlockOneTask.value
+        #expect(recoveredBlockOne.count == 65_536)
+        #expect(recoveredBlockOne[0] == periodicByte(at: prefixTargetOff, mul: 23, add: 11))
+        #expect(recoveredBlockOne[recoveredBlockOne.count / 2] == periodicByte(at: prefixTargetOff + UInt64(recoveredBlockOne.count / 2), mul: 23, add: 11))
+        #expect(recoveredBlockOne[recoveredBlockOne.count - 1] == periodicByte(at: prefixTargetOff + UInt64(recoveredBlockOne.count - 1), mul: 23, add: 11))
+        prefixSession.detachReader()
+        prefixSession.detachReader()
+        prefixSession.revokeAndCancelAll()
+
+        // HTTP proxy on oversized block pool MUST NOT take reader-less serveFromSessionCacheIfSatisfied fast path and truncate 206 on concurrent eviction
+        let proxyOversized = try StreamProxyServer(semaphore: sem, fetcher: boundaryFetcher)
+        let proxyOversizedURL = await proxyOversized.registerSource(
+            StreamSourceRegistration(
+                token: "tok-oversized-proxy",
+                accountHash: "acctVid",
+                trackId: "oversized-proxy-video",
+                remoteURL: URL(string: "https://cdn.example.invalid/proxy-concert.mp4")!,
+                cacheDestinationURL: await quotaStore.cacheFileURL(trackId: "oversized-proxy-video", originalFileName: "proxy-concert.mp4"),
+                expectedSize: boundaryVideoSize,
+                fileName: "proxy-concert.mp4",
+                cacheLimitBytes: quotaLimit,
+                cacheThreads: 3
+            ),
+            cacheStore: quotaStore
+        )
+        let twoBlockLen = 8_388_608
+        var warmReq = URLRequest(url: proxyOversizedURL)
+        warmReq.setValue("bytes=0-\(twoBlockLen - 1)", forHTTPHeaderField: "Range")
+        let (warmBody, warmResp) = try await URLSession.shared.data(for: warmReq)
+        #expect((warmResp as? HTTPURLResponse)?.statusCode == 206)
+        #expect(warmBody.count == twoBlockLen)
+        // Concurrent HTTP Range requests spanning blocks 0..1 and blocks 2..9 must deliver full Content-Length without truncation
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                var r = URLRequest(url: proxyOversizedURL)
+                r.setValue("bytes=0-\(twoBlockLen - 1)", forHTTPHeaderField: "Range")
+                let (d, resp) = try await URLSession.shared.data(for: r)
+                let http = try #require(resp as? HTTPURLResponse)
+                #expect(http.statusCode == 206)
+                #expect(http.value(forHTTPHeaderField: "Content-Length") == "\(twoBlockLen)")
+                #expect(d.count == twoBlockLen)
+                #expect(d[0] == periodicByte(at: 0, mul: 19, add: 5))
+                #expect(d[twoBlockLen / 2] == periodicByte(at: UInt64(twoBlockLen / 2), mul: 19, add: 5))
+                #expect(d[twoBlockLen - 1] == periodicByte(at: UInt64(twoBlockLen - 1), mul: 19, add: 5))
+            }
+            group.addTask {
+                for blk in 2..<10 {
+                    let off = UInt64(blk) * (4 * 1024 * 1024)
+                    var r = URLRequest(url: proxyOversizedURL)
+                    r.setValue("bytes=\(off)-\(off + 65_535)", forHTTPHeaderField: "Range")
+                    let (d, resp) = try await URLSession.shared.data(for: r)
+                    #expect((resp as? HTTPURLResponse)?.statusCode == 206)
+                    #expect(d.count == 65_536)
+                    #expect(d[0] == periodicByte(at: off, mul: 19, add: 5))
+                    #expect(d[65_535] == periodicByte(at: off + 65_535, mul: 19, add: 5))
+                }
+            }
+            try await group.waitForAll()
+        }
+        await proxyOversized.shutdown()
 
         vidSession.detachReader()
         vidSession.revokeAndCancelAll()
@@ -3760,18 +3918,74 @@ struct CloudTuneCoreTests {
             #expect(promRaceSess.isCompatible(withExpectedSize: UInt64(promRaceBytes.count) + 65_536) == false)
         }
         promRaceSess.revokeAndCancelAll()
+
+        // fetchRawHTTPWireResponse MUST throw on SO_RCVTIMEO (EAGAIN) if peer leaves connection open without EOF
+        let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        #expect(listenFD >= 0)
+        defer { if listenFD >= 0 { Darwin.close(listenFD) } }
+        var reuse: Int32 = 1
+        _ = Darwin.setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var bindAddr = sockaddr_in()
+        bindAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        bindAddr.sin_family = sa_family_t(AF_INET)
+        bindAddr.sin_port = 0
+        bindAddr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let boundOK = withUnsafePointer(to: &bindAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        #expect(boundOK)
+        #expect(Darwin.listen(listenFD, 1) == 0)
+        var actualAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &actualAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(listenFD, $0, &addrLen)
+            }
+        }
+        let hangPort = Int(UInt16(bigEndian: actualAddr.sin_port))
+        let acceptedBox = LockedBox<Int32>(-1)
+        DispatchQueue.global(qos: .utility).async {
+            let client = Darwin.accept(listenFD, nil, nil)
+            if client >= 0 {
+                acceptedBox.withValue { $0 = client }
+                let partial = "HTTP/1.1 200 OK\r\n\r\nhello"
+                _ = partial.withCString { Darwin.send(client, $0, strlen($0), 0) }
+                // Deliberately keep client socket open without closing until test finishes
+            }
+        }
+        defer {
+            let cfd = acceptedBox.withValue { fd -> Int32 in
+                let cur = fd
+                fd = -1
+                return cur
+            }
+            if cfd >= 0 { Darwin.close(cfd) }
+        }
+        await #expect(throws: Error.self) {
+            _ = try await Self.fetchRawHTTPWireResponse(
+                url: URL(string: "http://127.0.0.1:\(hangPort)/hang")!,
+                receiveTimeoutMs: 120
+            )
+        }
     }
 
-    private static func fetchRawHTTPWireResponse(url: URL) async throws -> Data {
+    private static func fetchRawHTTPWireResponse(url: URL, receiveTimeoutMs: Int = 10_000) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
                     guard fd >= 0 else { throw CloudTuneError.storageError("socket failed") }
                     defer { Darwin.close(fd) }
-                    var timeout = timeval(tv_sec: 10, tv_usec: 0)
-                    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-                    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+                    let clampedMs = max(1, receiveTimeoutMs)
+                    var rcvTimeout = timeval(
+                        tv_sec: clampedMs / 1000,
+                        tv_usec: __darwin_suseconds_t((clampedMs % 1000) * 1000)
+                    )
+                    var sndTimeout = timeval(tv_sec: 10, tv_usec: 0)
+                    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
+                    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
                     var noSigPipe: Int32 = 1
                     _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
                     var addr = sockaddr_in()
@@ -3801,8 +4015,15 @@ struct CloudTuneCoreTests {
                     var buf = [UInt8](repeating: 0, count: 16_384)
                     while true {
                         let n = Darwin.recv(fd, &buf, buf.count, 0)
-                        if n < 0 && errno == EINTR { continue }
-                        if n <= 0 { break }
+                        if n == 0 { break }
+                        if n < 0 {
+                            let err = errno
+                            if err == EINTR { continue }
+                            if err == EAGAIN || err == EWOULDBLOCK {
+                                throw CloudTuneError.storageError("recv timed out waiting for peer EOF")
+                            }
+                            throw CloudTuneError.storageError("recv failed (errno=\(err))")
+                        }
                         out.append(buf, count: n)
                     }
                     continuation.resume(returning: out)

@@ -1,6 +1,7 @@
 """Verify the installable ARM64 Android APK (signature, 16 KB ELF alignment, SDK bounds, manifest cleartext security, ABI, and path privacy)."""
 from __future__ import annotations
 
+import argparse
 import os
 from pathlib import Path
 import re
@@ -77,6 +78,8 @@ def verify_apk_archive_and_manifest(
     apk_path: Path,
     badging_text: str,
     xmltree_text: str | None = None,
+    *,
+    check_dex_privacy: bool = True,
 ) -> int:
     if not re.search(r"^(?:minSdkVersion|sdkVersion):'31'$", badging_text, re.MULTILINE):
         raise ValueError("expected minSdkVersion:'31' in APK manifest")
@@ -100,8 +103,9 @@ def verify_apk_archive_and_manifest(
         if not dex_entries:
             raise ValueError("APK contains no classes*.dex payload")
 
-        for dex_name in dex_entries:
-            verify_native_binary(package.read(dex_name))
+        if check_dex_privacy:
+            for dex_name in dex_entries:
+                verify_native_binary(package.read(dex_name))
 
         hdpi_icons = [n for n in names if re.fullmatch(r"res/mipmap-hdpi(?:-[^/]+)?/ic_launcher\.png", n)]
         for icon_name in hdpi_icons:
@@ -132,17 +136,25 @@ def verify(
     apk: Path,
     sdk_root: Path | None = None,
     runner: Callable[..., str] = run_tool,
+    *,
+    allow_debug: bool = False,
 ) -> None:
     sdk = sdk_root or Path(os.environ["ANDROID_HOME"])
     build_tools = sdk / "build-tools/37.0.0"
-    runner(build_tools / "apksigner", "verify", "--verbose", apk)
-    runner(build_tools / "zipalign", "-c", "-P", "16", "4", apk)
+    if not allow_debug:
+        runner(build_tools / "apksigner", "verify", "--verbose", apk)
+        runner(build_tools / "zipalign", "-c", "-P", "16", "4", apk)
     manifest = runner(build_tools / "aapt2", "dump", "badging", apk)
     xmltree = runner(build_tools / "aapt2", "dump", "xmltree", apk, "--file", "AndroidManifest.xml")
-    so_count = verify_apk_archive_and_manifest(apk, manifest, xmltree)
+    so_count = verify_apk_archive_and_manifest(apk, manifest, xmltree, check_dex_privacy=not allow_debug)
     mode = f"{so_count} arm64-v8a native libraries (16 KB ELF)" if so_count else "pure DEX (0 native libraries)"
-    print(f"PASS: signed ARM64 APK, Android 12+ (target 36), {mode}, networkSecurityConfig & 16 KB zipalign & path privacy ok")
+    variant = "debug ARM64 APK" if allow_debug else "signed ARM64 APK"
+    print(f"PASS: {variant}, Android 12+ (target 36), {mode}, networkSecurityConfig & ABI checks ok")
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]).resolve(strict=True))
+    parser = argparse.ArgumentParser(description="Verify CloudTune ARM64 Android APK.")
+    parser.add_argument("--debug", action="store_true", help="Verify unsigned/debug APK manifest, ABI, and 16 KB ELF alignment")
+    parser.add_argument("apk", type=Path, help="Path to APK")
+    args = parser.parse_args()
+    verify(args.apk.resolve(strict=True), allow_debug=args.debug)

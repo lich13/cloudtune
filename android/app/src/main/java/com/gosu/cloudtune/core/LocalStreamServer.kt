@@ -753,7 +753,7 @@ class LocalStreamServer(
             isPartial = true
         }
 
-        if (!isHead && !mediaSession.hasCachedSpan(sliceStart, sliceEnd + 1L)) {
+        if (!isHead && (mediaSession.usesOversizedBlockPool || !mediaSession.hasCachedSpan(sliceStart, sliceEnd + 1L))) {
             return false
         }
 
@@ -844,7 +844,7 @@ class LocalStreamServer(
                 if (!isHead &&
                     requestedRange?.isSuffix != true &&
                     !isTinyProbe &&
-                    estimatedTotal >= MediaCacheSession.MULTI_CONNECTION_THRESHOLD_BYTES &&
+                    (estimatedTotal >= MediaCacheSession.MULTI_CONNECTION_THRESHOLD_BYTES || mediaSession.usesOversizedBlockPool) &&
                     mediaSession.knownSupportsRange != false
                 ) {
                     val reqStart = requestedRange?.start ?: 0L

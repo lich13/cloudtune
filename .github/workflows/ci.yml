@@ -21,14 +21,23 @@ jobs:
     name: Contract & boundary guard
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       skip_for_release_tag: ${{ steps.check.outputs.skip_for_release_tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Validate contracts, Python verifiers, and atomic release tag
         id: check
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
           python3 -m unittest discover -s scripts -p 'test_*.py'
@@ -39,27 +48,64 @@ jobs:
               data = json.loads(p.read_text(encoding="utf-8"))
               assert isinstance(data, dict) and data, f"Invalid contract JSON: {p}"
           PY
-          git diff --check
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" && -n "${PR_BASE_SHA:-}" ]]; then
+            git fetch --no-tags --depth=1 origin "${PR_BASE_SHA}"
+            git diff --check "${PR_BASE_SHA}" HEAD
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && -n "${PUSH_BEFORE_SHA:-}" && "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]] && (git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "${PUSH_BEFORE_SHA}" 2>/dev/null); then
+            git diff --check "${PUSH_BEFORE_SHA}" HEAD
+          elif git rev-parse --verify -q HEAD^1 >/dev/null; then
+            git diff --check HEAD^1 HEAD
+          else
+            git show --format= --check HEAD
+          fi
 
           skip="false"
-          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
-            matching_tag="$(
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            matching_tags="$(
               (git ls-remote --tags origin 'refs/tags/v*' 2>/dev/null || true) \
                 | awk -v sha="${GITHUB_SHA}" '
                     $1 == sha {
                       tag = $2
                       sub(/^refs\/tags\//, "", tag)
                       sub(/\^\{\}$/, "", tag)
-                      if (tag ~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/) {
+                      if (tag ~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/ && !seen[tag]++) {
                         print tag
-                        exit
                       }
                     }
                   '
             )"
-            if [[ -n "${matching_tag}" ]]; then
-              echo "Release tag ${matching_tag} points to ${GITHUB_SHA}; Release workflow owns full verification for this commit."
-              skip="true"
+            if [[ -n "${matching_tags}" ]]; then
+              for attempt in 1 2 3 4 5; do
+                runs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/release.yml/runs?event=push&head_sha=${GITHUB_SHA}&per_page=20" 2>/dev/null || true)"
+                if [[ -n "${runs_json}" ]] && MATCHING_TAGS="${matching_tags}" RUNS_JSON="${runs_json}" python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          sha = os.environ["GITHUB_SHA"]
+          tags = {line.strip() for line in os.environ["MATCHING_TAGS"].splitlines() if line.strip()}
+          payload = json.loads(os.environ["RUNS_JSON"])
+          for run in payload.get("workflow_runs") or []:
+              if run.get("head_sha") != sha or run.get("head_branch") not in tags:
+                  continue
+              status = run.get("status")
+              conclusion = run.get("conclusion")
+              if status != "completed" or conclusion == "success":
+                  print(f"Confirmed Release workflow run {run.get('id')} for tag {run.get('head_branch')} ({status}/{conclusion}).")
+                  sys.exit(0)
+          sys.exit(1)
+          PY
+                then
+                  skip="true"
+                  break
+                fi
+                if [[ "${attempt}" -lt 5 ]]; then
+                  sleep 3
+                fi
+              done
+              if [[ "${skip}" != "true" ]]; then
+                echo "Release tag(s) (${matching_tags//$'\n'/, }) point to ${GITHUB_SHA}, but no active or successful Release workflow run was found; running full CI verification."
+              fi
             fi
           fi
           echo "skip_for_release_tag=${skip}" >> "${GITHUB_OUTPUT}"
@@ -217,12 +263,13 @@ jobs:
           packages: 'platform-tools platforms;android-37.2 platforms;android-36 build-tools;37.0.0'
 
       - name: Configure Android release signing
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           SIGNING_KEY: ${{ secrets.CLOUDTUNE_ANDROID_KEYSTORE }}
           SIGNING_PROPERTIES: ${{ secrets.CLOUDTUNE_ANDROID_SIGNING }}
         run: |
-          test -n "$SIGNING_KEY" && test -n "$SIGNING_PROPERTIES"
+          test -n "$SIGNING_KEY"
+          test -n "$SIGNING_PROPERTIES"
           umask 077
           printf '%s' "$SIGNING_KEY" | base64 --decode > /tmp/cloudtune-android-release.p12
           printf '%s' "$SIGNING_PROPERTIES" > /tmp/cloudtune-android-release.properties
@@ -234,17 +281,23 @@ jobs:
         env:
           CLOUDTUNE_RENDER_SNAPSHOTS: '1'
         run: |
-          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
-            ./gradlew testDebugUnitTest lintRelease assembleDebug --no-daemon -PappVersion="1.0.0-ci"
-          else
+          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
             ./gradlew testDebugUnitTest lintRelease assembleRelease --no-daemon -PappVersion="1.0.0-ci"
+          else
+            ./gradlew testDebugUnitTest lintRelease assembleDebug --no-daemon -PappVersion="1.0.0-ci"
           fi
 
       - name: Verify ARM64 APK
         run: |
-          APK=$(find android/app/build/outputs/apk -name '*.apk' ! -name '*unsigned*' -print -quit)
-          test -n "$APK"
-          python3 scripts/verify_android.py "$APK"
+          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            APK=$(find android/app/build/outputs/apk/release -name '*.apk' ! -name '*unsigned*' -print -quit)
+            test -n "$APK"
+            python3 scripts/verify_android.py "$APK"
+          else
+            APK=$(find android/app/build/outputs/apk/debug -name '*.apk' -print -quit)
+            test -n "$APK"
+            python3 scripts/verify_android.py --debug "$APK"
+          fi
 
       - name: Save Gradle cache
         if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.conclusion == 'success' && steps.gradle-cache.outputs.cache-hit != 'true'

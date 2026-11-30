@@ -41,12 +41,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Cloud189ProtocolAndProxyTest {
+    private val periodicPrimeModulus = 4093L
+
+    private fun periodicByte(offset: Long, mul: Long, add: Long = 0L): Byte {
+        val phase = offset % periodicPrimeModulus
+        return (((phase * mul) + (phase ushr 5) + add) and 0xFFL).toByte()
+    }
+
     private fun makePeriodicBytes(count: Int, startOffset: Long = 0L, mul: Long, add: Long = 0L): ByteArray {
         if (count <= 0) return ByteArray(0)
         val out = ByteArray(count)
-        val seedLen = minOf(count, 256)
+        val seedLen = minOf(count, periodicPrimeModulus.toInt())
         for (i in 0 until seedLen) {
-            out[i] = (((startOffset + i.toLong()) * mul + add) and 0xFFL).toByte()
+            out[i] = periodicByte(startOffset + i.toLong(), mul, add)
         }
         var filled = seedLen
         while (filled < count) {
@@ -2604,7 +2611,7 @@ class Cloud189ProtocolAndProxyTest {
                 val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)!!
                 val resolved = parsed.resolve(bigVideoSize)!!
                 val len = (resolved.second - resolved.first + 1L).toInt()
-                val chunk = ByteArray(len) { (((resolved.first + it) * 13) and 0xFF).toByte() }
+                val chunk = makePeriodicBytes(len, startOffset = resolved.first, mul = 13L)
                 OpenedUpstreamStream(
                     statusCode = 206,
                     headers = mapOf(
@@ -2630,8 +2637,10 @@ class Cloud189ProtocolAndProxyTest {
                 vidSession.attachReader(0L)
                 val readBuf = ByteArray(131_072)
                 val headN = vidSession.readThroughSession(0L, readBuf, 0, readBuf.size, readBuf.size.toLong())
-                assertTrue(headN > 0)
-                assertEquals(0.toByte(), readBuf[0])
+                assertEquals(readBuf.size, headN)
+                assertEquals(periodicByte(0L, 13L), readBuf[0])
+                assertEquals(periodicByte((readBuf.size / 2).toLong(), 13L), readBuf[readBuf.size / 2])
+                assertEquals(periodicByte((readBuf.size - 1).toLong(), 13L), readBuf[readBuf.size - 1])
                 val settleDeadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3)
                 while (vidSession.hasInFlightTransferWork && System.nanoTime() < settleDeadlineNs) {
                     kotlinx.coroutines.delay(10)
@@ -2642,8 +2651,10 @@ class Cloud189ProtocolAndProxyTest {
                 for (blk in 1 until 10) {
                     val off = blk * (4L * 1024 * 1024)
                     val n = vidSession.readThroughSession(off, readBuf, 0, readBuf.size, off + readBuf.size)
-                    assertTrue(n > 0)
-                    assertEquals((((off) * 13) and 0xFF).toByte(), readBuf[0])
+                    assertEquals(readBuf.size, n)
+                    assertEquals(periodicByte(off, 13L), readBuf[0])
+                    assertEquals(periodicByte(off + (readBuf.size / 2).toLong(), 13L), readBuf[readBuf.size / 2])
+                    assertEquals(periodicByte(off + (readBuf.size - 1).toLong(), 13L), readBuf[readBuf.size - 1])
                 }
                 assertTrue(
                     "Oversized video block pool must cap resident blocks at <= 8 (got ${vidSession.residentOversizedBlockCount})",
@@ -2696,7 +2707,9 @@ class Cloud189ProtocolAndProxyTest {
                     val seekOff = seekBlock.toLong() * (4L * 1024 * 1024) + if (seekBlock == 5) (4L * 1024 * 1024 - 65_536L) else 0L
                     val got = boundarySession.readThroughSession(seekOff, seekBuf, 0, seekBuf.size, seekOff + seekBuf.size)
                     assertEquals(65_536, got)
-                    assertEquals((((seekOff * 19L) + 5L) and 0xFFL).toByte(), seekBuf[0])
+                    assertEquals(periodicByte(seekOff, 19L, 5L), seekBuf[0])
+                    assertEquals(periodicByte(seekOff + (seekBuf.size / 2).toLong(), 19L, 5L), seekBuf[seekBuf.size / 2])
+                    assertEquals(periodicByte(seekOff + (seekBuf.size - 1).toLong(), 19L, 5L), seekBuf[seekBuf.size - 1])
                 }
                 boundarySession.attachReader(0L)
                 val r1 = async(Dispatchers.IO) {
@@ -2705,7 +2718,9 @@ class Cloud189ProtocolAndProxyTest {
                         val off = blk.toLong() * (4L * 1024 * 1024)
                         val got = boundarySession.readThroughSession(off, buf1, 0, buf1.size, off + buf1.size)
                         assertEquals(32_768, got)
-                        assertEquals((((off * 19L) + 5L) and 0xFFL).toByte(), buf1[0])
+                        assertEquals(periodicByte(off, 19L, 5L), buf1[0])
+                        assertEquals(periodicByte(off + (buf1.size / 2).toLong(), 19L, 5L), buf1[buf1.size / 2])
+                        assertEquals(periodicByte(off + (buf1.size - 1).toLong(), 19L, 5L), buf1[buf1.size - 1])
                     }
                 }
                 val r2 = async(Dispatchers.IO) {
@@ -2714,7 +2729,9 @@ class Cloud189ProtocolAndProxyTest {
                         val off = blk.toLong() * (4L * 1024 * 1024)
                         val got = boundarySession.readThroughSession(off, buf2, 0, buf2.size, off + buf2.size)
                         assertEquals(32_768, got)
-                        assertEquals((((off * 19L) + 5L) and 0xFFL).toByte(), buf2[0])
+                        assertEquals(periodicByte(off, 19L, 5L), buf2[0])
+                        assertEquals(periodicByte(off + (buf2.size / 2).toLong(), 19L, 5L), buf2[buf2.size / 2])
+                        assertEquals(periodicByte(off + (buf2.size - 1).toLong(), 19L, 5L), buf2[buf2.size - 1])
                     }
                 }
                 awaitAll(r1, r2)
@@ -2725,7 +2742,154 @@ class Cloud189ProtocolAndProxyTest {
                 }
                 assertFalse(boundarySession.hasInFlightTransferWork)
                 assertTrue(boundarySession.residentOversizedBlockCount <= MediaCacheSession.OVERSIZED_MAX_RESIDENT_BLOCKS)
+
+                // Directory collision on block-000000.bin (EISDIR -> FileNotFoundException while bf.exists() == true) must rethrow, not loop
+                val oneBlock = makePeriodicBytes(65_536, startOffset = 0L, mul = 19L, add = 5L)
+                boundarySession.recordDirectStreamChunk(oneBlock, 0, oneBlock.size, 0L)
+                val sessDir = qcm.sessionDir("oversized-boundary-video")
+                val blockZeroFile = File(sessDir, "block-000000.bin")
+                assertTrue(blockZeroFile.delete())
+                assertTrue(blockZeroFile.mkdir())
+                assertThrows(IOException::class.java) {
+                    val failBuf = ByteArray(4096)
+                    boundarySession.readCachedImmediate(0L, failBuf, 0, failBuf.size)
+                }
+                blockZeroFile.deleteRecursively()
+
                 boundarySession.detachReader()
+            }
+
+            // In-flight slice prefix eviction MUST wake parked coroutineWaiters upon slice exit so readThroughSession re-enters urgent fetch
+            val prefixTargetOff = 4L * 1024 * 1024 // Block 1 (non-pinned; block 0 & tailBlock are pinned)
+            val prefixGate = CompletableDeferred<Unit>()
+            val prefixPaused = AtomicBoolean(false)
+            val prefixPauseOnce = AtomicBoolean(true)
+            val prefixOpener: UpstreamStreamOpener = { _, rangeHdr ->
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)!!
+                val resolved = parsed.resolve(boundaryVideoSize)!!
+                val len = (resolved.second - resolved.first + 1L).toInt()
+                val chunk = makePeriodicBytes(len, startOffset = resolved.first, mul = 23L, add = 11L)
+                val gateThis = resolved.first == prefixTargetOff && len > 65_536 && prefixPauseOnce.compareAndSet(true, false)
+                val body: InputStream = if (gateThis) {
+                    object : InputStream() {
+                        private var pos = 0
+                        override fun read(): Int {
+                            val single = ByteArray(1)
+                            val r = read(single, 0, 1)
+                            return if (r <= 0) -1 else (single[0].toInt() and 0xFF)
+                        }
+                        override fun read(b: ByteArray, off: Int, reqLen: Int): Int {
+                            if (pos >= chunk.size) return -1
+                            if (pos >= 65_536 && !prefixGate.isCompleted) {
+                                prefixPaused.set(true)
+                                runBlocking { prefixGate.await() }
+                            }
+                            val cap = if (pos < 65_536) minOf(reqLen, 65_536 - pos) else minOf(reqLen, chunk.size - pos)
+                            System.arraycopy(chunk, pos, b, off, cap)
+                            pos += cap
+                            return cap
+                        }
+                    }
+                } else {
+                    ByteArrayInputStream(chunk)
+                }
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "content-range" to "bytes ${resolved.first}-${resolved.second}/$boundaryVideoSize",
+                        "content-length" to len.toString()
+                    ),
+                    bodyStream = body,
+                    totalSize = boundaryVideoSize,
+                    supportsRange = true
+                )
+            }
+            val prefixReg = StreamSourceRegistration(
+                accountHash = "acctVid",
+                trackId = "oversized-prefix-wake",
+                remoteUrl = "https://cdn.example.invalid/prefix-wake.mp4",
+                cacheDestination = qcm.cacheFile("oversized-prefix-wake", "prefix-wake.mp4"),
+                expectedSize = boundaryVideoSize,
+                fileName = "prefix-wake.mp4",
+                cacheLimitBytes = quotaLimit,
+                cacheThreads = 1
+            )
+            MediaCacheSession(prefixReg, qcm, limiter, prefixOpener).use { prefixSession ->
+                prefixSession.applyUpstreamMetadata(boundaryVideoSize, true, null)
+                prefixSession.attachReader(prefixTargetOff)
+                val firstBuf = ByteArray(65_536)
+                assertEquals(65_536, prefixSession.readThroughSession(prefixTargetOff, firstBuf, 0, firstBuf.size, prefixTargetOff + 65_536L))
+                awaitUntil(2_000L) { prefixPaused.get() }
+                prefixSession.attachReader(9L * 4L * 1024 * 1024)
+                val eightOther = makePeriodicBytes(8 * 4 * 1024 * 1024, startOffset = 2L * 4L * 1024 * 1024, mul = 23L, add = 11L)
+                prefixSession.recordDirectStreamChunk(eightOther, 0, eightOther.size, 2L * 4L * 1024 * 1024)
+                val checkEvicted = ByteArray(4096)
+                assertEquals(0, prefixSession.readCachedImmediate(prefixTargetOff, checkEvicted, 0, checkEvicted.size))
+                val parked = async(Dispatchers.IO) {
+                    val out = ByteArray(65_536)
+                    val got = prefixSession.readThroughSession(prefixTargetOff, out, 0, out.size, prefixTargetOff + 65_536L)
+                    assertEquals(65_536, got)
+                    out
+                }
+                delay(25)
+                prefixGate.complete(Unit)
+                val recovered = withTimeout(3_000L) { parked.await() }
+                assertEquals(periodicByte(prefixTargetOff, 23L, 11L), recovered[0])
+                assertEquals(periodicByte(prefixTargetOff + 32_768L, 23L, 11L), recovered[32_768])
+                assertEquals(periodicByte(prefixTargetOff + 65_535L, 23L, 11L), recovered[65_535])
+                prefixSession.detachReader()
+                prefixSession.detachReader()
+            }
+
+            // LocalStreamServer on oversized block pool MUST skip reader-less serveFromSessionCacheIfSatisfied and never truncate 206
+            LocalStreamServer(limiter = limiter, opener = boundaryOpener).use { proxyServer ->
+                val proxyOversizedUrl = proxyServer.registerSource(
+                    StreamSourceRegistration(
+                        token = "tok-oversized-proxy",
+                        accountHash = "acctVid",
+                        trackId = "oversized-proxy-video",
+                        remoteUrl = "https://cdn.example.invalid/proxy-concert.mp4",
+                        cacheDestination = qcm.cacheFile("oversized-proxy-video", "proxy-concert.mp4"),
+                        expectedSize = boundaryVideoSize,
+                        fileName = "proxy-concert.mp4",
+                        cacheLimitBytes = quotaLimit,
+                        cacheThreads = 3
+                    ),
+                    cacheManager = qcm
+                )
+                val twoBlocksBytes = 2 * 4 * 1024 * 1024
+                val warmConn = (URL(proxyOversizedUrl).openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("Range", "bytes=0-${twoBlocksBytes - 1}")
+                }
+                assertEquals(206, warmConn.responseCode)
+                assertEquals(twoBlocksBytes, warmConn.inputStream.use { it.readBytes().size })
+
+                val c1 = async(Dispatchers.IO) {
+                    val conn = (URL(proxyOversizedUrl).openConnection() as HttpURLConnection).apply {
+                        setRequestProperty("Range", "bytes=0-${twoBlocksBytes - 1}")
+                    }
+                    assertEquals(206, conn.responseCode)
+                    assertEquals(twoBlocksBytes.toLong(), conn.contentLengthLong)
+                    val body = conn.inputStream.use { it.readBytes() }
+                    assertEquals(twoBlocksBytes, body.size)
+                    assertEquals(periodicByte(0L, 19L, 5L), body[0])
+                    assertEquals(periodicByte((twoBlocksBytes / 2).toLong(), 19L, 5L), body[twoBlocksBytes / 2])
+                    assertEquals(periodicByte((twoBlocksBytes - 1).toLong(), 19L, 5L), body[twoBlocksBytes - 1])
+                }
+                val c2 = async(Dispatchers.IO) {
+                    for (blk in 2 until 10) {
+                        val off = blk.toLong() * (4L * 1024 * 1024)
+                        val conn = (URL(proxyOversizedUrl).openConnection() as HttpURLConnection).apply {
+                            setRequestProperty("Range", "bytes=$off-${off + 65_535L}")
+                        }
+                        assertEquals(206, conn.responseCode)
+                        val body = conn.inputStream.use { it.readBytes() }
+                        assertEquals(65_536, body.size)
+                        assertEquals(periodicByte(off, 19L, 5L), body[0])
+                        assertEquals(periodicByte(off + 65_535L, 19L, 5L), body[65_535])
+                    }
+                }
+                awaitAll(c1, c2)
             }
             org.junit.Assert.assertNotNull("Oversized streaming video must NOT evict completed music cache", qcm.existingCachedFile("music-keep"))
         } finally {

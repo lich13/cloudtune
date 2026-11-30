@@ -6,7 +6,7 @@ on:
 
 concurrency:
   group: release-${{ github.ref_name }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -23,6 +23,8 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Validate tag, signing secrets, contracts, and Python verifiers
         id: meta
@@ -38,7 +40,8 @@ jobs:
             exit 1
           fi
           version="${tag#v}"
-          test -n "${SIGNING_KEY}" && test -n "${SIGNING_PROPERTIES}"
+          test -n "${SIGNING_KEY}"
+          test -n "${SIGNING_PROPERTIES}"
           python3 -m unittest discover -s scripts -p 'test_*.py'
           python3 - <<'PY'
           import json
@@ -47,7 +50,11 @@ jobs:
               data = json.loads(p.read_text(encoding="utf-8"))
               assert isinstance(data, dict) and data, f"Invalid contract JSON: {p}"
           PY
-          git diff --check
+          if git rev-parse --verify -q HEAD^1 >/dev/null; then
+            git diff --check HEAD^1 HEAD
+          else
+            git show --format= --check HEAD
+          fi
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
   macos:
@@ -239,7 +246,8 @@ jobs:
           SIGNING_KEY: ${{ secrets.CLOUDTUNE_ANDROID_KEYSTORE }}
           SIGNING_PROPERTIES: ${{ secrets.CLOUDTUNE_ANDROID_SIGNING }}
         run: |
-          test -n "$SIGNING_KEY" && test -n "$SIGNING_PROPERTIES"
+          test -n "$SIGNING_KEY"
+          test -n "$SIGNING_PROPERTIES"
           umask 077
           printf '%s' "$SIGNING_KEY" | base64 --decode > /tmp/cloudtune-android-release.p12
           printf '%s' "$SIGNING_PROPERTIES" > /tmp/cloudtune-android-release.properties
@@ -319,20 +327,90 @@ jobs:
           VERSION: ${{ needs.guard.outputs.version }}
         run: |
           set -euo pipefail
-          if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG_NAME}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
-            expected_names="$(find release-assets -maxdepth 1 -type f -exec basename {} \;)"
-            while IFS= read -r existing_name; do
-              [[ -n "${existing_name}" ]] || continue
-              if ! grep -qxF "${existing_name}" <<<"${expected_names}"; then
-                gh release delete-asset "${TAG_NAME}" "${existing_name}" --yes --repo "${GITHUB_REPOSITORY}"
-              fi
-            done < <(gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')
-            gh release edit "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false --title "CloudTune ${VERSION}"
+          view_err_file="$(mktemp)"
+          trap 'rm -f "${view_err_file}"' EXIT
+          if release_json="$(gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" --json isDraft,assets,apiUrl 2>"${view_err_file}")"; then
+            RELEASE_JSON="${release_json}" python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG_NAME"]
+          version = os.environ["VERSION"]
+          release_data = json.loads(os.environ["RELEASE_JSON"])
+          is_draft = bool(release_data.get("isDraft"))
+          assets = release_data.get("assets") or []
+
+          api_url = (release_data.get("apiUrl") or "").strip()
+          if api_url and any(not a.get("digest") for a in assets):
+              rest_raw = subprocess.check_output(["gh", "api", api_url], text=True)
+              assets = json.loads(rest_raw).get("assets") or assets
+
+          remote_digests: dict[str, str] = {}
+          for asset in assets:
+              name = asset.get("name")
+              if name:
+                  remote_digests[name] = (asset.get("digest") or "").strip().lower()
+
+          local_files = sorted(p for p in Path("release-assets").iterdir() if p.is_file())
+          local_names = {p.name for p in local_files}
+
+          to_upload_missing: list[str] = []
+          to_replace_draft: list[str] = []
+
+          for path in local_files:
+              expected_digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest().lower()
+              if path.name not in remote_digests:
+                  to_upload_missing.append(str(path))
+                  continue
+              actual_digest = remote_digests[path.name]
+              if actual_digest == expected_digest:
+                  print(f"Skipping identical release asset: {path.name} ({expected_digest})")
+                  continue
+              if not is_draft:
+                  print(
+                      f"ERROR: refusing to overwrite published release asset {path.name} "
+                      f"(remote={actual_digest or '<missing>'}, local={expected_digest})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              to_replace_draft.append(str(path))
+
+          if to_upload_missing:
+              subprocess.run(
+                  ["gh", "release", "upload", tag, *to_upload_missing, "--repo", repo],
+                  check=True,
+              )
+
+          if is_draft:
+              if to_replace_draft:
+                  subprocess.run(
+                      ["gh", "release", "upload", tag, *to_replace_draft, "--clobber", "--repo", repo],
+                      check=True,
+                  )
+              for extra_name in sorted(set(remote_digests) - local_names):
+                  subprocess.run(
+                      ["gh", "release", "delete-asset", tag, extra_name, "--yes", "--repo", repo],
+                      check=True,
+                  )
+              subprocess.run(
+                  ["gh", "release", "edit", tag, "--repo", repo, "--draft=false", "--title", f"CloudTune {version}"],
+                  check=True,
+              )
+          PY
           else
-            gh release create "${TAG_NAME}" release-assets/* \
-              --repo "${GITHUB_REPOSITORY}" \
-              --verify-tag \
-              --title "CloudTune ${VERSION}" \
-              --generate-notes
+            if grep -qi "release not found" "${view_err_file}"; then
+              gh release create "${TAG_NAME}" release-assets/* \
+                --repo "${GITHUB_REPOSITORY}" \
+                --verify-tag \
+                --title "CloudTune ${VERSION}" \
+                --generate-notes
+            else
+              cat "${view_err_file}" >&2
+              exit 1
+            fi
           fi

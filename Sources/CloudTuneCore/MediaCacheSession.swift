@@ -290,6 +290,10 @@ package final class MediaCacheSession: @unchecked Sendable {
         lock.withLock { storageEpoch }
     }
 
+    package var usesOversizedBlockPool: Bool {
+        lock.withLock { isOversizedBlockPool }
+    }
+
     package var hasActiveActivity: Bool {
         lock.withLock { !isRevoked && (activeReaderCount > 0 || isPrefetching) }
     }
@@ -1845,7 +1849,7 @@ package final class MediaCacheSession: @unchecked Sendable {
     }
 
     private func scheduleUrgentSliceIfNeeded(at offset: UInt64) {
-        var sliceToSpawn: ByteInterval?
+        let ownerKey = "session:\(accountHash):\(trackId)"
         lock.withLock {
             guard !isRevoked, !isPromoted, supportsRange != false else { return }
             if intervals.contiguousAvailable(from: offset) > 0 { return }
@@ -1861,21 +1865,8 @@ package final class MediaCacheSession: @unchecked Sendable {
             pendingWindowSlices.removeAll {
                 $0.start >= firstMissing.start && $0.endExclusive <= firstMissing.endExclusive
             }
-            sliceToSpawn = firstMissing
-            let dummy = Task<Void, Never> {}
-            inFlightSlices[firstMissing] = dummy
-        }
-        guard let slice = sliceToSpawn else { return }
-        let ownerKey = "session:\(accountHash):\(trackId)"
-        let task = Task<Void, Never> { [weak self] in
-            await self?.runRangeSlice(slice, priority: .urgentPlayback, ownerKey: ownerKey)
-        }
-        lock.withLock {
-            if isRevoked {
-                inFlightSlices.removeValue(forKey: slice)
-                task.cancel()
-            } else {
-                inFlightSlices[slice] = task
+            inFlightSlices[firstMissing] = Task<Void, Never> { [weak self] in
+                await self?.runRangeSlice(firstMissing, priority: .urgentPlayback, ownerKey: ownerKey)
             }
         }
     }
@@ -1884,9 +1875,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         around cursor: UInt64,
         priorityOverride: TransferPriority? = nil
     ) {
-        var workersToStart: [(Int, TransferPriority)] = []
-        var tailUrgentSlice: ByteInterval?
-
+        let ownerKey = "session:\(accountHash):\(trackId)"
         lock.withLock {
             guard !isRevoked, !isPromoted, supportsRange == true else { return }
             guard let total = totalSize, total >= Self.multiConnectionThresholdBytes else { return }
@@ -1902,8 +1891,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                             $0.start <= lastSpan.start && $0.endExclusive >= lastSpan.endExclusive
                         }
                         if !covered {
-                            tailUrgentSlice = lastSpan
-                            inFlightSlices[lastSpan] = Task<Void, Never> {}
+                            inFlightSlices[lastSpan] = Task<Void, Never> { [weak self] in
+                                await self?.runRangeSlice(lastSpan, priority: .urgentPlayback, ownerKey: ownerKey)
+                            }
                         }
                     }
                 }
@@ -1946,36 +1936,8 @@ package final class MediaCacheSession: @unchecked Sendable {
             while activeWindowWorkers.count < maxWorkers && !pendingWindowSlices.isEmpty {
                 nextWindowWorkerID &+= 1
                 let wid = nextWindowWorkerID
-                activeWindowWorkers[wid] = Task<Void, Never> {}
-                workersToStart.append((wid, effectivePriority))
-            }
-        }
-
-        let ownerKey = "session:\(accountHash):\(trackId)"
-        if let tailSlice = tailUrgentSlice {
-            let tailTask = Task<Void, Never> { [weak self] in
-                await self?.runRangeSlice(tailSlice, priority: .urgentPlayback, ownerKey: ownerKey)
-            }
-            lock.withLock {
-                if isRevoked {
-                    inFlightSlices.removeValue(forKey: tailSlice)
-                    tailTask.cancel()
-                } else {
-                    inFlightSlices[tailSlice] = tailTask
-                }
-            }
-        }
-
-        for (wid, prio) in workersToStart {
-            let workerTask = Task<Void, Never> { [weak self] in
-                await self?.runWindowWorkerLoop(workerID: wid, defaultPriority: prio, ownerKey: ownerKey)
-            }
-            lock.withLock {
-                if isRevoked {
-                    activeWindowWorkers.removeValue(forKey: wid)
-                    workerTask.cancel()
-                } else {
-                    activeWindowWorkers[wid] = workerTask
+                activeWindowWorkers[wid] = Task<Void, Never> { [weak self] in
+                    await self?.runWindowWorkerLoop(workerID: wid, defaultPriority: effectivePriority, ownerKey: ownerKey)
                 }
             }
         }
@@ -2009,13 +1971,14 @@ package final class MediaCacheSession: @unchecked Sendable {
                     pendingWindowSlices.removeAll()
                     return nil
                 }
+                guard let selfTask = activeWindowWorkers[workerID] else { return nil }
                 while !pendingWindowSlices.isEmpty {
                     let next = pendingWindowSlices.removeFirst()
                     if intervals.contains(start: next.start, endExclusive: next.endExclusive) {
                         continue
                     }
                     let prio: TransferPriority = activeReaderCount > 0 ? .activeStreamWindow : defaultPriority
-                    inFlightSlices[next] = activeWindowWorkers[workerID]
+                    inFlightSlices[next] = selfTask
                     return (next, prio)
                 }
                 return nil
@@ -2037,7 +2000,9 @@ package final class MediaCacheSession: @unchecked Sendable {
     ) async {
         defer {
             if removeFromInFlightOnExit {
-                var waitersToWake: [ReaderWaiter] = []
+                var waitersToFail: [ReaderWaiter] = []
+                var failError: Error?
+                var retryWaiters: [ReaderWaiter] = []
                 var clearStatus = false
                 var refreshWindowHead: UInt64?
                 lock.withLock {
@@ -2046,8 +2011,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                         refreshWindowHead = playheadOffset
                     }
                     if inFlightSlices.isEmpty && activeWindowWorkers.isEmpty && sequentialFallbackTask == nil {
-                        if lastWorkerError != nil {
-                            waitersToWake = Array(waiters.values)
+                        if let err = lastWorkerError {
+                            failError = err
+                            waitersToFail = Array(waiters.values)
                             waiters.removeAll()
                         }
                         if activeReaderCount == 0 && !isPrefetching && didPublishRunningStatus {
@@ -2055,14 +2021,26 @@ package final class MediaCacheSession: @unchecked Sendable {
                             clearStatus = true
                         }
                     }
+                    if !isRevoked && !isPromoted && !waiters.isEmpty {
+                        for (id, waiter) in waiters where waiter.offset >= slice.start && waiter.offset < slice.endExclusive {
+                            if intervals.contiguousAvailable(from: waiter.offset) == 0 &&
+                                !inFlightSlices.keys.contains(where: { $0.start <= waiter.offset && $0.endExclusive > waiter.offset }) {
+                                waiters.removeValue(forKey: id)
+                                retryWaiters.append(waiter)
+                            }
+                        }
+                    }
+                }
+                if let err = failError {
+                    for w in waitersToFail {
+                        w.continuation.resume(throwing: err)
+                    }
+                }
+                for w in retryWaiters {
+                    w.continuation.resume(returning: ())
                 }
                 if let head = refreshWindowHead {
                     scheduleSlidingWindowIfNeeded(around: head)
-                }
-                if !waitersToWake.isEmpty, let err = lock.withLock({ lastWorkerError }) {
-                    for w in waitersToWake {
-                        w.continuation.resume(throwing: err)
-                    }
                 }
                 if clearStatus, let onStatusUpdate {
                     let tid = trackId
@@ -2204,23 +2182,11 @@ package final class MediaCacheSession: @unchecked Sendable {
     }
 
     private func ensureSequentialFallbackRunning(from targetOffset: UInt64) {
-        let shouldStart = lock.withLock { () -> Bool in
-            guard !isRevoked, !isPromoted, sequentialFallbackTask == nil else { return false }
-            let dummy = Task<Void, Never> {}
-            sequentialFallbackTask = dummy
-            return true
-        }
-        guard shouldStart else { return }
         let ownerKey = "session:\(accountHash):\(trackId)"
-        let task = Task<Void, Never> { [weak self] in
-            await self?.runSequentialFallback(targetOffset: targetOffset, ownerKey: ownerKey)
-        }
         lock.withLock {
-            if isRevoked {
-                sequentialFallbackTask = nil
-                task.cancel()
-            } else {
-                sequentialFallbackTask = task
+            guard !isRevoked, !isPromoted, sequentialFallbackTask == nil else { return }
+            sequentialFallbackTask = Task<Void, Never> { [weak self] in
+                await self?.runSequentialFallback(targetOffset: targetOffset, ownerKey: ownerKey)
             }
         }
     }
@@ -2228,14 +2194,16 @@ package final class MediaCacheSession: @unchecked Sendable {
     private func runSequentialFallback(targetOffset: UInt64, ownerKey: String) async {
         defer {
             var waitersToFail: [ReaderWaiter] = []
+            var failError: Error?
             lock.withLock {
                 sequentialFallbackTask = nil
-                if lastWorkerError != nil {
+                if let err = lastWorkerError {
+                    failError = err
                     waitersToFail = Array(waiters.values)
                     waiters.removeAll()
                 }
             }
-            if !waitersToFail.isEmpty, let err = lock.withLock({ lastWorkerError }) {
+            if let err = failError {
                 for w in waitersToFail {
                     w.continuation.resume(throwing: err)
                 }

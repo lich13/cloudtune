@@ -1285,7 +1285,7 @@ package actor StreamProxyServer {
             isPartial = false
         }
 
-        guard isHead || session.hasCachedSpan(start: sliceStart, endExclusive: sliceEnd + 1) else {
+        guard isHead || (!session.usesOversizedBlockPool && session.hasCachedSpan(start: sliceStart, endExclusive: sliceEnd + 1)) else {
             return (false, false)
         }
 
@@ -1389,7 +1389,7 @@ package actor StreamProxyServer {
         if !isHead,
            requestedRange?.isSuffix != true,
            !isTinyProbe,
-           estimatedTotal >= MediaCacheSession.multiConnectionThresholdBytes,
+           (estimatedTotal >= MediaCacheSession.multiConnectionThresholdBytes || session.usesOversizedBlockPool),
            session.knownSupportsRange != false {
             let initialOffset = requestedRange?.start ?? 0
             session.attachReader(initialOffset: initialOffset)

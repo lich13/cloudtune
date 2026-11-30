@@ -165,11 +165,11 @@ jobs:
     needs: guard
     if: needs.guard.outputs.skip_for_release_tag != 'true'
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 32
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select Swift 6 Xcode & pre-boot iOS Simulator
+      - name: Select Swift 6 Xcode toolchain
         run: |
           if ! swift --version | grep -q 'Swift version 6'; then
             XCODE16=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)
@@ -178,6 +178,16 @@ jobs:
             fi
           fi
           xcodebuild -version
+
+      - name: Build unsigned iOS ARM64 IPA and verify platform IOS
+        timeout-minutes: 15
+        env:
+          APP_VERSION: '1.0.0-ci'
+        run: ./scripts/build-ios.sh release
+
+      - name: Run iPhone & iPad Simulator Light/Dark snapshot tests
+        timeout-minutes: 15
+        run: |
           SIM_UDID=$(python3 - <<'PY'
           import json, re, subprocess
           raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"], text=True)
@@ -197,19 +207,9 @@ jobs:
           print(candidates[0][2])
           PY
           )
+          test -n "${SIM_UDID}"
           echo "Selected iOS Simulator UDID: ${SIM_UDID}"
-          echo "SIM_UDID=${SIM_UDID}" >> "${GITHUB_ENV}"
           xcrun simctl boot "${SIM_UDID}" || true
-
-      - name: Build unsigned iOS ARM64 IPA and verify platform IOS
-        timeout-minutes: 8
-        env:
-          APP_VERSION: '1.0.0-ci'
-        run: ./scripts/build-ios.sh release
-
-      - name: Run iPhone & iPad Simulator Light/Dark snapshot tests
-        timeout-minutes: 12
-        run: |
           xcrun simctl bootstatus "${SIM_UDID}" -b
           TEST_RUNNER_CLOUDTUNE_IOS_SNAPSHOT_DIR="/tmp/cloudtune-ios-snapshots" \
             xcodebuild test \

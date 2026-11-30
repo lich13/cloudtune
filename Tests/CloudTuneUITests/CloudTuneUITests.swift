@@ -106,6 +106,75 @@ private final class MutableTestState<Value>: @unchecked Sendable {
     }
 }
 
+private struct StaticAudioStreamFetcher: UpstreamStreamFetcher {
+    let payload: Data
+
+    func openStream(url: URL, rangeHeader: String?) async throws -> (
+        statusCode: Int,
+        headers: [String: String],
+        chunks: AsyncThrowingStream<Data, Error>
+    ) {
+        if let rangeHeader,
+           let parsed = RangeHeaderValidator.parseRequestRange(rangeHeader),
+           let resolved = parsed.resolve(totalLength: UInt64(payload.count)) {
+            let slice = payload.subdata(in: Int(resolved.start)..<(Int(resolved.end) + 1))
+            return (
+                206,
+                [
+                    "accept-ranges": "bytes",
+                    "content-range": "bytes \(resolved.start)-\(resolved.end)/\(payload.count)",
+                    "content-length": "\(slice.count)"
+                ],
+                AsyncThrowingStream {
+                    $0.yield(slice)
+                    $0.finish()
+                }
+            )
+        }
+        let body = payload
+        return (
+            200,
+            ["accept-ranges": "bytes", "content-length": "\(body.count)"],
+            AsyncThrowingStream {
+                $0.yield(body)
+                $0.finish()
+            }
+        )
+    }
+}
+
+private struct PendingUntilCancelledStreamFetcher: UpstreamStreamFetcher {
+    func openStream(url: URL, rangeHeader: String?) async throws -> (
+        statusCode: Int,
+        headers: [String: String],
+        chunks: AsyncThrowingStream<Data, Error>
+    ) {
+        try Task.checkCancellation()
+        while !Task.isCancelled {
+            try await Task.sleep(for: .seconds(60))
+        }
+        throw CancellationError()
+    }
+}
+
+private func makeSilentWAVData(pcmByteCount: Int = 160_000) -> Data {
+    let evenDataBytes = max(2, pcmByteCount & ~1)
+    let riffChunkSize = UInt32(36 + evenDataBytes)
+    let dataChunkSize = UInt32(evenDataBytes)
+    var out = Data(capacity: 44 + evenDataBytes)
+    out.append(contentsOf: [0x52, 0x49, 0x46, 0x46])
+    withUnsafeBytes(of: riffChunkSize.littleEndian) { out.append(contentsOf: $0) }
+    out.append(contentsOf: [
+        0x57, 0x41, 0x56, 0x45, 0x66, 0x6D, 0x74, 0x20,
+        0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+        0x40, 0x1F, 0x00, 0x00, 0x80, 0x3E, 0x00, 0x00,
+        0x02, 0x00, 0x10, 0x00, 0x64, 0x61, 0x74, 0x61
+    ])
+    withUnsafeBytes(of: dataChunkSize.littleEndian) { out.append(contentsOf: $0) }
+    out.append(Data(count: evenDataBytes))
+    return out
+}
+
 @Suite("CloudTuneUI Draft Isolation & Offscreen Light/Dark Snapshot Verification", .timeLimit(.minutes(3)))
 struct CloudTuneUITests {
     @Test("Settings draft edits stay isolated from committedSettings across module switches and validate on commit")
@@ -214,7 +283,7 @@ struct CloudTuneUITests {
             }
             return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
         }
-        func waitUntilDownloadUrlCalls(atLeast target: Int, timeout: Duration = .seconds(5)) async -> Bool {
+        func waitUntilDownloadUrlCalls(atLeast target: Int, timeout: Duration = .seconds(30)) async -> Bool {
             let deadline = ContinuousClock.now + timeout
             while dynState.withValue({ $0.downloadUrlCallCount }) < target && ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(10))
@@ -229,8 +298,10 @@ struct CloudTuneUITests {
             cloudClient: client,
             accountStore: store,
             keychainBackend: isolatedKC,
+            upstreamFetcher: PendingUntilCancelledStreamFetcher(),
             enableLiveObservers: false
         )
+        defer { vm.shutdownForTermination() }
         vm.retryBaseDelayMs = 5
 
         // 1) Two accounts that both omit loginName MUST NOT share storage bucket
@@ -280,7 +351,7 @@ struct CloudTuneUITests {
         // 4) Manual logout or opening video in-app during retry backoff cancels stale retry
         @MainActor
         func waitForRetryBackoffEntry() async throws {
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while vm.statusMessage?.contains("正在重试") != true {
                 guard ContinuousClock.now < deadline else {
                     break
@@ -293,7 +364,7 @@ struct CloudTuneUITests {
             #expect(vm.statusMessage?.contains("正在重试") == true)
         }
 
-        vm.retryBaseDelayMs = 5_000
+        vm.retryBaseDelayMs = 60_000
         dynState.withValue {
             $0.failDownloadUrlCalls = true
             $0.downloadUrlCallCount = 0
@@ -318,7 +389,7 @@ struct CloudTuneUITests {
         #expect(dynState.withValue { $0.downloadUrlCallCount } == 1 + PlaybackDecisionPolicy.maxRecoveryAttempts)
         #expect(vm.statusMessage?.contains("已停止自动重试") == true)
 
-        vm.retryBaseDelayMs = 5_000
+        vm.retryBaseDelayMs = 60_000
         dynState.withValue {
             $0.failDownloadUrlCalls = true
             $0.downloadUrlCallCount = 0
@@ -342,7 +413,14 @@ struct CloudTuneUITests {
         let nativeCred = try #require(PersistedRefreshCredential(refreshToken: "rt_native_keep", accountName: "native@example.invalid"))
         let kc = InMemoryKeychainBackend(nativeCred)
         let migStore = try AccountScopedStore(rootDirectory: migRoot)
-        let bootVM = CloudTuneViewModel(cloudClient: client, accountStore: migStore, keychainBackend: kc, enableLiveObservers: false)
+        let bootVM = CloudTuneViewModel(
+            cloudClient: client,
+            accountStore: migStore,
+            keychainBackend: kc,
+            upstreamFetcher: PendingUntilCancelledStreamFetcher(),
+            enableLiveObservers: false
+        )
+        defer { bootVM.shutdownForTermination() }
         await bootVM.bootstrap()
         #expect(kc.current?.refreshToken != "rt_old_legacy")
     }
@@ -358,6 +436,7 @@ struct CloudTuneUITests {
             try? FileManager.default.removeItem(at: root)
         }
 
+        let silentWavPayload = makeSilentWAVData()
         let makeFolderTransport = {
             ConfigurableMockCloudTransport { request in
                 let url = request.url!
@@ -369,7 +448,7 @@ struct CloudTuneUITests {
                 }
                 if path.contains("listFiles.action") {
                     if query.contains("folderId=jazz") {
-                        let b = #"{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"cloud-jazz-1","name":"Waltz.flac","size":2048}]}}"#
+                        let b = #"{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"cloud-jazz-1","name":"Waltz.wav","size":\#(silentWavPayload.count)}]}}"#
                         return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
                     }
                     if query.contains("folderId=concerts") {
@@ -380,7 +459,7 @@ struct CloudTuneUITests {
                     return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
                 }
                 if path.contains("getFileDownloadUrl.action") {
-                    let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/asset.bin"}"#
+                    let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/asset.wav"}"#
                     return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
                 }
                 return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
@@ -393,10 +472,12 @@ struct CloudTuneUITests {
             cloudClient: Cloud189Client(transport: makeFolderTransport()),
             accountStore: store,
             keychainBackend: vmKeychain,
+            upstreamFetcher: StaticAudioStreamFetcher(payload: silentWavPayload),
             userDefaults: isolatedDefaults,
             enableLiveObservers: true
         )
-        defer { vm.teardownPlayerAndRemoteCommands() }
+        defer { vm.shutdownForTermination() }
+        vm.setVolume(0)
         #expect(vm.hasActivePlayerObservers == true)
 
         await vm.completeEmbeddedWebLogin(
@@ -436,9 +517,11 @@ struct CloudTuneUITests {
             cloudClient: Cloud189Client(transport: makeFolderTransport()),
             accountStore: freshStore,
             keychainBackend: InMemoryKeychainBackend(),
+            upstreamFetcher: StaticAudioStreamFetcher(payload: silentWavPayload),
             userDefaults: isolatedDefaults,
             enableLiveObservers: false
         )
+        defer { noProxyVM.shutdownForTermination() }
         noProxyVM.appearancePreference = .dark
         await noProxyVM.completeEmbeddedWebLogin(
             callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=noproxy")!,
@@ -491,9 +574,11 @@ struct CloudTuneUITests {
             cloudClient: Cloud189Client(transport: gatedTransport),
             accountStore: freshStore,
             keychainBackend: InMemoryKeychainBackend(),
+            upstreamFetcher: StaticAudioStreamFetcher(payload: silentWavPayload),
             userDefaults: isolatedDefaults,
             enableLiveObservers: false
         )
+        defer { raceVM.shutdownForTermination() }
         await raceVM.completeEmbeddedWebLogin(
             callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=race")!,
             cookies: []
@@ -598,6 +683,11 @@ struct CloudTuneUITests {
             try? FileManager.default.removeItem(at: root)
         }
 
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let localSilentWavURL = root.appendingPathComponent("silent.wav")
+        try makeSilentWAVData().write(to: localSilentWavURL, options: .atomic)
+        let localSilentWavURLString = localSilentWavURL.absoluteString
+
         let videoFixtureBytes = Data(repeating: 0x5A, count: 64)
 
         let slowFolderGate = AsyncTestGate()
@@ -635,7 +725,7 @@ struct CloudTuneUITests {
                         throw CloudTuneError.protocolError("模拟视频缓存源波动")
                     }
                 }
-                let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/stream.bin"}"#
+                let b = #"{"res_code":0,"fileDownloadUrl":"\#(localSilentWavURLString)"}"#
                 return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
             }
             return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
@@ -659,6 +749,8 @@ struct CloudTuneUITests {
             userDefaults: isolatedDefaults,
             enableLiveObservers: false
         )
+        defer { vm.shutdownForTermination() }
+        vm.setVolume(0)
 
         // Issue 8: Credential save failure warning MUST be preserved in final completeEmbeddedWebLogin statusMessage
         await vm.completeEmbeddedWebLogin(
@@ -925,7 +1017,7 @@ struct CloudTuneUITests {
             try? FileManager.default.removeItem(at: root)
         }
 
-        let mediaPayload = Data((0..<8192).map { UInt8(($0 * 3) & 0xFF) })
+        let mediaPayload = makeSilentWAVData(pcmByteCount: 16_000)
 
         actor GatedUpstreamStream: UpstreamStreamFetcher {
             let payload: Data
@@ -1026,7 +1118,7 @@ struct CloudTuneUITests {
                    let fid = comps.queryItems?.first(where: { $0.name == "fileId" })?.value {
                     resolveCallsState.withValue { $0[fid, default: 0] += 1 }
                 }
-                let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/upcoming.flac"}"#
+                let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/upcoming.wav"}"#
                 return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
             }
             return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
@@ -1042,6 +1134,8 @@ struct CloudTuneUITests {
             userDefaults: isolatedDefaults,
             enableLiveObservers: false
         )
+        defer { vm.shutdownForTermination() }
+        vm.setVolume(0)
 
         // 1) Logged-out saveExportDirectoryBookmark returns false
         #expect(await vm.saveExportDirectoryBookmark(root) == false)
@@ -1066,8 +1160,8 @@ struct CloudTuneUITests {
 
         // 3) playTrack(t2) hitting in-flight prefetchingTrackId == t2.id coalesces onto prefetch download without cancelling it
         await vm.updatePlaybackMode(.streamCache)
-        let t1 = TrackSummary(id: "coal-1", name: "Current.flac", folderPath: "Music", sizeBytes: UInt64(mediaPayload.count))
-        let t2 = TrackSummary(id: "coal-2", name: "Upcoming.flac", folderPath: "Music", sizeBytes: UInt64(mediaPayload.count))
+        let t1 = TrackSummary(id: "coal-1", name: "Current.wav", folderPath: "Music", sizeBytes: UInt64(mediaPayload.count))
+        let t2 = TrackSummary(id: "coal-2", name: "Upcoming.wav", folderPath: "Music", sizeBytes: UInt64(mediaPayload.count))
         vm.tracks = [t1, t2]
         vm.shuffle = false
         vm.loopMode = .all
@@ -1089,8 +1183,13 @@ struct CloudTuneUITests {
         let playUpcomingTask = Task { @MainActor in
             await vm.playTrack(t2)
         }
-        // Allow playTrack(t2) to attach as coalesced waiter before releasing the body stream
-        try await Task.sleep(for: .milliseconds(25))
+        // Deterministically wait for playTrack(t2) to attach as coalesced playback waiter before releasing the body stream
+        let coalesceDeadline = ContinuousClock.now + .seconds(30)
+        while !(await vm.transferEngine.snapshot().items.contains { $0.kind == "playback" && $0.state == "running" })
+            && ContinuousClock.now < coalesceDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await vm.transferEngine.snapshot().items.contains { $0.kind == "playback" && $0.state == "running" })
         await gatedStream.releaseBodyStream()
         await playUpcomingTask.value
 
@@ -1208,11 +1307,12 @@ struct CloudTuneUITests {
         let rapidGate = AsyncTestGate(initiallyOpen: true)
         let enteredCountState = MutableTestState<Int>(0)
         let waitUntilEnteredAtLeast: @Sendable (Int) async -> Void = { target in
-            let deadline = ContinuousClock.now + .seconds(3)
+            let deadline = ContinuousClock.now + .seconds(30)
             while enteredCountState.withValue({ $0 }) < target && ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(5))
             }
         }
+        let silentWavPayload = makeSilentWAVData()
         let transport = ConfigurableMockCloudTransport { request in
             let url = request.url!
             if url.path.contains("getSessionForPC.action") {
@@ -1224,7 +1324,7 @@ struct CloudTuneUITests {
                 await rapidGate.enterAndWaitIfClosed()
                 let fid = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                     .queryItems?.first(where: { $0.name == "fileId" })?.value ?? "x"
-                let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/\#(fid).flac"}"#
+                let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/\#(fid).wav"}"#
                 return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
             }
             return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
@@ -1234,25 +1334,28 @@ struct CloudTuneUITests {
             cloudClient: Cloud189Client(transport: transport),
             accountStore: store,
             keychainBackend: InMemoryKeychainBackend(),
-            upstreamFetcher: URLSessionUpstreamStreamFetcher(),
+            upstreamFetcher: StaticAudioStreamFetcher(payload: silentWavPayload),
             userDefaults: defaults,
             enableLiveObservers: true
         )
         defer { liveVM.shutdownForTermination() }
+        liveVM.setVolume(0)
 
         await liveVM.completeEmbeddedWebLogin(
             callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=rapid")!,
             cookies: []
         )
         await liveVM.updatePlaybackMode(.streamCache)
-        let r1 = TrackSummary(id: "r-1", name: "Rapid1.flac", folderPath: "Music", sizeBytes: 4096)
-        let r2 = TrackSummary(id: "r-2", name: "Rapid2.flac", folderPath: "Music", sizeBytes: 4096)
-        let r3 = TrackSummary(id: "r-3", name: "Rapid3.flac", folderPath: "Music", sizeBytes: 4096)
+        let r1 = TrackSummary(id: "r-1", name: "Rapid1.wav", folderPath: "Music", sizeBytes: UInt64(silentWavPayload.count))
+        let r2 = TrackSummary(id: "r-2", name: "Rapid2.wav", folderPath: "Music", sizeBytes: UInt64(silentWavPayload.count))
+        let r3 = TrackSummary(id: "r-3", name: "Rapid3.wav", folderPath: "Music", sizeBytes: UInt64(silentWavPayload.count))
         liveVM.tracks = [r1, r2, r3]
 
         await rapidGate.reset(open: false)
         let switch1 = Task { @MainActor in await liveVM.playTrack(r1) }
+        await waitUntilEnteredAtLeast(1)
         let switch2 = Task { @MainActor in await liveVM.playTrack(r2) }
+        await waitUntilEnteredAtLeast(2)
         let switch3 = Task { @MainActor in await liveVM.playTrack(r3) }
         await waitUntilEnteredAtLeast(3)
         await rapidGate.open()
@@ -1278,6 +1381,7 @@ struct CloudTuneUITests {
         // Rapid playTrack burst raced concurrently with logout()
         await rapidGate.reset(open: false)
         let racePlayA = Task { @MainActor in await liveVM.playTrack(r1) }
+        await waitUntilEnteredAtLeast(4)
         let racePlayB = Task { @MainActor in await liveVM.playTrack(r2) }
         await waitUntilEnteredAtLeast(5)
         async let logoutOp: Void = liveVM.logout()
@@ -1312,19 +1416,31 @@ struct CloudTuneUITests {
             try FileManager.default.createDirectory(at: outRoot.appendingPathComponent("dark"), withIntermediateDirectories: true)
         }
 
+        let analyzeAndPersistOffMain: @Sendable (Data, URL?) async throws -> SnapshotPixelMetrics = { pngData, destinationURL in
+            try await Task.detached(priority: .userInitiated) {
+                if let destinationURL {
+                    try pngData.write(to: destinationURL, options: .atomic)
+                }
+                return try SnapshotRenderer.analyzePNGData(pngData)
+            }.value
+        }
+
         #expect(SnapshotScene.allCases.count == 9)
 
         for scene in SnapshotScene.allCases {
+            await Task.yield()
             let lightPNG = try SnapshotRenderer.renderMacScenePNG(scene: scene, fixture: fixture, isDark: false)
+            let lightMetrics = try await analyzeAndPersistOffMain(
+                lightPNG,
+                shouldWriteDisk ? outRoot.appendingPathComponent("light/\(scene.rawValue).png") : nil
+            )
+
+            await Task.yield()
             let darkPNG = try SnapshotRenderer.renderMacScenePNG(scene: scene, fixture: fixture, isDark: true)
-
-            if shouldWriteDisk {
-                try lightPNG.write(to: outRoot.appendingPathComponent("light/\(scene.rawValue).png"), options: .atomic)
-                try darkPNG.write(to: outRoot.appendingPathComponent("dark/\(scene.rawValue).png"), options: .atomic)
-            }
-
-            let lightMetrics = try SnapshotRenderer.analyzePNGData(lightPNG)
-            let darkMetrics = try SnapshotRenderer.analyzePNGData(darkPNG)
+            let darkMetrics = try await analyzeAndPersistOffMain(
+                darkPNG,
+                shouldWriteDisk ? outRoot.appendingPathComponent("dark/\(scene.rawValue).png") : nil
+            )
 
             #expect(lightMetrics.isNonBlankAndLegible, "Light snapshot \(scene.rawValue) failed pixel contrast check")
             #expect(darkMetrics.isNonBlankAndLegible, "Dark snapshot \(scene.rawValue) failed pixel contrast check")
@@ -1338,6 +1454,7 @@ struct CloudTuneUITests {
             let mode: AppearanceMode = isDark ? .dark : .light
 
             // 10-mini-player-square.png (300×300)
+            await Task.yield()
             let squareVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
             squareVM.appearancePreference = mode
             squareVM.isShowingMiniPlayer = true
@@ -1350,10 +1467,10 @@ struct CloudTuneUITests {
                 isDark: isDark,
                 size: CGSize(width: 300, height: 300)
             )
-            if shouldWriteDisk {
-                try squarePNG.write(to: outRoot.appendingPathComponent("\(folder)/10-mini-player-square.png"), options: .atomic)
-            }
-            let squareMetrics = try SnapshotRenderer.analyzePNGData(squarePNG)
+            let squareMetrics = try await analyzeAndPersistOffMain(
+                squarePNG,
+                shouldWriteDisk ? outRoot.appendingPathComponent("\(folder)/10-mini-player-square.png") : nil
+            )
             #expect(squareMetrics.isCompactSurfaceLegible, "\(folder) 10-mini-player-square failed compact legibility")
             if isDark {
                 #expect(squareMetrics.meanLuminance < 0.36)
@@ -1362,6 +1479,7 @@ struct CloudTuneUITests {
             }
 
             // 11-mini-player-strip.png (380×440)
+            await Task.yield()
             let stripVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
             stripVM.appearancePreference = mode
             stripVM.isShowingMiniPlayer = true
@@ -1375,10 +1493,10 @@ struct CloudTuneUITests {
                 isDark: isDark,
                 size: CGSize(width: 380, height: 440)
             )
-            if shouldWriteDisk {
-                try stripPNG.write(to: outRoot.appendingPathComponent("\(folder)/11-mini-player-strip.png"), options: .atomic)
-            }
-            let stripMetrics = try SnapshotRenderer.analyzePNGData(stripPNG)
+            let stripMetrics = try await analyzeAndPersistOffMain(
+                stripPNG,
+                shouldWriteDisk ? outRoot.appendingPathComponent("\(folder)/11-mini-player-strip.png") : nil
+            )
             #expect(stripMetrics.isCompactSurfaceLegible, "\(folder) 11-mini-player-strip failed compact legibility")
             if isDark {
                 #expect(stripMetrics.meanLuminance < 0.35)
@@ -1387,6 +1505,7 @@ struct CloudTuneUITests {
             }
 
             // Verify Apple Music Album Grid view mode legibility before switching to Album Stage
+            await Task.yield()
             let gridVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
             gridVM.appearancePreference = mode
             gridVM.libraryViewMode = .albums
@@ -1396,7 +1515,7 @@ struct CloudTuneUITests {
                 isDark: isDark,
                 size: CGSize(width: 1460, height: 930)
             )
-            let gridMetrics = try SnapshotRenderer.analyzePNGData(gridPNG)
+            let gridMetrics = try await analyzeAndPersistOffMain(gridPNG, nil)
             #expect(gridMetrics.isNonBlankAndLegible, "\(folder) albums grid failed legibility check")
             if isDark {
                 #expect(gridMetrics.meanLuminance < 0.35)
@@ -1405,6 +1524,7 @@ struct CloudTuneUITests {
             }
 
             // 12-album-stage-lyrics.png (1460×930)
+            await Task.yield()
             let stageVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
             stageVM.appearancePreference = mode
             stageVM.libraryViewMode = .albums
@@ -1416,10 +1536,10 @@ struct CloudTuneUITests {
                 isDark: isDark,
                 size: CGSize(width: 1460, height: 930)
             )
-            if shouldWriteDisk {
-                try stagePNG.write(to: outRoot.appendingPathComponent("\(folder)/12-album-stage-lyrics.png"), options: .atomic)
-            }
-            let stageMetrics = try SnapshotRenderer.analyzePNGData(stagePNG)
+            let stageMetrics = try await analyzeAndPersistOffMain(
+                stagePNG,
+                shouldWriteDisk ? outRoot.appendingPathComponent("\(folder)/12-album-stage-lyrics.png") : nil
+            )
             #expect(stageMetrics.isNonBlankAndLegible, "\(folder) 12-album-stage-lyrics failed legibility")
             if isDark {
                 #expect(stageMetrics.meanLuminance < 0.35)
@@ -1428,6 +1548,7 @@ struct CloudTuneUITests {
             }
 
             // 13-fullscreen-player.png (1460×930, dark fluid theater in both themes)
+            await Task.yield()
             let fullVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
             fullVM.appearancePreference = mode
             fullVM.isShowingFullScreenPlayer = true
@@ -1436,10 +1557,10 @@ struct CloudTuneUITests {
                 isDark: isDark,
                 size: CGSize(width: 1460, height: 930)
             )
-            if shouldWriteDisk {
-                try fullPNG.write(to: outRoot.appendingPathComponent("\(folder)/13-fullscreen-player.png"), options: .atomic)
-            }
-            let fullMetrics = try SnapshotRenderer.analyzePNGData(fullPNG)
+            let fullMetrics = try await analyzeAndPersistOffMain(
+                fullPNG,
+                shouldWriteDisk ? outRoot.appendingPathComponent("\(folder)/13-fullscreen-player.png") : nil
+            )
             #expect(fullMetrics.isNonBlankAndLegible, "\(folder) 13-fullscreen-player failed legibility")
             #expect(fullMetrics.meanLuminance < 0.35, "\(folder) 13-fullscreen-player must maintain dark theater contrast")
         }
@@ -1634,16 +1755,9 @@ struct CloudTuneUITests {
         #expect(restartVM.currentTrackId == restartTrackId)
         #expect(restartVM.timeline.currentTime == 0.0)
 
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         let localSilentWavURL = tempRoot.appendingPathComponent("silent.wav")
-        let wavHeader: [UInt8] = [
-            0x52, 0x49, 0x46, 0x46, 0x24, 0x02, 0x00, 0x00,
-            0x57, 0x41, 0x56, 0x45, 0x66, 0x6D, 0x74, 0x20,
-            0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
-            0x40, 0x1F, 0x00, 0x00, 0x80, 0x3E, 0x00, 0x00,
-            0x02, 0x00, 0x10, 0x00, 0x64, 0x61, 0x74, 0x61,
-            0x00, 0x02, 0x00, 0x00
-        ]
-        try (Data(wavHeader) + Data(repeating: 0, count: 512)).write(to: localSilentWavURL, options: .atomic)
+        try makeSilentWAVData().write(to: localSilentWavURL, options: .atomic)
         let localWavURLString = localSilentWavURL.absoluteString
 
         let folderTransport = ConfigurableMockCloudTransport { request in
@@ -1666,6 +1780,8 @@ struct CloudTuneUITests {
             userDefaults: isolatedDefaults,
             enableLiveObservers: false
         )
+        defer { vm.shutdownForTermination() }
+        vm.setVolume(0)
         vm.retryBaseDelayMs = 0
         await vm.completeEmbeddedWebLogin(
             callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=macv13")!,

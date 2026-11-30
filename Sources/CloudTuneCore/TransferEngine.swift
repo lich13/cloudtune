@@ -500,6 +500,10 @@ package actor TransferEngine {
         return inFlightCacheDownloads[cacheKey] != nil
     }
 
+    package var hasRunningExportTasks: Bool {
+        !runningTasks.isEmpty
+    }
+
     package nonisolated func cancelAllImmediate() {
         cancellationBag.cancelAll()
     }

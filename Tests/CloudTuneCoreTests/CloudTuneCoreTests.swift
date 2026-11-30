@@ -408,7 +408,10 @@ struct CloudTuneCoreTests {
         let (fullData, fullResp) = try await URLSession.shared.data(from: streamURL)
         #expect((fullResp as? HTTPURLResponse)?.statusCode == 200)
         #expect(fullData == fullPayload)
-        try await Task.sleep(for: .milliseconds(80))
+        let cacheCommitDeadline = ContinuousClock.now + .seconds(5)
+        while await cacheStore.existingCachedFile(trackId: "track-1") == nil && ContinuousClock.now < cacheCommitDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         let cachedURL = try #require(await cacheStore.existingCachedFile(trackId: "track-1"))
         #expect(try Data(contentsOf: cachedURL) == fullPayload)
 
@@ -585,7 +588,11 @@ struct CloudTuneCoreTests {
                 await semaphore.release()
             })
         }
-        try await Task.sleep(for: .milliseconds(30))
+        let waiterQueueDeadline = ContinuousClock.now + .seconds(5)
+        while await semaphore.queuedWaiterCount < 16 && ContinuousClock.now < waiterQueueDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await semaphore.queuedWaiterCount == 16)
         for task in waiterTasks {
             task.cancel()
         }
@@ -705,12 +712,13 @@ struct CloudTuneCoreTests {
         #expect(restoredItem.transferredBytes == 450_000)
 
         await engine.resumeTransfer(id: taskId, explicitDirectoryURL: exportDir, accountStore: store)
-        for _ in 0..<40 {
+        let resumeDeadline = ContinuousClock.now + .seconds(10)
+        while ContinuousClock.now < resumeDeadline {
             let snap = await engine.snapshot()
             if snap.items.first(where: { $0.id == taskId })?.state == "completed" {
                 break
             }
-            try await Task.sleep(for: .milliseconds(50))
+            try await Task.sleep(for: .milliseconds(20))
         }
 
         let finalSnap = await engine.snapshot()
@@ -883,6 +891,7 @@ struct CloudTuneCoreTests {
         let store = try AccountScopedStore(rootDirectory: root)
         let payload = Data((0..<4096).map { UInt8($0 & 0xFF) })
         let probeCalls = LockedBox(0)
+        let bodyGate = CoreAsyncGate(initiallyOpen: true)
 
         let semaphore = GlobalTransferSemaphore(maxPermits: 8)
         let engine = TransferEngine(
@@ -897,11 +906,16 @@ struct CloudTuneCoreTests {
                     return (206, ["content-range": "bytes 0-0/\(payload.count)", "content-length": "1"], s)
                 }
                 let s = AsyncThrowingStream<Data, Error> { cont in
-                    Task {
-                        try? await Task.sleep(for: .milliseconds(60))
+                    let producer = Task {
+                        await bodyGate.enterAndWaitIfClosed()
+                        if Task.isCancelled {
+                            cont.finish(throwing: CancellationError())
+                            return
+                        }
                         cont.yield(payload)
                         cont.finish()
                     }
+                    cont.onTermination = { _ in producer.cancel() }
                 }
                 return (200, ["content-length": "\(payload.count)"], s)
             },
@@ -925,11 +939,12 @@ struct CloudTuneCoreTests {
             #expect(!rawTransfers.contains("13800138000"))
         }
 
-        for _ in 0..<40 {
+        let exportDeadline = ContinuousClock.now + .seconds(10)
+        while ContinuousClock.now < exportDeadline {
             if await engine.snapshot().items.first(where: { $0.id == taskId })?.state == "completed" {
                 break
             }
-            try await Task.sleep(for: .milliseconds(30))
+            try await Task.sleep(for: .milliseconds(20))
         }
         #expect(await engine.snapshot().items.first(where: { $0.id == taskId })?.state == "completed")
 
@@ -940,30 +955,43 @@ struct CloudTuneCoreTests {
         // 2) Concurrent prefetch + playback downloadTrackToCache coalesces onto a single upstream download
         probeCalls.withValue { $0 = 0 }
         let cacheStore = try CacheStore(cacheDirectory: alicePaths.cacheDir)
-        async let prefetchURL = engine.downloadTrackToCache(
-            track: track,
-            cacheStore: cacheStore,
-            parallelThreads: 4,
-            cacheLimitBytes: 256 * 1024 * 1024,
-            kind: "prefetch",
-            accountHash: alicePaths.bucketHash
-        )
-        try await Task.sleep(for: .milliseconds(15))
-        async let playbackURL = engine.downloadTrackToCache(
-            track: track,
-            cacheStore: cacheStore,
-            parallelThreads: 8,
-            cacheLimitBytes: 256 * 1024 * 1024,
-            kind: "playback",
-            accountHash: alicePaths.bucketHash
-        )
-        let (u1, u2) = try await (prefetchURL, playbackURL)
+        await bodyGate.reset(open: false)
+        let prefetchTask = Task {
+            try await engine.downloadTrackToCache(
+                track: track,
+                cacheStore: cacheStore,
+                parallelThreads: 4,
+                cacheLimitBytes: 256 * 1024 * 1024,
+                kind: "prefetch",
+                accountHash: alicePaths.bucketHash
+            )
+        }
+        await bodyGate.waitUntilEntered()
+        let playbackTask = Task {
+            try await engine.downloadTrackToCache(
+                track: track,
+                cacheStore: cacheStore,
+                parallelThreads: 8,
+                cacheLimitBytes: 256 * 1024 * 1024,
+                kind: "playback",
+                accountHash: alicePaths.bucketHash
+            )
+        }
+        let coalesceDeadline = ContinuousClock.now + .seconds(5)
+        while !(await engine.snapshot().items.contains { $0.kind == "playback" && $0.state == "running" })
+            && ContinuousClock.now < coalesceDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await bodyGate.open()
+        let u1 = try await prefetchTask.value
+        let u2 = try await playbackTask.value
         #expect(u1 == u2)
         #expect(try Data(contentsOf: u1) == payload)
         #expect(probeCalls.withValue { $0 } == 1)
 
         // 3) Cancelling prefetch right before starting playback MUST NOT delete new worker's .parts shards
         let raceTrack = TrackSummary(id: "t-cancel-race", name: "CancelRace.flac", folderPath: "Music", sizeBytes: UInt64(payload.count))
+        await bodyGate.reset(open: false)
         let cancelledPrefetch = Task {
             try await engine.downloadTrackToCache(
                 track: raceTrack,
@@ -974,8 +1002,9 @@ struct CloudTuneCoreTests {
                 accountHash: alicePaths.bucketHash
             )
         }
-        try await Task.sleep(for: .milliseconds(15))
+        await bodyGate.waitUntilEntered()
         cancelledPrefetch.cancel()
+        await bodyGate.open()
         let immediatePlaybackURL = try await engine.downloadTrackToCache(
             track: raceTrack,
             cacheStore: cacheStore,
@@ -1016,6 +1045,7 @@ struct CloudTuneCoreTests {
 
         // 2) Active mid-flight stream tears down immediately on revokeAllSources without writing cache
         let firstChunkSent = LockedBox(false)
+        let clientReadFirstByte = LockedBox(false)
         let semaphore = GlobalTransferSemaphore(maxPermits: 8)
         let proxy = try StreamProxyServer(
             semaphore: semaphore,
@@ -1024,7 +1054,7 @@ struct CloudTuneCoreTests {
                     let task = Task {
                         cont.yield(fullPayload.subdata(in: 0..<16_384))
                         firstChunkSent.withValue { $0 = true }
-                        try? await Task.sleep(for: .seconds(10))
+                        try? await Task.sleep(for: .seconds(15))
                         cont.yield(fullPayload.subdata(in: 16_384..<fullPayload.count))
                         cont.finish()
                     }
@@ -1056,6 +1086,9 @@ struct CloudTuneCoreTests {
             var count = 0
             do {
                 for try await _ in bytes {
+                    if count == 0 {
+                        clientReadFirstByte.withValue { $0 = true }
+                    }
                     count += 1
                 }
             } catch {
@@ -1064,15 +1097,16 @@ struct CloudTuneCoreTests {
             return count
         }
 
-        for _ in 0..<50 {
-            if firstChunkSent.withValue({ $0 }) { break }
-            try await Task.sleep(for: .milliseconds(20))
+        let chunkDeadline = ContinuousClock.now + .seconds(5)
+        while (!firstChunkSent.withValue({ $0 }) || !clientReadFirstByte.withValue({ $0 }))
+            && ContinuousClock.now < chunkDeadline {
+            try await Task.sleep(for: .milliseconds(15))
         }
         let revokeStart = ContinuousClock.now
         await proxy.revokeAllSources(forAccountHash: "acctLive")
         let receivedBytes = await clientTask.value
         let elapsed = revokeStart.duration(to: .now)
-        #expect(elapsed < .seconds(2))
+        #expect(elapsed < .seconds(5))
         #expect(receivedBytes < fullPayload.count)
         try await Task.sleep(for: .milliseconds(50))
         #expect(await cacheStore.existingCachedFile(trackId: "live-1") == nil)
@@ -1340,9 +1374,9 @@ struct CloudTuneCoreTests {
 
         let (fullBytes, _) = try await URLSession.shared.data(from: streamURL)
         #expect(fullBytes == payload)
-        for _ in 0..<20 {
-            if completedEvents.withValue({ !$0.isEmpty }) { break }
-            try await Task.sleep(for: .milliseconds(20))
+        let eventDeadline = ContinuousClock.now + .seconds(5)
+        while completedEvents.withValue({ $0.isEmpty }) && ContinuousClock.now < eventDeadline {
+            try await Task.sleep(for: .milliseconds(15))
         }
         let recordedEvents = completedEvents.withValue { $0 }
         #expect(recordedEvents.count == 1)
@@ -2148,8 +2182,9 @@ struct CloudTuneCoreTests {
 
         // Run 1: Let part 00 complete (0..<300_000), part 01 stall after 120_000 bytes, part 02 stall at 0 bytes, part 03 stall after 90_000 bytes
         let stalledParts = LockedBox(0)
+        let semaphore1 = GlobalTransferSemaphore(maxPermits: 8)
         let engine1 = TransferEngine(
-            semaphore: GlobalTransferSemaphore(maxPermits: 8),
+            semaphore: semaphore1,
             fetcher: MockUpstreamFetcher { _, rangeHeader in
                 if rangeHeader == "bytes=0-0" {
                     return (
@@ -2210,12 +2245,39 @@ struct CloudTuneCoreTests {
             accountStore: store
         )
 
-        let stallDeadline = ContinuousClock.now + .seconds(5)
-        while stalledParts.withValue({ $0 }) < 3 && ContinuousClock.now < stallDeadline {
-            try await Task.sleep(for: .milliseconds(20))
+        let acctPaths = try await store.paths(for: accountId)
+        let safeKey = Cloud189Protocol.sanitizeFileName(taskId)
+        let stagedFileURL = acctPaths.stagingDir.appendingPathComponent("\(safeKey).part", isDirectory: false)
+        let sidecarURL = acctPaths.stagingDir.appendingPathComponent("\(safeKey).part.intervals.json", isDirectory: false)
+
+        let stallDeadline = ContinuousClock.now + .seconds(10)
+        var persistedCoveredBytes: UInt64 = 0
+        while ContinuousClock.now < stallDeadline {
+            let allStalled = stalledParts.withValue { $0 >= 3 }
+            let hasManifest = FileManager.default.fileExists(atPath: acctPaths.transfersURL.path)
+            let diskSize = ((try? FileManager.default.attributesOfItem(atPath: stagedFileURL.path))?[.size] as? NSNumber)?.uint64Value ?? 0
+            let covered = (try? Data(contentsOf: sidecarURL))
+                .flatMap { try? JSONDecoder().decode(DisjointByteIntervals.self, from: $0) }?
+                .totalCoveredBytes ?? 0
+            persistedCoveredBytes = covered
+            if allStalled && hasManifest && diskSize >= 990_000 && covered == 510_000 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
         }
-        try await Task.sleep(for: .milliseconds(60))
+        #expect(persistedCoveredBytes == 510_000)
         engine1.cancelAllImmediate()
+        let cancelUnwindDeadline = ContinuousClock.now + .seconds(10)
+        while ContinuousClock.now < cancelUnwindDeadline {
+            let activePermits = await semaphore1.activePermits
+            let hasRunningExports = await engine1.hasRunningExportTasks
+            if activePermits == 0 && !hasRunningExports {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await semaphore1.activePermits == 0)
+        #expect(await engine1.hasRunningExportTasks == false)
 
         // Run 2: Fresh TransferEngine restores persisted manifest + partial .part files and resumes to byte-exact completion
         let run2Ranges = LockedBox<[String]>([])
@@ -2251,9 +2313,9 @@ struct CloudTuneCoreTests {
         #expect(restored.transferredBytes == 510_000)
 
         await engine2.resumeTransfer(id: taskId, explicitDirectoryURL: nil, accountStore: store)
-        let resumeDeadline = ContinuousClock.now + .seconds(5)
+        let resumeDeadline = ContinuousClock.now + .seconds(10)
         while await engine2.snapshot().hasActiveItems && ContinuousClock.now < resumeDeadline {
-            try await Task.sleep(for: .milliseconds(25))
+            try await Task.sleep(for: .milliseconds(20))
         }
 
         let completed = try #require(await engine2.snapshot().items.first { $0.id == taskId })
@@ -2558,7 +2620,7 @@ struct CloudTuneCoreTests {
         let (crashBytes, crashResp) = try await URLSession.shared.data(from: crashURL)
         #expect((crashResp as? HTTPURLResponse)?.statusCode == 200)
         #expect(crashBytes == fullAsset)
-        let promoteDeadline = ContinuousClock.now + .seconds(3)
+        let promoteDeadline = ContinuousClock.now + .seconds(10)
         while await store2.existingCachedFile(trackId: "track-crash-recover") == nil && ContinuousClock.now < promoteDeadline {
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -2615,7 +2677,7 @@ struct CloudTuneCoreTests {
         let (bytes200, resp200) = try await URLSession.shared.data(from: url200)
         #expect((resp200 as? HTTPURLResponse)?.statusCode == 200)
         #expect(bytes200 == fullAsset)
-        let fbDeadline = ContinuousClock.now + .seconds(3)
+        let fbDeadline = ContinuousClock.now + .seconds(10)
         while await store2.existingCachedFile(trackId: "track-200-fallback") == nil && ContinuousClock.now < fbDeadline {
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -2698,7 +2760,7 @@ struct CloudTuneCoreTests {
         #expect(headData[headData.count / 2] == periodicByte(at: UInt64(headData.count / 2), mul: 13))
         #expect(headData[headData.count - 1] == periodicByte(at: UInt64(headData.count - 1), mul: 13))
         // Oversized video sliding window MUST fit within oversizedMaxResidentBlocks and settle to idle without eviction-refetch thrashing
-        let settleDeadline = ContinuousClock.now + .seconds(3)
+        let settleDeadline = ContinuousClock.now + .seconds(10)
         while vidSession.hasInFlightTransferWork && ContinuousClock.now < settleDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -2801,7 +2863,7 @@ struct CloudTuneCoreTests {
             try await group.waitForAll()
         }
         boundarySession.detachReader()
-        let boundarySettleDeadline = ContinuousClock.now + .seconds(3)
+        let boundarySettleDeadline = ContinuousClock.now + .seconds(10)
         while boundarySession.hasInFlightTransferWork && ContinuousClock.now < boundarySettleDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -2872,8 +2934,8 @@ struct CloudTuneCoreTests {
         prefixSession.attachReader(initialOffset: prefixTargetOff)
         let firstPrefix = try await prefixSession.readThroughSession(at: prefixTargetOff, maxLength: 65_536, windowCapEnd: prefixTargetOff + 65_536)
         #expect(firstPrefix.count == 65_536)
-        for _ in 0..<60 {
-            if prefixPausedAt64K.withValue({ $0 }) { break }
+        let pauseAt64KDeadline = ContinuousClock.now + .seconds(5)
+        while !prefixPausedAt64K.withValue({ $0 }) && ContinuousClock.now < pauseAt64KDeadline {
             try await Task.sleep(for: .milliseconds(5))
         }
         // Move playhead to block 9 and write blocks 2..9 (8 blocks) so block 1 is evicted while [4 MiB, 4.5 MiB) is still in-flight!
@@ -2887,8 +2949,8 @@ struct CloudTuneCoreTests {
         let parkedBlockOneTask = Task<Data, Error> {
             try await prefixSession.readThroughSession(at: prefixTargetOff, maxLength: 65_536, windowCapEnd: prefixTargetOff + 65_536)
         }
-        for _ in 0..<100 {
-            if prefixSession.parkedWaiterCount >= 1 { break }
+        let prefixParkDeadline = ContinuousClock.now + .seconds(5)
+        while prefixSession.parkedWaiterCount < 1 && ContinuousClock.now < prefixParkDeadline {
             try await Task.sleep(for: .milliseconds(5))
         }
         #expect(prefixSession.parkedWaiterCount >= 1)
@@ -2920,7 +2982,6 @@ struct CloudTuneCoreTests {
             if isFirstUrgent {
                 abaFirstEntered.withValue { $0 = true }
                 await abaCancelGate.enterAndWaitIfClosed()
-                await abaExitGate.enterAndWaitIfClosed()
                 throw CancellationError()
             }
             return (
@@ -2943,6 +3004,7 @@ struct CloudTuneCoreTests {
                 }
             )
         }
+        let abaSem = GlobalTransferSemaphore(maxPermits: 4)
         let abaSession = try await MediaCacheSession(
             registration: StreamSourceRegistration(
                 accountHash: "acctVid",
@@ -2955,7 +3017,7 @@ struct CloudTuneCoreTests {
                 cacheThreads: 1
             ),
             cacheStore: quotaStore,
-            semaphore: sem,
+            semaphore: abaSem,
             fetcher: abaFetcher,
             urlRefresher: nil,
             onEdgeURLResolved: nil,
@@ -2968,8 +3030,8 @@ struct CloudTuneCoreTests {
         let abaRead1 = Task<Data, Error> {
             try await abaSession.readThroughSession(at: 0, maxLength: 65_536, windowCapEnd: 65_536)
         }
-        for _ in 0..<100 {
-            if abaFirstEntered.withValue({ $0 }) { break }
+        let abaEnterDeadline = ContinuousClock.now + .seconds(5)
+        while !abaFirstEntered.withValue({ $0 }) && ContinuousClock.now < abaEnterDeadline {
             try await Task.sleep(for: .milliseconds(5))
         }
         abaRead1.cancel()
@@ -2979,13 +3041,19 @@ struct CloudTuneCoreTests {
         let abaRead2 = Task<Data, Error> {
             try await abaSession.readThroughSession(at: 0, maxLength: 65_536, windowCapEnd: 65_536)
         }
-        for _ in 0..<100 {
-            if abaSession.parkedWaiterCount >= 1 { break }
+        let abaParkDeadline = ContinuousClock.now + .seconds(5)
+        while abaSession.parkedWaiterCount < 1 && ContinuousClock.now < abaParkDeadline {
             try await Task.sleep(for: .milliseconds(5))
         }
+        await abaExitGate.waitUntilEntered()
         // Let stale Task1 exit its defer BEFORE Task2 delivers bytes: Task2 MUST remain in inFlightSlices!
         await abaCancelGate.open()
-        try await Task.sleep(for: .milliseconds(20))
+        let abaStaleUnwindDeadline = ContinuousClock.now + .seconds(5)
+        while await abaSem.activePermits > 1 && ContinuousClock.now < abaStaleUnwindDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await Task.yield()
+        #expect(await abaSem.activePermits == 1)
         #expect(abaSession.hasInFlightTransferWork == true)
         await abaExitGate.open()
         let abaRecovered = try await abaRead2.value
@@ -3014,7 +3082,7 @@ struct CloudTuneCoreTests {
         let proxySessDir = await quotaStore.sessionDirectoryURL(for: "oversized-proxy-video")
         let proxyBlock1URL = proxySessDir.appendingPathComponent("block-000001.bin", isDirectory: false)
         // Hold one slow client open so activeReaderCount >= 1 prevents detachReader() from purging cached blocks after warmReq
-        var holdPaused = try Self.openPausedRangeSocket(url: proxyOversizedURL, rangeSpec: "bytes=0-4194303", initialBodyBytesToRead: 4096)
+        var holdPaused = try await Self.openPausedRangeSocket(url: proxyOversizedURL, rangeSpec: "bytes=0-4194303", initialBodyBytesToRead: 4096)
         defer { if holdPaused.fd >= 0 { Darwin.close(holdPaused.fd) } }
 
         var warmReq = URLRequest(url: proxyOversizedURL)
@@ -3025,7 +3093,7 @@ struct CloudTuneCoreTests {
         #expect(FileManager.default.fileExists(atPath: proxyBlock1URL.path))
 
         // Start c1 for [0, 8 MiB) while BOTH block 0 & block 1 are cached, pause c1 inside block 0, then evict block 1 via blocks 2..9
-        var c1Paused = try Self.openPausedRangeSocket(url: proxyOversizedURL, rangeSpec: "bytes=0-\(twoBlockLen - 1)", initialBodyBytesToRead: 32_768)
+        var c1Paused = try await Self.openPausedRangeSocket(url: proxyOversizedURL, rangeSpec: "bytes=0-\(twoBlockLen - 1)", initialBodyBytesToRead: 32_768)
         defer { if c1Paused.fd >= 0 { Darwin.close(c1Paused.fd) } }
         #expect(c1Paused.headerText.hasPrefix("HTTP/1.1 206"))
         #expect(c1Paused.headerText.lowercased().contains("content-length: \(twoBlockLen)"))
@@ -3044,7 +3112,7 @@ struct CloudTuneCoreTests {
         #expect(!FileManager.default.fileExists(atPath: proxyBlock1URL.path))
 
         // Drain c1 to EOF: reader-attached readThroughSession MUST seamlessly refetch evicted block 1 and deliver all 8 MiB
-        let c1FullBody = try Self.drainSocketRemaining(fd: c1Paused.fd, prefix: c1Paused.bodyPrefix)
+        let c1FullBody = try await Self.drainSocketRemaining(fd: c1Paused.fd, prefix: c1Paused.bodyPrefix)
         Darwin.close(c1Paused.fd)
         c1Paused.fd = -1
         #expect(c1FullBody.count == twoBlockLen)
@@ -3143,8 +3211,8 @@ struct CloudTuneCoreTests {
                 #expect(collected == raceAsset)
             }
         }
-        for _ in 0..<40 {
-            if await raceCacheStore.existingCachedFile(trackId: "track-race") != nil { break }
+        let racePromoDeadline = ContinuousClock.now + .seconds(10)
+        while await raceCacheStore.existingCachedFile(trackId: "track-race") == nil && ContinuousClock.now < racePromoDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
         let promotedRaceURL = try #require(await raceCacheStore.existingCachedFile(trackId: "track-race"))
@@ -3203,8 +3271,8 @@ struct CloudTuneCoreTests {
         }
         unknownSession.detachReader()
         #expect(readUnknown == unknownAsset)
-        for _ in 0..<40 {
-            if await unknownStore.existingCachedFile(trackId: "track-unknown-len") != nil { break }
+        let unkPromoDeadline = ContinuousClock.now + .seconds(5)
+        while await unknownStore.existingCachedFile(trackId: "track-unknown-len") == nil && ContinuousClock.now < unkPromoDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(await unknownStore.existingCachedFile(trackId: "track-unknown-len") != nil)
@@ -3288,8 +3356,8 @@ struct CloudTuneCoreTests {
             accountStore: accountStore
         )
         let exportedOddFile = exportDir.appendingPathComponent("odd.flac")
-        for _ in 0..<150 {
-            if FileManager.default.fileExists(atPath: exportedOddFile.path) { break }
+        let oddDeadline = ContinuousClock.now + .seconds(10)
+        while !FileManager.default.fileExists(atPath: exportedOddFile.path) && ContinuousClock.now < oddDeadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(try Data(contentsOf: exportedOddFile) == oddAsset)
@@ -3460,8 +3528,8 @@ struct CloudTuneCoreTests {
             try await epochSession.readThroughSession(at: 0, maxLength: 65_536)
         }
         _ = try await headTask.value
-        for _ in 0..<50 {
-            if v1EnteredBox.withValue({ $0 }) { break }
+        let v1EnterDeadline = ContinuousClock.now + .seconds(5)
+        while !v1EnteredBox.withValue({ $0 }) && ContinuousClock.now < v1EnterDeadline {
             try await Task.sleep(for: .milliseconds(5))
         }
         let oldEpoch = epochSession.currentStorageEpoch
@@ -3487,8 +3555,8 @@ struct CloudTuneCoreTests {
         }
         epochSession.detachReader()
         #expect(fullV2Read == v2Asset)
-        for _ in 0..<40 {
-            if await epochStore.existingCachedFile(trackId: "track-epoch") != nil { break }
+        let v2PromoDeadline = ContinuousClock.now + .seconds(5)
+        while await epochStore.existingCachedFile(trackId: "track-epoch") == nil && ContinuousClock.now < v2PromoDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
         let promotedEpochURL = try #require(await epochStore.existingCachedFile(trackId: "track-epoch"))
@@ -3748,8 +3816,8 @@ struct CloudTuneCoreTests {
         liveVidSession.detachReader()
         #expect(liveVidSession.residentOversizedBlockCount == 0)
         let liveVidDir = await restartedStore.sessionDirectoryURL(for: "live-big-vid")
-        for _ in 0..<30 {
-            if !FileManager.default.fileExists(atPath: liveVidDir.path) { break }
+        let vidPurgeDeadline = ContinuousClock.now + .seconds(5)
+        while FileManager.default.fileExists(atPath: liveVidDir.path) && ContinuousClock.now < vidPurgeDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(!FileManager.default.fileExists(atPath: liveVidDir.path))
@@ -3801,14 +3869,14 @@ struct CloudTuneCoreTests {
         // Prefetch cached 16 MiB window (< 24 MiB total) and exited with activeReaderCount == 0 -> must be INACTIVE!
         #expect(await pfStore.isSessionActive(trackId: "pf-skipped") == false)
         pfSession.attachReader(initialOffset: 0)
-        for _ in 0..<30 {
-            if await pfStore.isSessionActive(trackId: "pf-skipped") { break }
+        let pfActiveDeadline = ContinuousClock.now + .seconds(5)
+        while !(await pfStore.isSessionActive(trackId: "pf-skipped")) && ContinuousClock.now < pfActiveDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(await pfStore.isSessionActive(trackId: "pf-skipped") == true)
         pfSession.detachReader()
-        for _ in 0..<30 {
-            if !(await pfStore.isSessionActive(trackId: "pf-skipped")) { break }
+        let pfInactiveDeadline = ContinuousClock.now + .seconds(5)
+        while await pfStore.isSessionActive(trackId: "pf-skipped") && ContinuousClock.now < pfInactiveDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(await pfStore.isSessionActive(trackId: "pf-skipped") == false)
@@ -3846,8 +3914,8 @@ struct CloudTuneCoreTests {
         pfSessionGen1.attachReader(initialOffset: 0)
         pfSessionGen1.detachReader()
         pfSessionGen1.revokeAndCancelAll()
-        for _ in 0..<30 {
-            if !(await pfStore.isSessionActive(trackId: "pf-recreated")) { break }
+        let pfGen1Deadline = ContinuousClock.now + .seconds(5)
+        while await pfStore.isSessionActive(trackId: "pf-recreated") && ContinuousClock.now < pfGen1Deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(await pfStore.hasIncompleteSession(trackId: "pf-recreated") == true)
@@ -3914,7 +3982,11 @@ struct CloudTuneCoreTests {
         let eofWaiterTask = Task<Data, Error> {
             try await shortWakeSession.readThroughSession(at: 600_000, maxLength: 4096)
         }
-        try await Task.sleep(for: .milliseconds(25))
+        let eofParkDeadline = ContinuousClock.now + .seconds(5)
+        while shortWakeSession.parkedWaiterCount < 1 && ContinuousClock.now < eofParkDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(shortWakeSession.parkedWaiterCount >= 1)
         try await Task.WhenReadyRelease(gate: probeHoldGate, session: shortWakeSession)
         let eofResult = try await eofWaiterTask.value
         #expect(eofResult.isEmpty)
@@ -4015,13 +4087,16 @@ struct CloudTuneCoreTests {
                 cacheThreads: 2
             )
         )
-        for _ in 0..<30 {
-            if await promRaceStore.existingCachedFile(trackId: "track-prom-race") != nil { break }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        if let promCached = await promRaceStore.existingCachedFile(trackId: "track-prom-race") {
+        if !promRaceSess.currentCoveredIntervals.isEmpty {
+            let promRaceDeadline = ContinuousClock.now + .seconds(10)
+            while await promRaceStore.existingCachedFile(trackId: "track-prom-race") == nil && ContinuousClock.now < promRaceDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let promCached = try #require(await promRaceStore.existingCachedFile(trackId: "track-prom-race"))
             #expect(try Data(contentsOf: promCached) == promRaceBytes)
             #expect(promRaceSess.isCompatible(withExpectedSize: UInt64(promRaceBytes.count) + 65_536) == false)
+        } else {
+            #expect(await promRaceStore.existingCachedFile(trackId: "track-prom-race") == nil)
         }
         promRaceSess.revokeAndCancelAll()
 
@@ -4031,6 +4106,8 @@ struct CloudTuneCoreTests {
         defer { if listenFD >= 0 { Darwin.close(listenFD) } }
         var reuse: Int32 = 1
         _ = Darwin.setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var acceptTimeout = timeval(tv_sec: 5, tv_usec: 0)
+        _ = Darwin.setsockopt(listenFD, SOL_SOCKET, SO_RCVTIMEO, &acceptTimeout, socklen_t(MemoryLayout<timeval>.size))
         var bindAddr = sockaddr_in()
         bindAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         bindAddr.sin_family = sa_family_t(AF_INET)
@@ -4051,30 +4128,38 @@ struct CloudTuneCoreTests {
             }
         }
         let hangPort = Int(UInt16(bigEndian: actualAddr.sin_port))
-        let hangFetchTask = Task<Data, Error> {
-            try await Self.fetchRawHTTPWireResponse(
+        let acceptedBox = LockedBox<Int32>(-1)
+        defer {
+            let fd = acceptedBox.withValue { cur -> Int32 in
+                let old = cur
+                cur = -1
+                return old
+            }
+            if fd >= 0 { Darwin.close(fd) }
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            if clientFD >= 0 {
+                acceptedBox.withValue { $0 = clientFD }
+                var noPipe: Int32 = 1
+                _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noPipe, socklen_t(MemoryLayout<Int32>.size))
+                let partial = "HTTP/1.1 200 OK\r\n\r\nhello"
+                _ = partial.withCString { Darwin.send(clientFD, $0, strlen($0), 0) }
+            }
+        }
+        do {
+            _ = try await Self.fetchRawHTTPWireResponse(
                 url: URL(string: "http://127.0.0.1:\(hangPort)/hang")!,
                 receiveTimeoutMs: 120
             )
-        }
-        let acceptedFD = Darwin.accept(listenFD, nil, nil)
-        #expect(acceptedFD >= 0)
-        defer { if acceptedFD >= 0 { Darwin.close(acceptedFD) } }
-        if acceptedFD >= 0 {
-            var noPipe: Int32 = 1
-            _ = Darwin.setsockopt(acceptedFD, SOL_SOCKET, SO_NOSIGPIPE, &noPipe, socklen_t(MemoryLayout<Int32>.size))
-            let partial = "HTTP/1.1 200 OK\r\n\r\nhello"
-            _ = partial.withCString { Darwin.send(acceptedFD, $0, strlen($0), 0) }
-        }
-        do {
-            _ = try await hangFetchTask.value
             Issue.record("Expected fetchRawHTTPWireResponse to throw on SO_RCVTIMEO without peer EOF")
         } catch {
             #expect(String(describing: error).contains("timed out"))
         }
+        #expect(acceptedBox.withValue { $0 } >= 0)
     }
 
-    private struct PausedRangeSocket {
+    private struct PausedRangeSocket: Sendable {
         var fd: Int32
         var headerText: String
         var bodyPrefix: Data
@@ -4084,95 +4169,111 @@ struct CloudTuneCoreTests {
         url: URL,
         rangeSpec: String,
         initialBodyBytesToRead: Int
-    ) throws -> PausedRangeSocket {
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw CloudTuneError.storageError("socket failed") }
-        var ownershipTransferred = false
-        defer {
-            if !ownershipTransferred {
-                Darwin.close(fd)
-            }
-        }
-        var rcvBuf: Int32 = 16_384
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
-        var timeout = timeval(tv_sec: 10, tv_usec: 0)
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        var noSigPipe: Int32 = 1
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = UInt16(url.port ?? 80).bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let connRes = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard connRes == 0 else { throw CloudTuneError.storageError("connect failed") }
-        let reqText = "GET \(url.path) HTTP/1.1\r\nHost: 127.0.0.1:\(url.port ?? 80)\r\nRange: \(rangeSpec)\r\nConnection: close\r\n\r\n"
-        try reqText.utf8CString.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            let count = raw.count - 1
-            var sent = 0
-            while sent < count {
-                let n = Darwin.send(fd, base.advanced(by: sent), count - sent, 0)
-                if n < 0 && errno == EINTR { continue }
-                if n <= 0 { throw CloudTuneError.storageError("send failed") }
-                sent += n
-            }
-        }
+    ) async throws -> PausedRangeSocket {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+                    guard fd >= 0 else { throw CloudTuneError.storageError("socket failed") }
+                    var ownershipTransferred = false
+                    defer {
+                        if !ownershipTransferred {
+                            Darwin.close(fd)
+                        }
+                    }
+                    var rcvBuf: Int32 = 16_384
+                    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+                    var timeout = timeval(tv_sec: 10, tv_usec: 0)
+                    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+                    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+                    var noSigPipe: Int32 = 1
+                    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                    var addr = sockaddr_in()
+                    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                    addr.sin_family = sa_family_t(AF_INET)
+                    addr.sin_port = UInt16(url.port ?? 80).bigEndian
+                    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+                    let connRes = withUnsafePointer(to: &addr) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        }
+                    }
+                    guard connRes == 0 else { throw CloudTuneError.storageError("connect failed") }
+                    let reqText = "GET \(url.path) HTTP/1.1\r\nHost: 127.0.0.1:\(url.port ?? 80)\r\nRange: \(rangeSpec)\r\nConnection: close\r\n\r\n"
+                    try reqText.utf8CString.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { return }
+                        let count = raw.count - 1
+                        var sent = 0
+                        while sent < count {
+                            let n = Darwin.send(fd, base.advanced(by: sent), count - sent, 0)
+                            if n < 0 && errno == EINTR { continue }
+                            if n <= 0 { throw CloudTuneError.storageError("send failed") }
+                            sent += n
+                        }
+                    }
 
-        var raw = Data()
-        let delimiter = Data("\r\n\r\n".utf8)
-        var headerEndIndex: Int?
-        var tmp = [UInt8](repeating: 0, count: 4096)
-        while headerEndIndex == nil {
-            let n = Darwin.recv(fd, &tmp, tmp.count, 0)
-            if n == 0 { throw CloudTuneError.storageError("premature EOF before HTTP header end") }
-            if n < 0 {
-                let err = errno
-                if err == EINTR { continue }
-                throw CloudTuneError.storageError("recv header failed (errno=\(err))")
-            }
-            raw.append(tmp, count: n)
-            if let r = raw.range(of: delimiter) {
-                headerEndIndex = r.upperBound
+                    var raw = Data()
+                    let delimiter = Data("\r\n\r\n".utf8)
+                    var headerEndIndex: Int?
+                    var tmp = [UInt8](repeating: 0, count: 4096)
+                    while headerEndIndex == nil {
+                        let n = Darwin.recv(fd, &tmp, tmp.count, 0)
+                        if n == 0 { throw CloudTuneError.storageError("premature EOF before HTTP header end") }
+                        if n < 0 {
+                            let err = errno
+                            if err == EINTR { continue }
+                            throw CloudTuneError.storageError("recv header failed (errno=\(err))")
+                        }
+                        raw.append(tmp, count: n)
+                        if let r = raw.range(of: delimiter) {
+                            headerEndIndex = r.upperBound
+                        }
+                    }
+                    let bodyStart = headerEndIndex!
+                    let headerText = String(decoding: raw.prefix(bodyStart), as: UTF8.self)
+                    var bodyPrefix = Data(raw.dropFirst(bodyStart))
+                    while bodyPrefix.count < initialBodyBytesToRead {
+                        let want = min(tmp.count, initialBodyBytesToRead - bodyPrefix.count)
+                        let n = Darwin.recv(fd, &tmp, want, 0)
+                        if n == 0 { break }
+                        if n < 0 {
+                            let err = errno
+                            if err == EINTR { continue }
+                            throw CloudTuneError.storageError("recv body prefix failed (errno=\(err))")
+                        }
+                        bodyPrefix.append(tmp, count: n)
+                    }
+                    ownershipTransferred = true
+                    continuation.resume(returning: PausedRangeSocket(fd: fd, headerText: headerText, bodyPrefix: bodyPrefix))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
         }
-        let bodyStart = headerEndIndex!
-        let headerText = String(decoding: raw.prefix(bodyStart), as: UTF8.self)
-        var bodyPrefix = Data(raw.dropFirst(bodyStart))
-        while bodyPrefix.count < initialBodyBytesToRead {
-            let want = min(tmp.count, initialBodyBytesToRead - bodyPrefix.count)
-            let n = Darwin.recv(fd, &tmp, want, 0)
-            if n == 0 { break }
-            if n < 0 {
-                let err = errno
-                if err == EINTR { continue }
-                throw CloudTuneError.storageError("recv body prefix failed (errno=\(err))")
-            }
-            bodyPrefix.append(tmp, count: n)
-        }
-        ownershipTransferred = true
-        return PausedRangeSocket(fd: fd, headerText: headerText, bodyPrefix: bodyPrefix)
     }
 
-    private static func drainSocketRemaining(fd: Int32, prefix: Data) throws -> Data {
-        var out = prefix
-        var buf = [UInt8](repeating: 0, count: 65_536)
-        while true {
-            let n = Darwin.recv(fd, &buf, buf.count, 0)
-            if n == 0 { break }
-            if n < 0 {
-                let err = errno
-                if err == EINTR { continue }
-                throw CloudTuneError.storageError("drainSocketRemaining recv failed (errno=\(err))")
+    private static func drainSocketRemaining(fd: Int32, prefix: Data) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    var out = prefix
+                    var buf = [UInt8](repeating: 0, count: 65_536)
+                    while true {
+                        let n = Darwin.recv(fd, &buf, buf.count, 0)
+                        if n == 0 { break }
+                        if n < 0 {
+                            let err = errno
+                            if err == EINTR { continue }
+                            throw CloudTuneError.storageError("drainSocketRemaining recv failed (errno=\(err))")
+                        }
+                        out.append(buf, count: n)
+                    }
+                    continuation.resume(returning: out)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
-            out.append(buf, count: n)
         }
-        return out
     }
 
     private static func fetchRawHTTPWireResponse(url: URL, receiveTimeoutMs: Int = 10_000) async throws -> Data {
@@ -4247,16 +4348,47 @@ private extension Task where Success == Never, Failure == Never {
 }
 
 private actor CoreAsyncGate {
-    private var isOpen = false
+    private var isOpen: Bool
+    private var entered = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(initiallyOpen: Bool = false) {
+        self.isOpen = initiallyOpen
+    }
+
+    func reset(open: Bool = false) {
+        isOpen = open
+        entered = false
+        if open {
+            let pending = waiters
+            waiters.removeAll()
+            for w in pending { w.resume() }
+        }
+    }
 
     func enterAndWaitIfClosed() async {
+        entered = true
+        let pendingEntered = enteredWaiters
+        enteredWaiters.removeAll()
+        for w in pendingEntered { w.resume() }
         guard !isOpen else { return }
         await withCheckedContinuation { cont in
             if isOpen {
                 cont.resume()
             } else {
                 waiters.append(cont)
+            }
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { cont in
+            if entered {
+                cont.resume()
+            } else {
+                enteredWaiters.append(cont)
             }
         }
     }

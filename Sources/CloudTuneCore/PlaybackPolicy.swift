@@ -31,6 +31,7 @@ package actor GlobalTransferSemaphore {
     package private(set) var activeUrgentPermits: Int = 0
     package private(set) var activeNonUrgentPermits: Int = 0
     package private(set) var peakObservedPermits: Int = 0
+    package var queuedWaiterCount: Int { waiters.count }
     private var waiters: [Waiter] = []
     private var promotedOwners: [String: TransferPriority] = [:]
     private var lastDispatchedOwnerByPriority: [TransferPriority: String] = [:]

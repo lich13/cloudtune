@@ -406,9 +406,13 @@ jobs:
             if grep -qi "release not found" "${view_err_file}"; then
               gh release create "${TAG_NAME}" release-assets/* \
                 --repo "${GITHUB_REPOSITORY}" \
+                --draft \
                 --verify-tag \
                 --title "CloudTune ${VERSION}" \
                 --generate-notes
+              gh release edit "${TAG_NAME}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --draft=false
             else
               cat "${view_err_file}" >&2
               exit 1

@@ -106,10 +106,13 @@ class MediaCacheSession(
     private var lastWorkerError: Throwable? = null
 
     private val inFlightSlices = HashMap<ByteInterval, Job>()
+    private val inFlightSliceTokens = HashMap<ByteInterval, Long>()
     private val pendingWindowSlices = ArrayDeque<ByteInterval>()
     private val activeWindowWorkers = HashMap<Int, Job>()
     private var nextWindowWorkerId: Int = 0
+    private var nextWorkerToken: Long = 0L
     private var sequentialFallbackJob: Job? = null
+    private var sequentialFallbackToken: Long = 0L
     private var tailWarmupScheduled: Boolean = false
     private var inFlightRefresh: Pair<String, CompletableDeferred<String>>? = null
 
@@ -213,6 +216,7 @@ class MediaCacheSession(
     val usesOversizedBlockPool: Boolean get() = synchronized(lock) { isOversizedBlockPool }
     val hasActiveActivity: Boolean get() = synchronized(lock) { !isRevoked && (activeReaderCount > 0 || isPrefetching) }
     val residentOversizedBlockCount: Int get() = synchronized(lock) { residentBlockAccessSeq.size }
+    internal val parkedWaiterCount: Int get() = synchronized(lock) { coroutineWaiters.size }
     val hasInFlightTransferWork: Boolean
         get() = synchronized(lock) {
             inFlightSlices.isNotEmpty() || activeWindowWorkers.isNotEmpty() || sequentialFallbackJob != null
@@ -337,10 +341,12 @@ class MediaCacheSession(
                 pendingWindowSlices.clear()
                 jobsToCancel.addAll(inFlightSlices.values)
                 inFlightSlices.clear()
+                inFlightSliceTokens.clear()
                 jobsToCancel.addAll(activeWindowWorkers.values)
                 activeWindowWorkers.clear()
                 sequentialFallbackJob?.let { jobsToCancel.add(it) }
                 sequentialFallbackJob = null
+                sequentialFallbackToken = 0L
                 waitersToWake.addAll(coroutineWaiters.values)
                 coroutineWaiters.clear()
 
@@ -430,10 +436,12 @@ class MediaCacheSession(
                 pendingWindowSlices.clear()
                 cancelled.addAll(inFlightSlices.values)
                 inFlightSlices.clear()
+                inFlightSliceTokens.clear()
                 cancelled.addAll(activeWindowWorkers.values)
                 activeWindowWorkers.clear()
                 sequentialFallbackJob?.let { cancelled.add(it) }
                 sequentialFallbackJob = null
+                sequentialFallbackToken = 0L
                 mutationSeq += 1L
                 lock.notifyAll()
                 true
@@ -469,11 +477,13 @@ class MediaCacheSession(
             coroutineWaiters.clear()
             jobsToCancel.addAll(inFlightSlices.values)
             inFlightSlices.clear()
+            inFlightSliceTokens.clear()
             jobsToCancel.addAll(activeWindowWorkers.values)
             activeWindowWorkers.clear()
             pendingWindowSlices.clear()
             sequentialFallbackJob?.let { jobsToCancel.add(it) }
             sequentialFallbackJob = null
+            sequentialFallbackToken = 0L
             earlyJob = earlyMetadataJob
             earlyMetadataJob = null
             clearStatus = didPublishRunningStatus
@@ -625,8 +635,10 @@ class MediaCacheSession(
             activeWindowWorkers.clear()
             jobsToCancel.addAll(inFlightSlices.values)
             inFlightSlices.clear()
+            inFlightSliceTokens.clear()
             sequentialFallbackJob?.let { jobsToCancel.add(it) }
             sequentialFallbackJob = null
+            sequentialFallbackToken = 0L
             if (didPublishRunningStatus) {
                 didPublishRunningStatus = false
                 clearStatus = true
@@ -713,8 +725,10 @@ class MediaCacheSession(
                     activeWindowWorkers.clear()
                     jobsToCancel.addAll(inFlightSlices.values)
                     inFlightSlices.clear()
+                    inFlightSliceTokens.clear()
                     sequentialFallbackJob?.let { jobsToCancel.add(it) }
                     sequentialFallbackJob = null
+                    sequentialFallbackToken = 0L
                     if (didPublishRunningStatus) {
                         didPublishRunningStatus = false
                         clearStatus = true
@@ -1258,18 +1272,17 @@ class MediaCacheSession(
     }
 
     private fun scheduleEarlyMetadataEvaluation() {
-        val shouldStart = synchronized(lock) {
-            if (earlyMetadataComplete || isRevoked) return@synchronized false
+        val jobToStart: Job? = synchronized(lock) {
+            if (earlyMetadataComplete || isRevoked) return@synchronized null
             pendingEarlyMetadataEval = true
-            earlyMetadataJob == null
-        }
-        if (!shouldStart) return
-        val job = scope.launch {
-            runEarlyMetadataLoop()
-        }
-        synchronized(lock) {
+            if (earlyMetadataJob != null) return@synchronized null
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                runEarlyMetadataLoop()
+            }
             earlyMetadataJob = job
+            job
         }
+        jobToStart?.start()
     }
 
     private fun runEarlyMetadataLoop() {
@@ -1879,9 +1892,12 @@ class MediaCacheSession(
             val covered = inFlightSlices.keys.any { it.start <= firstMissing.start && it.endExclusive > firstMissing.start }
             if (covered) return@synchronized null
             pendingWindowSlices.removeAll { it.start >= firstMissing.start && it.endExclusive <= firstMissing.endExclusive }
+            nextWorkerToken += 1L
+            val token = nextWorkerToken
             val job = scope.launch(start = CoroutineStart.LAZY) {
-                runRangeSlice(firstMissing, TransferPriority.URGENT_PLAYBACK, removeOnExit = true)
+                runRangeSlice(firstMissing, TransferPriority.URGENT_PLAYBACK, sliceToken = token, removeOnExit = true)
             }
+            inFlightSliceTokens[firstMissing] = token
             inFlightSlices[firstMissing] = job
             job
         }
@@ -1903,9 +1919,12 @@ class MediaCacheSession(
                 if (!intervals.contains(tailStart, total)) {
                     val lastSpan = intervals.missingRanges(tailStart, total).lastOrNull()
                     if (lastSpan != null && inFlightSlices.keys.none { it.start <= lastSpan.start && it.endExclusive >= lastSpan.endExclusive }) {
+                        nextWorkerToken += 1L
+                        val token = nextWorkerToken
                         val tailJob = scope.launch(start = CoroutineStart.LAZY) {
-                            runRangeSlice(lastSpan, TransferPriority.URGENT_PLAYBACK, removeOnExit = true)
+                            runRangeSlice(lastSpan, TransferPriority.URGENT_PLAYBACK, sliceToken = token, removeOnExit = true)
                         }
+                        inFlightSliceTokens[lastSpan] = token
                         inFlightSlices[lastSpan] = tailJob
                         jobsToStart.add(tailJob)
                     }
@@ -1969,7 +1988,7 @@ class MediaCacheSession(
     private suspend fun runWindowWorkerLoop(workerId: Int, defaultPriority: TransferPriority) {
         try {
             while (true) {
-                val claimed: Pair<ByteInterval, TransferPriority>? = synchronized(lock) {
+                val claimed: Triple<ByteInterval, TransferPriority, Long>? = synchronized(lock) {
                     if (isRevoked || isPromoted || supportsRange != true) return@synchronized null
                     if (activeReaderCount <= 0 && !isPrefetching) {
                         pendingWindowSlices.clear()
@@ -1980,13 +1999,16 @@ class MediaCacheSession(
                         val next = pendingWindowSlices.removeFirst()
                         if (intervals.contains(next.start, next.endExclusive)) continue
                         val prio = if (activeReaderCount > 0) TransferPriority.ACTIVE_STREAM_WINDOW else defaultPriority
+                        nextWorkerToken += 1L
+                        val token = nextWorkerToken
+                        inFlightSliceTokens[next] = token
                         inFlightSlices[next] = selfJob
-                        return@synchronized next to prio
+                        return@synchronized Triple(next, prio, token)
                     }
                     null
                 }
-                val (slice, prio) = claimed ?: break
-                runRangeSlice(slice, prio, removeOnExit = true)
+                val (slice, prio, token) = claimed ?: break
+                runRangeSlice(slice, prio, sliceToken = token, removeOnExit = true)
                 val head = synchronized(lock) { if (activeReaderCount > 0) playheadOffset else -1L }
                 if (head >= 0L) {
                     scheduleSlidingWindowIfNeeded(head, null)
@@ -2012,6 +2034,7 @@ class MediaCacheSession(
     private suspend fun runRangeSlice(
         slice: ByteInterval,
         priority: TransferPriority,
+        sliceToken: Long,
         removeOnExit: Boolean
     ) {
         val buf = ByteArray(65_536)
@@ -2140,6 +2163,8 @@ class MediaCacheSession(
                 var clearStatus = false
                 var headForWindowRefill = -1L
                 synchronized(lock) {
+                    if (inFlightSliceTokens[slice] != sliceToken) return@synchronized
+                    inFlightSliceTokens.remove(slice)
                     inFlightSlices.remove(slice)
                     if (priority == TransferPriority.URGENT_PLAYBACK &&
                         !isRevoked && !isPromoted && supportsRange == true && (activeReaderCount > 0 || isPrefetching)
@@ -2242,16 +2267,19 @@ class MediaCacheSession(
     private fun ensureSequentialFallbackRunning() {
         val jobToStart: Job? = synchronized(lock) {
             if (isRevoked || isPromoted || sequentialFallbackJob != null) return@synchronized null
+            nextWorkerToken += 1L
+            val token = nextWorkerToken
             val job = scope.launch(start = CoroutineStart.LAZY) {
-                runSequentialFallback()
+                runSequentialFallback(token)
             }
+            sequentialFallbackToken = token
             sequentialFallbackJob = job
             job
         }
         jobToStart?.start()
     }
 
-    private suspend fun runSequentialFallback() {
+    private suspend fun runSequentialFallback(fallbackToken: Long) {
         var heldPermit: TransferPriority? = null
         val buf = ByteArray(65_536)
         try {
@@ -2297,13 +2325,16 @@ class MediaCacheSession(
             var waitersToFail: List<CoroutineWaiter> = emptyList()
             var failErr: Throwable? = null
             synchronized(lock) {
-                sequentialFallbackJob = null
-                if (lastWorkerError != null) {
-                    failErr = lastWorkerError
-                    waitersToFail = coroutineWaiters.values.toList()
-                    coroutineWaiters.clear()
+                if (sequentialFallbackToken == fallbackToken) {
+                    sequentialFallbackToken = 0L
+                    sequentialFallbackJob = null
+                    if (lastWorkerError != null) {
+                        failErr = lastWorkerError
+                        waitersToFail = coroutineWaiters.values.toList()
+                        coroutineWaiters.clear()
+                    }
+                    lock.notifyAll()
                 }
-                lock.notifyAll()
             }
             val errObj = failErr
             if (errObj != null) {

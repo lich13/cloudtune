@@ -134,10 +134,13 @@ package final class MediaCacheSession: @unchecked Sendable {
     private var lastWorkerError: Error?
 
     private var inFlightSlices: [ByteInterval: Task<Void, Never>] = [:]
+    private var inFlightSliceTokens: [ByteInterval: UInt64] = [:]
     private var pendingWindowSlices: [ByteInterval] = []
     private var activeWindowWorkers: [Int: Task<Void, Never>] = [:]
     private var nextWindowWorkerID: Int = 0
+    private var nextWorkerToken: UInt64 = 0
     private var sequentialFallbackTask: Task<Void, Never>?
+    private var sequentialFallbackToken: UInt64 = 0
     private var tailWarmupScheduled = false
     private var inFlightRefreshTask: (failedURL: URL, task: Task<URL, Error>)?
 
@@ -453,11 +456,13 @@ package final class MediaCacheSession: @unchecked Sendable {
                 pendingWindowSlices.removeAll()
                 tasksToCancel.append(contentsOf: inFlightSlices.values)
                 inFlightSlices.removeAll()
+                inFlightSliceTokens.removeAll()
                 tasksToCancel.append(contentsOf: activeWindowWorkers.values)
                 activeWindowWorkers.removeAll()
                 if let seqTask = sequentialFallbackTask {
                     tasksToCancel.append(seqTask)
                     sequentialFallbackTask = nil
+                    sequentialFallbackToken = 0
                 }
                 waitersToWake = Array(waiters.values)
                 waiters.removeAll()
@@ -545,11 +550,13 @@ package final class MediaCacheSession: @unchecked Sendable {
                 pendingWindowSlices.removeAll()
                 cancelled.append(contentsOf: inFlightSlices.values)
                 inFlightSlices.removeAll()
+                inFlightSliceTokens.removeAll()
                 cancelled.append(contentsOf: activeWindowWorkers.values)
                 activeWindowWorkers.removeAll()
                 if let seq = sequentialFallbackTask {
                     cancelled.append(seq)
                     sequentialFallbackTask = nil
+                    sequentialFallbackToken = 0
                 }
                 mutationSeq &+= 1
                 return true
@@ -582,12 +589,14 @@ package final class MediaCacheSession: @unchecked Sendable {
             waiters.removeAll()
             tasksToCancel.append(contentsOf: inFlightSlices.values)
             inFlightSlices.removeAll()
+            inFlightSliceTokens.removeAll()
             tasksToCancel.append(contentsOf: activeWindowWorkers.values)
             activeWindowWorkers.removeAll()
             pendingWindowSlices.removeAll()
             if let seq = sequentialFallbackTask {
                 tasksToCancel.append(seq)
                 sequentialFallbackTask = nil
+                sequentialFallbackToken = 0
             }
             earlyTask = earlyMetadataTask
             earlyMetadataTask = nil
@@ -719,9 +728,11 @@ package final class MediaCacheSession: @unchecked Sendable {
             activeWindowWorkers.removeAll()
             tasksToCancel.append(contentsOf: inFlightSlices.values)
             inFlightSlices.removeAll()
+            inFlightSliceTokens.removeAll()
             if let seqTask = sequentialFallbackTask {
                 tasksToCancel.append(seqTask)
                 sequentialFallbackTask = nil
+                sequentialFallbackToken = 0
             }
             if didPublishRunningStatus {
                 didPublishRunningStatus = false
@@ -810,9 +821,11 @@ package final class MediaCacheSession: @unchecked Sendable {
                 activeWindowWorkers.removeAll()
                 tasksToCancel.append(contentsOf: inFlightSlices.values)
                 inFlightSlices.removeAll()
+                inFlightSliceTokens.removeAll()
                 if let seqTask = sequentialFallbackTask {
                     tasksToCancel.append(seqTask)
                     sequentialFallbackTask = nil
+                    sequentialFallbackToken = 0
                 }
                 if didPublishRunningStatus {
                     didPublishRunningStatus = false
@@ -1341,20 +1354,13 @@ package final class MediaCacheSession: @unchecked Sendable {
     }
 
     private func scheduleEarlyMetadataEvaluation() {
-        let shouldStart = lock.withLock { () -> Bool in
-            guard !earlyMetadataComplete, !isRevoked else { return false }
-            pendingEarlyMetadataEval = true
-            if earlyMetadataTask != nil {
-                return false
-            }
-            return true
-        }
-        guard shouldStart else { return }
-        let task = Task<Void, Never>.detached(priority: .utility) { [weak self] in
-            await self?.runEarlyMetadataLoop()
-        }
         lock.withLock {
-            earlyMetadataTask = task
+            guard !earlyMetadataComplete, !isRevoked else { return }
+            pendingEarlyMetadataEval = true
+            guard earlyMetadataTask == nil else { return }
+            earlyMetadataTask = Task<Void, Never>.detached(priority: .utility) { [weak self] in
+                await self?.runEarlyMetadataLoop()
+            }
         }
     }
 
@@ -1465,6 +1471,10 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     package var residentOversizedBlockCount: Int {
         lock.withLock { residentBlockAccessSeq.count }
+    }
+
+    package var parkedWaiterCount: Int {
+        lock.withLock { waiters.count }
     }
 
     package var hasInFlightTransferWork: Bool {
@@ -1865,8 +1875,11 @@ package final class MediaCacheSession: @unchecked Sendable {
             pendingWindowSlices.removeAll {
                 $0.start >= firstMissing.start && $0.endExclusive <= firstMissing.endExclusive
             }
+            nextWorkerToken &+= 1
+            let token = nextWorkerToken
+            inFlightSliceTokens[firstMissing] = token
             inFlightSlices[firstMissing] = Task<Void, Never> { [weak self] in
-                await self?.runRangeSlice(firstMissing, priority: .urgentPlayback, ownerKey: ownerKey)
+                await self?.runRangeSlice(firstMissing, priority: .urgentPlayback, ownerKey: ownerKey, sliceToken: token)
             }
         }
     }
@@ -1891,8 +1904,11 @@ package final class MediaCacheSession: @unchecked Sendable {
                             $0.start <= lastSpan.start && $0.endExclusive >= lastSpan.endExclusive
                         }
                         if !covered {
+                            nextWorkerToken &+= 1
+                            let token = nextWorkerToken
+                            inFlightSliceTokens[lastSpan] = token
                             inFlightSlices[lastSpan] = Task<Void, Never> { [weak self] in
-                                await self?.runRangeSlice(lastSpan, priority: .urgentPlayback, ownerKey: ownerKey)
+                                await self?.runRangeSlice(lastSpan, priority: .urgentPlayback, ownerKey: ownerKey, sliceToken: token)
                             }
                         }
                     }
@@ -1965,7 +1981,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
 
         while !Task.isCancelled {
-            let claimed: (ByteInterval, TransferPriority)? = lock.withLock {
+            let claimed: (ByteInterval, TransferPriority, UInt64)? = lock.withLock {
                 guard !isRevoked, !isPromoted, supportsRange == true else { return nil }
                 guard activeReaderCount > 0 || isPrefetching else {
                     pendingWindowSlices.removeAll()
@@ -1978,13 +1994,16 @@ package final class MediaCacheSession: @unchecked Sendable {
                         continue
                     }
                     let prio: TransferPriority = activeReaderCount > 0 ? .activeStreamWindow : defaultPriority
+                    nextWorkerToken &+= 1
+                    let token = nextWorkerToken
+                    inFlightSliceTokens[next] = token
                     inFlightSlices[next] = selfTask
-                    return (next, prio)
+                    return (next, prio, token)
                 }
                 return nil
             }
-            guard let (slice, prio) = claimed else { break }
-            await runRangeSlice(slice, priority: prio, ownerKey: ownerKey, removeFromInFlightOnExit: true)
+            guard let (slice, prio, token) = claimed else { break }
+            await runRangeSlice(slice, priority: prio, ownerKey: ownerKey, sliceToken: token, removeFromInFlightOnExit: true)
             if lock.withLock({ activeReaderCount > 0 }) {
                 scheduleSlidingWindowIfNeeded(around: lock.withLock { playheadOffset })
             }
@@ -1996,6 +2015,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         _ slice: ByteInterval,
         priority: TransferPriority,
         ownerKey: String,
+        sliceToken: UInt64,
         removeFromInFlightOnExit: Bool = true
     ) async {
         defer {
@@ -2006,6 +2026,8 @@ package final class MediaCacheSession: @unchecked Sendable {
                 var clearStatus = false
                 var refreshWindowHead: UInt64?
                 lock.withLock {
+                    guard inFlightSliceTokens[slice] == sliceToken else { return }
+                    inFlightSliceTokens.removeValue(forKey: slice)
                     inFlightSlices.removeValue(forKey: slice)
                     if priority == .urgentPlayback, !isRevoked, !isPromoted, supportsRange == true, (activeReaderCount > 0 || isPrefetching) {
                         refreshWindowHead = playheadOffset
@@ -2185,17 +2207,22 @@ package final class MediaCacheSession: @unchecked Sendable {
         let ownerKey = "session:\(accountHash):\(trackId)"
         lock.withLock {
             guard !isRevoked, !isPromoted, sequentialFallbackTask == nil else { return }
+            nextWorkerToken &+= 1
+            let token = nextWorkerToken
+            sequentialFallbackToken = token
             sequentialFallbackTask = Task<Void, Never> { [weak self] in
-                await self?.runSequentialFallback(targetOffset: targetOffset, ownerKey: ownerKey)
+                await self?.runSequentialFallback(targetOffset: targetOffset, ownerKey: ownerKey, fallbackToken: token)
             }
         }
     }
 
-    private func runSequentialFallback(targetOffset: UInt64, ownerKey: String) async {
+    private func runSequentialFallback(targetOffset: UInt64, ownerKey: String, fallbackToken: UInt64) async {
         defer {
             var waitersToFail: [ReaderWaiter] = []
             var failError: Error?
             lock.withLock {
+                guard sequentialFallbackToken == fallbackToken else { return }
+                sequentialFallbackToken = 0
                 sequentialFallbackTask = nil
                 if let err = lastWorkerError {
                     failError = err

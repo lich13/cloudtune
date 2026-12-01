@@ -2398,6 +2398,8 @@ public final class CloudTuneViewModel {
             protectedIds.insert("cov-\(covId)")
         }
 
+        var acquiredSharedSession: (server: StreamProxyServer, session: MediaCacheSession)?
+
         do {
             await capturedStore.setProtectedTrackIDs(protectedIds)
             if let cachedURL = await capturedStore.existingCachedFile(trackId: track.id) {
@@ -2477,10 +2479,17 @@ public final class CloudTuneViewModel {
                         registration: reg,
                         cacheStore: capturedStore
                     )
+                    acquiredSharedSession = (streamServer, sharedSession)
                     downloadedURL = try await sharedSession.ensureFullyCached(
                         priority: .activeStreamWindow,
                         parallelThreads: committedSettings.downloadThreads
                     )
+                    _ = await streamServer.releaseSharedSessionIfUnreferenced(
+                        accountHash: accountHash,
+                        trackId: track.id,
+                        session: sharedSession
+                    )
+                    acquiredSharedSession = nil
                 } else {
                     downloadedURL = try await transferEngine.downloadTrackToCache(
                         track: track,
@@ -2567,12 +2576,26 @@ public final class CloudTuneViewModel {
                 )
             }
         } catch is CancellationError {
+            if let acquired = acquiredSharedSession {
+                _ = await acquired.server.releaseSharedSessionIfUnreferenced(
+                    accountHash: accountHash,
+                    trackId: track.id,
+                    session: acquired.session
+                )
+            }
             return
         } catch {
             guard !Task.isCancelled,
                   gen == playbackGeneration,
                   isAuthenticated,
                   activeAccountKey == accountId else {
+                if let acquired = acquiredSharedSession {
+                    _ = await acquired.server.releaseSharedSessionIfUnreferenced(
+                        accountHash: accountHash,
+                        trackId: track.id,
+                        session: acquired.session
+                    )
+                }
                 return
             }
             await handlePlaybackPreparationFailureInternal(
@@ -2582,6 +2605,13 @@ public final class CloudTuneViewModel {
                 resumeTime: resumeTime,
                 withinManagedTaskId: managedTaskId
             )
+            if let acquired = acquiredSharedSession {
+                _ = await acquired.server.releaseSharedSessionIfUnreferenced(
+                    accountHash: accountHash,
+                    trackId: track.id,
+                    session: acquired.session
+                )
+            }
         }
     }
 

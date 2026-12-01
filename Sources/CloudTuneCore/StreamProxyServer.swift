@@ -55,27 +55,27 @@ package struct AssetVersionValidator: Codable, Equatable, Sendable {
         return AssetVersionValidator(etag: etag, lastModified: lastMod)
     }
 
-    package static func normalizeEtag(_ raw: String?) -> String? {
-        guard var trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return nil
+    package static func isWeakEtag(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return false
         }
-        if trimmed.hasPrefix("W/") || trimmed.hasPrefix("w/") {
-            trimmed = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return trimmed.isEmpty ? nil : trimmed
+        return trimmed.hasPrefix("W/") || trimmed.hasPrefix("w/")
     }
 
     package func matches(_ other: AssetVersionValidator?) -> Bool {
-        // RFC 9110 §15.3.7.3: Never blind-splice when one node provides a validator (e.g. ETag)
-        // and another node omits it or mismatches. Normalize weak W/ prefixes only.
-        let e1 = Self.normalizeEtag(etag)
-        let e2 = Self.normalizeEtag(other?.etag)
-        if let e1 {
-            guard let e2 else { return false }
+        // RFC 9110 §8.8.3.2 & §15.3.7.3: Byte-range splicing requires strong validator comparison.
+        // Never strip W/ prefixes to equate weak ETags with strong or weak ETags, and never
+        // blind-splice when one response provides a validator and another omits it or mismatches.
+        let raw1 = etag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let e1 = (raw1?.isEmpty == false) ? raw1 : nil
+        let raw2 = other?.etag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let e2 = (raw2?.isEmpty == false) ? raw2 : nil
+        if e1 != nil || e2 != nil {
+            guard let e1, let e2 else { return false }
+            if Self.isWeakEtag(e1) || Self.isWeakEtag(e2) {
+                return false
+            }
             return e1 == e2
-        }
-        if e2 != nil {
-            return false
         }
         let m1 = lastModified?.trimmingCharacters(in: .whitespacesAndNewlines)
         let m2 = other?.lastModified?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1225,6 +1225,31 @@ package actor StreamProxyServer {
         cacheStore: CacheStore
     ) async throws -> MediaCacheSession {
         try await obtainOrCreateSession(for: registration, cacheStore: cacheStore)
+    }
+
+    /// Releases and closes a shared session (e.g. after `DOWNLOAD_FIRST` completes or fails without
+    /// falling back to loopback streaming) when no proxy source, active reader, or prefetch references it.
+    @discardableResult
+    package func releaseSharedSessionIfUnreferenced(
+        accountHash: String,
+        trackId: String,
+        session expectedSession: MediaCacheSession? = nil
+    ) -> Bool {
+        let stillReferencedBySource = sourcesByToken.values.contains {
+            $0.accountHash == accountHash && $0.trackId == trackId
+        }
+        guard !stillReferencedBySource else { return false }
+        let key = Self.sessionKey(accountHash: accountHash, trackId: trackId)
+        guard let sess = sessionsByKey[key] else { return false }
+        if let expectedSession, sess !== expectedSession {
+            return false
+        }
+        if sess.hasActiveActivity {
+            return false
+        }
+        sessionsByKey.removeValue(forKey: key)
+        sess.revokeAndCancelAll()
+        return true
     }
 
     package func registerSource(_ registration: StreamSourceRegistration, cacheStore: CacheStore) -> URL {

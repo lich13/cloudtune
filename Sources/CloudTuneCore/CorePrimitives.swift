@@ -149,8 +149,22 @@ package final class SingleFlightCoalescer<Key: Hashable & Sendable, Value: Senda
         var task: Task<Void, Never>?
     }
 
+    private final class WaiterState: @unchecked Sendable {
+        var cancelled = false
+        var registered = false
+    }
+
+    private enum RegistrationOutcome {
+        case cancelledBeforeRegister
+        case joinedExisting
+        case spawned(Flight)
+    }
+
     private let lock = NSLock()
     private var flights: [Key: Flight] = [:]
+#if DEBUG
+    package var beforeRegisterHookForTest: (@Sendable () -> Void)?
+#endif
 
     package init() {}
 
@@ -160,19 +174,33 @@ package final class SingleFlightCoalescer<Key: Hashable & Sendable, Value: Senda
     ) async throws -> Value {
         try Task.checkCancellation()
         let waiterID = UUID()
+        let waiterState = WaiterState()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Value, Error>) in
-                let spawnFlight: Flight? = lock.withLock {
+#if DEBUG
+                beforeRegisterHookForTest?()
+#endif
+                let outcome: RegistrationOutcome = lock.withLock {
+                    if waiterState.cancelled || Task.isCancelled {
+                        waiterState.cancelled = true
+                        return .cancelledBeforeRegister
+                    }
+                    waiterState.registered = true
                     if let existing = flights[key] {
                         existing.waiters[waiterID] = continuation
-                        return nil
+                        return .joinedExisting
                     }
                     let created = Flight()
                     created.waiters[waiterID] = continuation
                     flights[key] = created
-                    return created
+                    return .spawned(created)
                 }
-                if let flight = spawnFlight {
+                switch outcome {
+                case .cancelledBeforeRegister:
+                    continuation.resume(throwing: CancellationError())
+                case .joinedExisting:
+                    break
+                case .spawned(let flight):
                     let flightID = flight.id
                     let task = Task<Void, Never> { [weak self] in
                         let result: Result<Value, Error>
@@ -194,7 +222,7 @@ package final class SingleFlightCoalescer<Key: Hashable & Sendable, Value: Senda
                 }
             }
         } onCancel: {
-            self.cancelWaiter(key: key, waiterID: waiterID)
+            self.cancelWaiter(key: key, waiterID: waiterID, state: waiterState)
         }
     }
 
@@ -225,9 +253,11 @@ package final class SingleFlightCoalescer<Key: Hashable & Sendable, Value: Senda
         }
     }
 
-    private func cancelWaiter(key: Key, waiterID: UUID) {
+    private func cancelWaiter(key: Key, waiterID: UUID, state: WaiterState) {
         let (removed, taskToCancel): (CheckedContinuation<Value, Error>?, Task<Void, Never>?) = lock.withLock {
-            guard let active = flights[key],
+            state.cancelled = true
+            guard state.registered,
+                  let active = flights[key],
                   let cont = active.waiters.removeValue(forKey: waiterID) else {
                 return (nil, nil)
             }

@@ -139,19 +139,26 @@ package enum AudioMetadataReader {
                         guard pos + 16 <= count else { return nil }
                         boxSize = 0
                         for i in 0..<8 { boxSize = (boxSize << 8) | UInt64(b[pos + 8 + i]) }
+                        if boxSize < 16 { break }
+                    } else if boxSize == 0 {
+                        boxSize = UInt64(count - pos)
+                    } else if boxSize < 8 {
+                        break
                     }
-                    if boxSize < 8 { break }
                     let isMoov = (type0 == 0x6D && type1 == 0x6F && type2 == 0x6F && type3 == 0x76)
                     let isMdat = (type0 == 0x6D && type1 == 0x64 && type2 == 0x61 && type3 == 0x74)
                     if isMoov {
-                        let endPos = UInt64(pos) + boxSize
-                        return Int(min(UInt64(maxCap), endPos))
+                        let (endPos, overflow) = UInt64(pos).addingReportingOverflow(boxSize)
+                        if overflow {
+                            return nil
+                        }
+                        return Int(min(UInt64(max(0, maxCap)), endPos))
                     }
                     if isMdat {
                         // Trailing moov — no point reading further prefix bytes
                         return 0
                     }
-                    if UInt64(pos) + boxSize > UInt64(count) {
+                    if boxSize > UInt64(count - pos) {
                         return nil
                     }
                     pos += Int(boxSize)
@@ -1068,7 +1075,7 @@ package enum AudioMetadataReader {
     private static func readTrailingMP4MoovIfPresent(handle: FileHandle, fileSize: UInt64) -> Data? {
         var offset: UInt64 = 0
         var hops = 0
-        while offset + 8 <= fileSize && hops < 64 {
+        while offset <= fileSize && fileSize - offset >= 8 && hops < 64 {
             hops += 1
             do {
                 try handle.seek(toOffset: offset)
@@ -1094,7 +1101,7 @@ package enum AudioMetadataReader {
                     let payloadSize = info.boxSize - info.hdrLen
                     guard payloadSize > 0,
                           payloadSize <= UInt64(trailingMoovMaxBytes),
-                          offset + info.hdrLen + payloadSize <= fileSize else { return nil }
+                          info.boxSize <= fileSize - offset else { return nil }
                     try handle.seek(toOffset: offset + info.hdrLen)
                     return try handle.read(upToCount: Int(payloadSize))
                 }

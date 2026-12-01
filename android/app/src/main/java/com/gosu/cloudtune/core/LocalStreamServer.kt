@@ -55,15 +55,15 @@ data class AssetVersionValidator(
     val lastModified: String? = null
 ) {
     fun matches(other: AssetVersionValidator?): Boolean {
-        // RFC 9110 §15.3.7.3: Never blind-splice when one node provides a validator (e.g. ETag)
-        // and another node omits it or mismatches. Normalize weak W/ prefixes only.
-        val e1 = normalizeEtag(etag)
-        val e2 = normalizeEtag(other?.etag)
-        if (e1 != null) {
-            return e2 != null && e1 == e2
-        }
-        if (e2 != null) {
-            return false
+        // RFC 9110 §8.8.3.2 & §15.3.7.3: Byte-range splicing requires strong validator comparison.
+        // Never strip W/ prefixes to equate weak ETags with strong or weak ETags, and never
+        // blind-splice when one response provides a validator and another omits it or mismatches.
+        val e1 = etag?.trim()?.takeIf { it.isNotEmpty() }
+        val e2 = other?.etag?.trim()?.takeIf { it.isNotEmpty() }
+        if (e1 != null || e2 != null) {
+            if (e1 == null || e2 == null) return false
+            if (isWeakEtag(e1) || isWeakEtag(e2)) return false
+            return e1 == e2
         }
         val m1 = lastModified?.trim()?.takeIf { it.isNotEmpty() }
         val m2 = other?.lastModified?.trim()?.takeIf { it.isNotEmpty() }
@@ -77,12 +77,9 @@ data class AssetVersionValidator(
     }
 
     companion object {
-        fun normalizeEtag(raw: String?): String? {
-            var trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-            if (trimmed.startsWith("W/", ignoreCase = true)) {
-                trimmed = trimmed.substring(2).trim()
-            }
-            return trimmed.takeIf { it.isNotEmpty() }
+        fun isWeakEtag(raw: String?): Boolean {
+            val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            return trimmed.startsWith("W/", ignoreCase = true)
         }
 
         fun fromHeaders(headers: Map<String, String>): AssetVersionValidator? {
@@ -799,6 +796,47 @@ class LocalStreamServer(
     fun promoteSessionIfPresent(accountHash: String, trackId: String) {
         val sess = synchronized(stateLock) { cacheSessionsByKey[sessionKey(accountHash, trackId)] }
         sess?.promoteToActivePlayback()
+    }
+
+    fun hasActiveOrWarmSession(accountHash: String, trackId: String): Boolean {
+        val sess = synchronized(stateLock) { cacheSessionsByKey[sessionKey(accountHash, trackId)] }
+        return sess != null && !sess.isSessionRevoked
+    }
+
+    /**
+     * Releases and closes a shared session (e.g. after `DOWNLOAD_FIRST` completes or fails without
+     * falling back to streaming) when no proxy source, active lease, active reader, or prefetch references it.
+     */
+    fun releaseSharedSessionIfUnreferenced(
+        accountHash: String,
+        trackId: String,
+        expectedSession: MediaCacheSession? = null
+    ): Boolean {
+        val enqueued: EnqueuedSessionRevoke? = synchronized(stateLock) {
+            val stillUsedBySource = sources.values.any {
+                it.first.accountHash == accountHash && it.first.trackId == trackId
+            }
+            if (stillUsedBySource) return@synchronized null
+            val stillUsedByLease = activeInProcessLeases.values.any {
+                it.accountHash == accountHash && it.registration.trackId == trackId
+            }
+            if (stillUsedByLease) return@synchronized null
+            val key = sessionKey(accountHash, trackId)
+            val existing = cacheSessionsByKey[key] ?: return@synchronized null
+            if (expectedSession != null && existing !== expectedSession) return@synchronized null
+            if (existing.hasActiveActivity) return@synchronized null
+            cacheSessionsByKey.remove(key)
+            enqueueSessionRevokeLocked(key, existing)
+        }
+        if (enqueued != null) {
+            dispatchEnqueuedSessionRevoke(enqueued)
+            return true
+        }
+        return false
+    }
+
+    internal fun awaitPendingSessionFinalizerForTest(accountHash: String, trackId: String) {
+        awaitPendingSessionFinalizer(sessionKey(accountHash, trackId))
     }
 
     fun acquireInProcessLease(accountHash: String, token: String): InProcessStreamLease? = synchronized(stateLock) {

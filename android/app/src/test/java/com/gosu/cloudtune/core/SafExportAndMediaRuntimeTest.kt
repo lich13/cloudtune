@@ -831,4 +831,298 @@ class SafExportAndMediaRuntimeTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun verifyZeroPiiResumptionBackgroundPositionPersistenceServiceTeardownAndDownloadFirstRelease() = kotlinx.coroutines.runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-resumption-test").toFile()
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val prefsName = "test_resumption_prefs_${System.nanoTime()}"
+        val prefs = ctx.getSharedPreferences(prefsName, android.content.Context.MODE_PRIVATE)
+        try {
+            val secretAccount = "pii-user@example.invalid"
+            val secretFileName = "Private Recording - Live.flac"
+            val expectedHash = Cloud189Protocol.accountBucketHash(secretAccount)
+
+            // Pre-seed legacy PII keys that MUST be scrubbed on write & logout
+            prefs.edit()
+                .putString(CloudTuneAppRuntime.KEY_LEGACY_RESUME_ACCOUNT, secretAccount)
+                .putString(CloudTuneAppRuntime.KEY_LEGACY_RESUME_TRACK_NAME, secretFileName)
+                .apply()
+
+            val accountStore = com.gosu.cloudtune.data.AccountStore(tempRoot)
+            val track = TrackSummary(
+                id = "t-res-1",
+                name = secretFileName,
+                folderPath = "Music",
+                sizeBytes = 4096L,
+                title = "Midnight Signal",
+                artist = "Studio Ensemble",
+                album = "Session Tape"
+            )
+            accountStore.saveLibrary(secretAccount, listOf(track))
+            val acctPaths = accountStore.paths(secretAccount)
+            val cacheManager = CacheManager(acctPaths.cacheDir)
+            val cachedDest = cacheManager.cacheFile(track.id, track.name)
+            cachedDest.parentFile?.mkdirs()
+            cachedDest.writeBytes(ByteArray(4096) { 0x42 })
+            cacheManager.recordCompletedFile(track.id, cachedDest, 4096L, 64L * 1024L * 1024L)
+
+            val runtime = CloudTuneAppRuntime(
+                appContext = null,
+                accountStore = accountStore,
+                credentialStore = null,
+                limiter = GlobalTransferLimiter(4),
+                enableLiveLoops = true,
+                dispatcher = Dispatchers.Default,
+                ioDispatcher = Dispatchers.IO
+            )
+            runtime.uiPrefs = prefs
+            runtime.resumePersistIntervalMs = 30L
+            val clockMs = java.util.concurrent.atomic.AtomicLong(1_000L)
+            runtime.resumeClockMs = { clockMs.get() }
+            try {
+                runtime.activateAccount(secretAccount, "Studio User")
+                runtime.activeTrack = track
+                runtime.currentTrackId = track.id
+                runtime.duration = 240.0
+                // Simulate backgrounded / screen-off UI (attachedUiCount == 0, isUiForegroundVisible == false)
+                runtime.setUiForegroundVisible(false)
+
+                val listeners = java.util.concurrent.CopyOnWriteArrayList<androidx.media3.common.Player.Listener>()
+                val fakePlaying = java.util.concurrent.atomic.AtomicBoolean(false)
+                val fakePosMs = java.util.concurrent.atomic.AtomicLong(0L)
+                val fakeState = java.util.concurrent.atomic.AtomicInteger(androidx.media3.common.Player.STATE_READY)
+
+                val rawPlayer = java.lang.reflect.Proxy.newProxyInstance(
+                    androidx.media3.common.Player::class.java.classLoader,
+                    arrayOf(androidx.media3.common.Player::class.java)
+                ) { _, method, args ->
+                    when (method.name) {
+                        "addListener" -> {
+                            (args?.get(0) as? androidx.media3.common.Player.Listener)?.let { listeners.add(it) }
+                            null
+                        }
+                        "removeListener" -> {
+                            (args?.get(0) as? androidx.media3.common.Player.Listener)?.let { listeners.remove(it) }
+                            null
+                        }
+                        "isPlaying" -> fakePlaying.get()
+                        "getPlayWhenReady" -> fakePlaying.get()
+                        "getCurrentPosition" -> fakePosMs.get()
+                        "getPlaybackState" -> fakeState.get()
+                        "getCurrentMediaItem" -> null
+                        "getMediaItemCount" -> 1
+                        "hashCode" -> System.identityHashCode(listeners)
+                        "equals" -> false
+                        "toString" -> "FakeRawServicePlayer"
+                        else -> when (method.returnType) {
+                            Boolean::class.javaPrimitiveType -> false
+                            Int::class.javaPrimitiveType -> 0
+                            Long::class.javaPrimitiveType -> 0L
+                            Float::class.javaPrimitiveType -> 0f
+                            Double::class.javaPrimitiveType -> 0.0
+                            else -> null
+                        }
+                    }
+                } as androidx.media3.common.Player
+
+                runtime.bindRawServicePlayer(rawPlayer)
+
+                // 1) Active background playback: ticker persists throttled progress even with UI detached/backgrounded
+                fakePosMs.set(18_000L)
+                fakePlaying.set(true)
+                clockMs.addAndGet(500L)
+                listeners.forEach { it.onIsPlayingChanged(true) }
+                assertEquals(18_000L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+
+                fakePosMs.set(31_000L)
+                clockMs.addAndGet(1_000L)
+                val waitDeadline = System.nanoTime() + 3_000_000_000L
+                while (prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L) != 31_000L && System.nanoTime() < waitDeadline) {
+                    kotlinx.coroutines.delay(15L)
+                }
+                assertEquals(
+                    "Background playback ticker must persist updated playback position without foreground UI",
+                    31_000L,
+                    prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L)
+                )
+
+                // 2) Seek via ViewModel immediately persists position
+                runtime.seekTo(42.5)
+                assertEquals(42_500L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+
+                // 3) External seek via service player discontinuity immediately persists position
+                val oldPos = androidx.media3.common.Player.PositionInfo(null, 0, null, null, 0, 42_500L, 42_500L, -1, -1)
+                val newPos = androidx.media3.common.Player.PositionInfo(null, 0, null, null, 0, 61_000L, 61_000L, -1, -1)
+                fakePosMs.set(61_000L)
+                listeners.forEach {
+                    it.onPositionDiscontinuity(oldPos, newPos, androidx.media3.common.Player.DISCONTINUITY_REASON_SEEK)
+                }
+                assertEquals(61_000L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+
+                // 4) Pause immediately persists position
+                fakePosMs.set(73_000L)
+                fakePlaying.set(false)
+                listeners.forEach { it.onIsPlayingChanged(false) }
+                assertEquals(73_000L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+
+                // 5) PlaybackService teardown (unbindRawServicePlayer) immediately persists final position
+                fakePosMs.set(95_000L)
+                runtime.unbindRawServicePlayer(rawPlayer)
+                assertEquals(95_000L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+
+                // 6) Verify ZERO plaintext loginName or track filename in SharedPreferences & legacy keys removed
+                assertFalse(prefs.contains(CloudTuneAppRuntime.KEY_LEGACY_RESUME_ACCOUNT))
+                assertFalse(prefs.contains(CloudTuneAppRuntime.KEY_LEGACY_RESUME_TRACK_NAME))
+                assertEquals(expectedHash, prefs.getString(CloudTuneAppRuntime.KEY_RESUME_ACCOUNT_HASH, null))
+                assertEquals(track.id, prefs.getString(CloudTuneAppRuntime.KEY_RESUME_TRACK_ID, null))
+                for ((k, v) in prefs.all) {
+                    assertFalse("Prefs key leaked loginName: $k", k.contains(secretAccount, ignoreCase = true))
+                    assertFalse("Prefs key leaked filename: $k", k.contains("Private Recording", ignoreCase = true))
+                    val strVal = v?.toString().orEmpty()
+                    assertFalse("Prefs value leaked loginName: $strVal", strVal.contains(secretAccount, ignoreCase = true))
+                    assertFalse("Prefs value leaked filename: $strVal", strVal.contains("Private Recording", ignoreCase = true))
+                }
+
+                // 7) Cold resumption from fresh unauthenticated runtime resolves cache & library.json by bucket hash
+                val coldRuntime = CloudTuneAppRuntime(
+                    appContext = null,
+                    accountStore = com.gosu.cloudtune.data.AccountStore(tempRoot),
+                    credentialStore = null,
+                    enableLiveLoops = false
+                )
+                coldRuntime.uiPrefs = prefs
+                val coldSnapshot = coldRuntime.preparePlaybackResumptionSnapshot(isForPlayback = true)
+                assertNotNull("Cold resumption must succeed using bucket hash without loginName/filename in prefs", coldSnapshot)
+                assertEquals(95_000L, coldSnapshot!!.startPositionMs)
+                assertEquals(1, coldSnapshot.mediaItems.size)
+                assertEquals(track.id, coldSnapshot.mediaItems[0].mediaId)
+                assertEquals("Midnight Signal", coldSnapshot.mediaItems[0].mediaMetadata.title?.toString())
+                assertEquals("Studio Ensemble", coldSnapshot.mediaItems[0].mediaMetadata.artist?.toString())
+
+                // Cold resumption also succeeds when library.json is missing (falls back to cached file metadata)
+                acctPaths.libraryFile.delete()
+                val coldNoLibRuntime = CloudTuneAppRuntime(
+                    appContext = null,
+                    accountStore = com.gosu.cloudtune.data.AccountStore(tempRoot),
+                    credentialStore = null,
+                    enableLiveLoops = false
+                )
+                coldNoLibRuntime.uiPrefs = prefs
+                val fallbackSnapshot = coldNoLibRuntime.preparePlaybackResumptionSnapshot(isForPlayback = true)
+                assertNotNull(fallbackSnapshot)
+                assertEquals(95_000L, fallbackSnapshot!!.startPositionMs)
+                assertEquals(track.id, fallbackSnapshot.mediaItems[0].mediaId)
+
+                // 8) DOWNLOAD_FIRST via CloudTuneAppRuntime releases its shared MediaCacheSession after completion
+                val dlBytes = ByteArray(131_072) { idx -> ((idx * 7 + 3) and 0xFF).toByte() }
+                val dlTrack = TrackSummary("t-dl-release", "DownloadFirst.flac", "Music", dlBytes.size.toLong())
+                java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1")).use { httpServer ->
+                    val serverPort = httpServer.localPort
+                    val stopServer = java.util.concurrent.atomic.AtomicBoolean(false)
+                    val acceptThread = Thread {
+                        while (!stopServer.get() && !httpServer.isClosed) {
+                            val sock = runCatching { httpServer.accept() }.getOrNull() ?: break
+                            try {
+                                val reader = sock.getInputStream().bufferedReader(Charsets.US_ASCII)
+                                var rangeHeader: String? = null
+                                while (true) {
+                                    val line = reader.readLine() ?: break
+                                    if (line.isEmpty()) break
+                                    if (line.lowercase().startsWith("range:")) {
+                                        rangeHeader = line.substringAfter(":").trim()
+                                    }
+                                }
+                                val parsed = RangeHeaderValidator.parseRequestRange(rangeHeader)
+                                val resolved = parsed?.resolve(dlBytes.size.toLong()) ?: (0L to (dlBytes.size - 1L))
+                                val slice = dlBytes.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                                val status = if (parsed != null) "206 Partial Content" else "200 OK"
+                                val crHeader = if (parsed != null) {
+                                    "Content-Range: bytes ${resolved.first}-${resolved.second}/${dlBytes.size}\r\n"
+                                } else {
+                                    ""
+                                }
+                                val hdr = "HTTP/1.1 $status\r\n" +
+                                    "Accept-Ranges: bytes\r\n" +
+                                    crHeader +
+                                    "Content-Length: ${slice.size}\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                val out = sock.getOutputStream()
+                                out.write(hdr.toByteArray(Charsets.US_ASCII))
+                                out.write(slice)
+                                out.flush()
+                            } catch (_: Throwable) {
+                            } finally {
+                                runCatching { sock.close() }
+                            }
+                        }
+                    }.apply { isDaemon = true; start() }
+
+                    val dlTransport = ScriptedHttpTransport { url, _, _, _, _ ->
+                        when {
+                            url.contains("getSessionForPC.action") ->
+                                CloudHttpResponse(200, emptyMap(), """{"res_code":0,"loginName":"$secretAccount","sessionKey":"sk","sessionSecret":"ss"}""".toByteArray())
+                            url.contains("getFileDownloadUrl.action") ->
+                                CloudHttpResponse(200, emptyMap(), """{"res_code":0,"fileDownloadUrl":"http://127.0.0.1:$serverPort/dl.flac"}""".toByteArray())
+                            else -> CloudHttpResponse(200, emptyMap(), "{}".toByteArray())
+                        }
+                    }
+                    val dlClient = Cloud189Client(dlTransport)
+                    dlClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=dl")
+                    val dlRuntime = CloudTuneAppRuntime(
+                        appContext = null,
+                        cloudClient = dlClient,
+                        accountStore = accountStore,
+                        credentialStore = null,
+                        limiter = GlobalTransferLimiter(4),
+                        enableLiveLoops = true,
+                        dispatcher = Dispatchers.Default,
+                        ioDispatcher = Dispatchers.IO
+                    )
+                    try {
+                        dlRuntime.activateAccount(secretAccount, "Studio User")
+                        dlRuntime.playTrack(dlTrack, modeOverride = PlaybackMode.DOWNLOAD_FIRST)
+                        val dlDeadline = System.nanoTime() + 10_000_000_000L
+                        while ((dlRuntime.loadingTrackId != null || !dlRuntime.isPlaying) && System.nanoTime() < dlDeadline) {
+                            kotlinx.coroutines.delay(15L)
+                        }
+                        assertEquals(dlTrack.id, dlRuntime.currentTrackId)
+                        assertTrue("DOWNLOAD_FIRST must finish loading and enter playing state (status=${dlRuntime.statusMessage})", dlRuntime.isPlaying && dlRuntime.loadingTrackId == null)
+                        val dlServer = dlRuntime.streamServer
+                        assertNotNull(dlServer)
+                        dlServer!!.awaitPendingSessionFinalizerForTest(expectedHash, dlTrack.id)
+                        assertFalse(
+                            "DOWNLOAD_FIRST must release its shared MediaCacheSession after completion",
+                            dlServer.hasActiveOrWarmSession(expectedHash, dlTrack.id)
+                        )
+                        val promotedFile = CacheManager(acctPaths.cacheDir).existingCachedFile(dlTrack.id)
+                        assertNotNull("DOWNLOAD_FIRST must promote full cached file to disk", promotedFile)
+                        assertArrayEquals(dlBytes, promotedFile!!.readBytes())
+                    } finally {
+                        stopServer.set(true)
+                        runCatching { httpServer.close() }
+                        acceptThread.join(1_000L)
+                        dlRuntime.logout()
+                        dlRuntime.streamServer?.close()
+                        dlRuntime.networkMonitor.stop()
+                    }
+                }
+
+                // 9) Logout scrubs all resumption keys
+                runtime.logout()
+                assertFalse(prefs.contains(CloudTuneAppRuntime.KEY_RESUME_ACCOUNT_HASH))
+                assertFalse(prefs.contains(CloudTuneAppRuntime.KEY_RESUME_TRACK_ID))
+                assertFalse(prefs.contains(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS))
+                assertFalse(prefs.contains(CloudTuneAppRuntime.KEY_LEGACY_RESUME_ACCOUNT))
+                assertFalse(prefs.contains(CloudTuneAppRuntime.KEY_LEGACY_RESUME_TRACK_NAME))
+            } finally {
+                runtime.logout()
+                runtime.streamServer?.close()
+                runtime.networkMonitor.stop()
+            }
+        } finally {
+            prefs.edit().clear().apply()
+            tempRoot.deleteRecursively()
+        }
+    }
 }

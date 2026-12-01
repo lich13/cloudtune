@@ -262,6 +262,14 @@ class MediaCacheSession(
     val isMemoryPassthroughActive: Boolean get() = synchronized(lock) { memoryPassthroughMode }
     val memoryPassthroughCoveredBytes: Long get() = synchronized(lock) { memoryIntervals.totalCoveredBytes }
     val hasActiveActivity: Boolean get() = synchronized(lock) { !isRevoked && (activeReaderCount > 0 || isPrefetching) }
+    internal val hasOpenFileHandles: Boolean
+        get() {
+            val hasMain = synchronized(lock) {
+                payloadChannel != null || payloadRaf != null || promotedChannel != null || promotedRaf != null
+            }
+            if (hasMain) return true
+            return synchronized(blockPoolFileLock) { oversizedBlockChannels.isNotEmpty() }
+        }
     val residentOversizedBlockCount: Int get() = synchronized(lock) { residentBlockAccessSeq.size }
     internal val parkedWaiterCount: Int get() = synchronized(lock) { coroutineWaiters.size }
     val hasInFlightTransferWork: Boolean
@@ -420,6 +428,7 @@ class MediaCacheSession(
                     runCatching { oldRaf?.close() }
                     payloadFile.delete()
                 }
+                closeAllOversizedBlockChannels()
                 removeOversizedBlockFiles(sessionDir)
                 metadataFile.delete()
                 if (reopenPayload) {
@@ -2352,7 +2361,13 @@ class MediaCacheSession(
             var cursor = 0L
             while (total == null || cursor < total) {
                 currentCoroutineContext().ensureActive()
+                if (synchronized(lock) { memoryPassthroughMode }) {
+                    throw IOException("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
+                }
                 val n = readThroughSession(cursor, buf, 0, buf.size, total)
+                if (synchronized(lock) { memoryPassthroughMode }) {
+                    throw IOException("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
+                }
                 if (n <= 0) break
                 cursor += n.toLong()
             }

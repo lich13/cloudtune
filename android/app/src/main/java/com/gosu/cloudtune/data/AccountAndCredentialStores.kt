@@ -239,6 +239,24 @@ class AccountStore(val rootDir: File) {
         return pathsUnlocked(accountId)
     }
 
+    fun pathsForBucketHash(bucketHash: String): AccountPaths? {
+        ensureMigratedV2()
+        val normalized = bucketHash.trim().lowercase(Locale.ROOT)
+        if (!BUCKET_HASH_REGEX.matches(normalized)) return null
+        val dir = File(rootDir, "accounts/$normalized")
+        if (!dir.isDirectory) return null
+        return AccountPaths(
+            accountId = "",
+            bucketHash = normalized,
+            accountDir = dir,
+            cacheDir = File(dir, "cache"),
+            stagingDir = File(dir, "staging"),
+            settingsFile = File(dir, "settings.json"),
+            libraryFile = File(dir, "library.json"),
+            transfersFile = File(dir, "transfers.json")
+        )
+    }
+
     private fun pathsUnlocked(accountId: String): AccountPaths {
         val hash = Cloud189Protocol.accountBucketHash(accountId)
         val dir = File(rootDir, "accounts/$hash")
@@ -314,8 +332,16 @@ class AccountStore(val rootDir: File) {
         writeAtomicText(f, serializeSettings(settings).toString())
     }
 
-    fun loadLibrary(accountId: String): List<TrackSummary> {
-        val raw = runCatching { readAtomicTextOrNull(paths(accountId).libraryFile) }.getOrNull()
+    fun loadLibrary(accountId: String): List<TrackSummary> =
+        parseLibraryFile(paths(accountId).libraryFile)
+
+    fun loadLibraryForBucketHash(bucketHash: String): List<TrackSummary> {
+        val accountPaths = pathsForBucketHash(bucketHash) ?: return emptyList()
+        return parseLibraryFile(accountPaths.libraryFile)
+    }
+
+    private fun parseLibraryFile(libraryFile: File): List<TrackSummary> {
+        val raw = runCatching { readAtomicTextOrNull(libraryFile) }.getOrNull()
             ?: return emptyList()
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
         val out = ArrayList<TrackSummary>(arr.length())
@@ -382,6 +408,7 @@ class AccountStore(val rootDir: File) {
 
     companion object {
         const val MIGRATED_V2_MARKER = ".migrated-v2"
+        private val BUCKET_HASH_REGEX = Regex("^[0-9a-f]{64}$")
     }
 }
 

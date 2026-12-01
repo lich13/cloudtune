@@ -67,14 +67,13 @@ def parse_elf64_aarch64_load_alignments(data: bytes) -> list[int]:
     return alignments
 
 
-def verify_merged_manifest_xmltree(xmltree_text: str) -> str | None:
+def verify_merged_manifest_xmltree(xmltree_text: str) -> str:
     match = re.search(r"networkSecurityConfig(?:\([^)]*\))?=@(0x[0-9a-fA-F]+)", xmltree_text)
     if not match:
         if "networkSecurityConfig" not in xmltree_text:
             raise ValueError("merged AndroidManifest.xml missing android:networkSecurityConfig")
-        res_id: str | None = None
-    else:
-        res_id = match.group(1).lower()
+        raise ValueError("merged AndroidManifest.xml missing resolvable android:networkSecurityConfig resource id")
+    res_id = match.group(1).lower()
     if re.search(r"usesCleartextTraffic.*=\(type 0x12\)0xffffffff", xmltree_text):
         raise ValueError("merged AndroidManifest.xml must not set usesCleartextTraffic=true")
     if re.search(r"usesCleartextTraffic(?:\([^)]*\))?=true\b", xmltree_text):
@@ -91,36 +90,53 @@ def _parse_xmltree_bool(raw_value: str) -> bool | None:
     return None
 
 
+def resolve_network_security_config_paths(
+    apk_path: Path,
+    manifest_res_id: str | None,
+    resources_text: str | None = None,
+) -> list[str]:
+    if not manifest_res_id:
+        raise ValueError("merged AndroidManifest.xml missing resolvable android:networkSecurityConfig resource id")
+    if not resources_text:
+        raise ValueError("missing aapt2 resources dump required to resolve android:networkSecurityConfig")
+    with zipfile.ZipFile(apk_path) as package:
+        names = set(package.namelist())
+    target_pattern = re.compile(rf"\bresource\s+{re.escape(manifest_res_id.lower())}\b")
+    resolved: list[str] = []
+    lines = resources_text.splitlines()
+    for idx, line in enumerate(lines):
+        if target_pattern.search(line.lower()):
+            for sub in lines[idx + 1 :]:
+                sub_stripped = sub.lstrip()
+                if (
+                    sub_stripped.startswith("resource ")
+                    or sub_stripped.startswith("type ")
+                    or sub_stripped.startswith("Package ")
+                ):
+                    break
+                file_match = re.search(r"\(file\)\s+(res/[^\s]+\.xml)", sub)
+                if file_match:
+                    candidate = file_match.group(1)
+                    if candidate not in names:
+                        raise ValueError(
+                            f"android:networkSecurityConfig resource {manifest_res_id} points to missing APK entry {candidate}"
+                        )
+                    if candidate not in resolved:
+                        resolved.append(candidate)
+            break
+    if not resolved:
+        raise ValueError(
+            f"failed to resolve android:networkSecurityConfig resource {manifest_res_id} in APK resource table"
+        )
+    return resolved
+
+
 def resolve_network_security_config_path(
     apk_path: Path,
     manifest_res_id: str | None,
     resources_text: str | None = None,
 ) -> str:
-    with zipfile.ZipFile(apk_path) as package:
-        names = set(package.namelist())
-    if "res/xml/network_security_config.xml" in names:
-        return "res/xml/network_security_config.xml"
-    if resources_text and manifest_res_id:
-        lines = resources_text.splitlines()
-        for idx, line in enumerate(lines):
-            if f"resource {manifest_res_id}" in line.lower():
-                for sub in lines[idx + 1 : idx + 8]:
-                    if sub.lstrip().startswith("resource "):
-                        break
-                    file_match = re.search(r"\(file\)\s+(res/[^\s]+\.xml)", sub)
-                    if file_match and file_match.group(1) in names:
-                        return file_match.group(1)
-    if resources_text:
-        lines = resources_text.splitlines()
-        for idx, line in enumerate(lines):
-            if "xml/network_security_config" in line:
-                for sub in lines[idx + 1 : idx + 8]:
-                    if sub.lstrip().startswith("resource "):
-                        break
-                    file_match = re.search(r"\(file\)\s+(res/[^\s]+\.xml)", sub)
-                    if file_match and file_match.group(1) in names:
-                        return file_match.group(1)
-    raise ValueError("packaged APK missing network_security_config XML resource")
+    return resolve_network_security_config_paths(apk_path, manifest_res_id, resources_text)[0]
 
 
 def verify_network_security_config_xmltree(nsc_xmltree: str) -> None:
@@ -295,16 +311,16 @@ def verify(
     manifest = runner(build_tools / "aapt2", "dump", "badging", apk)
     xmltree = runner(build_tools / "aapt2", "dump", "xmltree", apk, "--file", "AndroidManifest.xml")
     nsc_res_id = verify_merged_manifest_xmltree(xmltree)
-    with zipfile.ZipFile(apk) as package:
-        has_unobfuscated_nsc = "res/xml/network_security_config.xml" in package.namelist()
-    resources_text = None if has_unobfuscated_nsc else runner(build_tools / "aapt2", "dump", "resources", apk)
-    nsc_path = resolve_network_security_config_path(apk, nsc_res_id, resources_text)
-    nsc_xmltree = runner(build_tools / "aapt2", "dump", "xmltree", apk, "--file", nsc_path)
+    resources_text = runner(build_tools / "aapt2", "dump", "resources", apk)
+    nsc_paths = resolve_network_security_config_paths(apk, nsc_res_id, resources_text)
+    for nsc_path in nsc_paths:
+        nsc_xmltree = runner(build_tools / "aapt2", "dump", "xmltree", apk, "--file", nsc_path)
+        verify_network_security_config_xmltree(nsc_xmltree)
     so_count = verify_apk_archive_and_manifest(
         apk,
         manifest,
         xmltree,
-        nsc_xmltree_text=nsc_xmltree,
+        nsc_xmltree_text=None,
         check_dex_privacy=not allow_debug,
     )
     mode = f"{so_count} arm64-v8a native libraries (16 KB ELF)" if so_count else "pure DEX (0 native libraries)"

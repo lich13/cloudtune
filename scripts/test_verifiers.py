@@ -209,34 +209,59 @@ class VerifierSuiteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "home path"):
             verify_apk_archive_and_manifest(apk_debug_dex_path, badging, good_xmltree)
 
-        # Verify obfuscated release resource path lookup via `aapt2 dump resources`
+        # Verify resource table resolution for both unobfuscated and obfuscated paths,
+        # plus rejection of decoy res/xml/network_security_config.xml when manifest points elsewhere.
         apk_obfuscated_nsc = self._build_zip(".apk", {
             "classes.dex": b"dex\n039\x00clean-bytecode",
             "lib/arm64-v8a/libandroidx.graphics.path.so": make_elf64_so(0x4000),
             "res/8G.xml": b"binary-xml-placeholder",
         })
-        resources_dump = "  resource 0x7f0e0001 xml/network_security_config\n    () (file) res/8G.xml type=XML\n"
+        apk_decoy_nsc = self._build_zip(".apk", {
+            "classes.dex": b"dex\n039\x00clean-bytecode",
+            "lib/arm64-v8a/libandroidx.graphics.path.so": make_elf64_so(0x4000),
+            "res/xml/network_security_config.xml": b"benign-decoy-placeholder",
+            "res/xml/real_evil_nsc.xml": b"evil-nsc-placeholder",
+        })
+        evil_manifest_xmltree = "E: application\n  A: android:networkSecurityConfig(0x01010527)=@0x7f0e0002\n"
+        unresolvable_manifest_xmltree = "E: application\n  A: android:networkSecurityConfig(0x01010527)=@0x7f0e9999\n"
+        evil_nsc_xmltree = good_nsc_xmltree.replace("127.0.0.1", "cloud.189.cn")
+
+        resources_by_apk = {
+            apk_ok: "  resource 0x7f0e0001 xml/network_security_config\n    () (file) res/xml/network_security_config.xml type=XML\n",
+            apk_debug_dex_path: "  resource 0x7f0e0001 xml/network_security_config\n    () (file) res/xml/network_security_config.xml type=XML\n",
+            apk_obfuscated_nsc: "  resource 0x7f0e0001 xml/network_security_config\n    () (file) res/8G.xml type=XML\n",
+            apk_decoy_nsc: (
+                "  resource 0x7f0e0001 xml/network_security_config\n"
+                "    () (file) res/xml/network_security_config.xml type=XML\n"
+                "  resource 0x7f0e0002 xml/real_evil_nsc\n"
+                "    () (file) res/xml/real_evil_nsc.xml type=XML\n"
+            ),
+        }
 
         invoked_tools: list[str] = []
+        manifest_override: dict[Path, str] = {}
 
         def fake_runner(tool: Path, *args: object) -> str:
             invoked_tools.append(Path(tool).name)
             if Path(tool).name == "aapt2" and args and args[0] == "dump":
+                target_apk = Path(str(args[2]))
                 if args[1] == "badging":
                     return badging
                 if args[1] == "resources":
-                    return resources_dump
+                    return resources_by_apk[target_apk]
                 if args[1] == "xmltree":
                     if "--file" in args:
                         file_arg = str(args[args.index("--file") + 1])
                         if file_arg == "AndroidManifest.xml":
-                            return good_xmltree
+                            return manifest_override.get(target_apk, good_xmltree)
                         if file_arg in ("res/xml/network_security_config.xml", "res/8G.xml"):
                             return good_nsc_xmltree
+                        if file_arg == "res/xml/real_evil_nsc.xml":
+                            return evil_nsc_xmltree
             return ""
 
         verify_android_apk(apk_ok, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=False)
-        self.assertEqual(invoked_tools, ["apksigner", "zipalign", "aapt2", "aapt2", "aapt2"])
+        self.assertEqual(invoked_tools, ["apksigner", "zipalign", "aapt2", "aapt2", "aapt2", "aapt2"])
 
         invoked_tools.clear()
         verify_android_apk(apk_obfuscated_nsc, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=False)
@@ -244,7 +269,17 @@ class VerifierSuiteTests(unittest.TestCase):
 
         invoked_tools.clear()
         verify_android_apk(apk_debug_dex_path, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=True)
-        self.assertEqual(invoked_tools, ["aapt2", "aapt2", "aapt2"])
+        self.assertEqual(invoked_tools, ["aapt2", "aapt2", "aapt2", "aapt2"])
+
+        # Decoy res/xml/network_security_config.xml must NOT bypass manifest @0x7f0e0002 -> res/xml/real_evil_nsc.xml
+        manifest_override[apk_decoy_nsc] = evil_manifest_xmltree
+        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
+            verify_android_apk(apk_decoy_nsc, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=False)
+
+        # Unresolvable manifest resource ID must fail even when decoy res/xml/network_security_config.xml exists
+        manifest_override[apk_decoy_nsc] = unresolvable_manifest_xmltree
+        with self.assertRaisesRegex(ValueError, "failed to resolve"):
+            verify_android_apk(apk_decoy_nsc, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=False)
 
     def _write_temp_file(self, suffix: str, content: bytes) -> Path:
         tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)

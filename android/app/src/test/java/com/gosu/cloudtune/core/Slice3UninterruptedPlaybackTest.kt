@@ -1,14 +1,17 @@
 package com.gosu.cloudtune.core
 
 import com.gosu.cloudtune.data.AccountStore
+import com.gosu.cloudtune.media.AudioMetadataHelper
 import com.gosu.cloudtune.ui.CloudTuneAppRuntime
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.net.ServerSocket
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -59,13 +62,22 @@ class Slice3UninterruptedPlaybackTest {
     }
 
     @Test
-    fun verifyRfc9110CrossCdnValidatorRefusesBlindSpliceOnMissingEtag() = runBlocking {
+    fun verifyRfc9110CrossCdnValidatorRefusesBlindSpliceOnMissingOrWeakEtag() = runBlocking {
         val strongV1 = AssetVersionValidator(etag = "\"v1\"", lastModified = null)
+        val strongV1Copy = AssetVersionValidator(etag = "\"v1\"", lastModified = null)
         val weakV1 = AssetVersionValidator(etag = "W/\"v1\"", lastModified = null)
+        val lowerWeakV1 = AssetVersionValidator(etag = "w/\"v1\"", lastModified = null)
+        val weakWithLastMod = AssetVersionValidator(etag = "W/\"v1\"", lastModified = "Mon, 01 Jan 2024 00:00:00 GMT")
+        val strongWithLastMod = AssetVersionValidator(etag = "\"v1\"", lastModified = "Mon, 01 Jan 2024 00:00:00 GMT")
         val strongV2 = AssetVersionValidator(etag = "\"v2\"", lastModified = null)
         val noEtag = AssetVersionValidator(etag = null, lastModified = "Mon, 01 Jan 2024 00:00:00 GMT")
 
-        assertTrue(strongV1.matches(weakV1))
+        assertTrue(strongV1.matches(strongV1Copy))
+        assertFalse(strongV1.matches(weakV1))
+        assertFalse(weakV1.matches(strongV1))
+        assertFalse(weakV1.matches(weakV1))
+        assertFalse(strongV1.matches(lowerWeakV1))
+        assertFalse(weakWithLastMod.matches(strongWithLastMod))
         assertFalse(strongV1.matches(strongV2))
         assertFalse(strongV1.matches(noEtag))
         assertFalse(strongV1.matches(null))
@@ -77,19 +89,26 @@ class Slice3UninterruptedPlaybackTest {
             val totalLen = 12_000_000L
             val v1Bytes = ByteArray(totalLen.toInt()) { 0x11 }
             val v2Bytes = ByteArray(totalLen.toInt()) { 0x22 }
-            val switchedToNode2 = AtomicBoolean(false)
+            val v3Bytes = ByteArray(totalLen.toInt()) { 0x33 }
+            val nodePhase = AtomicInteger(0) // 0 = strong "v1", 1 = missing ETag, 2 = weak W/"v1"
 
             val opener = UpstreamStreamOpener { _, rangeHeader ->
                 val parsed = RangeHeaderValidator.parseRequestRange(rangeHeader)
                 val resolved = parsed?.resolve(totalLen) ?: (0L to (totalLen - 1L))
-                val isNode2 = switchedToNode2.get()
-                val src = if (isNode2) v2Bytes else v1Bytes
+                val phase = nodePhase.get()
+                val src = when (phase) {
+                    0 -> v1Bytes
+                    1 -> v2Bytes
+                    else -> v3Bytes
+                }
                 val slice = src.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
                 val hdrs = LinkedHashMap<String, String>()
                 hdrs["content-range"] = "bytes ${resolved.first}-${resolved.second}/$totalLen"
                 hdrs["content-length"] = slice.size.toString()
-                if (!isNode2) {
+                if (phase == 0) {
                     hdrs["etag"] = "\"v1\""
+                } else if (phase == 2) {
+                    hdrs["etag"] = "W/\"v1\""
                 }
                 OpenedUpstreamStream(
                     statusCode = 206,
@@ -124,7 +143,7 @@ class Slice3UninterruptedPlaybackTest {
 
                 // Switch to node 2 (same length, mutated bytes, NO ETag) beyond the initial 8 MiB prefetch window
                 // -> MUST reset epoch, never blind-splice!
-                switchedToNode2.set(true)
+                nodePhase.set(1)
                 val farBuf = readExact(session, 11_500_000L, 4096)
                 assertArrayEquals(ByteArray(4096) { 0x22 }, farBuf)
                 assertTrue(session.currentStorageEpoch > epochBefore)
@@ -132,6 +151,37 @@ class Slice3UninterruptedPlaybackTest {
                 val rereadHead = readExact(session, 0L, 4096)
                 assertArrayEquals(ByteArray(4096) { 0x22 }, rereadHead)
                 session.detachReader()
+            }
+
+            // Second live session: node 1 returns strong "v1", node 2 returns weak W/"v1" with mutated bytes
+            // -> MUST reset epoch, never blind-splice weak ETags!
+            nodePhase.set(0)
+            MediaCacheSession(
+                registration = StreamSourceRegistration(
+                    accountHash = "acctRfc",
+                    trackId = "rfc-weak-track",
+                    remoteUrl = "https://cdn1.example.invalid/rfc-weak.flac",
+                    cacheDestination = cm.cacheFile("rfc-weak-track", "rfc-weak.flac"),
+                    expectedSize = totalLen,
+                    fileName = "rfc-weak.flac",
+                    cacheLimitBytes = 64L * 1024 * 1024,
+                    cacheThreads = 1
+                ),
+                cacheManager = cm,
+                limiter = limiter,
+                opener = opener
+            ).use { weakSession ->
+                weakSession.attachReader(0L)
+                weakSession.ensureMetadataProbed()
+                assertArrayEquals(ByteArray(4096) { 0x11 }, readExact(weakSession, 0L, 4096))
+                val epochStrong = weakSession.currentStorageEpoch
+
+                nodePhase.set(2)
+                val weakFarBuf = readExact(weakSession, 11_500_000L, 4096)
+                assertArrayEquals(ByteArray(4096) { 0x33 }, weakFarBuf)
+                assertTrue(weakSession.currentStorageEpoch > epochStrong)
+                assertArrayEquals(ByteArray(4096) { 0x33 }, readExact(weakSession, 0L, 4096))
+                weakSession.detachReader()
             }
         } finally {
             root.deleteRecursively()
@@ -595,6 +645,215 @@ class Slice3UninterruptedPlaybackTest {
                 }
             }
             assertEquals(PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyMp4LargeBoxSizeOverflowTerminatesCleanly() {
+        fun makeFtypPrefix(): ByteArray = ByteBuffer.allocate(16)
+            .putInt(16)
+            .put("ftyp".toByteArray(Charsets.US_ASCII))
+            .put("M4A ".toByteArray(Charsets.US_ASCII))
+            .putInt(0)
+            .array()
+
+        fun makeLargeBox(type: String, largeSize: Long): ByteArray = ByteBuffer.allocate(16)
+            .putInt(1)
+            .put(type.toByteArray(Charsets.US_ASCII))
+            .putLong(largeSize)
+            .array()
+
+        // 1) Corrupted 64-bit moov with Long.MAX_VALUE must NOT overflow to negative
+        val corruptMoovMaxLong = makeFtypPrefix() + makeLargeBox("moov", Long.MAX_VALUE)
+        assertNull(AudioMetadataHelper.estimateMetadataPrefixEnd(corruptMoovMaxLong))
+
+        // 2) Corrupted 64-bit moov with unsigned 0xFFFF_FFFF_FFFF_FFFF (-1L) must terminate cleanly
+        val corruptMoovUnsignedMax = makeFtypPrefix() + makeLargeBox("moov", -1L)
+        assertNull(AudioMetadataHelper.estimateMetadataPrefixEnd(corruptMoovUnsignedMax))
+
+        // 3) Corrupted 64-bit non-moov ("free") with Long.MAX_VALUE must terminate cleanly
+        val corruptFree = makeFtypPrefix() + makeLargeBox("free", Long.MAX_VALUE)
+        assertNull(AudioMetadataHelper.estimateMetadataPrefixEnd(corruptFree))
+
+        // 4) Valid 64-bit moov returns exact end offset
+        val validLargeMoov = makeFtypPrefix() + makeLargeBox("moov", 4096L)
+        assertEquals(16 + 4096, AudioMetadataHelper.estimateMetadataPrefixEnd(validLargeMoov))
+    }
+
+    @Test
+    fun verifyDownloadFirstSharedSessionReleaseEnsureFullyCachedEnospcFastFailAndOversizedReset() = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-s3-review-fixes").toFile()
+        try {
+            val cm = CacheManager(root)
+            val limiter = GlobalTransferLimiter(maxPermits = 4)
+
+            // 1) DOWNLOAD_FIRST shared session release closes open promoted handles
+            val payload = ByteArray(131_072) { idx -> ((idx * 5 + 1) and 0xFF).toByte() }
+            val dlOpener = UpstreamStreamOpener { _, rangeHeader ->
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHeader)
+                val resolved = parsed?.resolve(payload.size.toLong()) ?: (0L to (payload.size - 1L))
+                val slice = payload.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "content-range" to "bytes ${resolved.first}-${resolved.second}/${payload.size}",
+                        "content-length" to slice.size.toString()
+                    ),
+                    bodyStream = ByteArrayInputStream(slice),
+                    totalSize = payload.size.toLong(),
+                    supportsRange = true
+                )
+            }
+            val server = LocalStreamServer(limiter = limiter, opener = dlOpener)
+            try {
+                val reg = StreamSourceRegistration(
+                    accountHash = "acctDL",
+                    trackId = "dl-first-1",
+                    remoteUrl = "https://cdn.example.invalid/song.flac",
+                    cacheDestination = cm.cacheFile("dl-first-1", "song.flac"),
+                    expectedSize = payload.size.toLong(),
+                    fileName = "song.flac",
+                    cacheLimitBytes = 64L * 1024 * 1024,
+                    cacheThreads = 2
+                )
+                val shared = server.obtainOrCreateSession(reg, cm)
+                val promoted = shared.ensureFullyCached(TransferPriority.ACTIVE_STREAM_WINDOW, parallelThreads = 2)
+                assertArrayEquals(payload, promoted.readBytes())
+                assertTrue(server.hasActiveOrWarmSession("acctDL", "dl-first-1"))
+
+                // While reader is attached, releaseSharedSessionIfUnreferenced MUST NOT close it
+                shared.attachReader(0L)
+                assertFalse(server.releaseSharedSessionIfUnreferenced("acctDL", "dl-first-1", shared))
+                assertFalse(shared.isSessionRevoked)
+                shared.detachReader()
+
+                // Once unreferenced, releaseSharedSessionIfUnreferenced removes session & closes handles
+                assertTrue(server.releaseSharedSessionIfUnreferenced("acctDL", "dl-first-1", shared))
+                server.awaitPendingSessionFinalizerForTest("acctDL", "dl-first-1")
+                assertFalse(server.hasActiveOrWarmSession("acctDL", "dl-first-1"))
+                assertTrue(shared.isSessionRevoked)
+                assertFalse(shared.hasOpenFileHandles)
+                // Promoted cache file remains intact
+                assertArrayEquals(payload, promoted.readBytes())
+            } finally {
+                server.close()
+            }
+
+            // 2) ensureFullyCached fails fast on ENOSPC inside read loop without downloading entire 8 MiB track
+            val totalLen = 8L * 1024L * 1024L
+            val fetchedBytes = AtomicLong(0L)
+            val enospcOpener = UpstreamStreamOpener { _, rangeHeader ->
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHeader)
+                val resolved = parsed?.resolve(totalLen) ?: (0L to (totalLen - 1L))
+                val len = (resolved.second - resolved.first + 1L).toInt()
+                fetchedBytes.addAndGet(len.toLong())
+                val startByte = (resolved.first and 0xFFL).toInt()
+                val slice = ByteArray(len) { i -> ((startByte + i) and 0xFF).toByte() }
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "content-range" to "bytes ${resolved.first}-${resolved.second}/$totalLen",
+                        "content-length" to len.toString()
+                    ),
+                    bodyStream = ByteArrayInputStream(slice),
+                    totalSize = totalLen,
+                    supportsRange = true
+                )
+            }
+            MediaCacheSession(
+                registration = StreamSourceRegistration(
+                    accountHash = "acctEnospc",
+                    trackId = "fast-enospc",
+                    remoteUrl = "https://cdn.example.invalid/fast.flac",
+                    cacheDestination = cm.cacheFile("fast-enospc", "fast.flac"),
+                    expectedSize = totalLen,
+                    fileName = "fast.flac",
+                    cacheLimitBytes = 64L * 1024 * 1024,
+                    cacheThreads = 1
+                ),
+                cacheManager = cm,
+                limiter = limiter,
+                opener = enospcOpener
+            ).use { sess ->
+                sess.simulateDiskFullOnWriteForTest = true
+                var threwEnospc = false
+                try {
+                    sess.ensureFullyCached(TransferPriority.ACTIVE_STREAM_WINDOW, parallelThreads = 1)
+                } catch (ioe: IOException) {
+                    threwEnospc = ioe.message.orEmpty().contains("ENOSPC")
+                }
+                assertTrue("ensureFullyCached must fail fast with ENOSPC", threwEnospc)
+                assertTrue(sess.isMemoryPassthroughActive)
+                assertTrue(
+                    "Must fail fast without downloading entire 8 MiB track, fetched=${fetchedBytes.get()}",
+                    fetchedBytes.get() < 2L * 1024L * 1024L
+                )
+                // Live session serves RAM-buffered head bytes to STREAM_CACHE hot-fallback
+                sess.attachReader(0L)
+                val head = readExact(sess, 0L, 65_536)
+                assertEquals(65_536, head.size)
+                assertEquals(0.toByte(), head[0])
+                assertEquals(1.toByte(), head[1])
+                sess.detachReader()
+            }
+
+            // 3) Oversized video updateRegistration size-conflict reset closes oversizedBlockChannels before unlink
+            val vidLen1 = 12L * 1024L * 1024L
+            val vidLen2 = 14L * 1024L * 1024L
+            val vidPhase = AtomicInteger(1)
+            val vidOpener = UpstreamStreamOpener { _, rangeHeader ->
+                val curLen = if (vidPhase.get() == 1) vidLen1 else vidLen2
+                val fill = if (vidPhase.get() == 1) 0x11.toByte() else 0x22.toByte()
+                val etag = if (vidPhase.get() == 1) "\"vid-v1\"" else "\"vid-v2\""
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHeader)
+                val resolved = parsed?.resolve(curLen) ?: (0L to (curLen - 1L))
+                val len = (resolved.second - resolved.first + 1L).toInt()
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "content-range" to "bytes ${resolved.first}-${resolved.second}/$curLen",
+                        "content-length" to len.toString(),
+                        "etag" to etag
+                    ),
+                    bodyStream = ByteArrayInputStream(ByteArray(len) { fill }),
+                    totalSize = curLen,
+                    supportsRange = true,
+                    validator = AssetVersionValidator(etag = etag, lastModified = null)
+                )
+            }
+            val vidReg1 = StreamSourceRegistration(
+                accountHash = "acctVid",
+                trackId = "vid-reset-android",
+                remoteUrl = "https://cdn.example.invalid/movie.mp4",
+                cacheDestination = cm.cacheFile("vid-reset-android", "movie.mp4"),
+                expectedSize = vidLen1,
+                fileName = "movie.mp4",
+                cacheLimitBytes = 10L * 1024 * 1024,
+                cacheThreads = 1
+            )
+            MediaCacheSession(
+                registration = vidReg1,
+                cacheManager = cm,
+                limiter = limiter,
+                opener = vidOpener
+            ).use { vidSess ->
+                assertTrue(vidSess.usesOversizedBlockPool)
+                vidSess.attachReader(0L)
+                vidSess.ensureMetadataProbed()
+                assertArrayEquals(ByteArray(4096) { 0x11 }, readExact(vidSess, 0L, 4096))
+                val blk0 = File(cm.sessionDir("vid-reset-android"), "block-000000.bin")
+                assertTrue(blk0.isFile)
+
+                vidPhase.set(2)
+                vidSess.updateRegistration(vidReg1.copy(expectedSize = vidLen2))
+                vidSess.ensureMetadataProbed()
+                assertArrayEquals(ByteArray(4096) { 0x22 }, readExact(vidSess, 0L, 4096))
+                assertTrue("Block 0 must exist on disk after size-conflict reset", blk0.isFile)
+                assertArrayEquals(ByteArray(4096) { 0x22 }, blk0.readBytes().copyOf(4096))
+                vidSess.detachReader()
+            }
         } finally {
             root.deleteRecursively()
         }

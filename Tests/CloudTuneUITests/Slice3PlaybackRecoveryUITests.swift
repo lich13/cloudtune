@@ -79,4 +79,106 @@ struct Slice3PlaybackRecoveryUITests {
         }
         #expect(vm.recoveryState == .failedPermanent)
     }
+
+    @MainActor
+    @Test("DOWNLOAD_FIRST via CloudTuneViewModel releases shared MediaCacheSession after promotion so promoted FD is not leaked")
+    func verifyDownloadFirstReleasesSharedSessionAfterCompletion() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-dlfirst-release-\(UUID().uuidString)")
+        let suiteName = "com.gosu.cloudtune.s3.dlfirst.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        // Valid 44.1kHz 16-bit mono WAV header + 8 KiB PCM silence
+        var wav = Data()
+        let pcmCount: UInt32 = 8192
+        let riffSize: UInt32 = 36 + pcmCount
+        wav.append(contentsOf: Array("RIFF".utf8))
+        var rs = riffSize.littleEndian
+        withUnsafeBytes(of: &rs) { wav.append(contentsOf: $0) }
+        wav.append(contentsOf: Array("WAVEfmt ".utf8))
+        var fmtLen: UInt32 = 16
+        withUnsafeBytes(of: &fmtLen) { wav.append(contentsOf: $0) }
+        var audioFmt: UInt16 = 1
+        withUnsafeBytes(of: &audioFmt) { wav.append(contentsOf: $0) }
+        var ch: UInt16 = 1
+        withUnsafeBytes(of: &ch) { wav.append(contentsOf: $0) }
+        var sr: UInt32 = 44100
+        withUnsafeBytes(of: &sr) { wav.append(contentsOf: $0) }
+        var br: UInt32 = 88200
+        withUnsafeBytes(of: &br) { wav.append(contentsOf: $0) }
+        var ba: UInt16 = 2
+        withUnsafeBytes(of: &ba) { wav.append(contentsOf: $0) }
+        var bps: UInt16 = 16
+        withUnsafeBytes(of: &bps) { wav.append(contentsOf: $0) }
+        wav.append(contentsOf: Array("data".utf8))
+        var ds = pcmCount.littleEndian
+        withUnsafeBytes(of: &ds) { wav.append(contentsOf: $0) }
+        wav.append(Data(repeating: 0, count: Int(pcmCount)))
+
+        struct LocalTransport: CloudHTTPTransport {
+            func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
+                let url = request.url!
+                if url.path.contains("getSessionForPC.action") {
+                    let b = #"{"res_code":0,"loginName":"dlfirst@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk","sessionSecret":"ss"}"#
+                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+                }
+                if url.path.contains("getFileDownloadUrl.action") {
+                    let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/dlfirst.wav"}"#
+                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+                }
+                return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
+            }
+            func importCookies(_ cookies: [HTTPCookie]) async {}
+            func clearCookies() async {}
+        }
+        struct LocalFetcher: UpstreamStreamFetcher {
+            let payload: Data
+            func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
+                let total = UInt64(payload.count)
+                let parsed = rangeHeader.flatMap { RangeHeaderValidator.parseRequestRange($0) }
+                let resolved = parsed?.resolve(totalLength: total) ?? (start: 0, end: total - 1)
+                let slice = payload.subdata(in: Int(resolved.start)..<Int(resolved.end + 1))
+                return OpenedUpstreamStream(
+                    statusCode: 206,
+                    headers: [
+                        "content-range": "bytes \(resolved.start)-\(resolved.end)/\(total)",
+                        "content-length": "\(slice.count)"
+                    ],
+                    finalURL: url,
+                    requestHadRange: true,
+                    chunks: AsyncThrowingStream { $0.yield(slice); $0.finish() }
+                )
+            }
+        }
+
+        let store = try AccountScopedStore(rootDirectory: root)
+        let vm = CloudTuneViewModel(
+            cloudClient: Cloud189Client(transport: LocalTransport()),
+            accountStore: store,
+            keychainBackend: InMemoryKeychainBackend(),
+            upstreamFetcher: LocalFetcher(payload: wav),
+            userDefaults: defaults,
+            enableLiveObservers: true
+        )
+        defer { vm.shutdownForTermination() }
+        vm.setVolume(0)
+
+        await vm.completeEmbeddedWebLogin(
+            callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=dlfirst")!,
+            cookies: []
+        )
+        let track = TrackSummary(id: "t-dlfirst-1", name: "dlfirst.wav", folderPath: "Music", sizeBytes: UInt64(wav.count))
+        await vm.playTrack(track, modeOverride: .downloadFirst)
+
+        let acctHash = Cloud189Protocol.accountBucketHash(for: "dlfirst@example.invalid")
+        let stillHeld = await vm.streamServer?.hasActiveOrWarmSession(accountHash: acctHash, trackId: track.id) ?? false
+        #expect(stillHeld == false, "DOWNLOAD_FIRST must release its shared MediaCacheSession after promotion")
+        let verifyPaths = try await store.paths(for: "dlfirst@example.invalid")
+        let verifyStore = try CacheStore(cacheDirectory: verifyPaths.cacheDir)
+        let cachedURL = await verifyStore.existingCachedFile(trackId: track.id)
+        #expect(cachedURL != nil)
+    }
 }

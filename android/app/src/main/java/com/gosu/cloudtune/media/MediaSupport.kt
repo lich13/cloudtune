@@ -143,18 +143,22 @@ object AudioMetadataHelper {
             var pos = 0
             while (pos + 8 <= prefix.size) {
                 val atom = readMp4AtomHeader(prefix, pos, prefix.size) ?: break
-                val boxEnd = pos.toLong() + atom.totalSize
+                val remaining = (prefix.size - pos).toLong()
                 if (matchesAscii(prefix, atom.typeOffset, "moov")) {
-                    return minOf(maxCap.toLong(), boxEnd).toInt()
+                    if (atom.totalSize > Long.MAX_VALUE - pos.toLong()) {
+                        return null
+                    }
+                    val boxEnd = pos.toLong() + atom.totalSize
+                    return minOf(maxCap.toLong().coerceAtLeast(0L), boxEnd).toInt()
                 }
                 if (matchesAscii(prefix, atom.typeOffset, "mdat")) {
                     // moov is after mdat (trailing moov); initial prefix is enough for front probe
                     return minOf(prefix.size, INITIAL_PREFIX_READ_BYTES)
                 }
-                if (boxEnd <= pos.toLong() || boxEnd > prefix.size.toLong()) {
+                if (atom.totalSize > remaining) {
                     return null
                 }
-                pos = boxEnd.toInt()
+                pos += atom.totalSize.toInt()
             }
             return null
         }
@@ -1102,7 +1106,7 @@ object AudioMetadataHelper {
         var offset = 0L
         var hops = 0
         val hdr = ByteArray(16)
-        while (offset + 8L <= fileLen && hops < 64) {
+        while (offset <= fileLen && fileLen - offset >= 8L && hops < 64) {
             hops += 1
             raf.seek(offset)
             val n = raf.read(hdr, 0, minOf(16L, fileLen - offset).toInt())
@@ -1121,7 +1125,7 @@ object AudioMetadataHelper {
             }
             if (isMoov) {
                 val payloadLen = boxSize - hdrLen
-                if (payloadLen <= 0L || payloadLen > TRAILING_MOOV_MAX_BYTES.toLong() || offset + hdrLen + payloadLen > fileLen) {
+                if (payloadLen <= 0L || payloadLen > TRAILING_MOOV_MAX_BYTES.toLong() || boxSize > fileLen - offset) {
                     return null
                 }
                 raf.seek(offset + hdrLen)
@@ -1757,6 +1761,8 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         val rawPlayer = exoPlayer
+        val finalPosMs = rawPlayer?.let { runCatching { it.currentPosition }.getOrNull() }
+        boundRuntime?.persistActiveResumptionPosition(positionMs = finalPosMs, force = true)
         boundRuntime?.unbindRawServicePlayer(rawPlayer)
         boundRuntime = null
         PlaybackSessionBridge.onQueueAvailabilityChanged = null

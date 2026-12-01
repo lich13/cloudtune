@@ -348,6 +348,12 @@ package final class MediaCacheSession: @unchecked Sendable {
         lock.withLock { !isRevoked && isPrefetching }
     }
 
+    package var hasOpenFileHandles: Bool {
+        let hasMainFD = lock.withLock { payloadFD >= 0 || promotedFD >= 0 }
+        if hasMainFD { return true }
+        return blockPoolFileLock.withLock { !oversizedBlockFDs.isEmpty }
+    }
+
     package func isCompatible(withExpectedSize expectedSize: UInt64) -> Bool {
         lock.withLock {
             if isRevoked { return false }
@@ -556,6 +562,9 @@ package final class MediaCacheSession: @unchecked Sendable {
             if closeOldPayloadFD >= 0 {
                 _ = Darwin.close(closeOldPayloadFD)
                 try? FileManager.default.removeItem(at: payloadURL)
+            }
+            blockPoolFileLock.withLock {
+                closeAllOversizedBlockFDsLocked()
             }
             Self.removeOversizedBlockFiles(in: sessionDirURL)
             try? FileManager.default.removeItem(at: metadataURL)
@@ -2099,6 +2108,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                 try? FileManager.default.removeItem(at: payloadURL)
             }
             if shouldDeleteBlocksAndMeta {
+                blockPoolFileLock.withLock {
+                    closeAllOversizedBlockFDsLocked()
+                }
                 Self.removeOversizedBlockFiles(in: sessionDirURL)
                 try? FileManager.default.removeItem(at: metadataURL)
             }
@@ -2319,7 +2331,13 @@ package final class MediaCacheSession: @unchecked Sendable {
             if let total = probedTotal, total > 0 {
                 while cursor < total {
                     try Task.checkCancellation()
+                    if lock.withLock({ memoryPassthroughMode }) {
+                        throw CloudTuneError.storageError("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
+                    }
                     let chunk = try await readThroughSession(at: cursor, maxLength: 262_144, windowCapEnd: total)
+                    if lock.withLock({ memoryPassthroughMode }) {
+                        throw CloudTuneError.storageError("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
+                    }
                     if chunk.isEmpty { break }
                     cursor += UInt64(chunk.count)
                 }
@@ -2327,7 +2345,13 @@ package final class MediaCacheSession: @unchecked Sendable {
                 // Unknown total length: pull sequentially until EOF triggers promotion
                 while true {
                     try Task.checkCancellation()
+                    if lock.withLock({ memoryPassthroughMode }) {
+                        throw CloudTuneError.storageError("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
+                    }
                     let chunk = try await readThroughSession(at: cursor, maxLength: 131_072, windowCapEnd: nil)
+                    if lock.withLock({ memoryPassthroughMode }) {
+                        throw CloudTuneError.storageError("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
+                    }
                     if chunk.isEmpty { break }
                     cursor += UInt64(chunk.count)
                 }

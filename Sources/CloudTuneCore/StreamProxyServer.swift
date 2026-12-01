@@ -625,7 +625,7 @@ package final class UpstreamSessionPool: @unchecked Sendable {
         }
     }
 
-    func currentNetworkEpoch() -> UInt64 {
+    package func currentNetworkEpoch() -> UInt64 {
         lock.withLock { activeNetworkEpoch }
     }
 

@@ -469,6 +469,7 @@ struct CloudTuneUITests {
             accountStore: store,
             keychainBackend: vmKeychain,
             upstreamFetcher: StaticAudioStreamFetcher(payload: silentWavPayload),
+            upstreamSessionPool: UpstreamSessionPool(shardCount: 1),
             userDefaults: isolatedDefaults,
             enableLiveObservers: true
         )
@@ -1335,6 +1336,7 @@ struct CloudTuneUITests {
             accountStore: store,
             keychainBackend: InMemoryKeychainBackend(),
             upstreamFetcher: StaticAudioStreamFetcher(payload: silentWavPayload),
+            upstreamSessionPool: UpstreamSessionPool(shardCount: 1),
             userDefaults: defaults,
             enableLiveObservers: true
         )

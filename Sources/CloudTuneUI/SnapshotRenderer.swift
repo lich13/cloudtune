@@ -358,6 +358,7 @@ public enum SnapshotRenderer {
         var isEvaluating = false
         var snapshotCommitted = false
         var isTakingSnapshot = false
+        var lastJSError: String?
     }
 
     @MainActor
@@ -457,9 +458,15 @@ public enum SnapshotRenderer {
         window.makeKeyAndVisible()
 
         defer {
+            if let top = topmostPresentedController(from: controller),
+               let topView = top.viewIfLoaded,
+               let webView = findWebView(in: topView) {
+                webView.stopLoading()
+                webView.navigationDelegate = nil
+            }
             if controller.presentedViewController != nil {
                 controller.dismiss(animated: false)
-                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
             }
             window.isHidden = true
             window.rootViewController = nil
@@ -506,7 +513,9 @@ public enum SnapshotRenderer {
             mountedVC.updateTraitsIfNeeded()
 
             if let webView = findWebView(in: mountedVC.view) {
-                let webDeadline = Date().addingTimeInterval(10.0)
+                let webStart = Date()
+                let webDeadline = webStart.addingTimeInterval(25.0)
+                var didRetryOfflineLoad = false
                 let probe = WebReadinessProbe()
                 let readinessJS = """
                 (() => {
@@ -527,10 +536,23 @@ public enum SnapshotRenderer {
                         window.layoutIfNeeded()
                         continue
                     }
+                    if !didRetryOfflineLoad,
+                       !probe.domReady,
+                       Date().timeIntervalSince(webStart) >= 8.0,
+                       (webView.url == nil || webView.url?.scheme == "about") {
+                        didRetryOfflineLoad = true
+                        probe.isEvaluating = false
+                        webView.stopLoading()
+                        TianyiWebCoordinator.loadEntryRequest(on: webView, entryURL: URL(string: "about:blank")!)
+                        continue
+                    }
                     if !webView.isLoading && !probe.domReady && !probe.isEvaluating {
                         probe.isEvaluating = true
-                        webView.evaluateJavaScript(readinessJS) { result, _ in
+                        webView.evaluateJavaScript(readinessJS) { result, error in
                             probe.isEvaluating = false
+                            if let error {
+                                probe.lastJSError = error.localizedDescription
+                            }
                             if let boolResult = result as? Bool, boolResult {
                                 probe.domReady = true
                             } else if let numberResult = result as? NSNumber, numberResult.boolValue {
@@ -557,7 +579,7 @@ public enum SnapshotRenderer {
                 }
                 guard probe.domReady && probe.snapshotCommitted && !webView.isLoading else {
                     throw CloudTuneError.storageError(
-                        "等待 iOS 模态页内 WKWebView 加载与渲染就绪超时 (scene=\(scene.rawValue), isIPad=\(isIPad), domReady=\(probe.domReady), snapshotCommitted=\(probe.snapshotCommitted))"
+                        "等待 iOS 模态页内 WKWebView 加载与渲染就绪超时 (scene=\(scene.rawValue), isIPad=\(isIPad), domReady=\(probe.domReady), snapshotCommitted=\(probe.snapshotCommitted), isLoading=\(webView.isLoading), bounds=\(NSCoder.string(for: webView.bounds)), jsError=\(probe.lastJSError ?? "none"))"
                     )
                 }
             } else {

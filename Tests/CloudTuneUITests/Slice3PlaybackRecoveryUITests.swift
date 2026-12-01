@@ -12,7 +12,13 @@ struct Slice3PlaybackRecoveryUITests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-ui-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try AccountScopedStore(rootDirectory: root)
-        let vm = CloudTuneViewModel(accountStore: store, enableLiveObservers: false)
+        let isolatedPool = UpstreamSessionPool(shardCount: 1)
+        let sharedEpochBefore = UpstreamSessionPool.shared.currentNetworkEpoch()
+        let vm = CloudTuneViewModel(
+            accountStore: store,
+            upstreamSessionPool: isolatedPool,
+            enableLiveObservers: false
+        )
         vm.retryBaseDelayMs = 10
         await vm.activateAuthenticatedAccount(storageKey: "s3-apple@example.invalid", displayName: "s3-apple@example.invalid")
 
@@ -45,6 +51,8 @@ struct Slice3PlaybackRecoveryUITests {
 
         // Network returns online -> MUST remain paused / idle because user unplugged headphones!
         vm.networkMonitor.simulatePathChangeForTest(isOnline: true, interfaceKey: "wifi")
+        #expect(isolatedPool.currentNetworkEpoch() == vm.networkMonitor.networkEpoch)
+        #expect(UpstreamSessionPool.shared.currentNetworkEpoch() == sharedEpochBefore)
         await waitTask.value
         #expect(vm.isPlaying == false)
         #expect(vm.recoveryState == .idle)
@@ -160,6 +168,7 @@ struct Slice3PlaybackRecoveryUITests {
             accountStore: store,
             keychainBackend: InMemoryKeychainBackend(),
             upstreamFetcher: LocalFetcher(payload: wav),
+            upstreamSessionPool: UpstreamSessionPool(shardCount: 1),
             userDefaults: defaults,
             enableLiveObservers: true
         )

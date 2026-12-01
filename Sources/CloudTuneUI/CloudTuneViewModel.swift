@@ -598,6 +598,7 @@ public final class CloudTuneViewModel {
         keychainBackend: KeychainBackend? = nil,
         semaphore: GlobalTransferSemaphore = GlobalTransferSemaphore(),
         upstreamFetcher: UpstreamStreamFetcher = URLSessionUpstreamStreamFetcher(),
+        upstreamSessionPool: UpstreamSessionPool? = nil,
         userDefaults: UserDefaults = .standard,
         enableLiveObservers: Bool
     ) {
@@ -701,9 +702,12 @@ public final class CloudTuneViewModel {
                 }
             }
         }
-        self.networkMonitorListenerID = networkMonitor.addListener { [weak self, cloudClient, streamServer = self.streamServer] snap, epochAdvanced in
+        let effectiveUpstreamPool: UpstreamSessionPool? = upstreamSessionPool ?? (enableLiveObservers ? .shared : nil)
+        self.networkMonitorListenerID = networkMonitor.addListener { [weak self, cloudClient, streamServer = self.streamServer, effectiveUpstreamPool] snap, epochAdvanced in
             if epochAdvanced {
-                _ = URLSessionUpstreamStreamFetcher.onNetworkEpochAdvanced(snap.networkEpoch)
+                if let effectiveUpstreamPool {
+                    _ = effectiveUpstreamPool.onNetworkEpochAdvanced(snap.networkEpoch)
+                }
                 _ = streamServer?.ensureListeningSocketHealthy()
                 Task { await cloudClient.invalidateAllEdgeURLs() }
             }

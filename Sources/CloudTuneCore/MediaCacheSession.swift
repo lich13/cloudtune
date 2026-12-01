@@ -160,6 +160,7 @@ package final class MediaCacheSession: @unchecked Sendable {
     private var activeWindowWorkers: [Int: Task<Void, Never>] = [:]
     private var nextWindowWorkerID: Int = 0
     private var nextWorkerToken: UInt64 = 0
+    private var revokeLedgerTask: Task<Void, Never>?
     private final class InFlightRefreshEntry: @unchecked Sendable {
         let id = UUID()
         let failedURL: URL
@@ -671,7 +672,8 @@ package final class MediaCacheSession: @unchecked Sendable {
         return cancelled
     }
 
-    package func revokeAndCancelAll() {
+    @discardableResult
+    package func revokeAndCancelAll() -> Task<Void, Never> {
         var waitersToFail: [ReaderWaiter] = []
         var idleToWake: [CheckedContinuation<Void, Never>] = []
         var refreshWaitersToFail: [CheckedContinuation<URL, Error>] = []
@@ -681,8 +683,10 @@ package final class MediaCacheSession: @unchecked Sendable {
         var wasOversized = false
         var revokeSeq: UInt64 = 0
 
-        lock.withLock {
-            guard !isRevoked else { return }
+        let existingRevokeTask: Task<Void, Never>? = lock.withLock {
+            if isRevoked {
+                return revokeLedgerTask ?? Task {}
+            }
             isRevoked = true
             isPrefetching = false
             activeReaderCount = 0
@@ -725,6 +729,10 @@ package final class MediaCacheSession: @unchecked Sendable {
                 statusSeq &+= 1
                 clearStatusSeq = statusSeq
             }
+            return nil
+        }
+        if let existingRevokeTask {
+            return existingRevokeTask
         }
 
         for w in waitersToFail {
@@ -761,18 +769,22 @@ package final class MediaCacheSession: @unchecked Sendable {
         let ownerKey = "session:\(acct):\(tid)"
         let tailKey = "\(ownerKey):tail"
         let statusCB = onStatusUpdate
-        Task {
-            await sem.clearPromotedOwner(ownerKey, transitionSeq: seq)
-            await sem.clearPromotedOwner(tailKey, transitionSeq: seq)
+        let ledgerTask = Task {
             if allocated > 0 {
                 await store.markSessionInactive(trackId: tid, allocatedBytes: allocated, transitionSeq: seq)
             } else {
                 await store.markSessionInactive(trackId: tid, transitionSeq: seq)
             }
+            await sem.clearPromotedOwner(ownerKey, transitionSeq: seq)
+            await sem.clearPromotedOwner(tailKey, transitionSeq: seq)
             if clearStatusSeq != nil, let statusCB {
                 await statusCB("stream:\(tid)", acct, nil)
             }
         }
+        lock.withLock {
+            revokeLedgerTask = ledgerTask
+        }
+        return ledgerTask
     }
 
     package func attachReader(initialOffset: UInt64) {
@@ -810,7 +822,11 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
             let store = cacheStore
             let tid = trackId
-            Task {
+            Task { [weak self] in
+                guard let self,
+                      self.lock.withLock({ !self.isRevoked && self.activityTransitionSeq == reactivate.seq }) else {
+                    return
+                }
                 _ = await store.markSessionActive(
                     trackId: tid,
                     countsTowardQuota: reactivate.counts,

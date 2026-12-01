@@ -1375,11 +1375,7 @@ struct MediaCacheSessionConcurrencyTests {
         pfSessionGen1.detachReader()
         pfSessionGen1.attachReader(initialOffset: 0)
         pfSessionGen1.detachReader()
-        pfSessionGen1.revokeAndCancelAll()
-        let pfGen1Deadline = ContinuousClock.now + .seconds(5)
-        while await pfStore.isSessionActive(trackId: "pf-recreated") && ContinuousClock.now < pfGen1Deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        await pfSessionGen1.revokeAndCancelAll().value
         #expect(await pfStore.hasIncompleteSession(trackId: "pf-recreated") == true)
         #expect(await pfStore.isSessionActive(trackId: "pf-recreated") == false)
 

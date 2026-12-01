@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
+import android.util.LruCache
 import android.webkit.CookieManager
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
@@ -16,6 +17,8 @@ import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.annotation.OptIn
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
@@ -567,6 +570,101 @@ class CloudTuneAppRuntime(
                 indexMap.putIfAbsent(ordered[idx].id, idx)
             }
             indexMap
+        }
+    }
+
+    /** O(1) index map into unshuffled [tracks] (distinct from shuffled [trackIndexById]). */
+    private val rawTrackIndexById: Map<String, Int> by derivedStateOf {
+        val list = tracks
+        if (list.isEmpty()) {
+            emptyMap()
+        } else {
+            val indexMap = HashMap<String, Int>(list.size * 2)
+            for (idx in list.indices) {
+                indexMap.putIfAbsent(list[idx].id, idx)
+            }
+            indexMap
+        }
+    }
+
+    // Bounded ~20 MiB LRU cache of decoded local cover thumbnails for cached library tracks & albums.
+    private val cachedThumbnailLruLock = Any()
+    private val cachedThumbnailLru = object : LruCache<String, ImageBitmap>(20 * 1024) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int {
+            val bytes = value.width.toLong() * value.height.toLong() * 4L
+            return ((bytes + 1023L) / 1024L).coerceAtLeast(1L).toInt()
+        }
+    }
+    private val cachedThumbnailMissKeys = HashSet<String>()
+
+    /**
+     * Loads a cover thumbnail strictly from locally cached disk files (cached track audio or sidecar cover).
+     * Never performs network requests; uncached tracks stay on the mineral placeholder.
+     */
+    suspend fun loadCachedArtworkThumbnail(trackId: String, coverFileId: String?): ImageBitmap? {
+        val cm = cacheManager ?: return null
+        if (!isAuthenticated) return null
+        val key = "$trackId|${coverFileId.orEmpty()}"
+        synchronized(cachedThumbnailLruLock) {
+            cachedThumbnailLru.get(key)?.let { return it }
+            if (cachedThumbnailMissKeys.contains(key)) return null
+        }
+        val expectedEpoch = authEpoch
+        val decoded: ImageBitmap? = withContext(ioDispatcher) {
+            val sidecarFile = coverFileId?.trim()?.takeIf { it.isNotEmpty() }?.let { cid ->
+                val safeId = Cloud189Protocol.sanitizeFileName(cid)
+                cm.existingCachedFile("cov-$safeId")
+                    ?: File(cm.cacheDir, "cov-$safeId.img").takeIf { it.isFile && it.length() in 1L..MAX_COVER_SIDECAR_BYTES.toLong() }
+            }
+            val bmp: Bitmap? = if (sidecarFile != null && sidecarFile.isFile) {
+                val raw = runCatching { sidecarFile.readBytes() }.getOrNull()
+                AudioMetadataHelper.decodeSampledBitmap(raw, maxDimensionPx = 256)
+            } else {
+                val audioFile = cm.existingCachedFile(trackId)
+                if (audioFile != null && audioFile.isFile) {
+                    val meta = runCatching {
+                        AudioMetadataHelper.extract(
+                            localFile = audioFile,
+                            fallbackTitle = "",
+                            fallbackArtist = null,
+                            fallbackAlbum = ""
+                        )
+                    }.getOrNull()
+                    AudioMetadataHelper.decodeSampledBitmap(
+                        meta?.hiResArtworkBytes ?: meta?.artworkBytes,
+                        maxDimensionPx = 256
+                    )
+                } else {
+                    null
+                }
+            }
+            bmp?.asImageBitmap()
+        }
+        if (!isAuthenticated || authEpoch != expectedEpoch) return null
+        synchronized(cachedThumbnailLruLock) {
+            if (decoded != null) {
+                cachedThumbnailLru.put(key, decoded)
+            } else {
+                if (cachedThumbnailMissKeys.size > 512) {
+                    cachedThumbnailMissKeys.clear()
+                }
+                cachedThumbnailMissKeys.add(key)
+            }
+        }
+        return decoded
+    }
+
+    private fun clearCachedArtworkThumbnails() {
+        synchronized(cachedThumbnailLruLock) {
+            cachedThumbnailLru.evictAll()
+            cachedThumbnailMissKeys.clear()
+        }
+    }
+
+    private fun invalidateCachedArtworkMiss(trackId: String) {
+        synchronized(cachedThumbnailLruLock) {
+            val prefix = "$trackId|"
+            cachedThumbnailMissKeys.removeAll { it.startsWith(prefix) }
         }
     }
 
@@ -1675,6 +1773,7 @@ class CloudTuneAppRuntime(
         accountStorageKey = null
         cacheManager = null
         cacheUsageBytes = 0L
+        clearCachedArtworkThumbnails()
         cloudBrowser = BrowserPaneState()
         videoBrowser = BrowserPaneState()
         tracks = emptyList()
@@ -2107,8 +2206,17 @@ class CloudTuneAppRuntime(
         var selfPlaybackJob: Job? = null
         val launchedJob = scope.launch {
             try {
+                val protectedIds = buildSet {
+                    add(track.id)
+                    track.lyricsFileId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        add("lrc-${Cloud189Protocol.sanitizeFileName(it)}")
+                    }
+                    track.coverFileId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        add("cov-${Cloud189Protocol.sanitizeFileName(it)}")
+                    }
+                }
                 val (cached, inFlightNow) = withContext(ioDispatcher) {
-                    cm.setProtectedTrackIds(setOf(track.id))
+                    cm.setProtectedTrackIds(protectedIds)
                     val existing = cm.existingCachedFile(
                         track.id,
                         expectedSizeBytes = expectedTrackSize
@@ -2125,16 +2233,21 @@ class CloudTuneAppRuntime(
                     existing to inFlight
                 }
                 if (cached != null) {
-                    val (usage, meta) = withContext(ioDispatcher) {
-                        cm.usageBytes() to AudioMetadataHelper.extract(
+                    val prepared = withContext(ioDispatcher) {
+                        val u = cm.usageBytes()
+                        val m = AudioMetadataHelper.extract(
                             localFile = cached,
                             fallbackTitle = track.name,
                             fallbackArtist = null,
                             fallbackAlbum = fallbackAlbum
                         )
+                        val bmp = decodeUiArtworkBitmap(m.hiResArtworkBytes ?: m.artworkBytes)
+                        val pal = bmp?.let { ArtworkPaletteExtractor.extractFromBitmap(it) }
+                        val lrc = m.embeddedLyrics?.takeIf { it.isNotBlank() }?.let { LyricsParser.parse(it) }
+                        PreparedPlaybackAssets(u, m, bmp, pal, lrc)
                     }
                     if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != acctKey || cacheManager !== cm) return@launch
-                    cacheUsageBytes = usage
+                    cacheUsageBytes = prepared.usageBytes
                     val fileUri = Uri.fromFile(cached)?.toString() ?: cached.toURI().toString()
                     if (selfPlaybackJob != null && activePlaybackJob === selfPlaybackJob) activePlaybackJob = null
                     loadingTrackId = null
@@ -2143,9 +2256,12 @@ class CloudTuneAppRuntime(
                         track = track,
                         uriString = fileUri,
                         isLoopback = false,
-                        metadata = meta,
+                        metadata = prepared.metadata,
                         generation = gen,
-                        resumePositionMs = effectiveResumeMs
+                        resumePositionMs = effectiveResumeMs,
+                        precomputedArtwork = prepared.artworkBitmap,
+                        precomputedPalette = prepared.palette,
+                        precomputedEmbeddedLyrics = prepared.embeddedLyrics
                     )
                     return@launch
                 }
@@ -2191,16 +2307,22 @@ class CloudTuneAppRuntime(
                         )
                     }
                     if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != acctKey || cacheManager !== cm) return@launch
-                    val (usage, meta) = withContext(ioDispatcher) {
-                        cm.usageBytes() to AudioMetadataHelper.extract(
+                    val prepared = withContext(ioDispatcher) {
+                        val u = cm.usageBytes()
+                        val m = AudioMetadataHelper.extract(
                             localFile = file,
                             fallbackTitle = track.name,
                             fallbackArtist = null,
                             fallbackAlbum = fallbackAlbum
                         )
+                        val bmp = decodeUiArtworkBitmap(m.hiResArtworkBytes ?: m.artworkBytes)
+                        val pal = bmp?.let { ArtworkPaletteExtractor.extractFromBitmap(it) }
+                        val lrc = m.embeddedLyrics?.takeIf { it.isNotBlank() }?.let { LyricsParser.parse(it) }
+                        PreparedPlaybackAssets(u, m, bmp, pal, lrc)
                     }
                     if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != acctKey || cacheManager !== cm) return@launch
-                    cacheUsageBytes = usage
+                    cacheUsageBytes = prepared.usageBytes
+                    invalidateCachedArtworkMiss(track.id)
                     val fileUri = Uri.fromFile(file)?.toString() ?: file.toURI().toString()
                     if (selfPlaybackJob != null && activePlaybackJob === selfPlaybackJob) activePlaybackJob = null
                     loadingTrackId = null
@@ -2209,9 +2331,12 @@ class CloudTuneAppRuntime(
                         track = track,
                         uriString = fileUri,
                         isLoopback = false,
-                        metadata = meta,
+                        metadata = prepared.metadata,
                         generation = gen,
-                        resumePositionMs = effectiveResumeMs
+                        resumePositionMs = effectiveResumeMs,
+                        precomputedArtwork = prepared.artworkBitmap,
+                        precomputedPalette = prepared.palette,
+                        precomputedEmbeddedLyrics = prepared.embeddedLyrics
                     )
                 } else {
                     streamServer?.promoteSessionIfPresent(accountHash, track.id)
@@ -2364,6 +2489,14 @@ class CloudTuneAppRuntime(
         runCatching { mc.replaceMediaItem(idx, updatedItem) }
     }
 
+    private data class PreparedPlaybackAssets(
+        val usageBytes: Long,
+        val metadata: ExtractedAudioMetadata,
+        val artworkBitmap: Bitmap?,
+        val palette: ArtworkPalette?,
+        val embeddedLyrics: LyricsDocument?
+    )
+
     private fun startControllerPlayback(
         track: TrackSummary,
         uriString: String,
@@ -2371,7 +2504,10 @@ class CloudTuneAppRuntime(
         metadata: ExtractedAudioMetadata?,
         sourceToken: String? = null,
         generation: Int = playbackGeneration,
-        resumePositionMs: Long = 0L
+        resumePositionMs: Long = 0L,
+        precomputedArtwork: Bitmap? = null,
+        precomputedPalette: ArtworkPalette? = null,
+        precomputedEmbeddedLyrics: LyricsDocument? = null
     ) {
         val priorAudioToken = activeAudioSourceToken
         activeAudioSourceToken = sourceToken
@@ -2388,22 +2524,23 @@ class CloudTuneAppRuntime(
         nowPlayingArtist = resolvedArtist
         nowPlayingAlbum = resolvedAlbum
         nowPlayingQualityBadge = metadata?.qualityBadge ?: track.qualityBadge
-        val uiArtworkBytes = metadata?.hiResArtworkBytes ?: metadata?.artworkBytes
-        val decodedBmp = decodeUiArtworkBitmap(uiArtworkBytes)
+        val decodedBmp = precomputedArtwork ?: if (metadata != null && precomputedPalette == null) {
+            decodeUiArtworkBitmap(metadata.hiResArtworkBytes ?: metadata.artworkBytes)
+        } else null
         if (decodedBmp != null) {
             hasEmbeddedArtworkForCurrentTrack = true
             nowPlayingArtwork = decodedBmp
-            artworkPalette = ArtworkPaletteExtractor.extractFromBitmap(decodedBmp)
+            artworkPalette = precomputedPalette ?: ArtworkPaletteExtractor.extractFromBitmap(decodedBmp)
         } else if (nowPlayingArtwork == null) {
             artworkPalette = ArtworkPalette.emeraldStudioDefault
         }
         if (metadata?.durationSeconds != null && metadata.durationSeconds > 0.0) {
             duration = metadata.durationSeconds
         }
-        val embLyrics = metadata?.embeddedLyrics?.takeIf { it.isNotBlank() }
-        if (embLyrics != null && !hasSidecarLyricsForCurrentTrack) {
-            val parsedLyrics = LyricsParser.parse(embLyrics)
-            if (parsedLyrics.lines.isNotEmpty()) {
+        if (!hasSidecarLyricsForCurrentTrack) {
+            val parsedLyrics = precomputedEmbeddedLyrics
+                ?: metadata?.embeddedLyrics?.takeIf { it.isNotBlank() }?.let { LyricsParser.parse(it) }
+            if (parsedLyrics != null && parsedLyrics.lines.isNotEmpty()) {
                 lyricsDocument = parsedLyrics
             }
         }
@@ -2614,6 +2751,7 @@ class CloudTuneAppRuntime(
             lyricsDocument = parsedEmbeddedLyrics
         }
         if (fileExists) {
+            invalidateCachedArtworkMiss(trackId)
             applyExtractedMetadataToTrackCache(expectedAccount, trackId, enriched)
         }
         updateCurrentMediaItemMetadataSafely(expectedGen = gen, expectedTrackId = trackId) { metaBuilder ->
@@ -2668,7 +2806,7 @@ class CloudTuneAppRuntime(
         val existingInLib = tracksById[trackId] ?: return
         val updatedInLib = mergeTrack(existingInLib)
         if (updatedInLib == existingInLib) return
-        val idx = trackIndexById[trackId]
+        val idx = rawTrackIndexById[trackId]
         val updatedList = if (idx != null && idx in tracks.indices && tracks[idx].id == trackId) {
             ArrayList<TrackSummary>(tracks).apply { set(idx, updatedInLib) }
         } else {
@@ -2742,7 +2880,8 @@ class CloudTuneAppRuntime(
                             authEpoch == capturedEpoch &&
                             activeAccountKey == expectedAccount &&
                             playbackGeneration == expectedGen &&
-                            currentTrackId == track.id
+                            currentTrackId == track.id &&
+                            statusKind != StatusKind.ERROR
                         ) {
                             setStatus("加载外挂歌词失败：${err.message ?: err.javaClass.simpleName}", StatusKind.ERROR)
                         }
@@ -2794,7 +2933,8 @@ class CloudTuneAppRuntime(
                             authEpoch == capturedEpoch &&
                             activeAccountKey == expectedAccount &&
                             playbackGeneration == expectedGen &&
-                            currentTrackId == track.id
+                            currentTrackId == track.id &&
+                            statusKind != StatusKind.ERROR
                         ) {
                             setStatus("加载外挂封面失败：${err.message ?: err.javaClass.simpleName}", StatusKind.ERROR)
                         }
@@ -3992,6 +4132,7 @@ class CloudTuneAppRuntime(
     }
 
     fun deleteTransfer(id: String) {
+        if (!isAuthenticated) return
         val acct = activeAccountKey ?: return
         scope.launch {
             val snap = withContext(ioDispatcher) {
@@ -3999,7 +4140,9 @@ class CloudTuneAppRuntime(
                 transferEngine.deleteTransfer(id, paths.stagingDir, paths.transfersFile)
                 transferEngine.snapshot()
             }
-            transferSnapshot = snap
+            if (isAuthenticated && activeAccountKey == acct) {
+                transferSnapshot = snap
+            }
         }
     }
 

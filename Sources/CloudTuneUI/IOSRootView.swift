@@ -197,13 +197,8 @@ public struct IOSRootView: View {
                 pendingIPadSearchFocus = false
                 isIPadSearchFocused = false
             }
-            viewModel.synchronizeIOSSettingsPresentation(usesRegularSplitLayout: usesRegularSplitLayout)
-        }
-        .onChange(of: viewModel.isShowingSettingsSheet) { wasShowing, isShowing in
-            if isShowing {
+            if nextModule == .settings && !viewModel.isShowingSettingsSheet {
                 viewModel.synchronizeIOSSettingsPresentation(usesRegularSplitLayout: usesRegularSplitLayout)
-            } else if wasShowing && viewModel.activeModule == .settings {
-                viewModel.activeModule = viewModel.lastNonSettingsModule
             }
         }
         .sheet(item: $presentedAlbumGroup) { album in
@@ -388,52 +383,43 @@ public struct IOSRootView: View {
                     }
             }
         } else {
-            let tabBarHeight: CGFloat = verticalSizeClass == .compact ? 32 : 49
-            let miniPlayerReservedHeight: CGFloat = 68
-            ZStack(alignment: .bottom) {
-                TabView(selection: validatedModuleBinding) {
-                    ForEach(iphoneTabs) { tab in
-                        NavigationStack {
-                            moduleBody(for: tab, palette: palette)
-                                .contentMargins(.bottom, miniPlayerReservedHeight, for: .scrollContent)
-                                .navigationTitle(tab.title)
-                                .navigationBarTitleDisplayMode(.inline)
-                                .toolbarBackground(.visible, for: .navigationBar)
-                                .toolbarBackground(palette.surfacePrimary, for: .navigationBar)
-                                .toolbar {
-                                    ToolbarItem(placement: .topBarTrailing) {
-                                        Button {
-                                            viewModel.openIOSSettings(usesRegularSplitLayout: false)
-                                        } label: {
-                                            Image(systemName: "gearshape")
-                                        }
-                                        .accessibilityLabel("设置")
-                                    }
+            TabView(selection: validatedModuleBinding) {
+                ForEach(iphoneTabs) { tab in
+                    NavigationStack {
+                        moduleBody(for: tab, palette: palette)
+                            .safeAreaInset(edge: .bottom, spacing: 0) {
+                                VStack(spacing: 0) {
+                                    Divider().overlay(palette.separator)
+                                    IOSMiniPlayerBarView(
+                                        viewModel: viewModel,
+                                        palette: palette,
+                                        onHaptic: { hapticCounter += 1 }
+                                    )
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
                                 }
-                        }
-                        .tabItem {
-                            Label(tab.title, systemImage: tab.systemImage)
-                        }
-                        .tag(tab)
+                                .background(palette.canvasBackground)
+                            }
+                            .navigationTitle(tab.title)
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbarBackground(.visible, for: .navigationBar)
+                            .toolbarBackground(palette.surfacePrimary, for: .navigationBar)
+                            .toolbar {
+                                ToolbarItem(placement: .topBarTrailing) {
+                                    Button {
+                                        viewModel.openIOSSettings(usesRegularSplitLayout: false)
+                                    } label: {
+                                        Image(systemName: "gearshape")
+                                    }
+                                    .accessibilityLabel("设置")
+                                }
+                            }
                     }
-                }
-
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    VStack(spacing: 0) {
-                        Divider().overlay(palette.separator)
-                        IOSMiniPlayerBarView(
-                            viewModel: viewModel,
-                            palette: palette,
-                            onHaptic: { hapticCounter += 1 }
-                        )
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
+                    .tabItem {
+                        Label(tab.title, systemImage: tab.systemImage)
                     }
-                    .background(palette.canvasBackground)
-                    .padding(.bottom, tabBarHeight)
+                    .tag(tab)
                 }
-                .ignoresSafeArea(.keyboard, edges: .bottom)
             }
         }
     }
@@ -985,21 +971,32 @@ public struct IOSRootView: View {
                         GeometryReader { geo in
                             let side = max(64, min(geo.size.width, geo.size.height))
                             ZStack(alignment: .bottomTrailing) {
-                                ArtworkView(
-                                    artworkData: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                                    artworkDigest: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
+                                CachedTrackArtworkView(
+                                    explicitArtworkData: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkData : nil,
+                                    explicitArtworkDigest: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
+                                    cacheKey: "ios-album:\(album.leadTrack.id)|\(album.leadTrack.coverFileId ?? "")",
                                     seedText: album.title,
                                     size: side,
                                     cornerRadius: 14,
-                                    palette: palette
+                                    palette: palette,
+                                    loadCachedThumbnail: {
+                                        await viewModel.loadCachedArtworkThumbnail(
+                                            trackId: album.leadTrack.id,
+                                            coverFileId: album.leadTrack.coverFileId
+                                        )
+                                    }
                                 )
                                 Button {
                                     hapticCounter += 1
                                     Task {
-                                        await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks)
+                                        if isCurrentAlbum {
+                                            await viewModel.togglePlayback()
+                                        } else {
+                                            await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks)
+                                        }
                                     }
                                 } label: {
-                                    Image(systemName: isCurrentAlbum && viewModel.isPlaying ? "speaker.wave.2.fill" : "play.fill")
+                                    Image(systemName: isCurrentAlbum && viewModel.isPlaying ? "pause.fill" : "play.fill")
                                         .font(.system(size: 11.5, weight: .bold))
                                         .foregroundStyle(palette.primaryForeground)
                                         .frame(width: 32, height: 32)
@@ -1090,12 +1087,20 @@ public struct IOSRootView: View {
             triggerPlay()
         } label: {
             HStack(spacing: 12) {
-                ArtworkView(
-                    artworkData: isCurrent ? viewModel.nowPlayingMetadata?.artworkData : nil,
+                CachedTrackArtworkView(
+                    explicitArtworkData: isCurrent ? viewModel.nowPlayingMetadata?.artworkData : nil,
+                    explicitArtworkDigest: isCurrent ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
+                    cacheKey: "ios-track:\(track.id)|\(track.coverFileId ?? "")",
                     seedText: track.displayTitle,
                     size: 40,
                     cornerRadius: 8,
-                    palette: palette
+                    palette: palette,
+                    loadCachedThumbnail: {
+                        await viewModel.loadCachedArtworkThumbnail(
+                            trackId: track.id,
+                            coverFileId: track.coverFileId
+                        )
+                    }
                 )
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -2032,13 +2037,23 @@ package struct IOSSettingsFormView: View {
                         .foregroundStyle(palette.inkSecondary)
 
                     HStack(spacing: 8) {
-                        TextField("缓存上限 MB", text: $viewModel.cacheLimitDraft)
-                            .keyboardType(.numberPad)
-                            .focused($focusedField, equals: .cacheLimit)
-                            .font(.system(size: 13.5, weight: .medium).monospacedDigit())
-                            .padding(10)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputSurface))
-                            .onChange(of: viewModel.cacheLimitDraft) { _, _ in viewModel.noteDraftEdited() }
+                        TextField(
+                            "缓存上限 MB",
+                            text: Binding(
+                                get: { viewModel.cacheLimitDraft },
+                                set: { next in
+                                    if viewModel.cacheLimitDraft != next {
+                                        viewModel.cacheLimitDraft = next
+                                        viewModel.noteDraftEdited()
+                                    }
+                                }
+                            )
+                        )
+                        .keyboardType(.numberPad)
+                        .focused($focusedField, equals: .cacheLimit)
+                        .font(.system(size: 13.5, weight: .medium).monospacedDigit())
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputSurface))
                         SecondaryActionButton("应用上限", palette: palette) {
                             focusedField = nil
                             Task { await viewModel.commitCacheLimitDraft() }
@@ -2046,20 +2061,40 @@ package struct IOSSettingsFormView: View {
                     }
 
                     HStack(spacing: 8) {
-                        TextField("下载线程", text: $viewModel.downloadThreadsDraft)
-                            .keyboardType(.numberPad)
-                            .focused($focusedField, equals: .downloadThreads)
-                            .font(.system(size: 13.5, weight: .medium).monospacedDigit())
-                            .padding(10)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputSurface))
-                            .onChange(of: viewModel.downloadThreadsDraft) { _, _ in viewModel.noteDraftEdited() }
-                        TextField("缓存线程", text: $viewModel.cacheThreadsDraft)
-                            .keyboardType(.numberPad)
-                            .focused($focusedField, equals: .cacheThreads)
-                            .font(.system(size: 13.5, weight: .medium).monospacedDigit())
-                            .padding(10)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputSurface))
-                            .onChange(of: viewModel.cacheThreadsDraft) { _, _ in viewModel.noteDraftEdited() }
+                        TextField(
+                            "下载线程",
+                            text: Binding(
+                                get: { viewModel.downloadThreadsDraft },
+                                set: { next in
+                                    if viewModel.downloadThreadsDraft != next {
+                                        viewModel.downloadThreadsDraft = next
+                                        viewModel.noteDraftEdited()
+                                    }
+                                }
+                            )
+                        )
+                        .keyboardType(.numberPad)
+                        .focused($focusedField, equals: .downloadThreads)
+                        .font(.system(size: 13.5, weight: .medium).monospacedDigit())
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputSurface))
+                        TextField(
+                            "缓存线程",
+                            text: Binding(
+                                get: { viewModel.cacheThreadsDraft },
+                                set: { next in
+                                    if viewModel.cacheThreadsDraft != next {
+                                        viewModel.cacheThreadsDraft = next
+                                        viewModel.noteDraftEdited()
+                                    }
+                                }
+                            )
+                        )
+                        .keyboardType(.numberPad)
+                        .focused($focusedField, equals: .cacheThreads)
+                        .font(.system(size: 13.5, weight: .medium).monospacedDigit())
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputSurface))
                         SecondaryActionButton("应用线程", palette: palette) {
                             focusedField = nil
                             Task { await viewModel.commitTransferThreadsDraft() }
@@ -2164,6 +2199,7 @@ package struct IPadNowPlayingInspectorView: View {
                 VStack(spacing: 12) {
                     ElevatedArtworkView(
                         artworkData: viewModel.nowPlayingMetadata?.artworkData,
+                        artworkDigest: viewModel.nowPlayingMetadata?.artworkDigest,
                         seedText: title,
                         size: 152,
                         cornerRadius: 18,

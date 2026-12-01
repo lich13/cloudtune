@@ -1,7 +1,18 @@
 import AVFoundation
 import CloudTuneCore
+import CryptoKit
 import Foundation
 import Observation
+
+private final class CachedArtworkPayload: NSObject, @unchecked Sendable {
+    let data: Data
+    let digest: SHA256Digest
+
+    init(data: Data, digest: SHA256Digest) {
+        self.data = data
+        self.digest = digest
+    }
+}
 
 package enum BrowserScope: Sendable {
     case cloud
@@ -510,6 +521,72 @@ public final class CloudTuneViewModel {
     private var networkMonitorListenerID: UUID?
     private var networkWakeWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     package var retryBaseDelayMs: Int = 1500
+    @ObservationIgnored private var lastPrefetchEvaluatedTrackId: String?
+    @ObservationIgnored private var lastPrefetchThresholdCrossed: Bool = false
+    @ObservationIgnored private let cachedTrackArtworkLRU: NSCache<NSString, CachedArtworkPayload> = {
+        let c = NSCache<NSString, CachedArtworkPayload>()
+        c.countLimit = 48
+        c.totalCostLimit = 16 * 1024 * 1024
+        return c
+    }()
+    @ObservationIgnored private var cachedArtworkNegativeKeys: Set<String> = []
+
+    /// Loads a cover thumbnail ONLY from already-cached local disk files (track audio or cached sidecar cover).
+    /// Zero network requests are ever made; uncached tracks stay on the mineral placeholder.
+    package func loadCachedArtworkThumbnail(trackId: String, coverFileId: String?) async -> (Data, SHA256Digest)? {
+        guard isAuthenticated, let store = cacheStore else { return nil }
+        let cacheKey = "\(trackId)|\(coverFileId ?? "")"
+        let nsKey = cacheKey as NSString
+        if let hit = cachedTrackArtworkLRU.object(forKey: nsKey) {
+            return (hit.data, hit.digest)
+        }
+        if cachedArtworkNegativeKeys.contains(cacheKey) {
+            return nil
+        }
+        let expectedAuthGen = authGeneration
+        let sidecarURL: URL? = if let cid = coverFileId?.trimmedNilIfEmpty {
+            await store.existingCachedFile(trackId: "cov-\(cid)")
+        } else {
+            nil
+        }
+        let audioURL: URL? = sidecarURL == nil ? await store.existingCachedFile(trackId: trackId) : nil
+        guard sidecarURL != nil || audioURL != nil else {
+            return nil
+        }
+        let extracted: (Data, SHA256Digest)? = await Task.detached(priority: .utility) {
+            if let sidecarURL,
+               let raw = try? Data(contentsOf: sidecarURL),
+               !raw.isEmpty {
+                let compact = AudioMetadataReader.compactArtworkData(raw, maxPixelSize: 256)
+                guard !compact.isEmpty else { return nil }
+                return (compact, SHA256.hash(data: compact))
+            }
+            if let audioURL {
+                let rich = await AudioMetadataReader.readRichMetadata(
+                    from: audioURL,
+                    fallbackTitle: "",
+                    fallbackAlbum: "",
+                    maxArtworkPixelSize: 256
+                )
+                if let art = rich.parsed.artworkData, !art.isEmpty {
+                    return (art, SHA256.hash(data: art))
+                }
+            }
+            return nil
+        }.value
+        guard authGeneration == expectedAuthGen, isAuthenticated else { return nil }
+        if let extracted {
+            let payload = CachedArtworkPayload(data: extracted.0, digest: extracted.1)
+            cachedTrackArtworkLRU.setObject(payload, forKey: nsKey, cost: extracted.0.count)
+            return extracted
+        } else {
+            if cachedArtworkNegativeKeys.count > 512 {
+                cachedArtworkNegativeKeys.removeAll(keepingCapacity: true)
+            }
+            cachedArtworkNegativeKeys.insert(cacheKey)
+            return nil
+        }
+    }
 
     public convenience init() {
         self.init(enableLiveObservers: true)
@@ -1757,6 +1834,10 @@ public final class CloudTuneViewModel {
 
         cacheStore = nil
         cacheUsageBytes = 0
+        cachedTrackArtworkLRU.removeAllObjects()
+        cachedArtworkNegativeKeys.removeAll()
+        lastPrefetchEvaluatedTrackId = nil
+        lastPrefetchThresholdCrossed = false
         cloudBrowser = BrowserPaneState()
         videoBrowser = BrowserPaneState()
         tracks = []
@@ -2598,7 +2679,12 @@ public final class CloudTuneViewModel {
             return
         }
         backfillTrackMetadata(trackId: track.id, parsed: rich.parsed, expectedAccount: expectedAccount)
-        let mergedMeta = applyRichMetadataToCurrentTrack(rich: rich, track: track)
+        let mergedMeta = await applyRichMetadataToCurrentTrack(rich: rich, track: track, expectedGeneration: generation)
+        guard generation == playbackGeneration,
+              isAuthenticated,
+              activeAccountKey == expectedAccount else {
+            return
+        }
         syncRemoteCommandAvailability()
         let rawPlayerSeconds = _player?.currentTime().seconds ?? currentTime
         let liveElapsed = (rawPlayerSeconds.isFinite && rawPlayerSeconds >= 0) ? rawPlayerSeconds : max(0, resumeTime)
@@ -2656,7 +2742,14 @@ public final class CloudTuneViewModel {
               let track = currentTrack ?? capturedTrack else {
             return
         }
-        let enriched = applyRichMetadataToCurrentTrack(rich: rich, track: track)
+        cachedArtworkNegativeKeys = cachedArtworkNegativeKeys.filter { !$0.hasPrefix("\(trackId)|") }
+        let enriched = await applyRichMetadataToCurrentTrack(rich: rich, track: track, expectedGeneration: gen)
+        guard gen == playbackGeneration,
+              currentTrackId == trackId,
+              isAuthenticated,
+              activeAccountKey == expectedAccount else {
+            return
+        }
         nowPlayingCoordinator.updateNowPlaying(
             metadata: enriched,
             isPlaying: isPlaying,
@@ -2676,9 +2769,31 @@ public final class CloudTuneViewModel {
               Cloud189Protocol.accountBucketHash(for: expectedAccount) == accountHash else {
             return
         }
+        let expectedGen = playbackGeneration
         backfillTrackMetadata(trackId: trackId, parsed: parsed, expectedAccount: expectedAccount)
 
         guard currentTrackId == trackId else { return }
+        let artToExtract = (parsed.artworkData?.isEmpty == false) ? parsed.artworkData : nil
+        let embLyricsToParse = (!hasLoadedExternalLyricsForCurrentTrack) ? parsed.embeddedLyrics?.trimmedNilIfEmpty : nil
+
+        let derived: (palette: ArtworkPalette?, lyrics: LyricsDocument?)
+        if artToExtract != nil || embLyricsToParse != nil {
+            derived = await Task.detached(priority: .utility) {
+                let pal = artToExtract.map { ArtworkPaletteExtractor.extract(from: $0) }
+                let doc = embLyricsToParse.map { LyricsParser.parse($0) }
+                return (pal, doc)
+            }.value
+        } else {
+            derived = (nil, nil)
+        }
+
+        // Guard against track/generation switch during off-MainActor extraction!
+        guard playbackGeneration == expectedGen,
+              isAuthenticated,
+              activeAccountKey == expectedAccount,
+              currentTrackId == trackId else {
+            return
+        }
         let track = currentTrack
         let fallbackTitle = nowPlayingMetadata?.title.trimmedNilIfEmpty ?? track?.displayTitle ?? ""
         let fallbackAlbum = nowPlayingMetadata?.album?.trimmedNilIfEmpty ?? track?.displayAlbum
@@ -2697,20 +2812,19 @@ public final class CloudTuneViewModel {
         if let al = parsed.album?.trimmedNilIfEmpty {
             merged.album = al
         }
-        if let art = parsed.artworkData, !art.isEmpty {
+        if let art = artToExtract {
             merged.artworkData = art
-            artworkPalette = ArtworkPaletteExtractor.extract(from: art)
+            if let pal = derived.palette {
+                artworkPalette = pal
+            }
         }
         if let qb = parsed.qualityBadge?.trimmedNilIfEmpty {
             merged.qualityBadge = qb
         }
         if let emb = parsed.embeddedLyrics?.trimmedNilIfEmpty {
             merged.embeddedLyrics = emb
-            if !hasLoadedExternalLyricsForCurrentTrack {
-                let doc = LyricsParser.parse(emb)
-                if !doc.lines.isEmpty {
-                    lyricsDocument = doc
-                }
+            if !hasLoadedExternalLyricsForCurrentTrack, let doc = derived.lyrics, !doc.lines.isEmpty {
+                lyricsDocument = doc
             }
         }
         if let d = parsed.durationSeconds, d.isFinite, d > 0 {
@@ -2735,8 +2849,9 @@ public final class CloudTuneViewModel {
 
     private func applyRichMetadataToCurrentTrack(
         rich: (nowPlaying: NowPlayingMetadata, parsed: ParsedAudioMetadata),
-        track: TrackSummary
-    ) -> NowPlayingMetadata {
+        track: TrackSummary,
+        expectedGeneration: Int
+    ) async -> NowPlayingMetadata {
         let prior = nowPlayingMetadata
         let resolvedTitle = rich.parsed.title?.trimmedNilIfEmpty
             ?? prior?.title.trimmedNilIfEmpty
@@ -2764,21 +2879,35 @@ public final class CloudTuneViewModel {
             embeddedLyrics: resolvedEmbeddedLyrics,
             durationSeconds: resolvedDuration
         )
-        nowPlayingMetadata = merged
 
+        let artForPalette: Data?
         if let art = rich.parsed.artworkData, !art.isEmpty {
-            artworkPalette = ArtworkPaletteExtractor.extract(from: art)
+            artForPalette = art
         } else if let existingArt = resolvedArtwork, !existingArt.isEmpty, artworkPalette == .emeraldStudioDefault {
-            artworkPalette = ArtworkPaletteExtractor.extract(from: existingArt)
+            artForPalette = existingArt
+        } else {
+            artForPalette = nil
+        }
+        let embForLyrics = (!hasLoadedExternalLyricsForCurrentTrack) ? resolvedEmbeddedLyrics : nil
+        let derived: (palette: ArtworkPalette?, lyrics: LyricsDocument?)
+        if artForPalette != nil || embForLyrics != nil {
+            derived = await Task.detached(priority: .utility) {
+                let pal = artForPalette.map { ArtworkPaletteExtractor.extract(from: $0) }
+                let doc = embForLyrics.map { LyricsParser.parse($0) }
+                return (pal, doc)
+            }.value
+        } else {
+            derived = (nil, nil)
         }
 
-        if !hasLoadedExternalLyricsForCurrentTrack, let emb = resolvedEmbeddedLyrics {
-            let doc = LyricsParser.parse(emb)
-            if !doc.lines.isEmpty {
-                lyricsDocument = doc
-            }
+        guard expectedGeneration == playbackGeneration else { return merged }
+        nowPlayingMetadata = merged
+        if let pal = derived.palette {
+            artworkPalette = pal
         }
-
+        if !hasLoadedExternalLyricsForCurrentTrack, let doc = derived.lyrics, !doc.lines.isEmpty {
+            lyricsDocument = doc
+        }
         if let d = rich.parsed.durationSeconds, d.isFinite, d > 0, duration <= 0 {
             duration = d
         }
@@ -2941,7 +3070,7 @@ public final class CloudTuneViewModel {
         let cacheKey = "lrc-\(lyricsFileId)"
         let lrcData: Data
         if let cachedURL = await capturedStore.existingCachedFile(trackId: cacheKey),
-           let diskData = try? Data(contentsOf: cachedURL),
+           let diskData = await Task.detached(priority: .utility, operation: { try? Data(contentsOf: cachedURL) }).value,
            !diskData.isEmpty {
             lrcData = diskData
         } else {
@@ -2969,7 +3098,10 @@ public final class CloudTuneViewModel {
                 )
                 guard !downloaded.isEmpty else { return }
                 let destURL = await capturedStore.cacheFileURL(trackId: cacheKey, originalFileName: "lyrics.lrc")
-                if let _ = try? downloaded.write(to: destURL, options: .atomic) {
+                let didWrite = await Task.detached(priority: .utility) {
+                    (try? downloaded.write(to: destURL, options: .atomic)) != nil
+                }.value
+                if didWrite {
                     if let usage = try? await capturedStore.recordCompletedFile(
                         trackId: cacheKey,
                         fileURL: destURL,
@@ -2998,6 +3130,9 @@ public final class CloudTuneViewModel {
             }
         }
 
+        let parsedDoc = await Task.detached(priority: .utility) {
+            LyricsParser.parse(data: lrcData)
+        }.value
         guard !Task.isCancelled,
               self.sidecarGeneration == sidecarGen,
               self.authGeneration == expectedAuthGen,
@@ -3006,7 +3141,6 @@ public final class CloudTuneViewModel {
               self.currentTrackId == trackId else {
             return
         }
-        let parsedDoc = LyricsParser.parse(data: lrcData)
         if !parsedDoc.lines.isEmpty {
             self.hasLoadedExternalLyricsForCurrentTrack = true
             self.lyricsDocument = parsedDoc
@@ -3025,7 +3159,7 @@ public final class CloudTuneViewModel {
         let cacheKey = "cov-\(coverFileId)"
         let coverData: Data
         if let cachedURL = await capturedStore.existingCachedFile(trackId: cacheKey),
-           let diskData = try? Data(contentsOf: cachedURL),
+           let diskData = await Task.detached(priority: .utility, operation: { try? Data(contentsOf: cachedURL) }).value,
            !diskData.isEmpty {
             coverData = diskData
         } else {
@@ -3052,9 +3186,13 @@ public final class CloudTuneViewModel {
                     maxBytes: Self.maxCoverSidecarBytes
                 )
                 guard !rawImage.isEmpty else { return }
-                let compacted = AudioMetadataReader.compactArtworkData(rawImage, maxPixelSize: 1600)
                 let destURL = await capturedStore.cacheFileURL(trackId: cacheKey, originalFileName: "cover.img")
-                if let _ = try? compacted.write(to: destURL, options: .atomic) {
+                let (compacted, didWrite) = await Task.detached(priority: .utility) {
+                    let c = AudioMetadataReader.compactArtworkData(rawImage, maxPixelSize: 1600)
+                    let ok = (try? c.write(to: destURL, options: .atomic)) != nil
+                    return (c, ok)
+                }.value
+                if didWrite {
                     if let usage = try? await capturedStore.recordCompletedFile(
                         trackId: cacheKey,
                         fileURL: destURL,
@@ -3083,6 +3221,9 @@ public final class CloudTuneViewModel {
             }
         }
 
+        let extractedPalette = await Task.detached(priority: .utility) {
+            ArtworkPaletteExtractor.extract(from: coverData)
+        }.value
         guard !Task.isCancelled,
               self.sidecarGeneration == sidecarGen,
               self.authGeneration == expectedAuthGen,
@@ -3100,7 +3241,7 @@ public final class CloudTuneViewModel {
             )
             updated.artworkData = coverData
             self.nowPlayingMetadata = updated
-            self.artworkPalette = ArtworkPaletteExtractor.extract(from: coverData)
+            self.artworkPalette = extractedPalette
             let rate: Double? = (self.hasActivePlayerObservers && self._player?.timeControlStatus == .waitingToPlayAtSpecifiedRate) ? 0.0 : nil
             self.nowPlayingCoordinator.updateNowPlaying(
                 metadata: updated,
@@ -4137,7 +4278,19 @@ public final class CloudTuneViewModel {
                    abs(itemDur - self.timeline.duration) >= 0.05 {
                     self.timeline.duration = itemDur
                 }
-                self.triggerPrefetchIfNeeded()
+                // Avoid 6.7 Hz idle prefetch evaluation: only trigger on track change or when crossing <= 30s remaining
+                let remaining = self.timeline.duration - self.timeline.currentTime
+                let crossed = (self.committedSettings.playbackMode == .downloadFirst)
+                    || (remaining.isFinite && remaining > 0 && remaining <= 30)
+                if self.currentTrackId != self.lastPrefetchEvaluatedTrackId || (crossed && !self.lastPrefetchThresholdCrossed) {
+                    self.lastPrefetchEvaluatedTrackId = self.currentTrackId
+                    self.lastPrefetchThresholdCrossed = crossed
+                    if crossed {
+                        self.triggerPrefetchIfNeeded()
+                    }
+                } else if !crossed {
+                    self.lastPrefetchThresholdCrossed = false
+                }
             }
         }
 

@@ -227,6 +227,9 @@ package enum MacWindowChrome {
     }
 
     @MainActor
+    private static var activePreferencesHeightWindows: [ObjectIdentifier: Int] = [:]
+
+    @MainActor
     package static func makePreferencesWindow(
         viewModel: CloudTuneViewModel,
         onClose: (() -> Void)? = nil,
@@ -243,7 +246,28 @@ package enum MacWindowChrome {
         window.delegate = delegate
         window.appearance = resolvedAppearance(for: viewModel.appearancePreference)
         syncPreferencesWindowHeight(window)
-        observePreferencesWindowHeight(window: window, viewModel: viewModel)
+        startObservingPreferencesWindowHeight(window: window, viewModel: viewModel)
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { [weak window] _ in
+            MainActor.assumeIsolated {
+                guard let window else { return }
+                stopObservingPreferencesWindowHeight(window: window)
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: window,
+            queue: .main
+        ) { [weak window, weak viewModel] _ in
+            MainActor.assumeIsolated {
+                guard let window, let viewModel else { return }
+                syncPreferencesWindowHeight(window)
+                startObservingPreferencesWindowHeight(window: window, viewModel: viewModel)
+            }
+        }
         return window
     }
 
@@ -275,10 +299,29 @@ package enum MacWindowChrome {
     }
 
     @MainActor
-    private static func observePreferencesWindowHeight(
+    private static func startObservingPreferencesWindowHeight(
         window: NSWindow,
         viewModel: CloudTuneViewModel
     ) {
+        let id = ObjectIdentifier(window)
+        let nextToken = (activePreferencesHeightWindows[id] ?? 0) &+ 1
+        activePreferencesHeightWindows[id] = nextToken
+        observePreferencesWindowHeight(window: window, viewModel: viewModel, token: nextToken)
+    }
+
+    @MainActor
+    private static func stopObservingPreferencesWindowHeight(window: NSWindow) {
+        activePreferencesHeightWindows.removeValue(forKey: ObjectIdentifier(window))
+    }
+
+    @MainActor
+    private static func observePreferencesWindowHeight(
+        window: NSWindow,
+        viewModel: CloudTuneViewModel,
+        token: Int
+    ) {
+        let id = ObjectIdentifier(window)
+        guard activePreferencesHeightWindows[id] == token else { return }
         withObservationTracking {
             _ = viewModel.settingsValidationError
             _ = viewModel.hasUnsavedSettingsDrafts
@@ -289,10 +332,12 @@ package enum MacWindowChrome {
         } onChange: { [weak window, weak viewModel] in
             Task { @MainActor [weak window, weak viewModel] in
                 guard let window, let viewModel else { return }
-                observePreferencesWindowHeight(window: window, viewModel: viewModel)
+                guard activePreferencesHeightWindows[ObjectIdentifier(window)] == token else { return }
+                observePreferencesWindowHeight(window: window, viewModel: viewModel, token: token)
                 syncPreferencesWindowHeight(window)
                 // Re-sync after SwiftUI completes its layout pass for inserted/removed error banners.
                 await Task.yield()
+                guard activePreferencesHeightWindows[ObjectIdentifier(window)] == token else { return }
                 syncPreferencesWindowHeight(window)
             }
         }

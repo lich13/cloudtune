@@ -52,6 +52,8 @@ package struct MacFullScreenPlayerView: View {
     @State private var isShowingQueuePanel: Bool
     @State private var areChromeControlsVisible: Bool = true
     @State private var autoHideTask: Task<Void, Never>?
+    @State private var autoHideDeadline: ContinuousClock.Instant?
+    @State private var lastHoverWakeAt: ContinuousClock.Instant?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -160,27 +162,53 @@ package struct MacFullScreenPlayerView: View {
     }
 
     private func wakeChromeAndScheduleAutoHide() {
+        let now = ContinuousClock.now
         if !areChromeControlsVisible {
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.20)) {
                 areChromeControlsVisible = true
             }
+            lastHoverWakeAt = now
+            scheduleAutoHideIfNeeded()
+            return
         }
-        scheduleAutoHideIfNeeded()
+        // Throttle pointer-move wakeups (>= 0.4s) and extend deadline in-place without recreating Task per pixel
+        if let last = lastHoverWakeAt, last.duration(to: now) < .milliseconds(400) {
+            return
+        }
+        lastHoverWakeAt = now
+        autoHideDeadline = now + .milliseconds(3500)
+        if autoHideTask == nil && viewModel.isPlaying {
+            scheduleAutoHideIfNeeded()
+        }
     }
 
     private func scheduleAutoHideIfNeeded() {
-        autoHideTask?.cancel()
         guard viewModel.isPlaying else {
+            autoHideTask?.cancel()
             autoHideTask = nil
+            autoHideDeadline = nil
             return
         }
+        autoHideDeadline = ContinuousClock.now + .milliseconds(3500)
+        guard autoHideTask == nil else { return }
         autoHideTask = Task { @MainActor in
-            do {
-                try await Task.sleep(for: .milliseconds(3500))
-            } catch {
-                return
+            defer {
+                autoHideTask = nil
+            }
+            while !Task.isCancelled && viewModel.isPlaying {
+                guard let deadline = autoHideDeadline else { return }
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                if remaining <= .zero {
+                    break
+                }
+                do {
+                    try await Task.sleep(for: remaining)
+                } catch {
+                    return
+                }
             }
             guard !Task.isCancelled, viewModel.isPlaying else { return }
+            autoHideDeadline = nil
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.35)) {
                 areChromeControlsVisible = false
             }

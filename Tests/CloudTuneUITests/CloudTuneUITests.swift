@@ -3005,25 +3005,28 @@ struct CloudTuneUITests {
             RunLoop.main.run(until: Date().addingTimeInterval(0.10))
             #expect(!(mainWin.firstResponder is NSText), "\(folder) cancelled Cmd+F must not leak pending focus when returning to .music later")
 
-            // Cmd+F while settings modal overlay is open must not focus the underlying search field
+            // macOS unifies preferences on the standalone NSWindow (redundant embedded sheet removed);
+            // Cmd+F while a blocking modal sheet (e.g. external video choice) is open must NOT focus the underlying search field.
             vm.isShowingSettingsSheet = true
-            #expect(
-                waitUntil(timeout: 2.0, layout: mainWin) {
-                    countEditableTextFields(in: mainWin) > 1
-                },
-                "\(folder) settings modal overlay must mount its input fields"
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            #expect(countEditableTextFields(in: mainWin) == 1, "\(folder) macOS workspace must not mount redundant embedded settings sheet")
+            vm.isShowingSettingsSheet = false
+
+            vm.pendingExternalVideoChoice = PendingExternalVideoChoice(
+                video: TrackSummary(id: "vid-modal", name: "Concert.mp4", folderPath: "Videos", sizeBytes: 4096),
+                streamURL: nil
             )
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
             _ = mainWin.makeFirstResponder(mainWin)
             NotificationCenter.default.post(name: .cloudTuneFocusSearch, object: nil)
             RunLoop.main.run(until: Date().addingTimeInterval(0.08))
-            #expect(vm.isShowingSettingsSheet == true)
-            #expect(!(mainWin.firstResponder is NSText), "\(folder) Cmd+F must not steal focus behind open settings sheet")
-            vm.isShowingSettingsSheet = false
+            #expect(!(mainWin.firstResponder is NSText), "\(folder) Cmd+F must not steal focus behind blocking modal sheet")
+            vm.pendingExternalVideoChoice = nil
             #expect(
                 waitUntil(timeout: 2.0, layout: mainWin) {
                     countEditableTextFields(in: mainWin) == 1
                 },
-                "\(folder) closing settings modal overlay must leave only the search TextField"
+                "\(folder) closing modal sheet must leave only the search TextField"
             )
 
             let widthBeforeReopen = try #require(findMusicTableScrollView(in: mainWin)).0.bounds.width

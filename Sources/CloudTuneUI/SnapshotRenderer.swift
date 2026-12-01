@@ -229,6 +229,17 @@ public enum SnapshotRenderer {
     ) throws -> Data {
         let vm = CloudTuneViewModel.fixture(scene: scene, fixture: fixture)
         vm.appearancePreference = isDark ? .dark : .light
+        if scene == .settings {
+            let palette = CloudTunePalette(isDark: isDark)
+            return try renderMacCustomViewPNG(
+                MacPreferencesView(viewModel: vm)
+                    .frame(width: MacWindowChrome.preferencesWindowWidth)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .background(palette.surfacePrimary),
+                isDark: isDark,
+                size: CGSize(width: MacWindowChrome.preferencesWindowWidth, height: 540)
+            )
+        }
         return try renderMacCustomViewPNG(
             MacWorkspaceView(viewModel: vm),
             isDark: isDark,

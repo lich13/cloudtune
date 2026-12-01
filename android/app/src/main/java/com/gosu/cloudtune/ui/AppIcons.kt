@@ -404,4 +404,47 @@ object AppIcons {
             }
         }.build()
     }
+
+    val ChevronRight: ImageVector by lazy {
+        ImageVector.Builder("ChevronRight", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(9f, 6f); lineTo(15f, 12f); lineTo(9f, 18f)
+            }
+        }.build()
+    }
+
+    val Close: ImageVector by lazy {
+        ImageVector.Builder("Close", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round
+            ) {
+                moveTo(6.5f, 6.5f); lineTo(17.5f, 17.5f)
+                moveTo(17.5f, 6.5f); lineTo(6.5f, 17.5f)
+            }
+        }.build()
+    }
+
+    val ReturnCurrent: ImageVector by lazy {
+        ImageVector.Builder("ReturnCurrent", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(9f, 14f); lineTo(4f, 9f); lineTo(9f, 4f)
+                moveTo(4f, 9f); lineTo(14.5f, 9f)
+                curveTo(17.5f, 9f, 20f, 11.5f, 20f, 14.5f)
+                curveTo(20f, 17.5f, 17.5f, 20f, 14.5f, 20f)
+                lineTo(11f, 20f)
+            }
+        }.build()
+    }
 }

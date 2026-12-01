@@ -2,6 +2,7 @@
 import AppKit
 import AVKit
 import CloudTuneCore
+import CryptoKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -216,8 +217,7 @@ package struct MacWorkspaceView: View {
     @FocusState private var isSearchFocused: Bool
 
     private var hasBlockingModalOverlay: Bool {
-        viewModel.isShowingSettingsSheet
-            || viewModel.isShowingWebLoginSheet
+        viewModel.isShowingWebLoginSheet
             || viewModel.activeVideoURL != nil
             || viewModel.pendingExternalVideoChoice != nil
     }
@@ -276,36 +276,6 @@ package struct MacWorkspaceView: View {
                     .transition(.opacity)
             } else {
                 authenticatedWorkbench(palette: palette)
-            }
-
-            if viewModel.isShowingSettingsSheet {
-                ZStack {
-                    Color.black.opacity(isDark ? 0.48 : 0.22)
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            _ = viewModel.canCloseSettingsSurface()
-                        }
-                    MacPreferencesView(
-                        viewModel: viewModel,
-                        onClose: {
-                            Task { @MainActor in
-                                if await viewModel.commitPendingSettingsDraftsIfNeeded() {
-                                    viewModel.isShowingSettingsSheet = false
-                                }
-                            }
-                        }
-                    )
-                    .frame(width: 520)
-                    .background(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(palette.surfacePrimary)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(palette.cardBorder, lineWidth: 1)
-                    )
-                    .shadow(color: Color.black.opacity(isDark ? 0.45 : 0.16), radius: 28, x: 0, y: 12)
-                }
             }
         }
         .background(
@@ -701,9 +671,6 @@ package struct MacWorkspaceView: View {
             HStack(spacing: 6) {
                 Button {
                     NotificationCenter.default.post(name: .cloudTuneOpenPreferences, object: nil)
-                    if NSApp.windows.first(where: { $0.identifier?.rawValue == "cloudtune.preferences" }) == nil {
-                        viewModel.isShowingSettingsSheet = true
-                    }
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "gearshape")
@@ -1003,6 +970,7 @@ package struct MacWorkspaceView: View {
             ZStack {
                 FluidArtworkBackdropView(
                     artworkData: viewModel.nowPlayingMetadata?.artworkData,
+                    artworkDigest: viewModel.nowPlayingMetadata?.artworkDigest,
                     artworkPalette: viewModel.artworkPalette,
                     palette: palette,
                     forceDarkTheater: false
@@ -1023,6 +991,7 @@ package struct MacWorkspaceView: View {
                     VStack(spacing: 20) {
                         ElevatedArtworkView(
                             artworkData: viewModel.nowPlayingMetadata?.artworkData,
+                            artworkDigest: viewModel.nowPlayingMetadata?.artworkDigest,
                             seedText: title,
                             size: artworkSize,
                             cornerRadius: 22,
@@ -1092,13 +1061,20 @@ package struct MacWorkspaceView: View {
                     TableColumn("曲目", value: \.displayTitle) { track in
                         let isCurrent = track.id == viewModel.currentTrackId
                         HStack(spacing: 10) {
-                            ArtworkView(
-                                artworkData: isCurrent ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                                artworkDigest: isCurrent ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
+                            CachedTrackArtworkView(
+                                explicitArtworkData: isCurrent ? viewModel.nowPlayingMetadata?.artworkData : nil,
+                                explicitArtworkDigest: isCurrent ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
+                                cacheKey: "track:\(track.id)|\(track.coverFileId ?? "")",
                                 seedText: track.displayTitle,
                                 size: 28,
                                 cornerRadius: 6,
-                                palette: palette
+                                palette: palette,
+                                loadCachedThumbnail: {
+                                    await viewModel.loadCachedArtworkThumbnail(
+                                        trackId: track.id,
+                                        coverFileId: track.coverFileId
+                                    )
+                                }
                             )
                             if isCurrent {
                                 Image(systemName: viewModel.isPlaying ? "speaker.wave.2.fill" : "pause.fill")
@@ -1159,7 +1135,13 @@ package struct MacWorkspaceView: View {
                 TableColumn("操作") { track in
                     HStack(spacing: 4) {
                         Button {
-                            Task { await viewModel.playTrack(track) }
+                            Task {
+                                if track.id == viewModel.currentTrackId {
+                                    await viewModel.togglePlayback()
+                                } else {
+                                    await viewModel.playTrack(track)
+                                }
+                            }
                         } label: {
                             Image(systemName: track.id == viewModel.currentTrackId && viewModel.isPlaying ? "pause.fill" : "play.fill")
                                 .font(.system(size: 11.5, weight: .semibold))
@@ -1168,6 +1150,7 @@ package struct MacWorkspaceView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 6))
+                        .help(track.id == viewModel.currentTrackId && viewModel.isPlaying ? "暂停播放" : "播放曲目")
 
                         MacPopUpMenuButton(
                             systemImage: "ellipsis",
@@ -1277,15 +1260,26 @@ package struct MacWorkspaceView: View {
                         MacAlbumGridCard(
                             album: album,
                             artworkData: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkData : nil,
+                            artworkDigest: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
                             isPlayingAlbum: isCurrentAlbum && viewModel.isPlaying,
                             isExpanded: expandedAlbumID == album.id,
                             palette: palette,
+                            loadCachedThumbnail: {
+                                await viewModel.loadCachedArtworkThumbnail(
+                                    trackId: album.leadTrack.id,
+                                    coverFileId: album.leadTrack.coverFileId
+                                )
+                            },
                             onPlayAlbum: {
                                 Task {
-                                    await viewModel.playTrackFromCloudFolder(
-                                        album.leadTrack,
-                                        folderAudioFiles: album.tracks
-                                    )
+                                    if isCurrentAlbum {
+                                        await viewModel.togglePlayback()
+                                    } else {
+                                        await viewModel.playTrackFromCloudFolder(
+                                            album.leadTrack,
+                                            folderAudioFiles: album.tracks
+                                        )
+                                    }
                                 }
                             },
                             onToggleExpand: {
@@ -1305,14 +1299,21 @@ package struct MacWorkspaceView: View {
     private func expandedAlbumTrackSheet(album: AlbumGroup, palette: CloudTunePalette) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 14) {
-                ArtworkView(
-                    artworkData: album.tracks.contains(where: { $0.id == viewModel.currentTrackId })
-                        ? viewModel.nowPlayingMetadata?.artworkData
-                        : nil,
+                let isCurrentExpandedAlbum = album.tracks.contains(where: { $0.id == viewModel.currentTrackId })
+                CachedTrackArtworkView(
+                    explicitArtworkData: isCurrentExpandedAlbum ? viewModel.nowPlayingMetadata?.artworkData : nil,
+                    explicitArtworkDigest: isCurrentExpandedAlbum ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
+                    cacheKey: "album-sheet:\(album.leadTrack.id)|\(album.leadTrack.coverFileId ?? "")",
                     seedText: album.title,
                     size: 68,
                     cornerRadius: 12,
-                    palette: palette
+                    palette: palette,
+                    loadCachedThumbnail: {
+                        await viewModel.loadCachedArtworkThumbnail(
+                            trackId: album.leadTrack.id,
+                            coverFileId: album.leadTrack.coverFileId
+                        )
+                    }
                 )
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -1914,6 +1915,7 @@ package struct MacNowPlayingBarView: View {
                 } label: {
                     ArtworkView(
                         artworkData: viewModel.nowPlayingMetadata?.artworkData,
+                        artworkDigest: viewModel.nowPlayingMetadata?.artworkDigest,
                         seedText: title,
                         size: 44,
                         cornerRadius: 9,
@@ -2119,9 +2121,11 @@ package struct MacNowPlayingBarView: View {
 private struct MacAlbumGridCard: View {
     let album: AlbumGroup
     let artworkData: Data?
+    let artworkDigest: SHA256Digest?
     let isPlayingAlbum: Bool
     let isExpanded: Bool
     let palette: CloudTunePalette
+    let loadCachedThumbnail: (@MainActor () async -> (Data, SHA256Digest)?)?
     let onPlayAlbum: () -> Void
     let onToggleExpand: () -> Void
 
@@ -2133,12 +2137,15 @@ private struct MacAlbumGridCard: View {
                 Button(action: onToggleExpand) {
                     GeometryReader { geo in
                         let side = max(120, geo.size.width)
-                        ArtworkView(
-                            artworkData: artworkData,
+                        CachedTrackArtworkView(
+                            explicitArtworkData: artworkData,
+                            explicitArtworkDigest: artworkDigest,
+                            cacheKey: "album:\(album.leadTrack.id)|\(album.leadTrack.coverFileId ?? "")",
                             seedText: album.title,
                             size: side,
                             cornerRadius: 14,
-                            palette: palette
+                            palette: palette,
+                            loadCachedThumbnail: loadCachedThumbnail
                         )
                     }
                     .aspectRatio(1, contentMode: .fit)
@@ -2164,7 +2171,7 @@ private struct MacAlbumGridCard: View {
                 .opacity((isHovered || isPlayingAlbum) ? 1.0 : 0.0)
                 .allowsHitTesting(isHovered || isPlayingAlbum)
                 .animation(.easeOut(duration: 0.16), value: isHovered)
-                .help("播放整张专辑")
+                .help(isPlayingAlbum ? "暂停播放" : "播放整张专辑")
             }
 
             Button(action: onToggleExpand) {
@@ -3169,6 +3176,7 @@ private final class MacSearchFieldFocusCoordinator {
     private weak var activeAnchor: MacSearchFieldFocusAnchorNSView?
     private var focusGeneration: UInt64 = 0
     private var activeFocusRequestID: UInt64?
+    private var retryTimer: Timer?
 
     var canHandleWindowCommand: Bool {
         if let hostWindow {
@@ -3191,11 +3199,15 @@ private final class MacSearchFieldFocusCoordinator {
         activeAnchor = nil
         activeFocusRequestID = nil
         focusGeneration &+= 1
+        retryTimer?.invalidate()
+        retryTimer = nil
     }
 
     func cancelPendingFocus() {
         activeFocusRequestID = nil
         focusGeneration &+= 1
+        retryTimer?.invalidate()
+        retryTimer = nil
     }
 
     func requestFocus(
@@ -3264,9 +3276,11 @@ private final class MacSearchFieldFocusCoordinator {
             onCancelled()
             return
         }
+        retryTimer?.invalidate()
         let timer = Timer(timeInterval: 0.02, repeats: false) { [weak self, weak anchor] _ in
             MainActor.assumeIsolated {
                 guard let self, let anchor else { return }
+                self.retryTimer = nil
                 self.attemptFocus(
                     anchor: anchor,
                     generation: generation,
@@ -3277,6 +3291,7 @@ private final class MacSearchFieldFocusCoordinator {
                 )
             }
         }
+        retryTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
 }

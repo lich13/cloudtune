@@ -2084,7 +2084,7 @@ class CloudTuneSnapshotTest {
 
             val narrowNodes = findSemanticsNodes(decor)
             assertNotNull(
-                "360dp cloud browser must mount audio section header so '试听' absence is non-vacuous",
+                "360dp cloud browser must mount audio section header",
                 findNodeByExactText(narrowNodes, "目录音频 (4)")
             )
             assertTrue(
@@ -2092,8 +2092,24 @@ class CloudTuneSnapshotTest {
                 narrowNodes.any { node -> node.allTexts().any { it.contains("Goldberg Variations") } }
             )
             assertNull(
-                "360dp cloud browser must omit redundant '试听' label on audio rows",
+                "360dp cloud browser must omit redundant '试听' text label (uses play vector icon)",
                 findNodeByExactText(narrowNodes, "试听")
+            )
+            assertNull(
+                "360dp cloud browser must omit redundant '打开' text label (uses chevron vector icon)",
+                findNodeByExactText(narrowNodes, "打开")
+            )
+            assertTrue(
+                "360dp cloud browser must expose play vector icon semantics ('试听')",
+                narrowNodes.any { node ->
+                    node.config.getOrNull(SemanticsProperties.ContentDescription)?.any { it == "试听" } == true
+                }
+            )
+            assertTrue(
+                "360dp cloud browser must expose folder chevron semantics ('打开目录')",
+                narrowNodes.any { node ->
+                    node.config.getOrNull(SemanticsProperties.ContentDescription)?.any { it == "打开目录" } == true
+                }
             )
 
             val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
@@ -2115,7 +2131,7 @@ class CloudTuneSnapshotTest {
             controller.pause().stop().destroy()
         }
 
-        // 2) At wider 412dp phone width: the same cloud browser audio rows DO show the "试听" label
+        // 2) At wider 412dp phone width: cloud audio rows ALSO use crisp play/chevron vector icons consistently
         val wideController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         try {
             val activity = wideController.get()
@@ -2147,9 +2163,15 @@ class CloudTuneSnapshotTest {
                 "412dp cloud browser must mount audio section header",
                 findNodeByExactText(wideNodes, "目录音频 (4)")
             )
-            assertNotNull(
-                "412dp wider phone cloud browser must display '试听' label on audio rows",
+            assertNull(
+                "412dp cloud browser must replace '试听' text with play vector icon",
                 findNodeByExactText(wideNodes, "试听")
+            )
+            assertTrue(
+                "412dp cloud browser must expose play vector icon semantics ('试听')",
+                wideNodes.any { node ->
+                    node.config.getOrNull(SemanticsProperties.ContentDescription)?.any { it == "试听" } == true
+                }
             )
         } finally {
             wideController.pause().stop().destroy()

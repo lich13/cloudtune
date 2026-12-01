@@ -381,6 +381,7 @@ package struct ArtworkView: View {
     package let palette: CloudTunePalette
 
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     package init(
         artworkData: Data?,
@@ -425,30 +426,89 @@ package struct ArtworkView: View {
     package var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let bucket = DecodedImageCache.pixelBucket(forPointSize: size, displayScale: displayScale)
-        if let artworkData, let decoded = decodePlatformImage(artworkData, digest: artworkDigest, maxPixelSize: bucket) {
-            decoded
-                .resizable()
-                .scaledToFill()
+        ZStack {
+            if let artworkData, let decoded = decodePlatformImage(artworkData, digest: artworkDigest, maxPixelSize: bucket) {
+                decoded
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .transition(.opacity)
+            } else {
+                let tones = mineralTones
+                ZStack {
+                    LinearGradient(colors: [tones.0, tones.1], startPoint: .topLeading, endPoint: .bottomTrailing)
+                    Circle()
+                        .strokeBorder(palette.accent.opacity(palette.isDark ? 0.28 : 0.22), lineWidth: max(1, size * 0.03))
+                        .frame(width: size * 0.64, height: size * 0.64)
+                    Circle()
+                        .strokeBorder(palette.accent.opacity(palette.isDark ? 0.18 : 0.14), lineWidth: 1)
+                        .frame(width: size * 0.40, height: size * 0.40)
+                    Image(systemName: "waveform")
+                        .font(.system(size: max(12, size * 0.28), weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                }
                 .frame(width: size, height: size)
-                .clipShape(shape)
-                .overlay(shape.strokeBorder(palette.separator, lineWidth: 0.5))
-        } else {
-            let tones = mineralTones
-            ZStack {
-                LinearGradient(colors: [tones.0, tones.1], startPoint: .topLeading, endPoint: .bottomTrailing)
-                Circle()
-                    .strokeBorder(palette.accent.opacity(palette.isDark ? 0.28 : 0.22), lineWidth: max(1, size * 0.03))
-                    .frame(width: size * 0.64, height: size * 0.64)
-                Circle()
-                    .strokeBorder(palette.accent.opacity(palette.isDark ? 0.18 : 0.14), lineWidth: 1)
-                    .frame(width: size * 0.40, height: size * 0.40)
-                Image(systemName: "waveform")
-                    .font(.system(size: max(12, size * 0.28), weight: .semibold))
-                    .foregroundStyle(palette.accent)
+                .transition(.opacity)
             }
-            .frame(width: size, height: size)
-            .clipShape(shape)
-            .overlay(shape.strokeBorder(palette.separator, lineWidth: 0.5))
+        }
+        .frame(width: size, height: size)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(palette.separator, lineWidth: 0.5))
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.26), value: artworkDigest)
+    }
+}
+
+/// Async bounded-LRU cover thumbnail view for locally cached library tracks / albums.
+/// Never triggers network requests — uncached items stay on the crisp mineral placeholder.
+package struct CachedTrackArtworkView: View {
+    package let explicitArtworkData: Data?
+    package let explicitArtworkDigest: SHA256Digest?
+    package let cacheKey: String
+    package let seedText: String
+    package let size: CGFloat
+    package let cornerRadius: CGFloat
+    package let palette: CloudTunePalette
+    package let loadCachedThumbnail: (@MainActor () async -> (Data, SHA256Digest)?)?
+
+    @State private var loadedThumbnail: (Data, SHA256Digest)?
+
+    package init(
+        explicitArtworkData: Data?,
+        explicitArtworkDigest: SHA256Digest? = nil,
+        cacheKey: String,
+        seedText: String,
+        size: CGFloat,
+        cornerRadius: CGFloat = 10,
+        palette: CloudTunePalette,
+        loadCachedThumbnail: (@MainActor () async -> (Data, SHA256Digest)?)? = nil
+    ) {
+        self.explicitArtworkData = explicitArtworkData
+        self.explicitArtworkDigest = explicitArtworkDigest
+        self.cacheKey = cacheKey
+        self.seedText = seedText
+        self.size = size
+        self.cornerRadius = cornerRadius
+        self.palette = palette
+        self.loadCachedThumbnail = loadCachedThumbnail
+    }
+
+    package var body: some View {
+        let resolvedData = explicitArtworkData ?? loadedThumbnail?.0
+        let resolvedDigest = explicitArtworkData != nil ? explicitArtworkDigest : loadedThumbnail?.1
+        ArtworkView(
+            artworkData: resolvedData,
+            artworkDigest: resolvedDigest,
+            seedText: seedText,
+            size: size,
+            cornerRadius: cornerRadius,
+            palette: palette
+        )
+        .task(id: cacheKey) {
+            guard explicitArtworkData == nil, let loadCachedThumbnail else {
+                loadedThumbnail = nil
+                return
+            }
+            loadedThumbnail = await loadCachedThumbnail()
         }
     }
 }
@@ -524,6 +584,8 @@ package struct FluidArtworkBackdropView: View {
     package let artworkPalette: ArtworkPalette
     package let palette: CloudTunePalette
     package let forceDarkTheater: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     package init(
         artworkData: Data? = nil,
@@ -656,7 +718,10 @@ package struct FluidArtworkBackdropView: View {
             }
             .frame(width: w, height: h)
             .clipped()
+            .drawingGroup(opaque: false)
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: artworkPalette)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: artworkDigest)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -1007,6 +1072,12 @@ package struct SyncedLyricsView: View {
     package let onSeek: @MainActor (Double) async -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isUserScrollingPaused: Bool = false
+    @State private var resumeAutoScrollTask: Task<Void, Never>?
+    #if os(macOS)
+    @State private var isHoveredForScrollWheel: Bool = false
+    @State private var scrollWheelMonitor: Any?
+    #endif
 
     package init(
         timeline: PlaybackTimeline,
@@ -1075,16 +1146,87 @@ package struct SyncedLyricsView: View {
                 ? timeline.activeLyricLineIndex
                 : document.activeLineIndex(at: timeline.currentTime)
             ScrollViewReader { proxy in
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: 6 * fontScale) {
-                        ForEach(Array(document.lines.enumerated()), id: \.element.id) { idx, line in
-                            lyricsRow(line: line, index: idx, activeIndex: activeIdx)
-                                .id(idx)
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(alignment: .leading, spacing: 6 * fontScale) {
+                            ForEach(Array(document.lines.enumerated()), id: \.element.id) { idx, line in
+                                lyricsRow(line: line, index: idx, activeIndex: activeIdx)
+                                    .id(idx)
+                            }
                         }
+                        .padding(.vertical, 32)
+                        .padding(.horizontal, 12)
                     }
-                    .padding(.vertical, 28)
-                    .padding(.horizontal, 12)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 6)
+                            .onChanged { _ in
+                                if document.isSynchronized {
+                                    pauseAutoScrollForManualBrowse()
+                                }
+                            }
+                    )
+                    .mask(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: .black, location: 0.08),
+                                .init(color: .black, location: 0.90),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    #if os(macOS)
+                    .onHover { hovering in
+                        isHoveredForScrollWheel = hovering
+                    }
+                    #endif
+
+                    if isUserScrollingPaused && document.isSynchronized, let activeIdx {
+                        Button {
+                            resumeAutoScrollTask?.cancel()
+                            resumeAutoScrollTask = nil
+                            isUserScrollingPaused = false
+                            if reduceMotion {
+                                proxy.scrollTo(activeIdx, anchor: .center)
+                            } else {
+                                withAnimation(.easeInOut(duration: 0.30)) {
+                                    proxy.scrollTo(activeIdx, anchor: .center)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.uturn.left.circle.fill")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("回到当前行")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundStyle(isImmersiveLightOnDark ? Color.white : palette.primaryForeground)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule()
+                                    .fill(isImmersiveLightOnDark ? Color.white.opacity(0.20) : palette.accent)
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(
+                                        isImmersiveLightOnDark ? Color.white.opacity(0.26) : Color.clear,
+                                        lineWidth: 1
+                                    )
+                            )
+                            .shadow(color: Color.black.opacity(0.20), radius: 6, x: 0, y: 2)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.12), cornerRadius: 14))
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 12)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .accessibilityLabel("回到当前歌词行")
+                    }
                 }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: isUserScrollingPaused)
                 .onAppear {
                     if !timeline.hasBoundLyrics(matching: document) {
                         timeline.updateLyricsDocument(document)
@@ -1092,12 +1234,35 @@ package struct SyncedLyricsView: View {
                     if document.isSynchronized, let activeIdx {
                         proxy.scrollTo(activeIdx, anchor: .center)
                     }
+                    #if os(macOS)
+                    if scrollWheelMonitor == nil {
+                        scrollWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+                            if isHoveredForScrollWheel && document.isSynchronized && (abs(event.scrollingDeltaY) > 0.5 || abs(event.deltaY) > 0.05) {
+                                pauseAutoScrollForManualBrowse()
+                            }
+                            return event
+                        }
+                    }
+                    #endif
+                }
+                .onDisappear {
+                    resumeAutoScrollTask?.cancel()
+                    resumeAutoScrollTask = nil
+                    #if os(macOS)
+                    if let monitor = scrollWheelMonitor {
+                        NSEvent.removeMonitor(monitor)
+                        scrollWheelMonitor = nil
+                    }
+                    #endif
                 }
                 .onChange(of: document) { _, nextDoc in
+                    resumeAutoScrollTask?.cancel()
+                    resumeAutoScrollTask = nil
+                    isUserScrollingPaused = false
                     timeline.updateLyricsDocument(nextDoc)
                 }
                 .onChange(of: activeIdx) { _, nextIdx in
-                    guard document.isSynchronized, let nextIdx else { return }
+                    guard document.isSynchronized, !isUserScrollingPaused, let nextIdx else { return }
                     if reduceMotion {
                         proxy.scrollTo(nextIdx, anchor: .center)
                     } else {
@@ -1107,6 +1272,20 @@ package struct SyncedLyricsView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func pauseAutoScrollForManualBrowse() {
+        isUserScrollingPaused = true
+        resumeAutoScrollTask?.cancel()
+        resumeAutoScrollTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .seconds(5))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            isUserScrollingPaused = false
         }
     }
 

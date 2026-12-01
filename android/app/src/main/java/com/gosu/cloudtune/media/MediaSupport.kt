@@ -1329,7 +1329,7 @@ class CloudTuneCacheDataSource(
         try {
             val reg = lease.registration
             val cm = lease.cacheManager
-            val cached = cm.existingCachedFile(reg.trackId)
+            val cached = cm.existingCachedFile(reg.trackId, expectedSizeBytes = reg.expectedSize.takeIf { it > 0L })
             if (cached != null && cached.isFile && cached.length() > 0L) {
                 val raf = RandomAccessFile(cached, "r")
                 val fileLen = try {

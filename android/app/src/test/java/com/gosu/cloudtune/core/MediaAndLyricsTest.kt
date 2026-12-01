@@ -19,6 +19,7 @@ import java.nio.file.Files
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -930,7 +931,16 @@ class MediaAndLyricsTest {
         }
     }
 
-    private fun encodeAlacAdaptiveRiceBlock(bits: BitPacker, residuals: IntArray, numSamples: Int, bitSize: Int, mb0: Int = 10, pb: Int = 40, kb: Int = 14) {
+    private fun encodeAlacAdaptiveRiceBlock(
+        bits: BitPacker,
+        residuals: IntArray,
+        numSamples: Int,
+        bitSize: Int,
+        mb0: Int = 10,
+        pb: Int = 40,
+        kb: Int = 14,
+        clampOnDecodedValue: Boolean = false
+    ) {
         var mb = mb0.toLong()
         var zmode = 0
         var c = 0
@@ -942,12 +952,11 @@ class MediaAndLyricsTest {
             val n = ndecode - zmode.toLong()
             encodeAlacRiceSymbol(bits, n, k, kb, bitSize)
             c += 1
-            if (ndecode > 0xFFFFL) {
-                zmode = 0
+            mb = (pb.toLong() * ndecode + mb - ((pb.toLong() * mb) ushr 9)) and 0xFFFF_FFFFL
+            val clampCheck = if (clampOnDecodedValue) ndecode else n
+            if (clampCheck > 0xFFFFL) {
                 mb = 0xFFFFL
-                continue
             }
-            mb = pb.toLong() * ndecode + mb - ((pb.toLong() * mb) ushr 9)
             zmode = 0
             if (mb <= 127L && c < numSamples) {
                 val kz = minOf(kb, (Integer.numberOfLeadingZeros(mb.toInt()) - 24) + ((mb + 16L) ushr 6).toInt())
@@ -1196,11 +1205,22 @@ class MediaAndLyricsTest {
         // 1) AlacConfig 24-byte raw + 36-byte FullBox + validation edge cases
         val cookie24 = buildAlacCookie(frameLength = 4096, bitDepth = 24, numChannels = 2, sampleRate = 48_000, asFullBox = false)
         val cookie36 = buildAlacCookie(frameLength = 4096, bitDepth = 24, numChannels = 2, sampleRate = 48_000, asFullBox = true)
+        val cookie28 = byteArrayOf(0, 0, 0, 0) + cookie24
+        val frmaBox = mp4Box("frma", "alac".toByteArray(Charsets.US_ASCII))
+        val cookie48Frma = frmaBox + cookie36
+        val badFrmaCookie = mp4Box("frma", "mp4a".toByteArray(Charsets.US_ASCII)) + cookie36
         assertEquals(24, cookie24.size)
         assertEquals(36, cookie36.size)
+        assertEquals(28, cookie28.size)
+        assertEquals(48, cookie48Frma.size)
         val cfgRaw = requireNotNull(com.gosu.cloudtune.media.AlacConfig.parse(cookie24))
         val cfgBox = requireNotNull(com.gosu.cloudtune.media.AlacConfig.parse(cookie36))
+        val cfg28 = requireNotNull(com.gosu.cloudtune.media.AlacConfig.parse(cookie28))
+        val cfgFrma = requireNotNull(com.gosu.cloudtune.media.AlacConfig.parse(cookie48Frma))
         assertEquals(cfgRaw, cfgBox)
+        assertEquals(cfgRaw, cfg28)
+        assertEquals(cfgRaw, cfgFrma)
+        assertNull(com.gosu.cloudtune.media.AlacConfig.parse(badFrmaCookie))
         assertEquals(androidx.media3.common.C.ENCODING_PCM_24BIT, cfgRaw.pcmEncoding)
         assertEquals(3, cfgRaw.outputBytesPerSample)
 
@@ -1504,6 +1524,77 @@ class MediaAndLyricsTest {
             }
         } finally {
             dec32Stereo.release()
+        }
+
+        // (d) Both Apple ag_enc.c (raw n > 65535 -> k=12) and FFmpeg alacenc.c (ndecode > 65535 -> k=7)
+        //     Rice mean clamp rules after a zero run (zmode == 1, raw n == 65535, sample +32768) must decode bit-exact.
+        val clampSamples = intArrayOf(0, 32_768, 500)
+        val expectedClampPcm = packPcmLittleEndian(arrayOf(clampSamples), clampSamples.size, 24)
+        val appleClampPacket = buildSyntheticAlacPacket(
+            bitstreamChannels = arrayOf(clampSamples),
+            elementTags = listOf(0),
+            numSamples = clampSamples.size,
+            defaultFrameLength = 4096,
+            bitDepth = 24,
+            numActive = 0
+        )
+        val ffmpegClampPacket = BitPacker().apply {
+            writeBits(0, 3) // ID_SCE
+            writeBits(0, 4) // tag
+            writeBits(0, 12) // unused
+            writeBits(1, 1); writeBits(0, 2); writeBits(0, 1) // hasSize=1, bytesShifted=0, escape=0
+            writeBits(0, 16); writeBits(clampSamples.size, 16)
+            writeBits(0, 16) // mixBits + mixRes
+            writeBits(0, 4); writeBits(9, 4); writeBits(4, 3); writeBits(0, 5) // mode=0, denShift=9, pbFactor=4, numActive=0
+            encodeAlacAdaptiveRiceBlock(this, clampSamples, clampSamples.size, bitSize = 24, clampOnDecodedValue = true)
+            writeBits(7, 3) // ID_END
+        }.toByteArray()
+        val clampCfg = requireNotNull(com.gosu.cloudtune.media.AlacConfig.parse(buildAlacCookie(4096, 24, 1, 48_000)))
+        val clampDec = com.gosu.cloudtune.media.AlacDecoder(clampCfg)
+        try {
+            org.junit.Assert.assertArrayEquals(
+                "Apple ag_enc.c zmode=1 raw n=65535 vector must decode bit-exact",
+                expectedClampPcm,
+                clampDec.decodePacketToPcmBytes(appleClampPacket)
+            )
+            org.junit.Assert.assertArrayEquals(
+                "FFmpeg alacenc.c zmode=1 ndecode=65536 vector must decode bit-exact",
+                expectedClampPcm,
+                clampDec.decodePacketToPcmBytes(ffmpegClampPacket)
+            )
+        } finally {
+            clampDec.release()
+        }
+        if (ffWrapBin != null) {
+            val tmpFfClamp = Files.createTempDirectory("alac-ff-clamp").toFile()
+            try {
+                // 600-sample stereo 24-bit WAV with zero run followed by +32768 spike to exercise FFmpeg alacenc clamp
+                val ffStereo = Array(2) { ch ->
+                    IntArray(600) { idx ->
+                        when {
+                            idx < 100 -> 0
+                            idx == 100 -> 32_768
+                            else -> if (ch == 0) 32_768 else 32_768 + ((idx - 100) % 17)
+                        }
+                    }
+                }
+                val srcWav = File(tmpFfClamp, "ff-clamp.wav").apply {
+                    writeBytes(build24BitWavBytes(ffStereo, 600, 48_000))
+                }
+                val ffM4a = File(tmpFfClamp, "ff-clamp.m4a")
+                val rc = ProcessBuilder(
+                    ffWrapBin.absolutePath, "-v", "error", "-y",
+                    "-i", srcWav.absolutePath, "-c:a", "alac", ffM4a.absolutePath
+                ).redirectErrorStream(true).start().waitFor()
+                assertEquals(0, rc)
+                org.junit.Assert.assertArrayEquals(
+                    "FFmpeg-encoded zmode=1/32768 stereo ALAC must decode bit-exact",
+                    packPcmLittleEndian(ffStereo, 600, 24),
+                    extractAndDecodeAlacM4aBytes(ffM4a)
+                )
+            } finally {
+                tmpFfClamp.deleteRecursively()
+            }
         }
     }
 
@@ -2262,6 +2353,369 @@ class MediaAndLyricsTest {
             rt.scope.cancel()
         } finally {
             player.release()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyAlacBypassesVendorMediaCodecValidatesCacheSizeAndSurfacesDiagnostics() {
+        val tempDir = Files.createTempDirectory("cloudtune-alac-vendor-bypass").toFile()
+        val ctx: android.content.Context = org.robolectric.RuntimeEnvironment.getApplication()
+        val poisonedCodecName = "c2.qti.alac.decoder"
+        val poisonedCodecHits = AtomicInteger(0)
+        try {
+            // 1) Poison ShadowMediaCodecList with a broken vendor Qualcomm ALAC MediaCodec claiming audio/alac support
+            org.robolectric.shadows.ShadowMediaCodecList.reset()
+            org.robolectric.shadows.ShadowMediaCodecList.addCodec(
+                org.robolectric.shadows.MediaCodecInfoBuilder.newBuilder()
+                    .setName(poisonedCodecName)
+                    .setIsEncoder(false)
+                    .setIsSoftwareOnly(false)
+                    .setCapabilities(
+                        org.robolectric.shadows.MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder()
+                            .setMediaFormat(
+                                android.media.MediaFormat().apply {
+                                    setString(android.media.MediaFormat.KEY_MIME, androidx.media3.common.MimeTypes.AUDIO_ALAC)
+                                    setString("sample-rate-ranges", "8000-192000")
+                                    setString("channel-ranges", "1-8")
+                                    setInteger(android.media.MediaFormat.KEY_MAX_INPUT_SIZE, 262_144)
+                                    setInteger("max-channel-count", 8)
+                                    setString("bitrate-range", "1-21000000")
+                                }
+                            )
+                            .build()
+                    )
+                    .build()
+            )
+            org.robolectric.shadows.ShadowMediaCodec.addDecoder(
+                poisonedCodecName,
+                org.robolectric.shadows.ShadowMediaCodec.CodecConfig(
+                    65_536,
+                    65_536,
+                    org.robolectric.shadows.ShadowMediaCodec.CodecConfig.Codec { _, _ ->
+                        poisonedCodecHits.incrementAndGet()
+                        throw IllegalStateException("broken vendor ALAC MediaCodec must never be invoked")
+                    }
+                )
+            )
+            androidx.media3.exoplayer.mediacodec.MediaCodecUtil.clearDecoderInfoCache()
+
+            // Verify renderer ordering: AlacAudioRenderer is index 0 ahead of super's MediaCodecAudioRenderer,
+            // so even when a vendor audio/alac MediaCodec also claims FORMAT_HANDLED, MappingTrackSelector
+            // prefers AlacAudioRenderer without dropping system fallback for unsupported/DRM tracks.
+            val factory = com.gosu.cloudtune.media.CloudTuneRenderersFactory(ctx)
+            val renderers = factory.createRenderers(
+                android.os.Handler(android.os.Looper.getMainLooper()),
+                object : androidx.media3.exoplayer.video.VideoRendererEventListener {},
+                object : androidx.media3.exoplayer.audio.AudioRendererEventListener {},
+                { _ -> },
+                { _ -> }
+            )
+            val audioRenderers = renderers.filter { it.trackType == androidx.media3.common.C.TRACK_TYPE_AUDIO }
+            assertEquals("Expected AlacAudioRenderer + system MediaCodecAudioRenderer", 2, audioRenderers.size)
+            assertEquals("CloudTuneAlacAudioRenderer", audioRenderers[0].name)
+            val alacCookie = buildAlacCookie(4096, 24, 2, 48_000, asFullBox = false)
+            val alacFmt = androidx.media3.common.Format.Builder()
+                .setSampleMimeType(androidx.media3.common.MimeTypes.AUDIO_ALAC)
+                .setChannelCount(2)
+                .setSampleRate(48_000)
+                .setInitializationData(listOf(alacCookie))
+                .build()
+            assertEquals(
+                androidx.media3.common.C.FORMAT_HANDLED,
+                androidx.media3.exoplayer.RendererCapabilities.getFormatSupport(audioRenderers[0].capabilities.supportsFormat(alacFmt))
+            )
+            assertEquals(
+                "System MediaCodecAudioRenderer sees poisoned vendor codec (proving tie-break is actively exercised)",
+                androidx.media3.common.C.FORMAT_HANDLED,
+                androidx.media3.exoplayer.RendererCapabilities.getFormatSupport(audioRenderers[1].capabilities.supportsFormat(alacFmt))
+            )
+
+            // Play a real 24-bit/48kHz ALAC .m4a and assert CloudTuneAlacDecoder renders all PCM output buffers
+            val packetSamples = intArrayOf(512, 512, 237)
+            val totalSamples = packetSamples.sum()
+            val planar = Array(2) { ch ->
+                IntArray(totalSamples) { idx ->
+                    val maxAmp = (1 shl 22) - 1
+                    signExtendTest((kotlin.math.sin((idx + 1) * 0.08 * (ch + 1)) * maxAmp * 0.5).toInt(), 24)
+                }
+            }
+            var off = 0
+            val pkts = packetSamples.map { count ->
+                val slice = Array(2) { ch -> planar[ch].copyOfRange(off, off + count) }
+                off += count
+                buildSyntheticAlacPacket(slice, listOf(1), count, defaultFrameLength = 512, bitDepth = 24, numActive = 4)
+            }
+            val m4aFile = File(tempDir, "vendor-hijack-test.m4a").apply {
+                writeBytes(buildAlacM4aContainer(pkts, packetSamples, 512, 24, 2, 48_000))
+            }
+
+            fun playAlacAndAssertSoftwareDecoder(file: File, minRenderedFrames: Int) {
+                val initializedDecoders = java.util.concurrent.CopyOnWriteArrayList<String>()
+                var err: androidx.media3.common.PlaybackException? = null
+                val exo = androidx.media3.exoplayer.ExoPlayer.Builder(ctx, com.gosu.cloudtune.media.CloudTuneRenderersFactory(ctx)).build()
+                try {
+                    exo.addListener(object : androidx.media3.common.Player.Listener {
+                        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                            err = error
+                        }
+                    })
+                    exo.addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+                        override fun onAudioDecoderInitialized(
+                            eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                            decoderName: String,
+                            initializedTimestampMs: Long,
+                            initializationDurationMs: Long
+                        ) {
+                            initializedDecoders.add(decoderName)
+                        }
+                    })
+                    exo.setMediaItem(androidx.media3.common.MediaItem.fromUri(android.net.Uri.fromFile(file)))
+                    exo.prepare()
+                    exo.play()
+                    val deadline = System.nanoTime() + 15_000_000_000L
+                    while (
+                        err == null &&
+                        (
+                            (exo.playbackState != androidx.media3.common.Player.STATE_READY &&
+                                exo.playbackState != androidx.media3.common.Player.STATE_ENDED) ||
+                                initializedDecoders.isEmpty() ||
+                                (exo.audioDecoderCounters?.renderedOutputBufferCount ?: 0) < minRenderedFrames
+                            ) &&
+                        System.nanoTime() < deadline
+                    ) {
+                        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                        Thread.sleep(10L)
+                    }
+                    assertNull("ALAC playback failed while vendor codec registered: $err", err)
+                    assertTrue(
+                        "Expected STATE_READY or STATE_ENDED for ALAC, got ${exo.playbackState}",
+                        exo.playbackState == androidx.media3.common.Player.STATE_READY ||
+                            exo.playbackState == androidx.media3.common.Player.STATE_ENDED
+                    )
+                    assertEquals(listOf("CloudTuneAlacDecoder"), initializedDecoders.toList())
+                    assertTrue(
+                        "Expected CloudTuneAlacDecoder to render >= $minRenderedFrames PCM buffers, got ${exo.audioDecoderCounters?.renderedOutputBufferCount}",
+                        (exo.audioDecoderCounters?.renderedOutputBufferCount ?: 0) >= minRenderedFrames
+                    )
+                    assertEquals("Broken vendor ALAC MediaCodec must receive 0 calls", 0, poisonedCodecHits.get())
+                } finally {
+                    exo.release()
+                }
+            }
+
+            playAlacAndAssertSoftwareDecoder(m4aFile, minRenderedFrames = pkts.size)
+            val afBin = File("/usr/bin/afconvert")
+            if (afBin.canExecute()) {
+                val srcWav = File(tempDir, "af-hijack.wav").apply {
+                    writeBytes(build24BitWavBytes(planar, totalSamples, 48_000))
+                }
+                val afM4a = File(tempDir, "af-hijack.m4a")
+                val rc = ProcessBuilder(afBin.absolutePath, "-f", "m4af", "-d", "alac", srcWav.absolutePath, afM4a.absolutePath)
+                    .redirectErrorStream(true).start().waitFor()
+                if (rc == 0 && afM4a.isFile) {
+                    playAlacAndAssertSoftwareDecoder(afM4a, minRenderedFrames = 1)
+                }
+            }
+
+            // 2) Cache integrity: size mismatch eviction, on-disk post-commit truncation across restart (even when
+            //    expectedSizeBytes == null), and stale library snapshot smaller than probed remote size preserved offline
+            val cacheRoot = File(tempDir, "cache-size-guard")
+            val cm = CacheManager(cacheRoot)
+            val truncFile = cm.cacheFile("trk-trunc", "Broken.m4a").apply { writeBytes(ByteArray(512) { 0x33 }) }
+            cm.recordCompletedFile("trk-trunc", truncFile, 512L, 16L * 1024 * 1024)
+            assertNotNull(cm.existingCachedFile("trk-trunc", expectedSizeBytes = 512L))
+            assertNull("Truncated cache file must be evicted when expectedSizeBytes mismatches", cm.existingCachedFile("trk-trunc", expectedSizeBytes = 4096L))
+            assertFalse("Evicted truncated cache file should be deleted from disk", truncFile.exists())
+            assertEquals(0L, cm.usageBytes())
+
+            // Stale smaller library snapshot (1000) vs probed actual full file (2048) recorded atomically via promoteSessionPayloadToCache
+            val stagedFull = File(tempDir, "staged-full.part").apply { writeBytes(ByteArray(2048) { 0x55 }) }
+            val fullDest = cm.cacheFile("trk-probed", "Probed.m4a")
+            cm.promoteSessionPayloadToCache(
+                trackId = "trk-probed",
+                stagedPayloadFile = stagedFull,
+                destinationFile = fullDest,
+                sizeBytes = 2048L,
+                limitBytes = 16L * 1024 * 1024,
+                sourceExpectedSizeBytes = 1000L
+            )
+            assertNotNull(
+                "Committed cache with sourceExpectedSizeBytes=1000 must still hit offline for stale snapshot 1000",
+                cm.existingCachedFile("trk-probed", expectedSizeBytes = 1000L)
+            )
+            // Corrupt on disk to 700 bytes, restart CacheManager -> must NOT overwrite recordedSize=2048 or serve truncated file!
+            fullDest.writeBytes(ByteArray(700) { 0x55 })
+            val cmRestarted = CacheManager(cacheRoot)
+            assertNull("On-disk post-commit truncation must be rejected across restart even when expectedSizeBytes is null", cmRestarted.existingCachedFile("trk-probed"))
+            assertFalse("Corrupt file truncated after commit must be deleted on restart", fullDest.exists())
+            assertEquals(0L, cmRestarted.usageBytes())
+
+            // In-flight download with older expectedSizeBytes must NOT be coalesced for a newer size of the same track ID
+            val oldBytes = ByteArray(1024) { 0x11 }
+            val newBytes = ByteArray(2048) { 0x22 }
+            val oldGate = java.util.concurrent.CountDownLatch(1)
+            val oldStarted = java.util.concurrent.CountDownLatch(1)
+            val useNewPayload = java.util.concurrent.atomic.AtomicBoolean(false)
+            val coalesceCm = CacheManager(File(tempDir, "cache-coalesce"))
+            val coalesceEngine = TransferEngine(
+                limiter = GlobalTransferLimiter(urgentPermits = 2, sharedPermits = 4),
+                opener = { url, range ->
+                    val isOldFetch = !useNewPayload.get()
+                    val payload = if (isOldFetch) oldBytes else newBytes
+                    if (isOldFetch && range != "bytes=0-0") {
+                        oldStarted.countDown()
+                        oldGate.await(10L, java.util.concurrent.TimeUnit.SECONDS)
+                        useNewPayload.set(true)
+                    }
+                    if (range == "bytes=0-0") {
+                        OpenedUpstreamStream(
+                            statusCode = 206,
+                            headers = mapOf("content-range" to "bytes 0-0/${payload.size}", "content-length" to "1"),
+                            bodyStream = java.io.ByteArrayInputStream(byteArrayOf(payload[0])),
+                            finalUrl = url,
+                            totalSize = payload.size.toLong(),
+                            supportsRange = true
+                        )
+                    } else {
+                        val parsed = range?.let { RangeHeaderValidator.parseRequestRange(it)?.resolve(payload.size.toLong()) }
+                        val slice = if (parsed != null) payload.copyOfRange(parsed.first.toInt(), parsed.second.toInt() + 1) else payload
+                        OpenedUpstreamStream(
+                            statusCode = if (parsed != null) 206 else 200,
+                            headers = if (parsed != null) {
+                                mapOf("content-range" to "bytes ${parsed.first}-${parsed.second}/${payload.size}", "content-length" to slice.size.toString())
+                            } else {
+                                mapOf("content-length" to slice.size.toString())
+                            },
+                            bodyStream = java.io.ByteArrayInputStream(slice),
+                            finalUrl = url,
+                            totalSize = payload.size.toLong(),
+                            supportsRange = true
+                        )
+                    }
+                },
+                cachedFileResolver = { _, trackId, exp -> coalesceCm.existingCachedFile(trackId, expectedSizeBytes = exp) }
+            ) { _ ->
+                "https://cdn.example.invalid/track-versioned"
+            }
+            kotlinx.coroutines.runBlocking {
+                val oldJob = async(kotlinx.coroutines.Dispatchers.IO) {
+                    coalesceEngine.downloadTrackToCache(
+                        track = TrackSummary("trk-ver", "Song.m4a", "Music", 1024L),
+                        cacheManager = coalesceCm,
+                        parallelThreads = 1,
+                        cacheLimitBytes = 16L * 1024 * 1024,
+                        kind = "prefetch"
+                    )
+                }
+                assertTrue(oldStarted.await(10L, java.util.concurrent.TimeUnit.SECONDS))
+                assertFalse(
+                    "hasInFlightCacheDownload must reject incompatible expectedSizeBytes",
+                    coalesceEngine.hasInFlightCacheDownload(coalesceCm.cacheFile("trk-ver", "Song.m4a"), expectedSizeBytes = 2048L)
+                )
+                val newJob = async(kotlinx.coroutines.Dispatchers.IO) {
+                    coalesceEngine.downloadTrackToCache(
+                        track = TrackSummary("trk-ver", "Song.m4a", "Music", 2048L),
+                        cacheManager = coalesceCm,
+                        parallelThreads = 1,
+                        cacheLimitBytes = 16L * 1024 * 1024,
+                        kind = "playback"
+                    )
+                }
+                Thread.sleep(50L)
+                oldGate.countDown()
+                oldJob.await()
+                val newFile = newJob.await()
+                assertEquals(2048L, newFile.length())
+                org.junit.Assert.assertArrayEquals(newBytes, newFile.readBytes())
+            }
+
+            // 3) Prepare-stage failure containing "unsupported" must NOT trigger unsupported-codec banner,
+            //    diagnostics must strip/never emit untrusted exception messages containing paths or tokens,
+            //    and decode corruption must not claim "不受系统解码器支持"
+            val failPrepareTransport = ScriptedHttpTransport { url, _, _, _, _ ->
+                when {
+                    url.contains("getSessionForPC.action") ->
+                        CloudHttpResponse(200, emptyMap(), """{"res_code":0,"loginName":"diag@example.invalid","sessionKey":"sk","sessionSecret":"ss"}""".toByteArray())
+                    url.contains("getFileDownloadUrl.action") ->
+                        throw CloudTuneException("unsupported upstream redirect parameter")
+                    else -> CloudHttpResponse(404, emptyMap(), ByteArray(0))
+                }
+            }
+            val rt = com.gosu.cloudtune.ui.CloudTuneAppRuntime(
+                cloudClient = Cloud189Client(failPrepareTransport),
+                accountStore = com.gosu.cloudtune.data.AccountStore(File(tempDir, "acct-diag")),
+                credentialStore = null,
+                enableLiveLoops = false
+            )
+            rt.retryBaseDelayMs = 60_000L
+            try {
+                kotlinx.coroutines.runBlocking {
+                    rt.cloudClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=1")
+                    rt.activateAccount("diag@example.invalid", "diag@example.invalid")
+                }
+                rt.playTrack(TrackSummary("t-prep", "Song.m4a", "Music", 4096L), forceStreamProxy = true)
+                val waitPrep = System.nanoTime() + 10_000_000_000L
+                while ((rt.statusMessage == null || !rt.statusMessage!!.contains("正在重试")) && System.nanoTime() < waitPrep) {
+                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                    Thread.sleep(10L)
+                }
+                assertTrue("Prepare-stage error must retry transiently, got: ${rt.statusMessage}", rt.statusMessage?.contains("正在重试") == true)
+                assertFalse("Prepare-stage error must never claim unsupported codec", rt.statusMessage?.contains("不受系统解码器支持") == true)
+
+                val alacErr = androidx.media3.exoplayer.ExoPlaybackException.createForRenderer(
+                    com.gosu.cloudtune.media.AlacDecoderException(
+                        "failed reading /Users/secret/music.m4a?token=abc123",
+                        "ALAC_MISSING_END_TAG"
+                    ),
+                    "CloudTuneAlacAudioRenderer",
+                    0,
+                    alacFmt,
+                    androidx.media3.common.C.FORMAT_HANDLED,
+                    null,
+                    false,
+                    androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FAILED
+                )
+                val diag = rt.extractSanitizedPlaybackDiagnostic(alacErr)
+                assertTrue(diag.contains("ERROR_CODE_DECODING_FAILED"))
+                assertTrue(diag.contains("CloudTuneAlacAudioRenderer"))
+                assertTrue(diag.contains("audio/alac"))
+                assertTrue(diag.contains("ALAC_MISSING_END_TAG"))
+                assertFalse("Diagnostic must never leak file paths", diag.contains("/Users/"))
+                assertFalse("Diagnostic must never leak secret segments", diag.contains("secret"))
+                assertFalse("Diagnostic must never leak query tokens", diag.contains("token="))
+
+                val corruptAction = PlaybackDecisionPolicy.classifyPlaybackFailure(
+                    fileName = "Song.m4a",
+                    wasLoopbackStream = false,
+                    wasDownloadPhaseTimeout = false,
+                    isDecodeOrFormatUnsupported = true,
+                    priorAttemptCount = 0,
+                    isDecodeOrContainerCorrupt = true,
+                    diagnosticDetail = diag
+                ) as PlaybackFailureAction.StopImmediatelyUnsupportedCodec
+                assertTrue(corruptAction.userMessage.contains("本地完整文件解码或封装异常（.m4a）"))
+                assertFalse("Decode corruption must not blame system codec support", corruptAction.userMessage.contains("不受系统解码器支持"))
+                assertTrue(corruptAction.userMessage.contains("[$diag]"))
+
+                val unsupportedAction = PlaybackDecisionPolicy.classifyPlaybackFailure(
+                    fileName = "Song.m4a",
+                    wasLoopbackStream = false,
+                    wasDownloadPhaseTimeout = false,
+                    isDecodeOrFormatUnsupported = true,
+                    priorAttemptCount = 0,
+                    isDefinitiveCodecUnsupported = true,
+                    diagnosticDetail = "ERROR_CODE_DECODING_FORMAT_UNSUPPORTED"
+                ) as PlaybackFailureAction.StopImmediatelyUnsupportedCodec
+                assertTrue(unsupportedAction.userMessage.contains("本地完整文件编码不受系统解码器支持（.m4a）"))
+                assertTrue(unsupportedAction.userMessage.contains("[ERROR_CODE_DECODING_FORMAT_UNSUPPORTED]"))
+            } finally {
+                rt.scope.cancel()
+            }
+        } finally {
+            org.robolectric.shadows.ShadowMediaCodec.clearCodecs()
+            org.robolectric.shadows.ShadowMediaCodecList.reset()
+            androidx.media3.exoplayer.mediacodec.MediaCodecUtil.clearDecoderInfoCache()
             tempDir.deleteRecursively()
         }
     }

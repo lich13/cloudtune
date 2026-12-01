@@ -333,7 +333,7 @@ class TransferEngine(
     private val nanoClock: () -> Long = { System.nanoTime() },
     private val urlRefresher: (suspend (String, String?) -> String)? = null,
     private val edgeUrlRecorder: ((String, String) -> Unit)? = null,
-    private val cachedFileResolver: ((String, String) -> File?)? = null,
+    private val cachedFileResolver: ((String, String, Long?) -> File?)? = null,
     private val urlResolver: suspend (String) -> String
 ) {
     private class InFlightTrackRefresh(
@@ -348,6 +348,7 @@ class TransferEngine(
         val cacheKey: String,
         val statusId: String,
         val accountHash: String?,
+        val expectedSizeBytes: Long?,
         val waiterIds: MutableSet<UUID>,
         val deferred: Deferred<File>
     )
@@ -669,10 +670,12 @@ class TransferEngine(
         notifyActivityChanged(force = true)
     }
 
-    fun hasInFlightCacheDownload(cacheFile: File): Boolean {
+    fun hasInFlightCacheDownload(cacheFile: File, expectedSizeBytes: Long? = null): Boolean {
         val cacheKey = runCatching { cacheFile.canonicalPath }.getOrDefault(cacheFile.absolutePath)
         return synchronized(cacheDownloadLock) {
-            inFlightCacheDownloads[cacheKey]?.deferred?.isActive == true
+            val existing = inFlightCacheDownloads[cacheKey] ?: return@synchronized false
+            existing.deferred.isActive &&
+                (expectedSizeBytes == null || expectedSizeBytes <= 0L || existing.expectedSizeBytes == expectedSizeBytes)
         }
     }
 
@@ -684,73 +687,90 @@ class TransferEngine(
         kind: String = "playback",
         accountHash: String? = null
     ): File = withContext(Dispatchers.IO) {
-        cacheManager.existingCachedFile(track.id)?.let { return@withContext it }
+        val expectedSize = track.sizeBytes.takeIf { it > 0L }
+        cacheManager.existingCachedFile(track.id, expectedSizeBytes = expectedSize)?.let { return@withContext it }
         val dest = cacheManager.cacheFile(track.id, track.name)
         val cacheKey = runCatching { dest.canonicalPath }.getOrDefault(dest.absolutePath)
         val waiterId = UUID.randomUUID()
 
-        val sharedDeferred: Deferred<File> = synchronized(cacheDownloadLock) {
-            cacheManager.existingCachedFile(track.id)?.let { cached ->
-                return@withContext cached
-            }
-            val existing = inFlightCacheDownloads[cacheKey]
-            if (existing != null) {
-                existing.waiterIds.add(waiterId)
-                if (kind == "playback") {
-                    limiter.promoteOwner(cacheKey, TransferPriority.ACTIVE_STREAM_WINDOW)
-                    statuses.computeIfPresent(existing.statusId) { _, prev -> prev.copy(kind = "playback") }
+        while (true) {
+            ensureActive()
+            var incompatibleInFlight: Deferred<File>? = null
+            var sharedDeferred: Deferred<File>? = null
+            synchronized(cacheDownloadLock) {
+                cacheManager.existingCachedFile(track.id, expectedSizeBytes = expectedSize)?.let { cached ->
+                    return@withContext cached
                 }
-                existing.deferred
-            } else {
-                val initialPriority = if (kind == "prefetch") {
-                    TransferPriority.NEXT_TRACK_PREFETCH
+                val existing = inFlightCacheDownloads[cacheKey]
+                if (existing != null && expectedSize != null && existing.expectedSizeBytes != expectedSize) {
+                    incompatibleInFlight = existing.deferred
+                } else if (existing != null) {
+                    existing.waiterIds.add(waiterId)
+                    if (kind == "playback") {
+                        limiter.promoteOwner(cacheKey, TransferPriority.ACTIVE_STREAM_WINDOW)
+                        statuses.computeIfPresent(existing.statusId) { _, prev -> prev.copy(kind = "playback") }
+                    }
+                    sharedDeferred = existing.deferred
                 } else {
-                    TransferPriority.ACTIVE_STREAM_WINDOW
-                }
-                val workerId = UUID.randomUUID()
-                val statusId = "$kind:${track.id}:$workerId"
-                statuses[statusId] = TransferStatus(
-                    id = statusId,
-                    label = track.name,
-                    kind = kind,
-                    state = "running",
-                    totalBytes = track.sizeBytes.takeIf { it > 0L }
-                )
-                if (accountHash != null) {
-                    statusAccountHashes[statusId] = accountHash
-                }
-                val created = scope.async(Dispatchers.IO) {
-                    performCacheDownload(
+                    val initialPriority = if (kind == "prefetch") {
+                        TransferPriority.NEXT_TRACK_PREFETCH
+                    } else {
+                        TransferPriority.ACTIVE_STREAM_WINDOW
+                    }
+                    val workerId = UUID.randomUUID()
+                    val statusId = "$kind:${track.id}:$workerId"
+                    statuses[statusId] = TransferStatus(
+                        id = statusId,
+                        label = track.name,
+                        kind = kind,
+                        state = "running",
+                        totalBytes = track.sizeBytes.takeIf { it > 0L }
+                    )
+                    if (accountHash != null) {
+                        statusAccountHashes[statusId] = accountHash
+                    }
+                    val created = scope.async(Dispatchers.IO) {
+                        performCacheDownload(
+                            workerId = workerId,
+                            cacheKey = cacheKey,
+                            statusId = statusId,
+                            track = track,
+                            dest = dest,
+                            cacheManager = cacheManager,
+                            parallelThreads = parallelThreads,
+                            cacheLimitBytes = cacheLimitBytes,
+                            priority = initialPriority
+                        )
+                    }
+                    inFlightCacheDownloads[cacheKey] = InFlightCacheDownload(
                         workerId = workerId,
                         cacheKey = cacheKey,
                         statusId = statusId,
-                        track = track,
-                        dest = dest,
-                        cacheManager = cacheManager,
-                        parallelThreads = parallelThreads,
-                        cacheLimitBytes = cacheLimitBytes,
-                        priority = initialPriority
+                        accountHash = accountHash,
+                        expectedSizeBytes = expectedSize,
+                        waiterIds = mutableSetOf(waiterId),
+                        deferred = created
                     )
+                    sharedDeferred = created
                 }
-                inFlightCacheDownloads[cacheKey] = InFlightCacheDownload(
-                    workerId = workerId,
-                    cacheKey = cacheKey,
-                    statusId = statusId,
-                    accountHash = accountHash,
-                    waiterIds = mutableSetOf(waiterId),
-                    deferred = created
-                )
-                created
+            }
+            val waitIncompatible = incompatibleInFlight
+            if (waitIncompatible != null) {
+                waitIncompatible.join()
+                continue
+            }
+            notifyActivityChanged(force = true)
+
+            val activeDeferred = requireNotNull(sharedDeferred)
+            return@withContext try {
+                activeDeferred.await()
+            } catch (ce: CancellationException) {
+                detachCacheDownloadWaiter(cacheKey, waiterId)
+                throw ce
             }
         }
-        notifyActivityChanged(force = true)
-
-        try {
-            sharedDeferred.await()
-        } catch (ce: CancellationException) {
-            detachCacheDownloadWaiter(cacheKey, waiterId)
-            throw ce
-        }
+        @Suppress("UNREACHABLE_CODE")
+        error("unreachable")
     }
 
     private fun detachCacheDownloadWaiter(cacheKey: String, waiterId: UUID) {
@@ -824,13 +844,13 @@ class TransferEngine(
             if (!stagedFile.isFile || (totalSize > 0L && stagedFile.length() != totalSize)) {
                 throw CloudTuneException("缓存文件长度不匹配：${stagedFile.length()} != $totalSize")
             }
-            AtomicFileIO.replaceAtomically(stagedFile, dest)
-
-            cacheManager.recordCompletedFile(
+            cacheManager.promoteSessionPayloadToCache(
                 trackId = track.id,
-                file = dest,
-                sizeBytes = if (totalSize > 0L) totalSize else dest.length(),
-                limitBytes = cacheLimitBytes
+                stagedPayloadFile = stagedFile,
+                destinationFile = dest,
+                sizeBytes = if (totalSize > 0L) totalSize else stagedFile.length(),
+                limitBytes = cacheLimitBytes,
+                sourceExpectedSizeBytes = track.sizeBytes.takeIf { it > 0L }
             )
             dest
         } finally {
@@ -1175,7 +1195,11 @@ class TransferEngine(
         stagingRootDir.mkdirs()
         try {
             // Fast-path: if the track is already present in local media cache, export directly with 0 network bytes!
-            val cachedFile = cachedFileResolver?.invoke(accountKey, manifest.trackId)
+            val cachedFile = cachedFileResolver?.invoke(
+                accountKey,
+                manifest.trackId,
+                manifest.totalSize.takeIf { it > 0L }
+            )
             if (cachedFile != null && cachedFile.isFile && cachedFile.length() > 0L) {
                 val cachedLen = cachedFile.length()
                 val exportedDisplay = exporter.export(

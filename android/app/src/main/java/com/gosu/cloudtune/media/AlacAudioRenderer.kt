@@ -24,8 +24,15 @@ import java.nio.ByteOrder
 
 @OptIn(UnstableApi::class)
 class AlacDecoderException : DecoderException {
-    constructor(message: String) : super(message)
-    constructor(message: String, cause: Throwable) : super(message, cause)
+    val reasonCode: String
+
+    constructor(message: String, reasonCode: String = "ALAC_DECODE_ERROR") : super(message) {
+        this.reasonCode = reasonCode
+    }
+
+    constructor(message: String, cause: Throwable, reasonCode: String = "ALAC_DECODE_ERROR") : super(message, cause) {
+        this.reasonCode = reasonCode
+    }
 }
 
 data class AlacConfig(
@@ -73,6 +80,23 @@ data class AlacConfig(
 
         fun parse(bytes: ByteArray, fallbackSampleRate: Int = Format.NO_VALUE): AlacConfig? {
             val cookieOffset = when {
+                bytes.size >= 48 &&
+                    bytes[4] == 'f'.code.toByte() &&
+                    bytes[5] == 'r'.code.toByte() &&
+                    bytes[6] == 'm'.code.toByte() &&
+                    bytes[7] == 'a'.code.toByte() &&
+                    bytes[8] == 'a'.code.toByte() &&
+                    bytes[9] == 'l'.code.toByte() &&
+                    bytes[10] == 'a'.code.toByte() &&
+                    bytes[11] == 'c'.code.toByte() &&
+                    bytes[16] == 'a'.code.toByte() &&
+                    bytes[17] == 'l'.code.toByte() &&
+                    bytes[18] == 'a'.code.toByte() &&
+                    bytes[19] == 'c'.code.toByte() -> {
+                    val fullBoxVersion = bytes[20].toInt() and 0xFF
+                    if (fullBoxVersion != 0) return null
+                    24
+                }
                 bytes.size >= 36 &&
                     bytes[4] == 'a'.code.toByte() &&
                     bytes[5] == 'l'.code.toByte() &&
@@ -82,6 +106,7 @@ data class AlacConfig(
                     if (fullBoxVersion != 0) return null
                     12
                 }
+                bytes.size >= 28 && readU32BE(bytes, 0) == 0L -> 4
                 bytes.size >= 24 -> 0
                 else -> return null
             }
@@ -176,16 +201,16 @@ internal class AlacBitReader(
     fun skipBits(n: Int) {
         val step = n.toLong()
         if (n < 0 || bitPosition + step > totalBits) {
-            throw AlacDecoderException("ALAC 比特流意外截断 ($bitPosition + $n > $totalBits)")
+            throw AlacDecoderException("ALAC 比特流意外截断 ($bitPosition + $n > $totalBits)", "ALAC_BITSTREAM_TRUNCATED")
         }
         bitPosition += step
     }
 
     fun skipBytes(byteCount: Int) {
-        if (byteCount < 0) throw AlacDecoderException("无效的 ALAC 跳过字节数: $byteCount")
+        if (byteCount < 0) throw AlacDecoderException("无效的 ALAC 跳过字节数: $byteCount", "ALAC_BITSTREAM_TRUNCATED")
         val bits = byteCount.toLong() * 8L
         if (bitPosition + bits > totalBits) {
-            throw AlacDecoderException("ALAC 元素越界跳过 ($byteCount 字节)")
+            throw AlacDecoderException("ALAC 元素越界跳过 ($byteCount 字节)", "ALAC_BITSTREAM_TRUNCATED")
         }
         bitPosition += bits
     }
@@ -237,6 +262,7 @@ class AlacDecoder(
     private val coefsU = ShortArray(32)
     private val coefsV = ShortArray(32)
     private var scratchArray = ByteArray(0)
+    private var lastPassSawClampAmbiguity = false
 
     init {
         val maxReasonableBytes = (config.frameLength.toLong() * config.channels.toLong() * 4L + 4096L)
@@ -309,7 +335,7 @@ class AlacDecoder(
         } catch (e: AlacDecoderException) {
             e
         } catch (t: Throwable) {
-            AlacDecoderException("ALAC 帧解码失败: ${t.message ?: t.javaClass.simpleName}", t)
+            AlacDecoderException("ALAC 帧解码异常 (${t.javaClass.simpleName})", t, "ALAC_UNEXPECTED_ERROR")
         }
     }
 
@@ -323,6 +349,31 @@ class AlacDecoder(
     }
 
     private fun decodePacketIntoChannels(packet: ByteArray, offset: Int, length: Int): Int {
+        var primaryError: AlacDecoderException? = null
+        try {
+            val primarySamples = decodePacketIntoChannelsPass(packet, offset, length, clampOnDecodedValue = false)
+            if (!lastPassSawClampAmbiguity || bitReader.remainingBits < 8L) {
+                return primarySamples
+            }
+        } catch (e: AlacDecoderException) {
+            if (!lastPassSawClampAmbiguity) throw e
+            primaryError = e
+        }
+        return try {
+            decodePacketIntoChannelsPass(packet, offset, length, clampOnDecodedValue = true)
+        } catch (_: AlacDecoderException) {
+            if (primaryError != null) throw primaryError
+            decodePacketIntoChannelsPass(packet, offset, length, clampOnDecodedValue = false)
+        }
+    }
+
+    private fun decodePacketIntoChannelsPass(
+        packet: ByteArray,
+        offset: Int,
+        length: Int,
+        clampOnDecodedValue: Boolean
+    ): Int {
+        lastPassSawClampAmbiguity = false
         bitReader.reset(packet, offset, length)
         var channelCursor = 0
         var packetSamples = -1
@@ -332,20 +383,20 @@ class AlacDecoder(
             when (val tag = bitReader.readBits(3)) {
                 ID_SCE, ID_LFE -> {
                     if (channelCursor + 1 > config.channels) {
-                        throw AlacDecoderException("ALAC 单声道元素超出声道上限 (${config.channels})")
+                        throw AlacDecoderException("ALAC 单声道元素超出声道上限 (${config.channels})", "ALAC_CHANNEL_MISMATCH")
                     }
-                    val n = decodeSingleChannelElement(channelSamples[channelCursor])
+                    val n = decodeSingleChannelElement(channelSamples[channelCursor], clampOnDecodedValue)
                     if (packetSamples < 0) packetSamples = n
-                    else if (packetSamples != n) throw AlacDecoderException("ALAC 同包元素采样数不一致 ($packetSamples != $n)")
+                    else if (packetSamples != n) throw AlacDecoderException("ALAC 同包元素采样数不一致 ($packetSamples != $n)", "ALAC_SAMPLE_COUNT_MISMATCH")
                     channelCursor += 1
                 }
                 ID_CPE -> {
                     if (channelCursor + 2 > config.channels) {
-                        throw AlacDecoderException("ALAC 双声道元素超出声道上限 (${config.channels})")
+                        throw AlacDecoderException("ALAC 双声道元素超出声道上限 (${config.channels})", "ALAC_CHANNEL_MISMATCH")
                     }
-                    val n = decodeChannelPairElement(channelSamples[channelCursor], channelSamples[channelCursor + 1])
+                    val n = decodeChannelPairElement(channelSamples[channelCursor], channelSamples[channelCursor + 1], clampOnDecodedValue)
                     if (packetSamples < 0) packetSamples = n
-                    else if (packetSamples != n) throw AlacDecoderException("ALAC 同包元素采样数不一致 ($packetSamples != $n)")
+                    else if (packetSamples != n) throw AlacDecoderException("ALAC 同包元素采样数不一致 ($packetSamples != $n)", "ALAC_SAMPLE_COUNT_MISMATCH")
                     channelCursor += 2
                 }
                 ID_DSE -> {
@@ -372,20 +423,20 @@ class AlacDecoder(
                     sawEndTag = true
                     break@loop
                 }
-                else -> throw AlacDecoderException("不支持的 ALAC 语法元素标签: $tag")
+                else -> throw AlacDecoderException("不支持的 ALAC 语法元素标签: $tag", "ALAC_UNSUPPORTED_TAG")
             }
         }
 
         if (!sawEndTag) {
-            throw AlacDecoderException("ALAC 数据包缺少 ID_END 终止标记")
+            throw AlacDecoderException("ALAC 数据包缺少 ID_END 终止标记", "ALAC_MISSING_END_TAG")
         }
         if (channelCursor != config.channels) {
-            throw AlacDecoderException("ALAC 解码声道数不匹配 ($channelCursor != ${config.channels})")
+            throw AlacDecoderException("ALAC 解码声道数不匹配 ($channelCursor != ${config.channels})", "ALAC_CHANNEL_MISMATCH")
         }
         return packetSamples.coerceAtLeast(0)
     }
 
-    private fun decodeSingleChannelElement(dest: IntArray): Int {
+    private fun decodeSingleChannelElement(dest: IntArray, clampOnDecodedValue: Boolean): Int {
         bitReader.skipBits(4) // elementInstanceTag
         val unusedHeader = bitReader.readBits(12)
         if (unusedHeader != 0) throw AlacDecoderException("ALAC SCE 保留头非零: $unusedHeader")
@@ -433,7 +484,8 @@ class AlacDecoder(
             maxRun = config.maxRun,
             bitSize = chanBits,
             numSamples = numSamples,
-            out = predU
+            out = predU,
+            clampOnDecodedValue = clampOnDecodedValue
         )
         if (modeU == 15) {
             unpcBlock(predU, predU, numSamples, coefsU, 31, chanBits, 0)
@@ -449,7 +501,11 @@ class AlacDecoder(
         return numSamples
     }
 
-    private fun decodeChannelPairElement(destL: IntArray, destR: IntArray): Int {
+    private fun decodeChannelPairElement(
+        destL: IntArray,
+        destR: IntArray,
+        clampOnDecodedValue: Boolean
+    ): Int {
         bitReader.skipBits(4) // elementInstanceTag
         val unusedHeader = bitReader.readBits(12)
         if (unusedHeader != 0) throw AlacDecoderException("ALAC CPE 保留头非零: $unusedHeader")
@@ -516,7 +572,8 @@ class AlacDecoder(
             maxRun = config.maxRun,
             bitSize = chanBits,
             numSamples = numSamples,
-            out = predU
+            out = predU,
+            clampOnDecodedValue = clampOnDecodedValue
         )
         if (modeU == 15) {
             unpcBlock(predU, predU, numSamples, coefsU, 31, chanBits, 0)
@@ -530,7 +587,8 @@ class AlacDecoder(
             maxRun = config.maxRun,
             bitSize = chanBits,
             numSamples = numSamples,
-            out = predV
+            out = predV,
+            clampOnDecodedValue = clampOnDecodedValue
         )
         if (modeV == 15) {
             unpcBlock(predV, predV, numSamples, coefsV, 31, chanBits, 0)
@@ -557,7 +615,8 @@ class AlacDecoder(
         @Suppress("UNUSED_PARAMETER") maxRun: Int,
         bitSize: Int,
         numSamples: Int,
-        out: IntArray
+        out: IntArray,
+        clampOnDecodedValue: Boolean
     ) {
         var mb = mb0.toLong() and 0xFFFF_FFFFL
         var zmode = 0
@@ -572,12 +631,14 @@ class AlacDecoder(
             out[c] = if ((ndecode and 1L) != 0L) -mag else mag
             c += 1
 
-            if (ndecode > N_MAX_MEAN_CLAMP) {
-                zmode = 0
-                mb = N_MEAN_CLAMP_VAL
-                continue
+            if (zmode != 0 && n == N_MAX_MEAN_CLAMP) {
+                lastPassSawClampAmbiguity = true
             }
-            mb = pb.toLong() * ndecode + mb - ((pb.toLong() * mb) ushr QBSHIFT)
+            mb = (pb.toLong() * ndecode + mb - ((pb.toLong() * mb) ushr QBSHIFT)) and 0xFFFF_FFFFL
+            val clampCheck = if (clampOnDecodedValue) ndecode else n
+            if (clampCheck > N_MAX_MEAN_CLAMP) {
+                mb = N_MEAN_CLAMP_VAL
+            }
             zmode = 0
             if ((mb shl MMULSHIFT) < QB && c < numSamples) {
                 val kz = minOf(
@@ -946,10 +1007,10 @@ class AlacAudioRenderer(
 
     override fun createDecoder(format: Format, cryptoConfig: CryptoConfig?): AlacDecoder {
         if (cryptoConfig != null) {
-            throw AlacDecoderException("不支持加密的 ALAC 音频流")
+            throw AlacDecoderException("不支持加密的 ALAC 音频流", "ALAC_DRM_UNSUPPORTED")
         }
         val cfg = AlacConfig.fromFormat(format)
-            ?: throw AlacDecoderException("无效或缺失的 ALACSpecificConfig")
+            ?: throw AlacDecoderException("无效或缺失的 ALACSpecificConfig", "ALAC_BAD_CONFIG")
         return AlacDecoder(cfg)
     }
 
@@ -971,6 +1032,15 @@ class CloudTuneRenderersFactory(context: Context) : DefaultRenderersFactory(cont
         eventListener: AudioRendererEventListener,
         out: ArrayList<Renderer>
     ) {
+        // Dedicated float-output AudioSink isolated strictly inside AlacAudioRenderer and placed
+        // ahead of DefaultRenderersFactory's MediaCodecAudioRenderer. MappingTrackSelector prefers
+        // the lower-index audio renderer on equal FORMAT_HANDLED ties, so supported ALAC tracks
+        // always route to CloudTuneAlacAudioRenderer even when a device advertises a broken vendor
+        // audio/alac MediaCodec (e.g. c2.qti.alac.decoder / c2.mtk.alac.decoder), while delegating
+        // to super preserves extensionRendererMode and system fallback for formats AlacAudioRenderer
+        // cannot handle (and keeps MediaCodecAudioRenderer's exact unmodified AudioSink for
+        // 24-bit FLAC/WAV/AAC/MP3).
+        out.add(AlacAudioRenderer(context, eventHandler, eventListener))
         super.buildAudioRenderers(
             context,
             extensionRendererMode,
@@ -981,8 +1051,5 @@ class CloudTuneRenderersFactory(context: Context) : DefaultRenderersFactory(cont
             eventListener,
             out
         )
-        // Dedicated float-output AudioSink isolated strictly inside AlacAudioRenderer so system
-        // MediaCodecAudioRenderer (24-bit FLAC/WAV/AAC/MP3) keeps its exact unmodified AudioSink.
-        out.add(AlacAudioRenderer(context, eventHandler, eventListener))
     }
 }

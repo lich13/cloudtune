@@ -1310,12 +1310,14 @@ class MediaCacheSession(
                     runCatching { pCh?.force(false) }
                     runCatching { pCh?.close() }
                     runCatching { pRaf?.close() }
+                    val sourceHint = synchronized(lock) { registeredExpectedSize.takeIf { it > 0L } }
                     cacheManager.promoteSessionPayloadToCache(
                         trackId = trackId,
                         stagedPayloadFile = payloadFile,
                         destinationFile = cacheDestination,
                         sizeBytes = expectedSize,
-                        limitBytes = cacheLimitBytes
+                        limitBytes = cacheLimitBytes,
+                        sourceExpectedSizeBytes = sourceHint
                     )
                     val reopened = runCatching { RandomAccessFile(cacheDestination, "r") }.getOrNull()
                     var closeExtra = false

@@ -6,7 +6,8 @@ import org.json.JSONObject
 data class CacheEntry(
     val fileName: String,
     val sizeBytes: Long,
-    val lastAccessedMs: Long
+    val lastAccessedMs: Long,
+    val sourceExpectedSizeBytes: Long? = null
 )
 
 class CacheManager(
@@ -48,16 +49,31 @@ class CacheManager(
                         val fileName = obj.getString("fileName")
                         val file = File(cacheDir, fileName)
                         val actualSize = if (file.isFile) file.length() else 0L
-                        if (actualSize > 0L) {
-                            val recordedSize = obj.getLong("sizeBytes")
-                            if (recordedSize != actualSize) hadMissingOrStale = true
+                        val recordedSize = obj.optLong("sizeBytes", 0L)
+                        val sourceExpected = obj.optLong("sourceExpectedSizeBytes", 0L).takeIf { it > 0L }
+                        val lastAccessedMs = obj.getLong("lastAccessedMs")
+                        if (actualSize <= 0L) {
+                            hadMissingOrStale = true
+                        } else if (recordedSize > 0L && actualSize != recordedSize) {
+                            val removedFromDisk = runCatching { file.delete() }.getOrDefault(false) || !file.exists()
+                            if (removedFromDisk) {
+                                hadMissingOrStale = true
+                            } else {
+                                // Keep disk accounting accurate while preserving recordedSize so hits still fail validation
+                                entries[key] = CacheEntry(
+                                    fileName = fileName,
+                                    sizeBytes = recordedSize,
+                                    lastAccessedMs = lastAccessedMs,
+                                    sourceExpectedSizeBytes = sourceExpected
+                                )
+                            }
+                        } else {
                             entries[key] = CacheEntry(
                                 fileName = fileName,
-                                sizeBytes = actualSize,
-                                lastAccessedMs = obj.getLong("lastAccessedMs")
+                                sizeBytes = if (recordedSize > 0L) recordedSize else actualSize,
+                                lastAccessedMs = lastAccessedMs,
+                                sourceExpectedSizeBytes = sourceExpected
                             )
-                        } else {
-                            hadMissingOrStale = true
                         }
                     }
                     true
@@ -109,7 +125,7 @@ class CacheManager(
     fun cacheFile(trackId: String, originalFileName: String): File =
         File(cacheDir, "$trackId-${Cloud189Protocol.sanitizeFileName(originalFileName)}")
 
-    fun existingCachedFile(trackId: String): File? = synchronized(lock) {
+    fun existingCachedFile(trackId: String, expectedSizeBytes: Long? = null): File? = synchronized(lock) {
         var resolvedKey = trackId
         var entry = entries[trackId]
         if (entry == null && rebuiltFromCorruptIndex) {
@@ -123,20 +139,25 @@ class CacheManager(
         val found = entry ?: return null
         val file = File(cacheDir, found.fileName)
         val actualLen = if (file.isFile) file.length() else 0L
-        if (actualLen <= 0L) {
-            val removed = entries.remove(resolvedKey)
-            if (removed != null) {
-                totalBytes = (totalBytes - removed.sizeBytes).coerceAtLeast(0L)
+        val onDiskCorrupt = actualLen <= 0L || (found.sizeBytes > 0L && actualLen != found.sizeBytes)
+        val expectedMismatch = expectedSizeBytes != null &&
+            expectedSizeBytes > 0L &&
+            actualLen != expectedSizeBytes &&
+            found.sourceExpectedSizeBytes != expectedSizeBytes
+        if (onDiskCorrupt || expectedMismatch) {
+            val removedFromDisk = !file.exists() || runCatching { file.delete() }.getOrDefault(false) || !file.exists()
+            if (removedFromDisk) {
+                val removed = entries.remove(resolvedKey)
+                if (removed != null) {
+                    totalBytes = (totalBytes - removed.sizeBytes).coerceAtLeast(0L)
+                }
+                persistIndexLocked()
             }
-            persistIndexLocked()
             return null
         }
         val now = clockMs()
         if (resolvedKey != trackId) {
             entries.remove(resolvedKey)
-        }
-        if (actualLen != found.sizeBytes) {
-            totalBytes = (totalBytes - found.sizeBytes + actualLen).coerceAtLeast(0L)
         }
         entries[trackId] = found.copy(
             sizeBytes = actualLen,
@@ -154,15 +175,33 @@ class CacheManager(
         trackId: String,
         file: File,
         sizeBytes: Long,
-        limitBytes: Long
+        limitBytes: Long,
+        sourceExpectedSizeBytes: Long? = null
     ): Long = synchronized(lock) {
+        recordCompletedFileLocked(
+            trackId = trackId,
+            file = file,
+            sizeBytes = sizeBytes,
+            limitBytes = limitBytes,
+            sourceExpectedSizeBytes = sourceExpectedSizeBytes
+        )
+    }
+
+    private fun recordCompletedFileLocked(
+        trackId: String,
+        file: File,
+        sizeBytes: Long,
+        limitBytes: Long,
+        sourceExpectedSizeBytes: Long?
+    ): Long {
         val effectiveSize = if (sizeBytes > 0L) sizeBytes else file.takeIf(File::isFile)?.length()?.coerceAtLeast(0L) ?: 0L
         val prev = entries.put(
             trackId,
             CacheEntry(
                 fileName = file.name,
                 sizeBytes = effectiveSize,
-                lastAccessedMs = clockMs()
+                lastAccessedMs = clockMs(),
+                sourceExpectedSizeBytes = sourceExpectedSizeBytes?.takeIf { it > 0L }
             )
         )
         if (prev != null) {
@@ -181,7 +220,7 @@ class CacheManager(
         totalBytes += effectiveSize
         val evictOutcome = evictIfNeededLocked(limitBytes, setOf(trackId))
         persistIndexLocked()
-        evictOutcome.first
+        return evictOutcome.first
     }
 
     fun sessionDir(trackId: String): File =
@@ -358,14 +397,16 @@ class CacheManager(
         stagedPayloadFile: File,
         destinationFile: File,
         sizeBytes: Long,
-        limitBytes: Long
-    ): Long {
+        limitBytes: Long,
+        sourceExpectedSizeBytes: Long? = null
+    ): Long = synchronized(lock) {
         AtomicFileIO.replaceAtomically(stagedPayloadFile, destinationFile)
-        return recordCompletedFile(
+        recordCompletedFileLocked(
             trackId = trackId,
             file = destinationFile,
             sizeBytes = sizeBytes,
-            limitBytes = limitBytes
+            limitBytes = limitBytes,
+            sourceExpectedSizeBytes = sourceExpectedSizeBytes
         )
     }
 
@@ -588,13 +629,14 @@ class CacheManager(
     private fun persistIndexLocked(nowMs: Long = clockMs()) {
         val root = JSONObject()
         for ((k, v) in entries) {
-            root.put(
-                k,
-                JSONObject()
-                    .put("fileName", v.fileName)
-                    .put("sizeBytes", v.sizeBytes)
-                    .put("lastAccessedMs", v.lastAccessedMs)
-            )
+            val item = JSONObject()
+                .put("fileName", v.fileName)
+                .put("sizeBytes", v.sizeBytes)
+                .put("lastAccessedMs", v.lastAccessedMs)
+            v.sourceExpectedSizeBytes?.takeIf { it > 0L }?.let {
+                item.put("sourceExpectedSizeBytes", it)
+            }
+            root.put(k, item)
         }
         AtomicFileIO.writeText(indexFile, root.toString())
         indexDirty = false

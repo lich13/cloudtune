@@ -1896,7 +1896,10 @@ class LocalStreamServer(
         requestedRange: ParsedByteRange?,
         out: OutputStream
     ): Boolean {
-        val cachedFile = cacheManager.existingCachedFile(source.trackId) ?: return false
+        val cachedFile = cacheManager.existingCachedFile(
+            source.trackId,
+            expectedSizeBytes = source.expectedSize.takeIf { it > 0L }
+        ) ?: return false
         val raf = runCatching { RandomAccessFile(cachedFile, "r") }.getOrNull() ?: return false
         raf.use { fileHandle ->
             val totalLen = runCatching { fileHandle.length() }.getOrDefault(0L)

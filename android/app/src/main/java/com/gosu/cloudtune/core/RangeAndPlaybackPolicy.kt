@@ -589,13 +589,22 @@ object PlaybackDecisionPolicy {
 
     private fun buildUnsupportedCodecStop(
         fileName: String,
-        wasLoopbackStream: Boolean
+        wasLoopbackStream: Boolean,
+        isDecodeOrContainerCorrupt: Boolean = false,
+        diagnosticDetail: String? = null
     ): PlaybackFailureAction.StopImmediatelyUnsupportedCodec {
         val dot = fileName.lastIndexOf('.')
         val ext = if (dot >= 0) fileName.substring(dot).lowercase(Locale.ROOT) else "当前格式"
+        val suffix = diagnosticDetail?.trim()?.takeIf { it.isNotEmpty() }?.let { " [$it]" }.orEmpty()
+        if (isDecodeOrContainerCorrupt) {
+            val corruptPrefix = if (wasLoopbackStream) "音频流解码或封装异常" else "本地完整文件解码或封装异常"
+            return PlaybackFailureAction.StopImmediatelyUnsupportedCodec(
+                "$corruptPrefix（$ext），已停止自动重试，请确认文件完整或使用外部播放器打开。$suffix"
+            )
+        }
         val prefix = if (wasLoopbackStream) "音频编码不受系统解码器支持" else "本地完整文件编码不受系统解码器支持"
         return PlaybackFailureAction.StopImmediatelyUnsupportedCodec(
-            "$prefix（$ext），已停止自动重试，请使用外部播放器打开。"
+            "$prefix（$ext），已停止自动重试，请使用外部播放器打开。$suffix"
         )
     }
 
@@ -605,19 +614,31 @@ object PlaybackDecisionPolicy {
         wasDownloadPhaseTimeout: Boolean,
         isDecodeOrFormatUnsupported: Boolean,
         priorAttemptCount: Int,
-        isDefinitiveCodecUnsupported: Boolean = false
+        isDefinitiveCodecUnsupported: Boolean = false,
+        isDecodeOrContainerCorrupt: Boolean = false,
+        diagnosticDetail: String? = null
     ): PlaybackFailureAction {
         if (wasDownloadPhaseTimeout && !wasLoopbackStream && priorAttemptCount == 0) {
             return PlaybackFailureAction.FallbackToStreamProxyOnce
         }
         if (isDefinitiveCodecUnsupported) {
-            return buildUnsupportedCodecStop(fileName, wasLoopbackStream)
+            return buildUnsupportedCodecStop(
+                fileName = fileName,
+                wasLoopbackStream = wasLoopbackStream,
+                isDecodeOrContainerCorrupt = false,
+                diagnosticDetail = diagnosticDetail
+            )
         }
         if (isDecodeOrFormatUnsupported) {
             if (wasLoopbackStream && priorAttemptCount == 0) {
                 return PlaybackFailureAction.FallbackToFullDownloadOnce
             }
-            return buildUnsupportedCodecStop(fileName, wasLoopbackStream)
+            return buildUnsupportedCodecStop(
+                fileName = fileName,
+                wasLoopbackStream = wasLoopbackStream,
+                isDecodeOrContainerCorrupt = isDecodeOrContainerCorrupt,
+                diagnosticDetail = diagnosticDetail
+            )
         }
         if (priorAttemptCount >= MAX_RECOVERY_ATTEMPTS) {
             return PlaybackFailureAction.StopAfterMaxRetries

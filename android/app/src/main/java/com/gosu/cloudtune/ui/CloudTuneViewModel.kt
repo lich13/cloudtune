@@ -7,6 +7,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
+import android.util.Log
 import android.webkit.CookieManager
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
@@ -26,7 +27,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -68,6 +71,7 @@ import com.gosu.cloudtune.data.AccountStore
 import com.gosu.cloudtune.data.CredentialStore
 import com.gosu.cloudtune.data.EncryptedCredentialStore
 import com.gosu.cloudtune.data.SafExporter
+import com.gosu.cloudtune.media.AlacDecoderException
 import com.gosu.cloudtune.media.ArtworkPalette
 import com.gosu.cloudtune.media.ArtworkPaletteExtractor
 import com.gosu.cloudtune.media.AudioMetadataHelper
@@ -331,9 +335,9 @@ class CloudTuneAppRuntime(
         edgeUrlRecorder = { trackId, finalUrl ->
             cloudClient.recordResolvedEdgeUrl(trackId, finalUrl)
         },
-        cachedFileResolver = { accountKey, trackId ->
+        cachedFileResolver = { accountKey, trackId, expectedSizeBytes ->
             if (isAuthenticated && activeAccountKey == accountKey) {
-                cacheManager?.existingCachedFile(trackId)
+                cacheManager?.existingCachedFile(trackId, expectedSizeBytes = expectedSizeBytes)
             } else {
                 null
             }
@@ -419,7 +423,8 @@ class CloudTuneAppRuntime(
         val errorCode: Int,
         val timestampMs: Long,
         val message: String?,
-        val origin: PlaybackEventOrigin
+        val origin: PlaybackEventOrigin?,
+        val diagnosticDetail: String?
     )
 
     private val rawErrorOriginLock = Any()
@@ -1943,7 +1948,9 @@ class CloudTuneAppRuntime(
             isLoadingLyrics = true
         }
         val candidateCacheDest = cm.cacheFile(track.id, track.name)
-        val hasTransferEnginePrefetch = !forceStreamProxy && transferEngine.hasInFlightCacheDownload(candidateCacheDest)
+        val expectedTrackSize = track.sizeBytes.takeIf { it > 0L }
+        val hasTransferEnginePrefetch = !forceStreamProxy &&
+            transferEngine.hasInFlightCacheDownload(candidateCacheDest, expectedSizeBytes = expectedTrackSize)
         if (!hasTransferEnginePrefetch) {
             activePrefetchJob?.cancel()
             activePrefetchJob = null
@@ -1963,10 +1970,13 @@ class CloudTuneAppRuntime(
             try {
                 val (cached, inFlightNow) = withContext(ioDispatcher) {
                     cm.setProtectedTrackIds(setOf(track.id))
-                    val existing = cm.existingCachedFile(track.id)
+                    val existing = cm.existingCachedFile(
+                        track.id,
+                        expectedSizeBytes = expectedTrackSize
+                    )
                     val destFile = cm.cacheFile(track.id, track.name)
                     val inFlight = if (existing == null && !forceStreamProxy) {
-                        transferEngine.hasInFlightCacheDownload(destFile)
+                        transferEngine.hasInFlightCacheDownload(destFile, expectedSizeBytes = expectedTrackSize)
                     } else {
                         false
                     }
@@ -2066,7 +2076,12 @@ class CloudTuneAppRuntime(
                     loadingTrackId = null
                 }
                 if (gen == playbackGeneration && isAuthenticated) {
-                    handlePlaybackError(track, e.message.orEmpty(), wasLoopback = false)
+                    handlePlaybackError(
+                        track = track,
+                        message = e.message.orEmpty(),
+                        wasLoopback = false,
+                        explicitIsDecode = false
+                    )
                 }
             } finally {
                 if (selfPlaybackJob != null && activePlaybackJob === selfPlaybackJob) {
@@ -2682,7 +2697,8 @@ class CloudTuneAppRuntime(
         wasLoopback: Boolean,
         explicitIsDecode: Boolean? = null,
         errorCode: Int? = null,
-        currentTracks: Tracks? = null
+        currentTracks: Tracks? = null,
+        diagnosticDetail: String? = null
     ) {
         val failedGeneration = playbackGeneration
         retryRecoveryJob?.cancel()
@@ -2709,6 +2725,9 @@ class CloudTuneAppRuntime(
             errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
                 errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
         )
+        val isDecodeOrContainerCorrupt = errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+            errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+            errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED
         val isDecode = explicitIsDecode ?: (
             isDecodeCode ||
                 lower.contains("decode") ||
@@ -2722,7 +2741,9 @@ class CloudTuneAppRuntime(
             wasDownloadPhaseTimeout = isTimeout,
             isDecodeOrFormatUnsupported = isDecode,
             priorAttemptCount = recoveryAttempts,
-            isDefinitiveCodecUnsupported = isDefinitiveUnsupported
+            isDefinitiveCodecUnsupported = isDefinitiveUnsupported,
+            isDecodeOrContainerCorrupt = isDecodeOrContainerCorrupt,
+            diagnosticDetail = diagnosticDetail
         )
         recoveryAttempts += 1
         when (action) {
@@ -2942,7 +2963,9 @@ class CloudTuneAppRuntime(
             busyLabel = assignedBusy
             try {
                 val cm = cacheManager
-                val cached = withContext(ioDispatcher) { cm?.existingCachedFile(video.id) }
+                val cached = withContext(ioDispatcher) {
+                    cm?.existingCachedFile(video.id, expectedSizeBytes = video.sizeBytes.takeIf { it > 0L })
+                }
                 if (!isActive || vidGen != inAppVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount) return@launch
                 var registeredToken: String? = null
                 val resolvedPlayUrl = if (cached != null && cm === cacheManager) {
@@ -3153,7 +3176,9 @@ class CloudTuneAppRuntime(
             busyLabel = assignedBusy
             try {
                 val capturedCm = cacheManager
-                val cached = withContext(ioDispatcher) { capturedCm?.existingCachedFile(video.id) }
+                val cached = withContext(ioDispatcher) {
+                    capturedCm?.existingCachedFile(video.id, expectedSizeBytes = video.sizeBytes.takeIf { it > 0L })
+                }
                 if (extGen != externalVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount) {
                     return@launch
                 }
@@ -3704,7 +3729,7 @@ class CloudTuneAppRuntime(
                 val alreadyCached = withContext(ioDispatcher) {
                     if (isAuthenticated && authEpoch == expectedEpoch && activeAccountKey == expectedAcct && cacheManager === cm) {
                         cm.setProtectedTrackIds(setOf(activeId, next.id))
-                        cm.existingCachedFile(next.id) != null
+                        cm.existingCachedFile(next.id, expectedSizeBytes = next.sizeBytes.takeIf { it > 0L }) != null
                     } else {
                         false
                     }
@@ -3742,7 +3767,7 @@ class CloudTuneAppRuntime(
                         prefetchSucceeded = withContext(ioDispatcher) {
                             val session = server.obtainOrCreateSession(reg, cm).also { prefetchSession = it }
                             val sessionOk = session.startNextTrackPrefetch()
-                            sessionOk || cm.existingCachedFile(next.id) != null
+                            sessionOk || cm.existingCachedFile(next.id, expectedSizeBytes = next.sizeBytes.takeIf { it > 0L }) != null
                         }
                     } finally {
                         prefetchSession?.let { sess ->
@@ -3790,9 +3815,44 @@ class CloudTuneAppRuntime(
         return PlaybackEventOrigin(mediaId = item.mediaId, generation = gen)
     }
 
+    @OptIn(UnstableApi::class)
+    internal fun extractSanitizedPlaybackDiagnostic(error: PlaybackException): String {
+        val safeToken = Regex("^[A-Za-z0-9._-]+$")
+        val parts = LinkedHashSet<String>(4)
+        parts.add(error.errorCodeName)
+        val exo = error as? ExoPlaybackException
+        exo?.rendererName?.trim()?.takeIf { it.isNotEmpty() && safeToken.matches(it) }?.let { parts.add(it) }
+        exo?.rendererFormat?.sampleMimeType?.trim()?.takeIf { it.isNotEmpty() && !it.contains('?') && !it.contains(' ') }?.let { parts.add(it) }
+        var cur: Throwable? = error.cause
+        var codecName: String? = null
+        var alacReasonCode: String? = null
+        var leafCauseName: String? = null
+        var depth = 0
+        while (cur != null && depth < 8) {
+            when (cur) {
+                is MediaCodecRenderer.DecoderInitializationException -> {
+                    cur.codecInfo?.name?.trim()?.takeIf { it.isNotEmpty() && safeToken.matches(it) }?.let { codecName = it }
+                }
+                is AlacDecoderException -> {
+                    cur.reasonCode.trim().takeIf { it.isNotEmpty() && safeToken.matches(it) }?.let { alacReasonCode = it }
+                }
+            }
+            cur.javaClass.simpleName.takeIf { it.isNotBlank() && safeToken.matches(it) }?.let { leafCauseName = it }
+            cur = cur.cause
+            depth += 1
+        }
+        codecName?.let { parts.add(it) }
+        val resolvedReason = alacReasonCode ?: leafCauseName
+        if (resolvedReason != null) {
+            parts.add(resolvedReason)
+        }
+        return parts.joinToString(" · ")
+    }
+
     private fun recordRawPlayerErrorOrigin(error: PlaybackException, origin: PlaybackEventOrigin?) {
+        val diagnostic = extractSanitizedPlaybackDiagnostic(error)
+        runCatching { Log.w("CloudTunePlayback", "Playback error: $diagnostic") }
         lastRawErrorOrigin = origin
-        if (origin == null) return
         synchronized(rawErrorOriginLock) {
             if (recentRawPlayerErrors.size >= 16) {
                 recentRawPlayerErrors.removeFirst()
@@ -3803,18 +3863,19 @@ class CloudTuneAppRuntime(
                     errorCode = error.errorCode,
                     timestampMs = error.timestampMs,
                     message = error.message,
-                    origin = origin
+                    origin = origin,
+                    diagnosticDetail = diagnostic
                 )
             )
         }
     }
 
-    private fun lookupRawPlayerErrorOrigin(error: PlaybackException): PlaybackEventOrigin? {
+    private fun lookupRawPlayerErrorRecord(error: PlaybackException): Pair<PlaybackEventOrigin?, String?> {
         synchronized(rawErrorOriginLock) {
             for (i in recentRawPlayerErrors.indices.reversed()) {
                 val entry = recentRawPlayerErrors[i]
                 if (entry.ref.get() === error) {
-                    return entry.origin
+                    return entry.origin to entry.diagnosticDetail
                 }
             }
             for (i in recentRawPlayerErrors.indices.reversed()) {
@@ -3823,11 +3884,11 @@ class CloudTuneAppRuntime(
                     entry.timestampMs == error.timestampMs &&
                     entry.message == error.message
                 ) {
-                    return entry.origin
+                    return entry.origin to entry.diagnosticDetail
                 }
             }
         }
-        return lastRawErrorOrigin
+        return lastRawErrorOrigin to null
     }
 
     internal fun bindRawServicePlayer(rawPlayer: Player) {
@@ -3945,7 +4006,8 @@ class CloudTuneAppRuntime(
                 } else {
                     null
                 }
-                if (!isTerminalEventOriginCurrent(controller, lookupRawPlayerErrorOrigin(error), explicitErrOrigin)) return
+                val (rawOrigin, rawDiagnostic) = lookupRawPlayerErrorRecord(error)
+                if (!isTerminalEventOriginCurrent(controller, rawOrigin, explicitErrOrigin)) return
                 val isDecodeError = error.errorCode in setOf(
                     PlaybackException.ERROR_CODE_DECODING_FAILED,
                     PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
@@ -3963,6 +4025,7 @@ class CloudTuneAppRuntime(
                     !error.message.isNullOrBlank() -> error.message!!
                     else -> "playback error (${error.errorCodeName})"
                 }
+                val resolvedDiagnostic = rawDiagnostic ?: extractSanitizedPlaybackDiagnostic(error)
                 currentTrack?.let {
                     handlePlaybackError(
                         track = it,
@@ -3970,7 +4033,8 @@ class CloudTuneAppRuntime(
                         wasLoopback = currentPlaybackIsLoopback,
                         explicitIsDecode = isDecodeError,
                         errorCode = error.errorCode,
-                        currentTracks = controller.currentTracks
+                        currentTracks = controller.currentTracks,
+                        diagnosticDetail = resolvedDiagnostic
                     )
                 }
             }

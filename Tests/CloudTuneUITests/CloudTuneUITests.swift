@@ -175,7 +175,7 @@ private func makeSilentWAVData(pcmByteCount: Int = 160_000) -> Data {
     return out
 }
 
-@Suite("CloudTuneUI Draft Isolation & Offscreen Light/Dark Snapshot Verification", .timeLimit(.minutes(3)))
+@Suite("CloudTuneUI Draft Isolation & Offscreen Light/Dark Snapshot Verification", .serialized, .timeLimit(.minutes(3)))
 struct CloudTuneUITests {
     @Test("Settings draft edits stay isolated from committedSettings across module switches and validate on commit")
     @MainActor
@@ -2274,25 +2274,77 @@ struct CloudTuneUITests {
         defaultPickerHost.layoutSubtreeIfNeeded()
         #expect(defaultPickerHost.fittingSize == CGSize(width: 28, height: 28))
 
+        let app = NSApplication.shared
+        if app.activationPolicy() == .prohibited {
+            _ = app.setActivationPolicy(.accessory)
+        }
+
+        @MainActor
+        @discardableResult
+        func waitUntil(
+            timeout: TimeInterval = 2.0,
+            step: TimeInterval = 0.02,
+            layout window: NSWindow? = nil,
+            condition: () -> Bool
+        ) -> Bool {
+            window?.contentView?.layoutSubtreeIfNeeded()
+            if condition() {
+                return true
+            }
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(step))
+                window?.contentView?.layoutSubtreeIfNeeded()
+                if condition() {
+                    return true
+                }
+            }
+            return condition()
+        }
+
+        @MainActor
+        func findCenteredAirPlayContainer(in root: NSView) -> CenteredAirPlayRoutePickerContainer? {
+            var stack: [NSView] = [root]
+            while let v = stack.popLast() {
+                if let container = v as? CenteredAirPlayRoutePickerContainer {
+                    return container
+                }
+                stack.append(contentsOf: v.subviews)
+            }
+            return nil
+        }
+
+        @MainActor
+        func findEditableTextFields(in window: NSWindow) -> [NSTextField] {
+            guard let contentRoot = window.contentView else { return [] }
+            var found: [NSTextField] = []
+            var stack: [NSView] = [contentRoot]
+            while let v = stack.popLast() {
+                if let tf = v as? NSTextField, tf.isEditable, !tf.isHiddenOrHasHiddenAncestor {
+                    found.append(tf)
+                }
+                stack.append(contentsOf: v.subviews)
+            }
+            return found
+        }
+
+        @MainActor
+        func countEditableTextFields(in window: NSWindow) -> Int {
+            findEditableTextFields(in: window).count
+        }
+
         // AirPlayRoutePicker inside a compact 26x26 slot must horizontally center its picker container (and icon view when present)
         let centeredPickerHost = NSHostingController(rootView: AirPlayRoutePicker().frame(width: 26, height: 26))
         let pickerWin = NSWindow(contentViewController: centeredPickerHost)
         pickerWin.setContentSize(NSSize(width: 26, height: 26))
         pickerWin.orderFront(nil)
         defer { pickerWin.orderOut(nil) }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
         let pickerRoot = try #require(pickerWin.contentView)
-        pickerRoot.layoutSubtreeIfNeeded()
-        var containerFound: CenteredAirPlayRoutePickerContainer?
-        var viewStack: [NSView] = [pickerRoot]
-        while let v = viewStack.popLast() {
-            if let container = v as? CenteredAirPlayRoutePickerContainer {
-                containerFound = container
-                break
-            }
-            viewStack.append(contentsOf: v.subviews)
+        _ = waitUntil(timeout: 2.0, layout: pickerWin) {
+            guard let container = findCenteredAirPlayContainer(in: pickerRoot) else { return false }
+            return container.picker.bounds.width > 1
         }
-        let pickerContainer = try #require(containerFound, "AirPlayRoutePicker must mount CenteredAirPlayRoutePickerContainer")
+        let pickerContainer = try #require(findCenteredAirPlayContainer(in: pickerRoot), "AirPlayRoutePicker must mount CenteredAirPlayRoutePickerContainer")
         let pickerMidX = pickerContainer.picker.convert(pickerContainer.picker.bounds, to: pickerRoot).midX
         #expect(abs(pickerMidX - 13.0) <= 1.5, "AirPlayRoutePicker AVRoutePickerView must be centered in 26pt slot (got midX=\(pickerMidX))")
         var innerIconMidX: CGFloat?
@@ -2330,8 +2382,14 @@ struct CloudTuneUITests {
 
             // First open (unauthenticated / empty state)
             popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
-            MacWindowChrome.syncPopoverContentSize(popover: popover, hostingController: hosting)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            _ = waitUntil(timeout: 2.0) {
+                MacWindowChrome.syncPopoverContentSize(popover: popover, hostingController: hosting)
+                let fit = hosting.view.fittingSize
+                return hosting.view.window != nil
+                    && fit.height > 1
+                    && abs(popover.contentSize.width - MacWindowChrome.menuBarPopoverWidth) <= 1.5
+                    && abs(popover.contentSize.height - ceil(fit.height)) <= 2.0
+            }
             let emptyFit = hosting.view.fittingSize
             #expect(abs(popover.contentSize.width - MacWindowChrome.menuBarPopoverWidth) <= 1.5)
             #expect(abs(popover.contentSize.height - ceil(emptyFit.height)) <= 2.0)
@@ -2346,8 +2404,15 @@ struct CloudTuneUITests {
             popVM.nowPlayingMetadata = playingFixtureVM.nowPlayingMetadata
             popVM.isPlaying = true
             RunLoop.main.run(until: Date().addingTimeInterval(0.06))
-            MacWindowChrome.syncPopoverContentSize(popover: popover, hostingController: hosting)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            _ = waitUntil(timeout: 2.0) {
+                MacWindowChrome.syncPopoverContentSize(popover: popover, hostingController: hosting)
+                let fit = hosting.view.fittingSize
+                return hosting.view.window != nil
+                    && fit.height > 1
+                    && abs(popover.contentSize.width - MacWindowChrome.menuBarPopoverWidth) <= 1.5
+                    && abs(popover.contentSize.height - ceil(fit.height)) <= 2.0
+                    && popover.contentSize.height < 285
+            }
             let playFit = hosting.view.fittingSize
             #expect(abs(popover.contentSize.width - MacWindowChrome.menuBarPopoverWidth) <= 1.5)
             #expect(abs(popover.contentSize.height - ceil(playFit.height)) <= 2.0)
@@ -2382,7 +2447,9 @@ struct CloudTuneUITests {
                 popover: popover,
                 hostingController: hosting
             )
-            RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+            _ = waitUntil(timeout: 2.0, layout: popWin) {
+                popWin.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == oppositeExpected
+            }
             #expect(popWin.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == oppositeExpected)
 
             // Transition back to unauthenticated/empty state while shown must shrink popover height cleanly
@@ -2392,8 +2459,13 @@ struct CloudTuneUITests {
             popVM.nowPlayingMetadata = nil
             popVM.isPlaying = false
             RunLoop.main.run(until: Date().addingTimeInterval(0.06))
-            MacWindowChrome.syncPopoverContentSize(popover: popover, hostingController: hosting)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            _ = waitUntil(timeout: 2.0) {
+                MacWindowChrome.syncPopoverContentSize(popover: popover, hostingController: hosting)
+                let fit = hosting.view.fittingSize
+                return fit.height > 1
+                    && abs(popover.contentSize.height - ceil(fit.height)) <= 2.0
+                    && popover.contentSize.height <= ceil(playFit.height) + 1.0
+            }
             let shrunkFit = hosting.view.fittingSize
             #expect(abs(popover.contentSize.height - ceil(shrunkFit.height)) <= 2.0)
             #expect(popover.contentSize.height <= ceil(playFit.height) + 1.0)
@@ -2433,17 +2505,57 @@ struct CloudTuneUITests {
             vm.isShowingFullScreenPlayer = false
 
             let mainWin = MacWindowChrome.makeMainWindow(viewModel: vm)
+            app.activate()
             mainWin.makeKeyAndOrderFront(nil)
             defer { mainWin.orderOut(nil) }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                findMusicTableScrollView(in: mainWin) != nil && countEditableTextFields(in: mainWin) == 1
+            }
             #expect(mainWin.titlebarAppearsTransparent == true)
+            #expect(countEditableTextFields(in: mainWin) == 1, "\(folder) wide detailHeaderBar must mount exactly one search TextField")
+            let wideSearchField = try #require(findEditableTextFields(in: mainWin).first)
+            let wideSearchMidY = wideSearchField.convert(wideSearchField.bounds, to: nil).midY
+            let wideTableWidth = try #require(findMusicTableScrollView(in: mainWin)).0.bounds.width
+
+            // Default 1460pt window with inspector open (09-now-playing geometry): detailHeaderBar must stay single-row
+            // wide and reuse the exact same NSTextField instance without wrapping to 2 rows.
+            vm.isShowingNowPlaying = true
+            #expect(
+                waitUntil(timeout: 2.0, layout: mainWin) {
+                    guard let (sv, _, _) = findMusicTableScrollView(in: mainWin) else { return false }
+                    return sv.bounds.width < wideTableWidth - 200
+                },
+                "\(folder) opening inspector at 1460pt must narrow music table"
+            )
+            let wideInspectorFields = findEditableTextFields(in: mainWin)
+            #expect(wideInspectorFields.count == 1, "\(folder) 1460pt with inspector must keep exactly one search TextField")
+            let wideInspectorField = try #require(wideInspectorFields.first)
+            #expect(wideInspectorField === wideSearchField, "\(folder) toggling inspector at 1460pt must preserve NSTextField identity")
+            let wideInspectorSearchMidY = wideInspectorField.convert(wideInspectorField.bounds, to: nil).midY
+            #expect(
+                abs(wideInspectorSearchMidY - wideSearchMidY) <= 4.0,
+                "\(folder) 1460pt workbench with inspector (09-now-playing) must stay single-row wide without wrapping search to row 2 (beforeY=\(wideSearchMidY), afterY=\(wideInspectorSearchMidY))"
+            )
+            vm.isShowingNowPlaying = false
+            #expect(
+                waitUntil(timeout: 2.0, layout: mainWin) {
+                    guard let (sv, _, _) = findMusicTableScrollView(in: mainWin) else { return false }
+                    return sv.bounds.width > wideTableWidth - 40
+                },
+                "\(folder) closing inspector at 1460pt must restore full table width"
+            )
 
             // Enter immersive full-screen player from live workbench
             vm.isShowingFullScreenPlayer = true
             MacWindowChrome.applyMainWindowAppearance(to: mainWin, viewModel: vm)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.12))
-
             let themeFrame = try #require(mainWin.contentView?.superview)
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                !hasMountedSplitView(in: themeFrame)
+                    && mainWin.appearance?.name == .darkAqua
+                    && mainWin.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+
             #expect(!hasMountedSplitView(in: themeFrame), "Conditional fullscreen switch must unmount NavigationSplitView")
             #expect(mainWin.titlebarAppearsTransparent == true)
             #expect(mainWin.appearance?.name == .darkAqua)
@@ -2477,7 +2589,14 @@ struct CloudTuneUITests {
                 )
             }
             mainWin.setContentSize(MacWindowChrome.mainWindowMinSize)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                MacFullScreenLayoutProbe.badgeLabel == alacLabel
+                    && MacFullScreenLayoutProbe.badgeFrame.width > 1
+                    && MacFullScreenLayoutProbe.modeBarFrame.width > 120
+                    && MacFullScreenLayoutProbe.exitButtonFrame.width > 60
+                    && abs((mainWin.contentView?.bounds.width ?? 0) - MacWindowChrome.mainWindowMinSize.width) <= 2.0
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.04))
             let narrowFullCap = try SnapshotRenderer.captureWindowFramePNG(mainWin)
             if shouldWriteDisk {
                 try narrowFullCap.pngData.write(to: outRoot.appendingPathComponent("\(folder)/13c-fullscreen-window-900.png"), options: .atomic)
@@ -2542,23 +2661,45 @@ struct CloudTuneUITests {
             #expect(mainWin.appearance?.name == .darkAqua)
             vm.appearancePreference = isDark ? .dark : .light
 
+            app.activate()
+            mainWin.makeKeyAndOrderFront(nil)
             NotificationCenter.default.post(name: .cloudTuneFocusSearch, object: nil)
-            let focusDeadline = Date().addingTimeInterval(0.50)
-            while Date() < focusDeadline {
-                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-                if mainWin.firstResponder is NSText {
-                    break
-                }
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                !vm.isShowingFullScreenPlayer
+                    && vm.activeModule == .music
+                    && (mainWin.firstResponder is NSText)
+                    && findMusicTableScrollView(in: mainWin) != nil
+                    && countEditableTextFields(in: mainWin) == 1
             }
+            // Allow an additional runloop settle turn to confirm NavigationSplitView/NSTableView does not steal focus back.
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
             #expect(vm.isShowingFullScreenPlayer == false)
             #expect(vm.activeModule == .music)
+            #expect(countEditableTextFields(in: mainWin) == 1, "\(folder) medium detailHeaderBar must mount exactly one search TextField")
             #expect(mainWin.firstResponder is NSText, "\(folder) Cmd+F from fullscreen must focus search NSText field editor")
             MacWindowChrome.applyMainWindowAppearance(to: mainWin, viewModel: vm)
             #expect(mainWin.appearance?.name == (isDark ? .darkAqua : .aqua))
+            let mediumSearchField = try #require(findEditableTextFields(in: mainWin).first)
+            let mediumTableWidth = try #require(findMusicTableScrollView(in: mainWin)).0.bounds.width
 
             // Capture narrow 900x620 workbench with sidebar + inspector open (detailHeaderBar narrow wrapping)
             vm.isShowingNowPlaying = true
-            RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+            #expect(
+                waitUntil(timeout: 2.0, layout: mainWin) {
+                    guard let (scrollView, clip, _) = findMusicTableScrollView(in: mainWin) else { return false }
+                    let expectedOriginX = -scrollView.contentInsets.left
+                    return scrollView.bounds.width < mediumTableWidth - 200
+                        && abs(clip.bounds.origin.x - expectedOriginX) <= 2.0
+                        && countEditableTextFields(in: mainWin) == 1
+                        && (mainWin.firstResponder is NSText)
+                },
+                "\(folder) opening inspector at 900pt must narrow table while keeping search focused"
+            )
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            let narrowSearchFields = findEditableTextFields(in: mainWin)
+            #expect(narrowSearchFields.count == 1, "\(folder) narrow detailHeaderBar must mount exactly one search TextField")
+            #expect(narrowSearchFields.first === mediumSearchField, "\(folder) medium -> narrow inspector toggle must keep the same NSTextField instance without recreation")
+            #expect(mainWin.firstResponder is NSText, "\(folder) search focus must survive medium -> narrow inspector layout switch")
             func assertMusicTableNotHorizontallyClipped(in window: NSWindow, context: String) {
                 let resolved = findMusicTableScrollView(in: window)
                 #expect(resolved != nil, "\(context) expected mounted NSTableView")
@@ -2607,7 +2748,11 @@ struct CloudTuneUITests {
             vm.tracks = tallTracks
             vm.currentTrackId = topSortedTrack.id
             vm.activeTrack = topSortedTrack
-            RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                guard let (sv, clip, table) = findMusicTableScrollView(in: mainWin) else { return false }
+                let docH = sv.documentView?.bounds.height ?? 0
+                return table.numberOfRows == tallTracks.count && docH > clip.bounds.height + 400
+            }
 
             let (initialScrollView, initialClip, _) = try #require(findMusicTableScrollView(in: mainWin))
             initialScrollView.layoutSubtreeIfNeeded()
@@ -2615,17 +2760,28 @@ struct CloudTuneUITests {
             let desiredOffsetY: CGFloat = 360.0
             initialClip.scroll(to: NSPoint(x: -initialClip.contentInsets.left + 64.0, y: initialMinY + desiredOffsetY))
             initialScrollView.reflectScrolledClipView(initialClip)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                abs((initialClip.bounds.origin.y + initialClip.contentInsets.top) - desiredOffsetY) <= 4.0
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.04))
             let beforeFullscreenOffsetY = initialClip.bounds.origin.y + initialClip.contentInsets.top
             #expect(abs(beforeFullscreenOffsetY - desiredOffsetY) <= 4.0, "\(folder) precondition: table should scroll to ~360pt before entering fullscreen (got \(beforeFullscreenOffsetY))")
 
             // Normal fullscreen roundtrip (unmounts authenticatedWorkbench, then remounts on exit)
             vm.isShowingFullScreenPlayer = true
-            RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                findMusicTableScrollView(in: mainWin) == nil
+            }
             #expect(findMusicTableScrollView(in: mainWin) == nil, "\(folder) entering fullscreen must unmount music NSTableView")
 
             vm.isShowingFullScreenPlayer = false
-            RunLoop.main.run(until: Date().addingTimeInterval(0.22))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                guard let (sv, clip, _) = findMusicTableScrollView(in: mainWin) else { return false }
+                let offsetY = clip.bounds.origin.y + clip.contentInsets.top
+                let expectedOriginX = -sv.contentInsets.left
+                return abs(offsetY - beforeFullscreenOffsetY) <= 8.0
+                    && abs(clip.bounds.origin.x - expectedOriginX) <= 2.0
+            }
             let (restoredScrollView, restoredClip, _) = try #require(findMusicTableScrollView(in: mainWin))
             let restoredOffsetY = restoredClip.bounds.origin.y + restoredClip.contentInsets.top
             #expect(
@@ -2640,9 +2796,17 @@ struct CloudTuneUITests {
             vm.currentTrackId = deepTrack.id
             vm.activeTrack = deepTrack
             vm.isShowingFullScreenPlayer = true
-            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                findMusicTableScrollView(in: mainWin) == nil
+            }
             NotificationCenter.default.post(name: .cloudTuneLocateCurrentTrack, object: nil)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.26))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                guard !vm.isShowingFullScreenPlayer,
+                      let (sv, clip, _) = findMusicTableScrollView(in: mainWin) else { return false }
+                let offsetY = clip.bounds.origin.y + clip.contentInsets.top
+                let expectedOriginX = -sv.contentInsets.left
+                return offsetY > 700.0 && abs(clip.bounds.origin.x - expectedOriginX) <= 2.0
+            }
             #expect(vm.isShowingFullScreenPlayer == false)
             #expect(vm.activeModule == .music)
             #expect(vm.libraryViewMode == .list)
@@ -2657,13 +2821,23 @@ struct CloudTuneUITests {
 
             // Entering fullscreen from a non-music module (.video) must NOT arm a stale music-table scroll restore
             vm.activeModule = .video
-            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                findMusicTableScrollView(in: mainWin) == nil
+            }
             vm.isShowingFullScreenPlayer = true
-            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                !hasMountedSplitView(in: themeFrame)
+            }
             vm.isShowingFullScreenPlayer = false
-            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                hasMountedSplitView(in: themeFrame)
+            }
             vm.activeModule = .music
-            RunLoop.main.run(until: Date().addingTimeInterval(0.20))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                findMusicTableScrollView(in: mainWin) != nil
+            }
+            // Allow any spurious restore timers to fire before asserting the table stays at top.
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
             let (_, afterVideoClip, _) = try #require(findMusicTableScrollView(in: mainWin))
             let afterVideoOffsetY = afterVideoClip.bounds.origin.y + afterVideoClip.contentInsets.top
             #expect(
@@ -2671,18 +2845,130 @@ struct CloudTuneUITests {
                 "\(folder) fullscreen roundtrip from .video must not jump music Table to old offset (got offsetY=\(afterVideoOffsetY))"
             )
 
+            // Verify Cmd+F edge cases:
+            // (a) from .video switches to .music and focuses search;
+            // (b) explicitly blurring search then toggling inspector (.narrow -> .medium) must NOT steal focus back;
+            // (c) Cmd+F while already in .music re-focuses the already-mounted search NSTextField;
+            // (d) Cmd+F cancelled immediately by module switch (.video) does NOT leak pending focus back into .music;
+            // (e) Cmd+F while a modal settings overlay is open is ignored without stealing focus.
+            vm.activeModule = .video
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                findMusicTableScrollView(in: mainWin) == nil
+            }
+            NotificationCenter.default.post(name: .cloudTuneFocusSearch, object: nil)
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                vm.activeModule == .music
+                    && findMusicTableScrollView(in: mainWin) != nil
+                    && (mainWin.firstResponder is NSText)
+            }
+            #expect(vm.activeModule == .music)
+            #expect(mainWin.firstResponder is NSText, "\(folder) Cmd+F from .video must focus search NSText field editor")
+            let narrowFocusedField = try #require(findEditableTextFields(in: mainWin).first)
+            _ = mainWin.makeFirstResponder(mainWin)
+            _ = waitUntil(timeout: 1.0, layout: mainWin) {
+                !(mainWin.firstResponder is NSText)
+            }
+            #expect(!(mainWin.firstResponder is NSText), "\(folder) precondition: blur search field before layout change")
+            let narrowWidthBeforeClose = try #require(findMusicTableScrollView(in: mainWin)).0.bounds.width
+            vm.isShowingNowPlaying = false
+            #expect(
+                waitUntil(timeout: 2.0, layout: mainWin) {
+                    guard let (sv, _, _) = findMusicTableScrollView(in: mainWin) else { return false }
+                    return sv.bounds.width > narrowWidthBeforeClose + 200
+                },
+                "\(folder) closing inspector must expand music table width"
+            )
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            #expect(findEditableTextFields(in: mainWin).first === narrowFocusedField, "\(folder) narrow -> medium inspector toggle must keep the same NSTextField instance")
+            #expect(!(mainWin.firstResponder is NSText), "\(folder) layout switch after user blur must not steal focus back to search")
+            NotificationCenter.default.post(name: .cloudTuneFocusSearch, object: nil)
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                mainWin.firstResponder is NSText
+            }
+            #expect(mainWin.firstResponder is NSText, "\(folder) Cmd+F while already in .music must re-focus search NSText field editor")
+
+            // Rapid Cmd+F immediately superseded by switching away to .video must cancel pending focus
+            _ = mainWin.makeFirstResponder(mainWin)
+            _ = waitUntil(timeout: 1.0, layout: mainWin) {
+                !(mainWin.firstResponder is NSText)
+            }
+            vm.isShowingFullScreenPlayer = true
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                findMusicTableScrollView(in: mainWin) == nil
+            }
+            NotificationCenter.default.post(name: .cloudTuneFocusSearch, object: nil)
+            vm.activeModule = .video
+            #expect(
+                waitUntil(timeout: 2.0, layout: mainWin) {
+                    !vm.isShowingFullScreenPlayer && vm.activeModule == .video && hasMountedSplitView(in: themeFrame)
+                },
+                "\(folder) cancelled Cmd+F switch to .video must mount workbench in .video"
+            )
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            vm.activeModule = .music
+            #expect(
+                waitUntil(timeout: 2.0, layout: mainWin) {
+                    findMusicTableScrollView(in: mainWin) != nil && countEditableTextFields(in: mainWin) == 1
+                },
+                "\(folder) returning to .music after cancelled Cmd+F must remount music table and search field"
+            )
+            RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+            #expect(!(mainWin.firstResponder is NSText), "\(folder) cancelled Cmd+F must not leak pending focus when returning to .music later")
+
+            // Cmd+F while settings modal overlay is open must not focus the underlying search field
+            vm.isShowingSettingsSheet = true
+            #expect(
+                waitUntil(timeout: 2.0, layout: mainWin) {
+                    countEditableTextFields(in: mainWin) > 1
+                },
+                "\(folder) settings modal overlay must mount its input fields"
+            )
+            _ = mainWin.makeFirstResponder(mainWin)
+            NotificationCenter.default.post(name: .cloudTuneFocusSearch, object: nil)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            #expect(vm.isShowingSettingsSheet == true)
+            #expect(!(mainWin.firstResponder is NSText), "\(folder) Cmd+F must not steal focus behind open settings sheet")
+            vm.isShowingSettingsSheet = false
+            #expect(
+                waitUntil(timeout: 2.0, layout: mainWin) {
+                    countEditableTextFields(in: mainWin) == 1
+                },
+                "\(folder) closing settings modal overlay must leave only the search TextField"
+            )
+
+            let widthBeforeReopen = try #require(findMusicTableScrollView(in: mainWin)).0.bounds.width
+            vm.isShowingNowPlaying = true
+            #expect(
+                waitUntil(timeout: 2.0, layout: mainWin) {
+                    guard let (sv, _, _) = findMusicTableScrollView(in: mainWin) else { return false }
+                    return sv.bounds.width < widthBeforeReopen - 200 && countEditableTextFields(in: mainWin) == 1
+                },
+                "\(folder) re-opening inspector must narrow table before pre-logout test"
+            )
+
             // Logout while in fullscreen must NOT leak previous session's saved scroll offset into the next login
             let (preLogoutScrollView, preLogoutClip, _) = try #require(findMusicTableScrollView(in: mainWin))
             preLogoutClip.scroll(to: NSPoint(x: -preLogoutClip.contentInsets.left, y: -preLogoutClip.contentInsets.top + 360.0))
             preLogoutScrollView.reflectScrolledClipView(preLogoutClip)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                abs((preLogoutClip.bounds.origin.y + preLogoutClip.contentInsets.top) - 360.0) <= 4.0
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.04))
             vm.isShowingFullScreenPlayer = true
-            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                findMusicTableScrollView(in: mainWin) == nil
+            }
             vm.isAuthenticated = false
             vm.isShowingFullScreenPlayer = false
-            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                !hasMountedSplitView(in: themeFrame)
+            }
             vm.isAuthenticated = true
-            RunLoop.main.run(until: Date().addingTimeInterval(0.22))
+            _ = waitUntil(timeout: 2.0, layout: mainWin) {
+                findMusicTableScrollView(in: mainWin) != nil
+            }
+            // Allow any spurious restore timers to fire before asserting fresh login starts at top.
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
             let (_, reloginClip, _) = try #require(findMusicTableScrollView(in: mainWin))
             let reloginOffsetY = reloginClip.bounds.origin.y + reloginClip.contentInsets.top
             #expect(
@@ -2700,7 +2986,10 @@ struct CloudTuneUITests {
             let authWin = MacWindowChrome.makeMainWindow(viewModel: authVM, size: NSSize(width: 1200, height: 760))
             authWin.makeKeyAndOrderFront(nil)
             defer { authWin.orderOut(nil) }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            _ = waitUntil(timeout: 2.0, layout: authWin) {
+                (authWin.contentView?.bounds.width ?? 0) >= 1199
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
             let authCap = try SnapshotRenderer.captureWindowFramePNG(authWin)
             if shouldWriteDisk {
                 try authCap.pngData.write(to: outRoot.appendingPathComponent("\(folder)/15-auth-window-frame.png"), options: .atomic)
@@ -2792,17 +3081,22 @@ struct CloudTuneUITests {
             }
             prefsWin.orderFront(nil)
             defer { prefsWin.orderOut(nil) }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            let contentView = try #require(prefsWin.contentView)
+            _ = waitUntil(timeout: 2.0, layout: prefsWin) {
+                contentView.bounds.height + 1.0 >= contentView.fittingSize.height
+            }
 
             let baseFrame = prefsWin.frame
-            let contentView = try #require(prefsWin.contentView)
             contentView.layoutSubtreeIfNeeded()
             let baseFit = contentView.fittingSize
             #expect(contentView.bounds.height + 1.0 >= baseFit.height)
 
             // Trigger validation error while preferencesWindow is open — must resize AUTOMATICALLY via observation loop
             prefsVM.settingsValidationError = "缓存上限必须为 256 至 65536 MB 之间的整数，请修正后再保存。"
-            RunLoop.main.run(until: Date().addingTimeInterval(0.14))
+            _ = waitUntil(timeout: 2.0, layout: prefsWin) {
+                prefsWin.frame.height > baseFrame.height + 20
+                    && contentView.bounds.height + 1.0 >= contentView.fittingSize.height
+            }
 
             let errFrame = prefsWin.frame
             contentView.layoutSubtreeIfNeeded()
@@ -2823,7 +3117,9 @@ struct CloudTuneUITests {
 
             // Clearing error automatically restores original height while keeping top-left anchor
             prefsVM.settingsValidationError = nil
-            RunLoop.main.run(until: Date().addingTimeInterval(0.14))
+            _ = waitUntil(timeout: 2.0, layout: prefsWin) {
+                abs(prefsWin.frame.height - baseFrame.height) <= 2.0
+            }
             #expect(abs(prefsWin.frame.height - baseFrame.height) <= 2.0)
             if hasDownwardRoom {
                 #expect(abs(prefsWin.frame.maxY - baseFrame.maxY) <= 1.0)

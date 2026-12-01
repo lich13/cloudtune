@@ -200,7 +200,31 @@ package struct MacWorkspaceView: View {
     @State private var pendingScrollTrackId: TrackSummary.ID?
     @State private var musicTableScrollStore = MacTableScrollPositionStore()
     @State private var pendingSearchFocus: Bool = false
+    @State private var searchFocusRequestID: UInt64 = 0
+    @State private var searchFocusCoordinator = MacSearchFieldFocusCoordinator()
     @FocusState private var isSearchFocused: Bool
+
+    private var hasBlockingModalOverlay: Bool {
+        viewModel.isShowingSettingsSheet
+            || viewModel.isShowingWebLoginSheet
+            || viewModel.activeVideoURL != nil
+            || viewModel.pendingExternalVideoChoice != nil
+    }
+
+    private var canFocusDetailSearchField: Bool {
+        viewModel.isAuthenticated
+            && !viewModel.isShowingFullScreenPlayer
+            && !hasBlockingModalOverlay
+            && (viewModel.activeModule == .music || viewModel.activeModule == .settings)
+    }
+
+    private func cancelPendingSearchFocus(clearFocusState: Bool = true) {
+        pendingSearchFocus = false
+        searchFocusCoordinator.cancelPendingFocus()
+        if clearFocusState && isSearchFocused {
+            isSearchFocused = false
+        }
+    }
 
     package init(viewModel: CloudTuneViewModel) {
         self.viewModel = viewModel
@@ -273,6 +297,10 @@ package struct MacWorkspaceView: View {
                 }
             }
         }
+        .background(
+            MacHostWindowBridge(coordinator: searchFocusCoordinator)
+                .allowsHitTesting(false)
+        )
         .preferredColorScheme(
             MacWindowChrome.effectiveMainWindowColorScheme(
                 isAuthenticated: viewModel.isAuthenticated,
@@ -285,10 +313,12 @@ package struct MacWorkspaceView: View {
                 musicTableScrollStore.reset()
                 pendingScrollTrackId = nil
                 selectedTrackIDs.removeAll()
+                cancelPendingSearchFocus()
             }
         }
         .onChange(of: viewModel.isShowingFullScreenPlayer) { wasFullScreen, isFullScreen in
             if !wasFullScreen && isFullScreen {
+                cancelPendingSearchFocus()
                 if viewModel.activeModule == .music
                     && viewModel.libraryViewMode == .list
                     && !viewModel.isShowingAlbumStage {
@@ -299,8 +329,16 @@ package struct MacWorkspaceView: View {
             }
         }
         .onChange(of: viewModel.activeModule) { _, nextModule in
+            if nextModule != .music && nextModule != .settings {
+                cancelPendingSearchFocus()
+            }
             if !viewModel.isShowingFullScreenPlayer && nextModule != .music {
                 musicTableScrollStore.cancelPendingRestore()
+            }
+        }
+        .onChange(of: hasBlockingModalOverlay) { _, hasModal in
+            if hasModal {
+                cancelPendingSearchFocus()
             }
         }
         .onChange(of: viewModel.libraryViewMode) { _, nextMode in
@@ -316,26 +354,41 @@ package struct MacWorkspaceView: View {
         .onExitCommand {
             if viewModel.isShowingFullScreenPlayer {
                 viewModel.isShowingFullScreenPlayer = false
+            } else if pendingSearchFocus {
+                cancelPendingSearchFocus()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .cloudTuneFocusSearch)) { _ in
-            if viewModel.isAuthenticated {
-                let needsWorkbenchMount = (viewModel.activeModule != .music) || viewModel.isShowingFullScreenPlayer
+            guard searchFocusCoordinator.canHandleWindowCommand else { return }
+            if viewModel.isAuthenticated && !hasBlockingModalOverlay {
+                let wasMusicHeaderMounted = !viewModel.isShowingFullScreenPlayer
+                    && (viewModel.activeModule == .music || viewModel.activeModule == .settings)
                 viewModel.isShowingFullScreenPlayer = false
                 viewModel.isShowingAlbumStage = false
                 viewModel.activeModule = .music
-                isSearchFocused = true
-                if needsWorkbenchMount {
-                    pendingSearchFocus = true
-                    Task { @MainActor in
+                pendingSearchFocus = true
+                searchFocusRequestID &+= 1
+                if wasMusicHeaderMounted {
+                    isSearchFocused = true
+                }
+                Task { @MainActor in
+                    guard searchFocusCoordinator.canHandleWindowCommand else {
+                        cancelPendingSearchFocus()
+                        return
+                    }
+                    if pendingSearchFocus && canFocusDetailSearchField {
                         isSearchFocused = true
+                    } else if pendingSearchFocus {
+                        cancelPendingSearchFocus()
                     }
                 }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .cloudTuneLocateCurrentTrack)) { _ in
+            guard searchFocusCoordinator.canHandleWindowCommand else { return }
             guard viewModel.isAuthenticated, let curId = viewModel.currentTrackId else { return }
             let wasFullScreen = viewModel.isShowingFullScreenPlayer
+            cancelPendingSearchFocus()
             viewModel.isShowingFullScreenPlayer = false
             viewModel.isShowingAlbumStage = false
             viewModel.activeModule = .music
@@ -762,10 +815,7 @@ package struct MacWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func detailHeaderSearchField(
-        palette: CloudTunePalette,
-        fullWidth: Bool
-    ) -> some View {
+    private func detailHeaderSearchField(palette: CloudTunePalette) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 12))
@@ -775,11 +825,7 @@ package struct MacWorkspaceView: View {
                 .focused($isSearchFocused)
                 .font(.system(size: 12.5))
                 .foregroundStyle(palette.inkPrimary)
-                .frame(
-                    minWidth: fullWidth ? 0 : 120,
-                    idealWidth: fullWidth ? nil : 168,
-                    maxWidth: fullWidth ? .infinity : 190
-                )
+                .frame(minWidth: 0, idealWidth: 168, maxWidth: .infinity)
             ZStack {
                 if !viewModel.searchQuery.isEmpty {
                     Button {
@@ -799,7 +845,25 @@ package struct MacWorkspaceView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 32)
-        .frame(maxWidth: fullWidth ? .infinity : nil)
+        .frame(maxWidth: .infinity)
+        .background(
+            MacSearchFieldFocusBridge(
+                coordinator: searchFocusCoordinator,
+                isFocusPending: pendingSearchFocus && canFocusDetailSearchField,
+                focusRequestID: searchFocusRequestID,
+                isStillPending: { pendingSearchFocus && canFocusDetailSearchField },
+                onFocusSettled: {
+                    pendingSearchFocus = false
+                    if !isSearchFocused {
+                        isSearchFocused = true
+                    }
+                },
+                onFocusCancelled: {
+                    cancelPendingSearchFocus()
+                }
+            )
+            .allowsHitTesting(false)
+        )
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(palette.inputSurface)
@@ -809,10 +873,11 @@ package struct MacWorkspaceView: View {
                 .strokeBorder(palette.accentBorder, lineWidth: 1)
         )
         .onAppear {
-            if pendingSearchFocus {
-                pendingSearchFocus = false
+            if pendingSearchFocus && canFocusDetailSearchField {
                 Task { @MainActor in
-                    isSearchFocused = true
+                    if pendingSearchFocus && canFocusDetailSearchField {
+                        isSearchFocused = true
+                    }
                 }
             }
         }
@@ -837,46 +902,11 @@ package struct MacWorkspaceView: View {
     private func detailHeaderBar(palette: CloudTunePalette) -> some View {
         Group {
             if viewModel.activeModule == .music || viewModel.activeModule == .settings {
-                ViewThatFits(in: .horizontal) {
-                    // Wide desktop: single crisp row
-                    HStack(spacing: 12) {
-                        detailHeaderTitleBlock(palette: palette)
-                            .frame(minWidth: 160, alignment: .leading)
-                        Spacer(minLength: 12)
-                        detailHeaderModePicker(palette: palette)
-                        detailHeaderSearchField(palette: palette, fullWidth: false)
-                            .fixedSize(horizontal: true, vertical: false)
-                        detailHeaderMusicActionButtons(palette: palette)
-                    }
-
-                    // Medium width: title + mode/actions on top, full-width search below
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 10) {
-                            detailHeaderTitleBlock(palette: palette)
-                                .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
-                            detailHeaderModePicker(palette: palette)
-                            detailHeaderMusicActionButtons(palette: palette)
-                        }
-                        detailHeaderSearchField(palette: palette, fullWidth: true)
-                    }
-
-                    // Narrow 900pt with sidebar + inspector open (~340pt detail width)
-                    VStack(alignment: .leading, spacing: 8) {
-                        detailHeaderTitleBlock(palette: palette)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        detailHeaderSearchField(palette: palette, fullWidth: true)
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 8) {
-                                detailHeaderModePicker(palette: palette)
-                                Spacer(minLength: 4)
-                                detailHeaderMusicActionButtons(palette: palette)
-                            }
-                            VStack(alignment: .leading, spacing: 8) {
-                                detailHeaderModePicker(palette: palette)
-                                detailHeaderMusicActionButtons(palette: palette)
-                            }
-                        }
-                    }
+                DetailHeaderMusicLayout {
+                    detailHeaderTitleBlock(palette: palette)
+                    detailHeaderModePicker(palette: palette)
+                    detailHeaderSearchField(palette: palette)
+                    detailHeaderMusicActionButtons(palette: palette)
                 }
             } else if viewModel.activeModule == .transfers {
                 ViewThatFits(in: .horizontal) {
@@ -915,6 +945,7 @@ package struct MacWorkspaceView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.surfacePrimary)
     }
 
@@ -2668,7 +2699,7 @@ private final class MacTableScrollPositionStore {
     private func scheduleRestore(on scrollView: NSScrollView) {
         restoreGeneration &+= 1
         let gen = restoreGeneration
-        attemptRestore(on: scrollView, generation: gen, remainingAttempts: 12, lastDocHeight: -1, stableDocTicks: 0)
+        attemptRestore(on: scrollView, generation: gen, remainingAttempts: 30, lastDocHeight: -1, stableDocTicks: 0)
     }
 
     private func attemptRestore(
@@ -2768,14 +2799,14 @@ private final class MacTableScrollAnchorNSView: NSView {
     override func viewDidMoveToSuperview() {
         super.viewDidMoveToSuperview()
         if window != nil {
-            scheduleResolveScrollView(remainingAttempts: 20)
+            scheduleResolveScrollView(remainingAttempts: 40)
         }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
-            scheduleResolveScrollView(remainingAttempts: 20)
+            scheduleResolveScrollView(remainingAttempts: 40)
         }
     }
 
@@ -2856,6 +2887,514 @@ private struct MacTableScrollPositionBridge: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: MacTableScrollAnchorNSView, coordinator: ()) {
         nsView.store?.detach(preservingOffset: true)
+    }
+}
+
+/// Single-identity responsive layout for the macOS music header bar.
+/// Keeps one mounted `detailHeaderSearchField` (`NSTextField`) across wide, medium, and narrow widths
+/// so resizing or toggling the right inspector never drops focus, cursor position, or IME composition.
+private struct DetailHeaderMusicLayout: Layout {
+    private enum Mode {
+        case wide
+        case medium
+        case narrowThreeRow
+        case narrowFourRow
+    }
+
+    private struct Metrics {
+        let mode: Mode
+        let titleSize: CGSize
+        let modeSize: CGSize
+        let searchCompactWidth: CGFloat
+        let searchHeight: CGFloat
+        let actionsSize: CGSize
+        let totalHeight: CGFloat
+    }
+
+    private static let wideSpacing: CGFloat = 12
+    private static let wideMinTitleGap: CGFloat = 16
+    private static let mediumHorizontalSpacing: CGFloat = 10
+    private static let mediumVerticalSpacing: CGFloat = 10
+    private static let narrowVerticalSpacing: CGFloat = 8
+    private static let narrowHorizontalSpacing: CGFloat = 8
+
+    private func computeMetrics(for subviews: Subviews, availableWidth: CGFloat) -> Metrics {
+        guard subviews.count == 4 else {
+            return Metrics(
+                mode: .wide,
+                titleSize: .zero,
+                modeSize: .zero,
+                searchCompactWidth: 0,
+                searchHeight: 32,
+                actionsSize: .zero,
+                totalHeight: 0
+            )
+        }
+
+        let titleIdeal = subviews[0].sizeThatFits(.unspecified)
+        let modeSize = subviews[1].sizeThatFits(.unspecified)
+        let searchIdeal = subviews[2].sizeThatFits(.unspecified)
+        let searchCompactWidth = min(max(searchIdeal.width, 180), 250)
+        let searchHeight = max(32, searchIdeal.height)
+        let actionsSize = subviews[3].sizeThatFits(.unspecified)
+
+        let wideRightWidth = modeSize.width + Self.wideSpacing + searchCompactWidth + Self.wideSpacing + actionsSize.width
+        let wideTitleTarget = max(160, min(titleIdeal.width, 260))
+        let wideMinWidth = wideTitleTarget + Self.wideMinTitleGap + wideRightWidth
+
+        let mediumRightWidth = modeSize.width + Self.mediumHorizontalSpacing + actionsSize.width
+        let mediumTitleTarget = max(120, min(titleIdeal.width, 200))
+        let mediumMinWidth = mediumTitleTarget + Self.mediumHorizontalSpacing + mediumRightWidth
+
+        let mode: Mode
+        let titleWidth: CGFloat
+        if availableWidth >= wideMinWidth {
+            mode = .wide
+            titleWidth = availableWidth.isFinite
+                ? max(0, availableWidth - wideRightWidth - Self.wideMinTitleGap)
+                : titleIdeal.width
+        } else if availableWidth >= mediumMinWidth {
+            mode = .medium
+            titleWidth = max(0, availableWidth - mediumRightWidth - Self.mediumHorizontalSpacing)
+        } else if modeSize.width + Self.narrowHorizontalSpacing + actionsSize.width <= availableWidth {
+            mode = .narrowThreeRow
+            titleWidth = max(0, availableWidth)
+        } else {
+            mode = .narrowFourRow
+            titleWidth = max(0, availableWidth)
+        }
+
+        let titleSize = subviews[0].sizeThatFits(
+            ProposedViewSize(width: titleWidth.isFinite ? titleWidth : nil, height: nil)
+        )
+
+        let totalHeight: CGFloat
+        switch mode {
+        case .wide:
+            totalHeight = max(titleSize.height, modeSize.height, searchHeight, actionsSize.height)
+        case .medium:
+            let row1H = max(titleSize.height, modeSize.height, actionsSize.height)
+            totalHeight = row1H + Self.mediumVerticalSpacing + searchHeight
+        case .narrowThreeRow:
+            let row3H = max(modeSize.height, actionsSize.height)
+            totalHeight = titleSize.height
+                + Self.narrowVerticalSpacing + searchHeight
+                + Self.narrowVerticalSpacing + row3H
+        case .narrowFourRow:
+            totalHeight = titleSize.height
+                + Self.narrowVerticalSpacing + searchHeight
+                + Self.narrowVerticalSpacing + modeSize.height
+                + Self.narrowVerticalSpacing + actionsSize.height
+        }
+
+        return Metrics(
+            mode: mode,
+            titleSize: titleSize,
+            modeSize: modeSize,
+            searchCompactWidth: searchCompactWidth,
+            searchHeight: searchHeight,
+            actionsSize: actionsSize,
+            totalHeight: totalHeight
+        )
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let finiteWidth = proposal.width.flatMap { $0.isFinite ? max(0, $0) : nil }
+        let metrics = computeMetrics(for: subviews, availableWidth: finiteWidth ?? .infinity)
+        if let width = finiteWidth {
+            return CGSize(width: width, height: metrics.totalHeight)
+        }
+        let naturalWidth = metrics.titleSize.width
+            + Self.wideMinTitleGap
+            + metrics.modeSize.width
+            + Self.wideSpacing
+            + metrics.searchCompactWidth
+            + Self.wideSpacing
+            + metrics.actionsSize.width
+        return CGSize(width: naturalWidth, height: metrics.totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 4 else { return }
+        let width = max(0, bounds.width)
+        let metrics = computeMetrics(for: subviews, availableWidth: width)
+
+        switch metrics.mode {
+        case .wide:
+            let rowMidY = bounds.midY
+            let actionsX = bounds.maxX - metrics.actionsSize.width
+            let searchX = actionsX - Self.wideSpacing - metrics.searchCompactWidth
+            let modeX = searchX - Self.wideSpacing - metrics.modeSize.width
+            let titleWidth = max(0, modeX - Self.wideMinTitleGap - bounds.minX)
+
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: rowMidY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: titleWidth, height: metrics.titleSize.height)
+            )
+            subviews[1].place(
+                at: CGPoint(x: modeX, y: rowMidY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: metrics.modeSize.width, height: metrics.modeSize.height)
+            )
+            subviews[2].place(
+                at: CGPoint(x: searchX, y: rowMidY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: metrics.searchCompactWidth, height: metrics.searchHeight)
+            )
+            subviews[3].place(
+                at: CGPoint(x: actionsX, y: rowMidY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: metrics.actionsSize.width, height: metrics.actionsSize.height)
+            )
+
+        case .medium:
+            let row1H = max(metrics.titleSize.height, metrics.modeSize.height, metrics.actionsSize.height)
+            let row1MidY = bounds.minY + row1H * 0.5
+            let actionsX = bounds.maxX - metrics.actionsSize.width
+            let modeX = actionsX - Self.mediumHorizontalSpacing - metrics.modeSize.width
+            let titleWidth = max(0, modeX - Self.mediumHorizontalSpacing - bounds.minX)
+
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: row1MidY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: titleWidth, height: metrics.titleSize.height)
+            )
+            subviews[1].place(
+                at: CGPoint(x: modeX, y: row1MidY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: metrics.modeSize.width, height: metrics.modeSize.height)
+            )
+            subviews[3].place(
+                at: CGPoint(x: actionsX, y: row1MidY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: metrics.actionsSize.width, height: metrics.actionsSize.height)
+            )
+
+            let row2Y = bounds.minY + row1H + Self.mediumVerticalSpacing
+            subviews[2].place(
+                at: CGPoint(x: bounds.minX, y: row2Y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: width, height: metrics.searchHeight)
+            )
+
+        case .narrowThreeRow:
+            var y = bounds.minY
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: width, height: metrics.titleSize.height)
+            )
+            y += metrics.titleSize.height + Self.narrowVerticalSpacing
+
+            subviews[2].place(
+                at: CGPoint(x: bounds.minX, y: y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: width, height: metrics.searchHeight)
+            )
+            y += metrics.searchHeight + Self.narrowVerticalSpacing
+
+            let row3H = max(metrics.modeSize.height, metrics.actionsSize.height)
+            let row3MidY = y + row3H * 0.5
+            subviews[1].place(
+                at: CGPoint(x: bounds.minX, y: row3MidY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: metrics.modeSize.width, height: metrics.modeSize.height)
+            )
+            subviews[3].place(
+                at: CGPoint(x: bounds.maxX - metrics.actionsSize.width, y: row3MidY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: metrics.actionsSize.width, height: metrics.actionsSize.height)
+            )
+
+        case .narrowFourRow:
+            var y = bounds.minY
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: width, height: metrics.titleSize.height)
+            )
+            y += metrics.titleSize.height + Self.narrowVerticalSpacing
+
+            subviews[2].place(
+                at: CGPoint(x: bounds.minX, y: y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: width, height: metrics.searchHeight)
+            )
+            y += metrics.searchHeight + Self.narrowVerticalSpacing
+
+            subviews[1].place(
+                at: CGPoint(x: bounds.minX, y: y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: metrics.modeSize.width, height: metrics.modeSize.height)
+            )
+            y += metrics.modeSize.height + Self.narrowVerticalSpacing
+
+            subviews[3].place(
+                at: CGPoint(x: bounds.minX, y: y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: metrics.actionsSize.width, height: metrics.actionsSize.height)
+            )
+        }
+    }
+}
+
+@MainActor
+private final class MacSearchFieldFocusCoordinator {
+    private weak var hostWindow: NSWindow?
+    private var hasEverAttachedToWindow: Bool = false
+    private weak var activeAnchor: MacSearchFieldFocusAnchorNSView?
+    private var focusGeneration: UInt64 = 0
+    private var activeFocusRequestID: UInt64?
+
+    var canHandleWindowCommand: Bool {
+        if let hostWindow {
+            return hostWindow.isVisible
+        }
+        return !hasEverAttachedToWindow
+    }
+
+    func updateHostWindow(_ window: NSWindow?) {
+        if let window {
+            hasEverAttachedToWindow = true
+            hostWindow = window
+        } else {
+            hostWindow = nil
+        }
+    }
+
+    func detach(anchor: MacSearchFieldFocusAnchorNSView) {
+        guard activeAnchor === anchor else { return }
+        activeAnchor = nil
+        activeFocusRequestID = nil
+        focusGeneration &+= 1
+    }
+
+    func cancelPendingFocus() {
+        activeFocusRequestID = nil
+        focusGeneration &+= 1
+    }
+
+    func requestFocus(
+        anchor: MacSearchFieldFocusAnchorNSView,
+        requestID: UInt64,
+        isStillPending: @escaping @MainActor () -> Bool,
+        onSettled: @escaping @MainActor () -> Void,
+        onCancelled: @escaping @MainActor () -> Void
+    ) {
+        if activeAnchor === anchor && activeFocusRequestID == requestID {
+            return
+        }
+        activeAnchor = anchor
+        activeFocusRequestID = requestID
+        focusGeneration &+= 1
+        let gen = focusGeneration
+        attemptFocus(
+            anchor: anchor,
+            generation: gen,
+            remainingAttempts: 75,
+            isStillPending: isStillPending,
+            onSettled: onSettled,
+            onCancelled: onCancelled
+        )
+    }
+
+    private func attemptFocus(
+        anchor: MacSearchFieldFocusAnchorNSView,
+        generation: UInt64,
+        remainingAttempts: Int,
+        isStillPending: @escaping @MainActor () -> Bool,
+        onSettled: @escaping @MainActor () -> Void,
+        onCancelled: @escaping @MainActor () -> Void
+    ) {
+        guard focusGeneration == generation, activeAnchor === anchor, isStillPending() else {
+            if focusGeneration == generation {
+                activeFocusRequestID = nil
+            }
+            return
+        }
+        guard let win = anchor.window, win.isVisible, win.attachedSheet == nil else {
+            activeFocusRequestID = nil
+            onCancelled()
+            return
+        }
+        if let textField = anchor.findAssociatedSearchTextField(),
+           let window = textField.window,
+           window.isVisible,
+           window.attachedSheet == nil,
+           !textField.isHiddenOrHasHiddenAncestor,
+           textField.isEditable,
+           textField.bounds.width > 1 {
+            let alreadyEditing = (textField.currentEditor() != nil && window.firstResponder === textField.currentEditor())
+            if !alreadyEditing {
+                _ = window.makeFirstResponder(textField)
+            }
+            if let editor = textField.currentEditor(), window.firstResponder === editor {
+                activeFocusRequestID = nil
+                onSettled()
+                return
+            }
+        }
+
+        guard remainingAttempts > 1 else {
+            activeFocusRequestID = nil
+            onCancelled()
+            return
+        }
+        let timer = Timer(timeInterval: 0.02, repeats: false) { [weak self, weak anchor] _ in
+            MainActor.assumeIsolated {
+                guard let self, let anchor else { return }
+                self.attemptFocus(
+                    anchor: anchor,
+                    generation: generation,
+                    remainingAttempts: remainingAttempts - 1,
+                    isStillPending: isStillPending,
+                    onSettled: onSettled,
+                    onCancelled: onCancelled
+                )
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+    }
+}
+
+private final class MacHostWindowAnchorNSView: NSView {
+    weak var coordinator: MacSearchFieldFocusCoordinator?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        coordinator?.updateHostWindow(window)
+    }
+}
+
+private struct MacHostWindowBridge: NSViewRepresentable {
+    let coordinator: MacSearchFieldFocusCoordinator
+
+    func makeNSView(context: Context) -> MacHostWindowAnchorNSView {
+        let view = MacHostWindowAnchorNSView(frame: .zero)
+        view.coordinator = coordinator
+        return view
+    }
+
+    func updateNSView(_ nsView: MacHostWindowAnchorNSView, context: Context) {
+        nsView.coordinator = coordinator
+        if nsView.window != nil {
+            coordinator.updateHostWindow(nsView.window)
+        }
+    }
+}
+
+private final class MacSearchFieldFocusAnchorNSView: NSView {
+    weak var coordinator: MacSearchFieldFocusCoordinator?
+    var isFocusPending: Bool = false
+    var focusRequestID: UInt64 = 0
+    var isStillPending: @MainActor () -> Bool = { false }
+    var onFocusSettled: @MainActor () -> Void = {}
+    var onFocusCancelled: @MainActor () -> Void = {}
+    private var hasScheduledSync: Bool = false
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            coordinator?.detach(anchor: self)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil && isFocusPending {
+            scheduleSync()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        guard window != nil, isFocusPending else { return }
+        scheduleSync()
+    }
+
+    func scheduleSync() {
+        guard window != nil, isFocusPending, !hasScheduledSync else { return }
+        hasScheduledSync = true
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.hasScheduledSync = false
+                guard let coordinator = self.coordinator,
+                      self.window != nil,
+                      self.isFocusPending,
+                      self.isStillPending() else { return }
+                coordinator.requestFocus(
+                    anchor: self,
+                    requestID: self.focusRequestID,
+                    isStillPending: self.isStillPending,
+                    onSettled: self.onFocusSettled,
+                    onCancelled: self.onFocusCancelled
+                )
+            }
+        }
+    }
+
+    func findAssociatedSearchTextField() -> NSTextField? {
+        guard window != nil else { return nil }
+        let anchorInWindow = convert(bounds, to: nil)
+        guard !anchorInWindow.isEmpty else { return nil }
+        var visitedChild: NSView = self
+        var ancestor = superview
+        while let current = ancestor {
+            var stack: [NSView] = current.subviews.filter { $0 !== visitedChild }
+            while let v = stack.popLast() {
+                if let textField = v as? NSTextField,
+                   textField.isEditable,
+                   !textField.isHiddenOrHasHiddenAncestor {
+                    let tfInWindow = textField.convert(textField.bounds, to: nil)
+                    if !tfInWindow.isEmpty,
+                       anchorInWindow.contains(CGPoint(x: tfInWindow.midX, y: tfInWindow.midY)) {
+                        return textField
+                    }
+                }
+                stack.append(contentsOf: v.subviews)
+            }
+            visitedChild = current
+            ancestor = current.superview
+        }
+        return nil
+    }
+}
+
+private struct MacSearchFieldFocusBridge: NSViewRepresentable {
+    let coordinator: MacSearchFieldFocusCoordinator
+    let isFocusPending: Bool
+    let focusRequestID: UInt64
+    let isStillPending: @MainActor () -> Bool
+    let onFocusSettled: @MainActor () -> Void
+    let onFocusCancelled: @MainActor () -> Void
+
+    func makeNSView(context: Context) -> MacSearchFieldFocusAnchorNSView {
+        let view = MacSearchFieldFocusAnchorNSView(frame: .zero)
+        view.coordinator = coordinator
+        view.isFocusPending = isFocusPending
+        view.focusRequestID = focusRequestID
+        view.isStillPending = isStillPending
+        view.onFocusSettled = onFocusSettled
+        view.onFocusCancelled = onFocusCancelled
+        return view
+    }
+
+    func updateNSView(_ nsView: MacSearchFieldFocusAnchorNSView, context: Context) {
+        nsView.coordinator = coordinator
+        nsView.isFocusPending = isFocusPending
+        nsView.focusRequestID = focusRequestID
+        nsView.isStillPending = isStillPending
+        nsView.onFocusSettled = onFocusSettled
+        nsView.onFocusCancelled = onFocusCancelled
+        if nsView.window != nil && isFocusPending {
+            nsView.scheduleSync()
+        }
+    }
+
+    static func dismantleNSView(_ nsView: MacSearchFieldFocusAnchorNSView, coordinator: ()) {
+        nsView.coordinator?.detach(anchor: nsView)
     }
 }
 #endif

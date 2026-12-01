@@ -3720,7 +3720,8 @@ struct CloudTuneCoreTests {
         _ = try await restartedStore.pruneToLimit(limitBytes: 8 * 1024 * 1024)
         #expect(await restartedStore.existingCachedFile(trackId: "keep-song") != nil)
 
-        // 6) Oversized video session detachReader immediately deletes 4 MiB block-*.bin files; prefetch marks session inactive on finish & reactivates on attachReader
+        // 6) Oversized video session detachReader keeps blocks warm during brief reconnect grace window (and reuses on re-attach),
+        // then deletes 4 MiB block-*.bin files & session dir once grace expires (or immediately on revokeAndCancelAll).
         let liveVidSession = try await MediaCacheSession(
             registration: StreamSourceRegistration(
                 accountHash: "acctVid2",
@@ -3739,18 +3740,25 @@ struct CloudTuneCoreTests {
             onEdgeURLResolved: nil,
             onStatusUpdate: nil,
             onWriteThroughCompleted: nil,
-            onEarlyMetadata: nil
+            onEarlyMetadata: nil,
+            oversizedIdleGraceDuration: .milliseconds(120)
         )
         liveVidSession.attachReader(initialOffset: 0)
         _ = try await liveVidSession.readThroughSession(at: 0, maxLength: 65_536, windowCapEnd: 65_536)
         #expect(liveVidSession.residentOversizedBlockCount >= 1)
         liveVidSession.detachReader()
-        #expect(liveVidSession.residentOversizedBlockCount == 0)
+        // Brief reconnect grace preserves blocks when reader immediately re-attaches
+        #expect(liveVidSession.residentOversizedBlockCount >= 1)
+        liveVidSession.attachReader(initialOffset: 0)
+        #expect(liveVidSession.residentOversizedBlockCount >= 1)
+        liveVidSession.detachReader()
         let liveVidDir = await restartedStore.sessionDirectoryURL(for: "live-big-vid")
         let vidPurgeDeadline = ContinuousClock.now + .seconds(5)
-        while FileManager.default.fileExists(atPath: liveVidDir.path) && ContinuousClock.now < vidPurgeDeadline {
-            try await Task.sleep(for: .milliseconds(10))
+        while (liveVidSession.residentOversizedBlockCount > 0 || FileManager.default.fileExists(atPath: liveVidDir.path))
+            && ContinuousClock.now < vidPurgeDeadline {
+            try await Task.sleep(for: .milliseconds(15))
         }
+        #expect(liveVidSession.residentOversizedBlockCount == 0)
         #expect(!FileManager.default.fileExists(atPath: liveVidDir.path))
         liveVidSession.revokeAndCancelAll()
 

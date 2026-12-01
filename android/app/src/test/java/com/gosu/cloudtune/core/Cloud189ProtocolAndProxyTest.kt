@@ -3555,7 +3555,8 @@ class Cloud189ProtocolAndProxyTest {
             restartedCm.pruneToLimit(8L * 1024 * 1024)
             org.junit.Assert.assertNotNull(restartedCm.existingCachedFile("keep-song"))
 
-            // 5) Oversized video detachReader purges blocks; prefetch deactivates on completion & reactivates on attachReader
+            // 5) Oversized video detachReader preserves blocks during brief reconnect grace window (reusable on re-attach),
+            // then purges blocks & session dir once grace expires; prefetch deactivates on completion & reactivates on attachReader
             MediaCacheSession(
                 StreamSourceRegistration(
                     accountHash = "acctVid2",
@@ -3569,15 +3570,26 @@ class Cloud189ProtocolAndProxyTest {
                 ),
                 restartedCm,
                 limiter,
-                chgOpener
+                chgOpener,
+                oversizedIdleGraceMs = 120L
             ).use { vidSess ->
                 vidSess.attachReader(0L)
                 val vbuf = ByteArray(65_536)
                 assertTrue(vidSess.readThroughSession(0L, vbuf, 0, vbuf.size, 65_536L) > 0)
                 assertTrue(vidSess.residentOversizedBlockCount >= 1)
                 vidSess.detachReader()
+                // Brief reconnect grace preserves blocks on immediate re-attach
+                assertTrue(vidSess.residentOversizedBlockCount >= 1)
+                vidSess.attachReader(0L)
+                assertTrue(vidSess.residentOversizedBlockCount >= 1)
+                vidSess.detachReader()
+                val liveVidDir = restartedCm.sessionDir("live-big-vid")
+                val deadlineNs = System.nanoTime() + 5_000_000_000L
+                while ((vidSess.residentOversizedBlockCount > 0 || liveVidDir.exists()) && System.nanoTime() < deadlineNs) {
+                    delay(15L)
+                }
                 assertEquals(0, vidSess.residentOversizedBlockCount)
-                assertFalse(restartedCm.sessionDir("live-big-vid").exists())
+                assertFalse(liveVidDir.exists())
             }
 
             val pfTotal = 28L * 1024 * 1024

@@ -9,7 +9,7 @@ import java.nio.file.StandardCopyOption
 import java.util.UUID
 
 object AtomicFileIO {
-    fun writeBytes(target: File, bytes: ByteArray) {
+    fun writeBytes(target: File, bytes: ByteArray, syncToDisk: Boolean = true) {
         if (target.isDirectory) {
             throw IOException("Target path is an existing directory: $target")
         }
@@ -18,7 +18,9 @@ object AtomicFileIO {
         try {
             FileOutputStream(tmp).use { out ->
                 out.write(bytes)
-                out.fd.sync()
+                if (syncToDisk) {
+                    out.fd.sync()
+                }
             }
             replaceAtomically(tmp, target)
         } finally {
@@ -28,8 +30,8 @@ object AtomicFileIO {
         }
     }
 
-    fun writeText(target: File, content: String) {
-        writeBytes(target, content.toByteArray(Charsets.UTF_8))
+    fun writeText(target: File, content: String, syncToDisk: Boolean = true) {
+        writeBytes(target, content.toByteArray(Charsets.UTF_8), syncToDisk = syncToDisk)
     }
 
     fun replaceAtomically(source: File, target: File) {

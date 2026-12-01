@@ -279,9 +279,14 @@ package struct ByteInterval: Codable, Equatable, Hashable, Sendable {
 
 package struct DisjointByteIntervals: Codable, Equatable, Sendable {
     package private(set) var intervals: [ByteInterval] = []
+    private var cachedTotalCoveredBytes: UInt64 = 0
 
     private enum CodingKeys: String, CodingKey {
         case intervals
+    }
+
+    package static func == (lhs: DisjointByteIntervals, rhs: DisjointByteIntervals) -> Bool {
+        lhs.intervals == rhs.intervals
     }
 
     package init(intervals: [ByteInterval] = []) {
@@ -315,7 +320,7 @@ package struct DisjointByteIntervals: Codable, Equatable, Sendable {
     }
 
     package var totalCoveredBytes: UInt64 {
-        intervals.reduce(0) { $0 + $1.length }
+        cachedTotalCoveredBytes
     }
 
     package mutating func insert(start: UInt64, length: UInt64) {
@@ -326,41 +331,99 @@ package struct DisjointByteIntervals: Codable, Equatable, Sendable {
 
     package mutating func insert(start: UInt64, endExclusive: UInt64) {
         guard endExclusive > start else { return }
-        var newStart = start
-        var newEnd = endExclusive
-        var merged: [ByteInterval] = []
-        merged.reserveCapacity(intervals.count + 1)
-        var inserted = false
+        let count = intervals.count
+        if count == 0 {
+            intervals.append(ByteInterval(start: start, endExclusive: endExclusive))
+            cachedTotalCoveredBytes = endExclusive - start
+            return
+        }
 
-        for cur in intervals {
-            if cur.endExclusive < newStart {
-                merged.append(cur)
-            } else if cur.start > newEnd {
-                if !inserted {
-                    merged.append(ByteInterval(start: newStart, endExclusive: newEnd))
-                    inserted = true
-                }
-                merged.append(cur)
+        // O(1) fast path for sequential appends / tail extensions (most common streaming/download case)
+        let lastIdx = count - 1
+        let last = intervals[lastIdx]
+        if start > last.endExclusive {
+            intervals.append(ByteInterval(start: start, endExclusive: endExclusive))
+            cachedTotalCoveredBytes &+= (endExclusive - start)
+            return
+        }
+        if start >= last.start {
+            if endExclusive <= last.endExclusive {
+                return
+            }
+            let added = endExclusive - last.endExclusive
+            intervals[lastIdx].endExclusive = endExclusive
+            cachedTotalCoveredBytes &+= added
+            return
+        }
+
+        // Binary search for first index where intervals[idx].endExclusive >= start
+        var lo = 0
+        var hi = count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if intervals[mid].endExclusive < start {
+                lo = mid + 1
             } else {
-                newStart = min(newStart, cur.start)
-                newEnd = max(newEnd, cur.endExclusive)
+                hi = mid
             }
         }
-        if !inserted {
-            merged.append(ByteInterval(start: newStart, endExclusive: newEnd))
+
+        // Fast-path: strictly before intervals[lo] with no overlap/touch
+        if lo < count && endExclusive < intervals[lo].start {
+            intervals.insert(ByteInterval(start: start, endExclusive: endExclusive), at: lo)
+            cachedTotalCoveredBytes &+= (endExclusive - start)
+            return
         }
-        intervals = merged
+
+        var newStart = start
+        var newEnd = endExclusive
+        var mergeEnd = lo
+        var removedBytes: UInt64 = 0
+        while mergeEnd < count && intervals[mergeEnd].start <= newEnd {
+            let cur = intervals[mergeEnd]
+            if cur.start < newStart { newStart = cur.start }
+            if cur.endExclusive > newEnd { newEnd = cur.endExclusive }
+            removedBytes &+= cur.length
+            mergeEnd += 1
+        }
+
+        let merged = ByteInterval(start: newStart, endExclusive: newEnd)
+        if mergeEnd == lo + 1 {
+            intervals[lo] = merged
+        } else {
+            intervals.replaceSubrange(lo..<mergeEnd, with: CollectionOfOne(merged))
+        }
+        cachedTotalCoveredBytes = cachedTotalCoveredBytes &- removedBytes &+ merged.length
     }
 
     package mutating func clamp(to totalSize: UInt64) {
         guard totalSize > 0 else {
             intervals.removeAll()
+            cachedTotalCoveredBytes = 0
             return
         }
-        intervals = intervals.compactMap { span in
-            guard span.start < totalSize else { return nil }
-            let clampedEnd = min(span.endExclusive, totalSize)
-            return clampedEnd > span.start ? ByteInterval(start: span.start, endExclusive: clampedEnd) : nil
+        guard let last = intervals.last, last.endExclusive > totalSize else { return }
+        // Binary search for first interval with start >= totalSize
+        var lo = 0
+        var hi = intervals.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if intervals[mid].start < totalSize {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo < intervals.count {
+            for idx in lo..<intervals.count {
+                cachedTotalCoveredBytes &-= intervals[idx].length
+            }
+            intervals.removeSubrange(lo..<intervals.count)
+        }
+        if let tailIdx = intervals.indices.last, intervals[tailIdx].endExclusive > totalSize {
+            let trim = intervals[tailIdx].endExclusive - totalSize
+            intervals[tailIdx].endExclusive = totalSize
+            cachedTotalCoveredBytes &-= trim
         }
     }
 
@@ -368,7 +431,7 @@ package struct DisjointByteIntervals: Codable, Equatable, Sendable {
         var low = 0
         var high = intervals.count - 1
         while low <= high {
-            let mid = (low + high) / 2
+            let mid = (low + high) >> 1
             let cur = intervals[mid]
             if offset < cur.start {
                 if mid == 0 { break }
@@ -395,14 +458,29 @@ package struct DisjointByteIntervals: Codable, Equatable, Sendable {
         guard endExclusive > start else { return [] }
         var cursor = start
         var missing: [ByteInterval] = []
-        for span in intervals {
-            if span.endExclusive <= cursor { continue }
+        // Binary search for first interval with endExclusive > start
+        var lo = 0
+        var hi = intervals.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if intervals[mid].endExclusive <= start {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        var idx = lo
+        while idx < intervals.count {
+            let span = intervals[idx]
             if span.start >= endExclusive { break }
             if span.start > cursor {
                 missing.append(ByteInterval(start: cursor, endExclusive: min(span.start, endExclusive)))
             }
-            cursor = max(cursor, span.endExclusive)
+            if span.endExclusive > cursor {
+                cursor = span.endExclusive
+            }
             if cursor >= endExclusive { break }
+            idx += 1
         }
         if cursor < endExclusive {
             missing.append(ByteInterval(start: cursor, endExclusive: endExclusive))

@@ -23,7 +23,7 @@ package actor CacheStore {
     }
 
     private static let flushDirtyThreshold = 16
-    private static let flushInterval: Duration = .seconds(5)
+    private static let flushInterval: Duration = .seconds(30)
     package static let sessionsSubdirectoryName = ".sessions"
 
     package nonisolated let cacheDirectory: URL
@@ -51,14 +51,26 @@ package actor CacheStore {
         if indexExistsOnDisk,
            let data = try? Data(contentsOf: resolvedIndexURL),
            let decoded = try? JSONDecoder().decode([String: CacheEntry].self, from: data) {
+            // Batch-read directory file sizes once instead of N individual stat() syscalls
+            var diskSizesByName: [String: UInt64] = [:]
+            if let urls = try? fm.contentsOfDirectory(
+                at: cacheDirectory,
+                includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                options: []
+            ) {
+                for url in urls {
+                    if let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                       vals.isRegularFile == true,
+                       let sz = vals.fileSize, sz > 0 {
+                        diskSizesByName[url.lastPathComponent] = UInt64(sz)
+                    }
+                }
+            }
             var verified: [String: CacheEntry] = [:]
+            verified.reserveCapacity(decoded.count)
             var sum: UInt64 = 0
             for (trackId, var entry) in decoded {
-                let fileURL = cacheDirectory.appendingPathComponent(entry.fileName)
-                if let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
-                   let sizeNum = attrs[.size] as? NSNumber,
-                   sizeNum.uint64Value > 0 {
-                    let diskSize = sizeNum.uint64Value
+                if let diskSize = diskSizesByName[entry.fileName], diskSize > 0 {
                     if entry.sizeBytes != diskSize {
                         entry.sizeBytes = diskSize
                         shouldPersistRepairedIndex = true
@@ -95,7 +107,11 @@ package actor CacheStore {
         self.sessionQuotaBytes = loadedSessions.quotaBytes
 
         if shouldPersistRepairedIndex {
-            try? Self.writeIndex(self.entries, to: resolvedIndexURL)
+            do {
+                try Self.writeIndex(self.entries, to: resolvedIndexURL)
+            } catch {
+                CoreDiagLog.ioWarning("CacheStore.writeRepairedIndex", error: error)
+            }
         }
     }
 
@@ -116,7 +132,11 @@ package actor CacheStore {
               fileSize.uint64Value > 0 else {
             entries.removeValue(forKey: trackId)
             totalBytes = totalBytes >= entry.sizeBytes ? (totalBytes - entry.sizeBytes) : 0
-            try? flushIndexNow()
+            do {
+                try flushIndexNow()
+            } catch {
+                CoreDiagLog.ioWarning("CacheStore.flushIndexOnMissingFile", error: error)
+            }
             return nil
         }
         let diskSize = fileSize.uint64Value
@@ -131,7 +151,11 @@ package actor CacheStore {
         let now = ContinuousClock.now
         if dirtyAccessCount >= Self.flushDirtyThreshold
             || lastIndexFlushTime.duration(to: now) >= Self.flushInterval {
-            try? flushIndexNow(at: now)
+            do {
+                try flushIndexNow(at: now)
+            } catch {
+                CoreDiagLog.ioWarning("CacheStore.flushIndexOnLRU", error: error)
+            }
         }
         return path
     }
@@ -303,9 +327,17 @@ package actor CacheStore {
         }
         let outcome = evictIfNeededInternal(limitBytes: limitBytes, extraProtected: [trackId])
         if outcome.didEvictCompletedEntries {
-            try? flushIndexNow()
+            flushIndexBestEffort(context: "CacheStore.reserveSessionQuota")
         }
         return outcome.usageBytes
+    }
+
+    private func flushIndexBestEffort(context: String) {
+        do {
+            try flushIndexNow()
+        } catch {
+            CoreDiagLog.ioWarning(context, error: error)
+        }
     }
 
     package func syncSessionQuotaReset(
@@ -332,7 +364,7 @@ package actor CacheStore {
         sessionLedger[trackId] = existing
         let outcome = evictIfNeededInternal(limitBytes: limitBytes, extraProtected: [trackId])
         if outcome.didEvictCompletedEntries {
-            try? flushIndexNow()
+            flushIndexBestEffort(context: "CacheStore.syncSessionQuotaReset")
         }
     }
 

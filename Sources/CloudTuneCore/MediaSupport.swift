@@ -83,8 +83,88 @@ package enum QRCodeGenerator {
 }
 
 package enum AudioMetadataReader {
+    private static let initialPrefixReadBytes = 64 * 1024
     private static let richPrefixReadCapBytes = 4 * 1024 * 1024
     private static let trailingMoovMaxBytes = 16 * 1024 * 1024
+
+    /// Inspects the first bytes (typically 64 KiB) to determine the exact prefix length needed
+    /// to cover audio metadata headers (ID3v2 / FLAC metadata blocks / front-moov MP4 / WAV).
+    /// Returns `nil` when container header length cannot be determined from the prefix.
+    /// Returns `0` when the container clearly places metadata at EOF (e.g. MP4 `mdat` before `moov`),
+    /// signalling that reading more prefix bytes will not yield further header metadata.
+    package static func estimateMetadataPrefixEnd(from prefix: Data, maxCap: Int = richPrefixReadCapBytes) -> Int? {
+        let count = prefix.count
+        guard count >= 12 else { return nil }
+        return prefix.withUnsafeBytes { rawBuf -> Int? in
+            let b = rawBuf.bindMemory(to: UInt8.self)
+            // 1. ID3v2 header
+            if b[0] == 0x49 && b[1] == 0x44 && b[2] == 0x33 { // "ID3"
+                let flags = b[5]
+                let syncsafe = (Int(b[6] & 0x7F) << 21)
+                    | (Int(b[7] & 0x7F) << 14)
+                    | (Int(b[8] & 0x7F) << 7)
+                    | Int(b[9] & 0x7F)
+                let footer = (flags & 0x10) != 0 ? 10 : 0
+                let id3End = 10 + syncsafe + footer
+                // Include a small 8 KiB margin after ID3 for MP3 frame / FLAC STREAMINFO
+                return min(maxCap, id3End + 8192)
+            }
+            // 2. FLAC metadata block chain
+            if b[0] == 0x66 && b[1] == 0x4C && b[2] == 0x61 && b[3] == 0x43 { // "fLaC"
+                var pos = 4
+                while pos + 4 <= count {
+                    let headerByte = b[pos]
+                    let isLast = (headerByte & 0x80) != 0
+                    let blockLen = (Int(b[pos + 1]) << 16) | (Int(b[pos + 2]) << 8) | Int(b[pos + 3])
+                    let nextPos = pos + 4 + blockLen
+                    if isLast {
+                        return min(maxCap, nextPos)
+                    }
+                    if nextPos > count {
+                        // Exact end of this metadata block is known even though not yet buffered
+                        return min(maxCap, nextPos + 4096)
+                    }
+                    pos = nextPos
+                }
+                return nil
+            }
+            // 3. MP4 / M4A box header walk
+            if b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 { // "ftyp"
+                var pos = 0
+                while pos + 8 <= count {
+                    let sz32 = (UInt64(b[pos]) << 24) | (UInt64(b[pos + 1]) << 16) | (UInt64(b[pos + 2]) << 8) | UInt64(b[pos + 3])
+                    let type0 = b[pos + 4], type1 = b[pos + 5], type2 = b[pos + 6], type3 = b[pos + 7]
+                    var boxSize = sz32
+                    if boxSize == 1 {
+                        guard pos + 16 <= count else { return nil }
+                        boxSize = 0
+                        for i in 0..<8 { boxSize = (boxSize << 8) | UInt64(b[pos + 8 + i]) }
+                    }
+                    if boxSize < 8 { break }
+                    let isMoov = (type0 == 0x6D && type1 == 0x6F && type2 == 0x6F && type3 == 0x76)
+                    let isMdat = (type0 == 0x6D && type1 == 0x64 && type2 == 0x61 && type3 == 0x74)
+                    if isMoov {
+                        let endPos = UInt64(pos) + boxSize
+                        return Int(min(UInt64(maxCap), endPos))
+                    }
+                    if isMdat {
+                        // Trailing moov — no point reading further prefix bytes
+                        return 0
+                    }
+                    if UInt64(pos) + boxSize > UInt64(count) {
+                        return nil
+                    }
+                    pos += Int(boxSize)
+                }
+                return nil
+            }
+            // 4. RIFF / WAV
+            if b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 { // "RIFF"
+                return min(count, initialPrefixReadBytes)
+            }
+            return nil
+        }
+    }
 
     package static func formatSampleRateKHz(_ hz: Int) -> String {
         guard hz > 0 else { return "" }
@@ -126,13 +206,45 @@ package enum AudioMetadataReader {
                 defer { try? fh.close() }
                 let totalSize = (try? fh.seekToEnd()) ?? 0
                 try? fh.seek(toOffset: 0)
-                let toRead = Int(min(totalSize, UInt64(richPrefixReadCapBytes)))
-                if toRead > 0, let prefix = try? fh.read(upToCount: toRead), !prefix.isEmpty {
+                let firstReadLen = Int(min(totalSize, UInt64(initialPrefixReadBytes)))
+                if firstReadLen > 0, var prefix = try? fh.read(upToCount: firstReadLen), !prefix.isEmpty {
+                    let desiredTotal: Int = {
+                        if let estimated = estimateMetadataPrefixEnd(from: prefix, maxCap: richPrefixReadCapBytes) {
+                            if estimated == 0 {
+                                return prefix.count
+                            }
+                            return Int(min(totalSize, UInt64(max(prefix.count, estimated))))
+                        }
+                        // Unknown container header size: expand conservatively up to 256 KiB first
+                        return Int(min(totalSize, UInt64(256 * 1024)))
+                    }()
+                    if desiredTotal > prefix.count,
+                       let extra = try? fh.read(upToCount: desiredTotal - prefix.count),
+                       !extra.isEmpty {
+                        prefix.append(extra)
+                    }
                     parsed = parsePrefixData(
                         prefix,
                         fileName: fileURL.lastPathComponent,
                         maxArtworkPixelSize: maxArtworkPixelSize
                     )
+                    // If FLAC/ID3 still lacks artwork or title because a larger header extended past initial estimate, expand once up to cap
+                    if totalSize > UInt64(prefix.count),
+                       prefix.count < richPrefixReadCapBytes,
+                       !isMP4Signature(prefix),
+                       (parsed.artworkData == nil || parsed.qualityBadge == nil),
+                       let refinedEnd = estimateMetadataPrefixEnd(from: prefix, maxCap: richPrefixReadCapBytes),
+                       refinedEnd > prefix.count {
+                        let extraCap = Int(min(totalSize, UInt64(refinedEnd))) - prefix.count
+                        if extraCap > 0, let more = try? fh.read(upToCount: extraCap), !more.isEmpty {
+                            prefix.append(more)
+                            parsed = parsePrefixData(
+                                prefix,
+                                fileName: fileURL.lastPathComponent,
+                                maxArtworkPixelSize: maxArtworkPixelSize
+                            )
+                        }
+                    }
                     if totalSize > UInt64(prefix.count),
                        isMP4Signature(prefix),
                        (parsed.qualityBadge == nil || parsed.title == nil || parsed.artworkData == nil || parsed.durationSeconds == nil),

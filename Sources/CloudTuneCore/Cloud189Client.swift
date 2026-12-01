@@ -83,7 +83,7 @@ private final class PerRequestRedirectGuard: NSObject, URLSessionTaskDelegate, @
         }
 
         var sanitized = request
-        for sensitiveHeader in ["SessionKey", "Signature", "Authorization", "Cookie", "Reqid", "lt"] {
+        for sensitiveHeader in CloudHTTPHeaders.sensitiveAuthHeaders {
             sanitized.setValue(nil, forHTTPHeaderField: sensitiveHeader)
         }
         if [301, 302, 303].contains(response.statusCode) {

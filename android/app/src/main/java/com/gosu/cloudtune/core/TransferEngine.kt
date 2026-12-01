@@ -77,6 +77,7 @@ private class PositionedStagingFile(
     private val channel: FileChannel
     private val completed: DisjointByteIntervals
     private var dirtyBytesSincePersist: Long = 0L
+    private var lastSidecarPersistNs: Long = System.nanoTime()
     private var mutationSeq: Long = 0L
     private var persistedSeq: Long = 0L
     private var closed = false
@@ -114,8 +115,20 @@ private class PositionedStagingFile(
                 dirtyBytesSincePersist = 0L
                 mutationSeq to completed.intervals
             }
-            if (runCatching { TransferIntervalCodec.writeToFile(sidecar, snapshot) }.isSuccess) {
-                persistedSeq = seq
+            val writeResult = runCatching { TransferIntervalCodec.writeToFile(sidecar, snapshot) }
+            if (writeResult.isSuccess) {
+                synchronized(lock) {
+                    if (seq > persistedSeq) persistedSeq = seq
+                    lastSidecarPersistNs = System.nanoTime()
+                }
+            } else {
+                val err = writeResult.exceptionOrNull()
+                runCatching {
+                    android.util.Log.w(
+                        "CloudTuneCore",
+                        "PositionedStagingFile.persistSidecar failed: ${err?.javaClass?.simpleName}"
+                    )
+                }
             }
         }
     }
@@ -135,8 +148,10 @@ private class PositionedStagingFile(
             completed.insertLength(filePosition, length.toLong())
             mutationSeq += 1L
             dirtyBytesSincePersist += length.toLong()
-            if (sidecarFile != null && (wasEmpty || dirtyBytesSincePersist >= 32_768L)) {
+            val nowNs = System.nanoTime()
+            if (sidecarFile != null && (wasEmpty || (dirtyBytesSincePersist >= SIDECAR_FLUSH_MIN_BYTES && (nowNs - lastSidecarPersistNs) >= SIDECAR_FLUSH_MIN_INTERVAL_NS))) {
                 dirtyBytesSincePersist = 0L
+                lastSidecarPersistNs = nowNs
                 shouldPersist = true
             }
         }
@@ -154,6 +169,7 @@ private class PositionedStagingFile(
             if (closed) return
             closed = true
             dirtyBytesSincePersist = 0L
+            persistedSeq = mutationSeq
         }
         try {
             if (expectedTotalBytes != null && expectedTotalBytes > 0L) {
@@ -177,6 +193,11 @@ private class PositionedStagingFile(
         persistLatestSidecar()
         runCatching { channel.close() }
         runCatching { raf.close() }
+    }
+
+    private companion object {
+        const val SIDECAR_FLUSH_MIN_BYTES = 1_572_864L
+        const val SIDECAR_FLUSH_MIN_INTERVAL_NS = 2_500_000_000L
     }
 }
 
@@ -206,7 +227,7 @@ private object TransferIntervalCodec {
     }
 
     fun writeToFile(file: File, intervals: List<ByteInterval>) {
-        AtomicFileIO.writeText(file, toJsonArray(intervals).toString())
+        AtomicFileIO.writeText(file, toJsonArray(intervals).toString(), syncToDisk = false)
     }
 
     fun readFromFile(file: File): List<ByteInterval> {

@@ -140,8 +140,7 @@ package enum Cloud189Protocol {
     private static let ltRegex = try! NSRegularExpression(pattern: #"\blt\s*=\s*["']([^"']+)["']"#)
     private static let paramIdRegex = try! NSRegularExpression(pattern: #"\bparamId\s*=\s*["']([^"']+)["']"#)
     private static let reqIdRegex = try! NSRegularExpression(pattern: #"\breqId\s*=\s*["']([^"']+)["']"#)
-    private static let xmlRegexLock = NSLock()
-    nonisolated(unsafe) private static var xmlTagRegexCache: [String: NSRegularExpression] = {
+    private static let xmlTagRegexes: [String: NSRegularExpression] = {
         var dict: [String: NSRegularExpression] = [:]
         for tag in ["loginName", "userAccount", "userId", "sessionKey", "sessionSecret"] {
             let escaped = NSRegularExpression.escapedPattern(for: tag)
@@ -822,23 +821,8 @@ package enum Cloud189Protocol {
             .replacingOccurrences(of: "\u{feff}", with: "")
     }
 
-    private static func xmlTagRegex(for tag: String) -> NSRegularExpression? {
-        xmlRegexLock.withLock {
-            if let cached = xmlTagRegexCache[tag] {
-                return cached
-            }
-            let escaped = NSRegularExpression.escapedPattern(for: tag)
-            let pattern = "<\(escaped)>\\s*(?:<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>|([^<]*))\\s*</\(escaped)>"
-            guard let compiled = try? NSRegularExpression(pattern: pattern) else {
-                return nil
-            }
-            xmlTagRegexCache[tag] = compiled
-            return compiled
-        }
-    }
-
     private static func extractXMLTag(_ tag: String, in xml: String) -> String? {
-        guard let regex = xmlTagRegex(for: tag),
+        guard let regex = xmlTagRegexes[tag],
               let match = regex.firstMatch(in: xml, range: NSRange(xml.startIndex..<xml.endIndex, in: xml)) else {
             return nil
         }

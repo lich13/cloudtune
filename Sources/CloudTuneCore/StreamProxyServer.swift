@@ -384,7 +384,7 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         let delegateQueue = OperationQueue()
         delegateQueue.name = "com.gosu.cloudtune.upstream.shard.\(shardIndex)"
         delegateQueue.qualityOfService = .userInitiated
-        delegateQueue.maxConcurrentOperationCount = OperationQueue.defaultMaxConcurrentOperationCount
+        delegateQueue.maxConcurrentOperationCount = 1
         let created = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
         _session = created
         return created
@@ -472,7 +472,7 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         redirected.url = normalizedTarget
         if let prevURL = response.url ?? task.originalRequest?.url,
            !Cloud189Protocol.isSameOrigin(prevURL, normalizedTarget) {
-            for sensitiveHeader in ["SessionKey", "Signature", "Authorization", "Cookie", "Reqid", "lt"] {
+            for sensitiveHeader in CloudHTTPHeaders.sensitiveAuthHeaders {
                 redirected.setValue(nil, forHTTPHeaderField: sensitiveHeader)
             }
         }
@@ -521,7 +521,7 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
 }
 
 private final class UpstreamSessionPool: @unchecked Sendable {
-    static let shared = UpstreamSessionPool(shardCount: 8)
+    static let shared = UpstreamSessionPool(shardCount: 4)
 
     private let lock = NSLock()
     private var nextShardCursor: UInt64 = 0
@@ -536,8 +536,20 @@ private final class UpstreamSessionPool: @unchecked Sendable {
         }
     }
 
-    func selectShard() -> UpstreamSessionShard {
-        lock.withLock {
+    func selectShard(for url: URL? = nil) -> UpstreamSessionShard {
+        if let host = url?.host?.lowercased(), !host.isEmpty {
+            let port = url?.port ?? (url?.scheme?.lowercased() == "http" ? 80 : 443)
+            // Deterministic FNV-1a host-affinity hash so requests to the same CDN edge share HTTP/2 & TLS sessions
+            var h: UInt64 = 14_695_981_039_346_656_037
+            for b in host.utf8 {
+                h ^= UInt64(b)
+                h &*= 1_099_511_628_211
+            }
+            h ^= UInt64(port)
+            h &*= 1_099_511_628_211
+            return shards[Int(h % UInt64(shards.count))]
+        }
+        return lock.withLock {
             let idx = Int(nextShardCursor % UInt64(shards.count))
             nextShardCursor &+= 1
             return shards[idx]
@@ -576,8 +588,8 @@ package struct URLSessionUpstreamStreamFetcher: UpstreamStreamFetcher {
     package let lowWaterMarkBytes: Int
 
     package init(
-        highWaterMarkBytes: Int = 2 * 1024 * 1024,
-        lowWaterMarkBytes: Int = 512 * 1024
+        highWaterMarkBytes: Int = 512 * 1024,
+        lowWaterMarkBytes: Int = 128 * 1024
     ) {
         self.highWaterMarkBytes = highWaterMarkBytes
         self.lowWaterMarkBytes = lowWaterMarkBytes
@@ -588,7 +600,7 @@ package struct URLSessionUpstreamStreamFetcher: UpstreamStreamFetcher {
     }
 
     package func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
-        try await UpstreamSessionPool.shared.selectShard().openUpstream(
+        try await UpstreamSessionPool.shared.selectShard(for: url).openUpstream(
             url: url,
             rangeHeader: rangeHeader,
             highWaterMarkBytes: highWaterMarkBytes,
@@ -604,7 +616,7 @@ private final class ActiveStreamConnection: @unchecked Sendable {
     private let lock = NSLock()
     private var fd: Int32
     private var revoked = false
-    private var streamTask: Task<Void, Never>?
+    private var cancelHandler: (@Sendable () -> Void)?
 
     init(fd: Int32, accountHash: String, token: String) {
         self.fd = fd
@@ -616,25 +628,27 @@ private final class ActiveStreamConnection: @unchecked Sendable {
         lock.withLock { revoked }
     }
 
-    func attachTask(_ task: Task<Void, Never>) {
+    func attachCancelHandler(_ handler: @escaping @Sendable () -> Void) {
         let cancelImmediately = lock.withLock { () -> Bool in
-            self.streamTask = task
+            self.cancelHandler = handler
             return revoked
         }
         if cancelImmediately {
-            task.cancel()
+            handler()
         }
     }
 
     func revokeAndShutdownSocket() {
-        let (activeFD, task) = lock.withLock { () -> (Int32, Task<Void, Never>?) in
+        let (activeFD, handler) = lock.withLock { () -> (Int32, (@Sendable () -> Void)?) in
             revoked = true
-            return (fd, streamTask)
+            let h = cancelHandler
+            cancelHandler = nil
+            return (fd, h)
         }
         if activeFD >= 0 {
             _ = Darwin.shutdown(activeFD, SHUT_RDWR)
         }
-        task?.cancel()
+        handler?()
     }
 
     func closeOnce() {
@@ -810,23 +824,19 @@ package actor StreamProxyServer {
                 }
                 let cFlags = Darwin.fcntl(clientFD, F_GETFL, 0)
                 if cFlags >= 0 {
-                    _ = Darwin.fcntl(clientFD, F_SETFL, cFlags & ~O_NONBLOCK)
+                    _ = Darwin.fcntl(clientFD, F_SETFL, cFlags | O_NONBLOCK)
                 }
                 var noSigPipe: Int32 = 1
                 _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
                 var noDelay: Int32 = 1
                 _ = Darwin.setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
-                var headerRecvTimeout = timeval(tv_sec: 15, tv_usec: 0)
-                _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &headerRecvTimeout, socklen_t(MemoryLayout<timeval>.size))
 
                 guard let strongSelf = self else {
                     Darwin.close(clientFD)
                     continue
                 }
-                ioQ.async {
-                    Task {
-                        await strongSelf.runClientKeepAliveLoop(clientFD)
-                    }
+                Task {
+                    await strongSelf.runClientKeepAliveLoop(clientFD)
                 }
             }
         }
@@ -1168,12 +1178,115 @@ package actor StreamProxyServer {
         return false
     }
 
-    private nonisolated func writeSocketAsync(_ fd: Int32, _ data: Data) async -> Bool {
-        await withCheckedContinuation { continuation in
-            clientIOQueue.async {
-                continuation.resume(returning: Self.writeAll(fd, data))
+    private nonisolated func awaitSocketReady(
+        fd: Int32,
+        isWrite: Bool,
+        timeoutSeconds: Int
+    ) async -> Bool {
+        guard fd >= 0, !Task.isCancelled else { return false }
+        final class Gate: @unchecked Sendable {
+            let lock = NSLock()
+            var resumed = false
+            var continuation: CheckedContinuation<Bool, Never>?
+            var cancelSources: (() -> Void)?
+
+            func finish(_ ready: Bool) {
+                let (cont, cancelFn) = lock.withLock { () -> (CheckedContinuation<Bool, Never>?, (() -> Void)?) in
+                    guard !resumed else { return (nil, nil) }
+                    resumed = true
+                    let c = continuation
+                    continuation = nil
+                    let fn = cancelSources
+                    cancelSources = nil
+                    return (c, fn)
+                }
+                cancelFn?()
+                cont?.resume(returning: ready)
             }
         }
+        let gate = Gate()
+        let queue = clientIOQueue
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                let earlyCancel = gate.lock.withLock { () -> Bool in
+                    if gate.resumed || Task.isCancelled {
+                        gate.resumed = true
+                        return true
+                    }
+                    gate.continuation = cont
+                    return false
+                }
+                if earlyCancel {
+                    cont.resume(returning: false)
+                    return
+                }
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                timer.schedule(deadline: .now() + .seconds(timeoutSeconds))
+                timer.setEventHandler {
+                    gate.finish(false)
+                }
+                let cancelBoth: () -> Void
+                if isWrite {
+                    let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+                    ws.setEventHandler { gate.finish(true) }
+                    ws.resume()
+                    timer.resume()
+                    cancelBoth = {
+                        timer.cancel()
+                        ws.cancel()
+                    }
+                } else {
+                    let rs = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+                    rs.setEventHandler { gate.finish(true) }
+                    rs.resume()
+                    timer.resume()
+                    cancelBoth = {
+                        timer.cancel()
+                        rs.cancel()
+                    }
+                }
+                let needsImmediateCancel = gate.lock.withLock { () -> Bool in
+                    if gate.resumed {
+                        return true
+                    }
+                    gate.cancelSources = cancelBoth
+                    return false
+                }
+                if needsImmediateCancel {
+                    cancelBoth()
+                }
+            }
+        } onCancel: {
+            gate.finish(false)
+        }
+    }
+
+    private nonisolated func writeSocketAsync(_ fd: Int32, _ data: Data) async -> Bool {
+        guard !data.isEmpty else { return true }
+        var offset = 0
+        let total = data.count
+        while offset < total {
+            if Task.isCancelled { return false }
+            let sendResult: (sent: Int, err: Int32) = data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return (total - offset, 0) }
+                let n = Darwin.send(fd, base.advanced(by: offset), total - offset, 0)
+                return (n, n < 0 ? errno : 0)
+            }
+            if sendResult.sent > 0 {
+                offset += sendResult.sent
+                continue
+            }
+            if sendResult.sent < 0 && sendResult.err == EINTR {
+                continue
+            }
+            if sendResult.sent < 0 && (sendResult.err == EAGAIN || sendResult.err == EWOULDBLOCK) {
+                let ready = await awaitSocketReady(fd: fd, isWrite: true, timeoutSeconds: 30)
+                if !ready { return false }
+                continue
+            }
+            return false
+        }
+        return true
     }
 
     private nonisolated func publishStreamStatus(
@@ -1205,14 +1318,10 @@ package actor StreamProxyServer {
     private nonisolated func runClientKeepAliveLoop(_ clientFD: Int32) async {
         var carryover = Data()
         while !Task.isCancelled {
-            var headerRecvTimeout = timeval(tv_sec: 15, tv_usec: 0)
-            _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &headerRecvTimeout, socklen_t(MemoryLayout<timeval>.size))
             guard let req = await readHTTPRequestAsync(clientFD, carryover: &carryover) else {
                 Darwin.close(clientFD)
                 return
             }
-            var clearRecvTimeout = timeval(tv_sec: 0, tv_usec: 0)
-            _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &clearRecvTimeout, socklen_t(MemoryLayout<timeval>.size))
 
             let parts = req.path.split(separator: "/")
             guard parts.count >= 2, parts[0] == "stream" else {
@@ -1237,7 +1346,7 @@ package actor StreamProxyServer {
                     req: req
                 )
             }
-            conn.attachTask( Task { _ = await worker.value } )
+            conn.attachCancelHandler { worker.cancel() }
             let canKeepAlive = await worker.value
             unregisterConnection(id: conn.id)
             await evictInactiveSourcesIfNeeded(preservingToken: nil)
@@ -1253,23 +1362,37 @@ package actor StreamProxyServer {
         _ fd: Int32,
         carryover: inout Data
     ) async -> (method: String, path: String, headers: [String: String])? {
-        let initialData = carryover
-        let result: ((method: String, path: String, headers: [String: String]), Data)? = await withCheckedContinuation { cont in
-            clientIOQueue.async {
-                var buf = initialData
-                if let parsed = Self.readHTTPRequest(from: fd, buffer: &buf) {
-                    cont.resume(returning: (parsed, buf))
-                } else {
-                    cont.resume(returning: nil)
-                }
+        let terminator = Data("\r\n\r\n".utf8)
+        var recvScratch = [UInt8](repeating: 0, count: 4096)
+        while carryover.range(of: terminator) == nil && carryover.count < 16_384 {
+            if Task.isCancelled {
+                carryover.removeAll(keepingCapacity: false)
+                return nil
             }
+            let n = Darwin.recv(fd, &recvScratch, recvScratch.count, 0)
+            if n > 0 {
+                carryover.append(recvScratch, count: n)
+                continue
+            }
+            if n < 0 && errno == EINTR {
+                continue
+            }
+            if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                let ready = await awaitSocketReady(fd: fd, isWrite: false, timeoutSeconds: 15)
+                if !ready {
+                    carryover.removeAll(keepingCapacity: false)
+                    return nil
+                }
+                continue
+            }
+            // EOF (n == 0) or socket error
+            break
         }
-        guard let (req, leftover) = result else {
+        guard let parsed = Self.parseHTTPRequestBuffer(&carryover, terminator: terminator) else {
             carryover.removeAll(keepingCapacity: false)
             return nil
         }
-        carryover = leftover
-        return req
+        return parsed
     }
 
     private nonisolated func serveFromLocalCacheIfAvailable(
@@ -1800,8 +1923,7 @@ package actor StreamProxyServer {
                         }
                         let chunkLen = UInt64(slice.count)
                         let isFinalChunk = expectedResponseBytes.map { delivered + chunkLen >= $0 } ?? false
-                        if !conn.isRevoked,
-                           await isSourceStillRegistered(token: source.token, registrationID: source.registrationID, accountHash: source.accountHash) {
+                        if !conn.isRevoked {
                             if isTinyProbe {
                                 // Tiny 2-byte probe records metadata without triggering early audio parse
                                 directEpoch = try? session.applyUpstreamMetadata(
@@ -1810,7 +1932,11 @@ package actor StreamProxyServer {
                                     validator: opened.validator
                                 )
                             } else if let directEpoch {
-                                try? session.recordDirectStreamChunk(slice, at: resolvedStart + delivered, expectedEpoch: directEpoch)
+                                do {
+                                    try session.recordDirectStreamChunk(slice, at: resolvedStart + delivered, expectedEpoch: directEpoch)
+                                } catch {
+                                    CoreDiagLog.ioWarning("StreamProxyServer.recordDirectStreamChunk", error: error)
+                                }
                                 if isFinalChunk && resolvedStart == 0 {
                                     await session.flushPendingEarlyMetadata(forceFinal: true)
                                 }
@@ -1978,17 +2104,10 @@ package actor StreamProxyServer {
         return initial
     }
 
-    private nonisolated static func readHTTPRequest(
-        from fd: Int32,
-        buffer: inout Data
+    private nonisolated static func parseHTTPRequestBuffer(
+        _ buffer: inout Data,
+        terminator: Data
     ) -> (method: String, path: String, headers: [String: String])? {
-        let terminator = Data("\r\n\r\n".utf8)
-        var recvScratch = [UInt8](repeating: 0, count: 4096)
-        while buffer.range(of: terminator) == nil && buffer.count < 16_384 {
-            let n = Darwin.recv(fd, &recvScratch, recvScratch.count, 0)
-            if n <= 0 { break }
-            buffer.append(recvScratch, count: n)
-        }
         guard let termRange = buffer.range(of: terminator) else {
             return nil
         }
@@ -2014,22 +2133,5 @@ package actor StreamProxyServer {
         }
         let rawPath = String(reqParts[1]).split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
         return (String(reqParts[0]), rawPath, headers)
-    }
-
-    @discardableResult
-    private nonisolated static func writeAll(_ fd: Int32, _ data: Data) -> Bool {
-        data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return true }
-            var offset = 0
-            while offset < rawBuf.count {
-                let sent = Darwin.send(fd, base.advanced(by: offset), rawBuf.count - offset, 0)
-                if sent <= 0 {
-                    if sent < 0 && errno == EINTR { continue }
-                    return false
-                }
-                offset += sent
-            }
-            return true
-        }
     }
 }

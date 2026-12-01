@@ -98,16 +98,44 @@ package struct StagedDownloadManifest: Codable, Equatable, Sendable {
     }
 }
 
+private final class TaskScopedURLBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentURL: URL
+
+    init(_ initial: URL) {
+        self.currentURL = initial
+    }
+
+    func get() -> URL {
+        lock.withLock { currentURL }
+    }
+
+    func updateIfMatching(_ expectedOld: URL?, to newURL: URL) {
+        lock.withLock {
+            if expectedOld == nil || currentURL == expectedOld {
+                currentURL = newURL
+            }
+        }
+    }
+}
+
 private final class PositionedStagingFile: @unchecked Sendable {
+    private static let sidecarPersistMinBytes: UInt64 = 1_572_864
+    private static let sidecarPersistMinInterval: Duration = .seconds(2)
+    private static let sidecarFlushQueue = DispatchQueue(label: "com.gosu.cloudtune.staging-sidecar", qos: .utility)
+
     private let lock = NSLock()
     private let sidecarLock = NSLock()
+    private var fdRWLock = pthread_rwlock_t()
     private var fd: Int32
     let fileURL: URL
     private let intervalsSidecarURL: URL?
     private var completedIntervals: DisjointByteIntervals
     private var dirtyBytesSincePersist: UInt64 = 0
+    private var lastPersistInstant: ContinuousClock.Instant = .now
     private var mutationSeq: UInt64 = 0
     private var persistedSeq: UInt64 = 0
+    private var pendingFlushWorkItem: DispatchWorkItem?
 
     init(
         fileURL: URL,
@@ -120,6 +148,7 @@ private final class PositionedStagingFile: @unchecked Sendable {
         guard openedFD >= 0 else {
             throw CloudTuneError.storageError("无法创建或打开暂存文件：\(fileURL.lastPathComponent)")
         }
+        pthread_rwlock_init(&fdRWLock, nil)
         self.fd = openedFD
         self.fileURL = fileURL
         self.intervalsSidecarURL = intervalsSidecarURL
@@ -144,6 +173,19 @@ private final class PositionedStagingFile: @unchecked Sendable {
 
     deinit {
         closeAndFlushSidecar(syncData: false)
+        pthread_rwlock_destroy(&fdRWLock)
+    }
+
+    private func withFDReadLock<T>(_ body: () throws -> T) rethrows -> T {
+        pthread_rwlock_rdlock(&fdRWLock)
+        defer { pthread_rwlock_unlock(&fdRWLock) }
+        return try body()
+    }
+
+    private func withFDWriteLock<T>(_ body: () throws -> T) rethrows -> T {
+        pthread_rwlock_wrlock(&fdRWLock)
+        defer { pthread_rwlock_unlock(&fdRWLock) }
+        return try body()
     }
 
     var currentIntervals: DisjointByteIntervals {
@@ -152,88 +194,131 @@ private final class PositionedStagingFile: @unchecked Sendable {
 
     func writePositioned(_ data: Data, at offset: UInt64) throws {
         guard !data.isEmpty else { return }
-        let writtenCount: Int = try data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return 0 }
-            var remaining = rawBuf.count
-            var localOff = 0
-            while remaining > 0 {
-                let n = Darwin.pwrite(fd, base.advanced(by: localOff), remaining, off_t(offset + UInt64(localOff)))
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    throw CloudTuneError.storageError("定位写入暂存文件失败 (errno=\(errno))")
-                }
-                if n == 0 {
-                    throw CloudTuneError.storageError("定位写入暂存文件返回 0 字节")
-                }
-                localOff += n
-                remaining -= n
+        let writtenCount: Int = try withFDReadLock {
+            let activeFD = lock.withLock { fd }
+            guard activeFD >= 0 else {
+                throw CloudTuneError.storageError("暂存文件已关闭")
             }
-            return localOff
+            return try POSIXFileIO.pwriteAll(
+                fd: activeFD,
+                data: data,
+                offset: offset,
+                errorPrefix: "定位写入暂存文件失败"
+            )
         }
         var shouldPersist = false
+        var cancelWork: DispatchWorkItem?
+        var scheduleWork: DispatchWorkItem?
+        let now = ContinuousClock.now
         lock.withLock {
             let wasEmpty = completedIntervals.isEmpty
             completedIntervals.insert(start: offset, length: UInt64(writtenCount))
             mutationSeq &+= 1
             dirtyBytesSincePersist += UInt64(writtenCount)
-            if intervalsSidecarURL != nil && (wasEmpty || dirtyBytesSincePersist >= 32_768) {
-                dirtyBytesSincePersist = 0
-                shouldPersist = true
+            if intervalsSidecarURL != nil {
+                if wasEmpty || (dirtyBytesSincePersist >= Self.sidecarPersistMinBytes && lastPersistInstant.duration(to: now) >= Self.sidecarPersistMinInterval) {
+                    dirtyBytesSincePersist = 0
+                    lastPersistInstant = now
+                    cancelWork = pendingFlushWorkItem
+                    pendingFlushWorkItem = nil
+                    shouldPersist = true
+                } else if pendingFlushWorkItem == nil {
+                    let work = DispatchWorkItem { [weak self] in
+                        self?.persistLatestSidecar(requireOpenFD: true)
+                    }
+                    pendingFlushWorkItem = work
+                    scheduleWork = work
+                }
             }
         }
+        cancelWork?.cancel()
+        if let scheduleWork {
+            Self.sidecarFlushQueue.asyncAfter(deadline: .now() + .seconds(2), execute: scheduleWork)
+        }
         if shouldPersist {
-            persistLatestSidecar()
+            persistLatestSidecar(requireOpenFD: true)
         }
     }
 
-    private func persistLatestSidecar() {
+    private func persistLatestSidecar(requireOpenFD: Bool = false) {
         guard let sidecar = intervalsSidecarURL else { return }
         sidecarLock.withLock {
             let candidate = lock.withLock { () -> (UInt64, DisjointByteIntervals)? in
+                if requireOpenFD && fd < 0 {
+                    pendingFlushWorkItem = nil
+                    return nil
+                }
+                pendingFlushWorkItem = nil
                 guard mutationSeq > persistedSeq else { return nil }
                 dirtyBytesSincePersist = 0
+                lastPersistInstant = .now
                 return (mutationSeq, completedIntervals)
             }
             guard let (seq, snapshot) = candidate else { return }
-            if let encoded = try? JSONEncoder().encode(snapshot),
-               (try? encoded.write(to: sidecar, options: .atomic)) != nil {
+            do {
+                let encoded = try JSONEncoder().encode(snapshot)
+                try encoded.write(to: sidecar, options: .atomic)
                 lock.withLock {
                     if seq > persistedSeq {
                         persistedSeq = seq
                     }
                 }
+            } catch {
+                CoreDiagLog.ioWarning("PositionedStagingFile.persistLatestSidecar", error: error)
             }
         }
     }
 
     func flushSidecarNow() {
-        persistLatestSidecar()
+        let cancelWork = lock.withLock { () -> DispatchWorkItem? in
+            let w = pendingFlushWorkItem
+            pendingFlushWorkItem = nil
+            return w
+        }
+        cancelWork?.cancel()
+        persistLatestSidecar(requireOpenFD: true)
     }
 
     func syncAndClose(expectedTotalBytes: UInt64?) throws {
-        let currentFD = lock.withLock { () -> Int32 in
-            let current = fd
-            fd = -1
-            dirtyBytesSincePersist = 0
-            return current
+        withFDWriteLock {
+            let (currentFD, cancelWork) = lock.withLock { () -> (Int32, DispatchWorkItem?) in
+                let current = fd
+                fd = -1
+                dirtyBytesSincePersist = 0
+                persistedSeq = mutationSeq
+                let w = pendingFlushWorkItem
+                pendingFlushWorkItem = nil
+                return (current, w)
+            }
+            cancelWork?.cancel()
+            guard currentFD >= 0 else { return }
+            if let expectedTotalBytes, expectedTotalBytes > 0 {
+                if Darwin.ftruncate(currentFD, off_t(expectedTotalBytes)) != 0 {
+                    CoreDiagLog.ioErrno("PositionedStagingFile.ftruncate", code: errno)
+                }
+            }
+            if Darwin.fsync(currentFD) != 0 {
+                CoreDiagLog.ioErrno("PositionedStagingFile.fsync", code: errno)
+            }
+            _ = Darwin.close(currentFD)
         }
-        guard currentFD >= 0 else { return }
-        if let expectedTotalBytes, expectedTotalBytes > 0 {
-            _ = Darwin.ftruncate(currentFD, off_t(expectedTotalBytes))
-        }
-        _ = Darwin.fsync(currentFD)
-        _ = Darwin.close(currentFD)
     }
 
     func closeAndFlushSidecar(syncData: Bool) {
-        let currentFD = lock.withLock { () -> Int32 in
-            let current = fd
-            fd = -1
-            return current
-        }
-        persistLatestSidecar()
-        if currentFD >= 0 {
-            if syncData { _ = Darwin.fsync(currentFD) }
+        withFDWriteLock {
+            let (currentFD, cancelWork) = lock.withLock { () -> (Int32, DispatchWorkItem?) in
+                let current = fd
+                fd = -1
+                let w = pendingFlushWorkItem
+                pendingFlushWorkItem = nil
+                return (current, w)
+            }
+            cancelWork?.cancel()
+            guard currentFD >= 0 else { return }
+            persistLatestSidecar(requireOpenFD: false)
+            if syncData && Darwin.fsync(currentFD) != 0 {
+                CoreDiagLog.ioErrno("PositionedStagingFile.closeFsync", code: errno)
+            }
             _ = Darwin.close(currentFD)
         }
     }
@@ -276,8 +361,18 @@ private final class DynamicLeaseCoordinator: @unchecked Sendable {
         self.pendingLeases = sliced
     }
 
-    func hasPendingLeases() -> Bool {
-        lock.withLock { !pendingLeases.isEmpty }
+    func tryClaimPendingLease(workerID: Int) -> ByteInterval? {
+        lock.withLock {
+            activeWorkers.removeValue(forKey: workerID)
+            guard !pendingLeases.isEmpty else { return nil }
+            let next = pendingLeases.removeFirst()
+            activeWorkers[workerID] = ActiveWorkerLease(
+                cursor: next.start,
+                endExclusive: next.endExclusive,
+                lastSplitInstant: .now
+            )
+            return next
+        }
     }
 
     func claimNextLease(workerID: Int, allowStealing: Bool) -> LeaseClaimOutcome {
@@ -455,21 +550,13 @@ package actor TransferEngine {
     private var runningTasks: [String: Task<Void, Error>] = [:]
     private var runningTaskTokens: [String: UUID] = [:]
     private var activeStagingFiles: [String: PositionedStagingFile] = [:]
-    private struct TrackRefreshKey: Hashable {
+    private struct TrackRefreshKey: Hashable, Sendable {
         let trackId: String
         let failedURL: URL?
     }
 
-    private struct InFlightTrackRefresh {
-        let id: UUID
-        let failedURL: URL?
-        var waiters: [UUID: CheckedContinuation<URL, Error>]
-        let task: Task<Void, Never>
-    }
-
     private var inFlightCacheDownloads: [String: InFlightCacheDownload] = [:]
-    private var latestTrackURLs: [String: URL] = [:]
-    private var inFlightTrackRefreshes: [TrackRefreshKey: InFlightTrackRefresh] = [:]
+    private let trackRefreshCoalescer = SingleFlightCoalescer<TrackRefreshKey, URL>()
     private var speedSamples: [String: TaskSpeedSample] = [:]
     private var aggregateMonotonicBytes: UInt64 = 0
     private var aggregateLastSampleBytes: UInt64 = 0
@@ -601,17 +688,16 @@ package actor TransferEngine {
     }
 
     private static func durationSeconds(_ duration: Duration) -> Double {
-        Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+        EMARateMeter.durationSeconds(duration)
     }
 
     private static func updateEmaRate(previousEma: Double, windowBytes: UInt64, elapsedSeconds: Double) -> Double {
-        guard elapsedSeconds > 0 else { return previousEma }
-        let instRate = Double(windowBytes) / elapsedSeconds
-        if previousEma <= 0 {
-            return instRate
-        }
-        let alpha = 1.0 - Foundation.exp(-elapsedSeconds / emaTauSeconds)
-        return alpha * instRate + (1.0 - alpha) * previousEma
+        EMARateMeter.updateEMA(
+            previousEMA: previousEma,
+            windowBytes: windowBytes,
+            elapsedSeconds: elapsedSeconds,
+            tauSeconds: emaTauSeconds
+        )
     }
 
     private func ensureSpeedTrackingStarted(for taskId: String, initialBytes: UInt64 = 0, initialSpeed: UInt64 = 0) {
@@ -810,15 +896,7 @@ package actor TransferEngine {
                 statusAccountHashes.removeValue(forKey: key)
             }
         }
-        let refreshEntries = Array(inFlightTrackRefreshes.values)
-        inFlightTrackRefreshes.removeAll()
-        for entry in refreshEntries {
-            entry.task.cancel()
-            for cont in entry.waiters.values {
-                cont.resume(throwing: CancellationError())
-            }
-        }
-        latestTrackURLs.removeAll()
+        trackRefreshCoalescer.cancelAll()
         notifyActivityChanged(force: true)
     }
 
@@ -1262,7 +1340,7 @@ package actor TransferEngine {
             }
             manifests[id] = current
             if let paths {
-                try? writePersistedManifests(accountHash: current.accountHash, to: paths.transfersURL)
+                writePersistedManifestsBestEffort(accountHash: current.accountHash, to: paths.transfersURL, context: "TransferEngine.pauseTransfer")
             }
             let completedBytes = current.totalSize > 0
                 ? min(current.completedIntervals.totalCoveredBytes, current.totalSize)
@@ -1301,7 +1379,7 @@ package actor TransferEngine {
         m.state = "running"
         manifests[id] = m
         if let paths {
-            try? writePersistedManifests(accountHash: m.accountHash, to: paths.transfersURL)
+            writePersistedManifestsBestEffort(accountHash: m.accountHash, to: paths.transfersURL, context: "TransferEngine.updateManifest")
         }
         statusAccountHashes[id] = m.accountHash
         let initialCompleted = statuses[id]?.transferredBytes ?? m.completedIntervals.totalCoveredBytes
@@ -1341,7 +1419,7 @@ package actor TransferEngine {
             try? fm.removeItem(at: paths.stagingDir.appendingPathComponent("\(safeKey).part.intervals.json"))
             try? fm.removeItem(at: paths.stagingDir.appendingPathComponent("\(safeKey).merged"))
             if cancelEpochs[manifest.accountHash, default: 0] == startEpoch {
-                try? writePersistedManifests(accountHash: manifest.accountHash, to: paths.transfersURL)
+                writePersistedManifestsBestEffort(accountHash: manifest.accountHash, to: paths.transfersURL, context: "TransferEngine.manifestTransition")
             }
         }
         statuses.removeValue(forKey: id)
@@ -1444,7 +1522,7 @@ package actor TransferEngine {
                 clearSpeedTracking(for: id)
                 manifests.removeValue(forKey: id)
                 manifestAccountKeys.removeValue(forKey: id)
-                try? writePersistedManifests(accountHash: manifest.accountHash, to: paths.transfersURL)
+                writePersistedManifestsBestEffort(accountHash: manifest.accountHash, to: paths.transfersURL, context: "TransferEngine.manifestTransition")
                 statusAccountHashes[id] = manifest.accountHash
                 statuses[id] = TransferStatus(
                     id: id,
@@ -1502,7 +1580,7 @@ package actor TransferEngine {
             }
             updatedManifest.completedIntervals = stagingFile.currentIntervals
             manifests[id] = updatedManifest
-            try? writePersistedManifests(accountHash: manifest.accountHash, to: paths.transfersURL)
+            writePersistedManifestsBestEffort(accountHash: manifest.accountHash, to: paths.transfersURL, context: "TransferEngine.manifestTransition")
 
             let resumedCompleted = totalSize > 0
                 ? min(updatedManifest.completedIntervals.totalCoveredBytes, totalSize)
@@ -1556,7 +1634,7 @@ package actor TransferEngine {
             clearSpeedTracking(for: id)
             manifests.removeValue(forKey: id)
             manifestAccountKeys.removeValue(forKey: id)
-            try? writePersistedManifests(accountHash: manifest.accountHash, to: paths.transfersURL)
+            writePersistedManifestsBestEffort(accountHash: manifest.accountHash, to: paths.transfersURL, context: "TransferEngine.manifestTransition")
             statusAccountHashes[id] = manifest.accountHash
             statuses[id] = TransferStatus(
                 id: id,
@@ -1585,7 +1663,7 @@ package actor TransferEngine {
                 if let paths = resolvedPaths {
                     m.completedIntervals = loadEffectiveIntervalsForManifest(m, stagingDir: paths.stagingDir)
                     manifests[id] = m
-                    try? writePersistedManifests(accountHash: m.accountHash, to: paths.transfersURL)
+                    writePersistedManifestsBestEffort(accountHash: m.accountHash, to: paths.transfersURL, context: "TransferEngine.updateManifest")
                 } else {
                     manifests[id] = m
                     await persistManifests(forAccountKey: accountKey, accountHash: m.accountHash, accountStore: accountStore)
@@ -1605,104 +1683,15 @@ package actor TransferEngine {
     }
 
     private func refreshTrackURL(trackId: String, failedURL: URL?) async throws -> URL {
-        try Task.checkCancellation()
-        if let cached = latestTrackURLs[trackId], cached != failedURL {
-            return cached
-        }
         let refreshKey = TrackRefreshKey(trackId: trackId, failedURL: failedURL)
-        let waiterID = UUID()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
-                attachOrStartTrackRefresh(key: refreshKey, waiterID: waiterID, continuation: cont)
-            }
-        } onCancel: {
-            Task {
-                await self.cancelTrackRefreshWaiter(key: refreshKey, waiterID: waiterID)
-            }
-        }
-    }
-
-    private func attachOrStartTrackRefresh(
-        key: TrackRefreshKey,
-        waiterID: UUID,
-        continuation: CheckedContinuation<URL, Error>
-    ) {
-        if Task.isCancelled {
-            continuation.resume(throwing: CancellationError())
-            return
-        }
-        if let cached = latestTrackURLs[key.trackId], cached != key.failedURL {
-            continuation.resume(returning: cached)
-            return
-        }
-        if var existing = inFlightTrackRefreshes[key] {
-            existing.waiters[waiterID] = continuation
-            inFlightTrackRefreshes[key] = existing
-            return
-        }
-        let entryID = UUID()
         let refreshFn = urlRefresher
         let resolveFn = urlResolver
-        let trackId = key.trackId
-        let failedURL = key.failedURL
-        let task = Task<Void, Never> {
-            let result: Result<URL, Error>
-            do {
-                let fresh: URL
-                if let refreshFn {
-                    fresh = try await refreshFn(trackId, failedURL)
-                } else {
-                    fresh = try await resolveFn(trackId)
-                }
-                result = .success(fresh)
-            } catch {
-                result = .failure(error)
+        return try await trackRefreshCoalescer.run(key: refreshKey) {
+            if let refreshFn {
+                return try await refreshFn(trackId, failedURL)
             }
-            self.completeTrackRefresh(key: key, entryID: entryID, result: result)
+            return try await resolveFn(trackId)
         }
-        let bagToken = cancellationBag.register { task.cancel() }
-        Task { [cancellationBag] in
-            _ = await task.result
-            cancellationBag.unregister(bagToken)
-        }
-        inFlightTrackRefreshes[key] = InFlightTrackRefresh(
-            id: entryID,
-            failedURL: failedURL,
-            waiters: [waiterID: continuation],
-            task: task
-        )
-    }
-
-    private func completeTrackRefresh(
-        key: TrackRefreshKey,
-        entryID: UUID,
-        result: Result<URL, Error>
-    ) {
-        guard let active = inFlightTrackRefreshes[key], active.id == entryID else { return }
-        inFlightTrackRefreshes.removeValue(forKey: key)
-        if case let .success(fresh) = result {
-            let currentCached = latestTrackURLs[key.trackId]
-            if currentCached == nil || currentCached == key.failedURL {
-                latestTrackURLs[key.trackId] = fresh
-            }
-        }
-        for cont in active.waiters.values {
-            cont.resume(with: result)
-        }
-    }
-
-    private func cancelTrackRefreshWaiter(key: TrackRefreshKey, waiterID: UUID) {
-        guard var active = inFlightTrackRefreshes[key],
-              let removed = active.waiters.removeValue(forKey: waiterID) else {
-            return
-        }
-        if active.waiters.isEmpty {
-            inFlightTrackRefreshes.removeValue(forKey: key)
-            active.task.cancel()
-        } else {
-            inFlightTrackRefreshes[key] = active
-        }
-        removed.resume(throwing: CancellationError())
     }
 
     private func probeTarget(
@@ -1735,12 +1724,8 @@ package actor TransferEngine {
             }
             let total = opened.totalSize ?? fallbackSize
             let resolvedFinal = opened.finalURL
-            let cur = latestTrackURLs[trackId]
-            if !Task.isCancelled, (cur == nil || cur == candidateURL || cur == resolvedFinal) {
-                latestTrackURLs[trackId] = resolvedFinal
-                if resolvedFinal != candidateURL {
-                    await edgeURLRecorder?(trackId, resolvedFinal)
-                }
+            if !Task.isCancelled, resolvedFinal != candidateURL {
+                await edgeURLRecorder?(trackId, resolvedFinal)
             }
             return (resolvedFinal, max(total, fallbackSize), opened.supportsRange)
         }
@@ -1781,20 +1766,30 @@ package actor TransferEngine {
         let fairShare = (totalSize + UInt64(clampedWorkers) - 1) / UInt64(clampedWorkers)
         let leaseSize = min(2 * 1024 * 1024, max(65_536, fairShare))
         let coordinator = DynamicLeaseCoordinator(missingRanges: missing, leaseSize: leaseSize)
+        let sharedURL = TaskScopedURLBox(initialURL)
 
         try await withThrowingTaskGroup(of: Void.self) { group in
             for workerIdx in 0..<clampedWorkers {
                 group.addTask {
                     while true {
                         try Task.checkCancellation()
-                        let allowSteal: Bool
-                        if coordinator.hasPendingLeases() {
-                            allowSteal = false
-                        } else {
-                            let freePermits = await self.semaphore.availableSharedPermits()
-                            let higherWaiting = await self.semaphore.hasHigherPriorityWaiters(than: priority)
-                            allowSteal = freePermits > 0 && !higherWaiting
+                        if let pending = coordinator.tryClaimPendingLease(workerID: workerIdx) {
+                            try await self.executeDynamicLease(
+                                workerID: workerIdx,
+                                lease: pending,
+                                coordinator: coordinator,
+                                taskId: taskId,
+                                trackId: trackId,
+                                sharedURL: sharedURL,
+                                priority: priority,
+                                ownerKey: ownerKey,
+                                stagingFile: stagingFile
+                            )
+                            continue
                         }
+                        let freePermits = await self.semaphore.availableSharedPermits()
+                        let higherWaiting = await self.semaphore.hasHigherPriorityWaiters(than: priority)
+                        let allowSteal = freePermits > 0 && !higherWaiting
                         switch coordinator.claimNextLease(workerID: workerIdx, allowStealing: allowSteal) {
                         case .claimed(let lease):
                             try await self.executeDynamicLease(
@@ -1803,7 +1798,7 @@ package actor TransferEngine {
                                 coordinator: coordinator,
                                 taskId: taskId,
                                 trackId: trackId,
-                                initialURL: initialURL,
+                                sharedURL: sharedURL,
                                 priority: priority,
                                 ownerKey: ownerKey,
                                 stagingFile: stagingFile
@@ -1831,19 +1826,21 @@ package actor TransferEngine {
         coordinator: DynamicLeaseCoordinator,
         taskId: String,
         trackId: String,
-        initialURL: URL,
+        sharedURL: TaskScopedURLBox,
         priority: TransferPriority,
         ownerKey: String?,
         stagingFile: PositionedStagingFile
     ) async throws {
         var cursor = lease.start
-        var currentURL = latestTrackURLs[trackId] ?? initialURL
+        var currentURL = sharedURL.get()
+        var knownLimit = lease.endExclusive
         var attempt = 0
         let maxRetries = 5
 
         while true {
             try Task.checkCancellation()
-            let activeLimit = coordinator.currentEndExclusive(workerID: workerID, fallback: lease.endExclusive)
+            let activeLimit = coordinator.currentEndExclusive(workerID: workerID, fallback: knownLimit)
+            knownLimit = activeLimit
             if cursor >= activeLimit {
                 coordinator.finishLease(workerID: workerID)
                 return
@@ -1852,6 +1849,7 @@ package actor TransferEngine {
             let sliceEndExclusive = min(activeLimit, cursor + 2 * 1024 * 1024)
             let rangeSpec = ParsedByteRange(start: cursor, end: sliceEndExclusive - 1).headerValue
             var bytesThisAttempt: UInt64 = 0
+            currentURL = sharedURL.get()
 
             do {
                 var needsURLRefresh = false
@@ -1865,9 +1863,8 @@ package actor TransferEngine {
                         if opened.finalURL != currentURL {
                             let preRedirectURL = currentURL
                             currentURL = opened.finalURL
-                            let cur = latestTrackURLs[trackId]
-                            if !Task.isCancelled, (cur == nil || cur == preRedirectURL || cur == opened.finalURL) {
-                                latestTrackURLs[trackId] = opened.finalURL
+                            sharedURL.updateIfMatching(preRedirectURL, to: opened.finalURL)
+                            if !Task.isCancelled {
                                 await edgeURLRecorder?(trackId, opened.finalURL)
                             }
                         }
@@ -1882,12 +1879,12 @@ package actor TransferEngine {
                         }
 
                         var windowBytes: UInt64 = 0
+                        var bytesSinceYieldCheck: UInt64 = 0
                         var windowStart = ContinuousClock.now
                         for try await chunk in opened.chunks {
                             try Task.checkCancellation()
                             guard !chunk.isEmpty else { continue }
-                            let currentEndLimit = coordinator.currentEndExclusive(workerID: workerID, fallback: sliceEndExclusive)
-                            let targetStop = min(sliceEndExclusive, currentEndLimit)
+                            let targetStop = min(sliceEndExclusive, knownLimit)
                             if cursor >= targetStop { break }
                             let maxAllowed = Int(targetStop - cursor)
                             let slice = chunk.count > maxAllowed ? chunk.prefix(maxAllowed) : chunk
@@ -1896,22 +1893,24 @@ package actor TransferEngine {
                             cursor += sliceLen
                             bytesThisAttempt += sliceLen
                             windowBytes += sliceLen
-                            let updatedEnd = coordinator.advanceAndReadLimit(workerID: workerID, newCursor: cursor)
-                            if windowStart.duration(to: .now) >= Self.minSampleWindow {
+                            bytesSinceYieldCheck += sliceLen
+                            // Single merged lock per chunk updates cursor and reads any split reduction atomically
+                            knownLimit = coordinator.advanceAndReadLimit(workerID: workerID, newCursor: cursor)
+                            if windowBytes >= 262_144 && windowStart.duration(to: .now) >= Self.minSampleWindow {
                                 recordProgressDelta(taskId: taskId, deltaBytes: windowBytes)
                                 windowBytes = 0
                                 windowStart = .now
                             }
-                            if cursor >= min(sliceEndExclusive, updatedEnd) {
+                            if cursor >= min(sliceEndExclusive, knownLimit) {
                                 break
                             }
-                            if priority == .userExportDownload,
-                               bytesThisAttempt >= 524_288,
-                               await semaphore.hasHigherPriorityWaiters(than: priority) {
-                                break
+                            if priority == .userExportDownload, bytesSinceYieldCheck >= 524_288 {
+                                bytesSinceYieldCheck = 0
+                                if await semaphore.hasHigherPriorityWaiters(than: priority) {
+                                    break
+                                }
                             }
                         }
-                        stagingFile.flushSidecarNow()
                         if windowBytes > 0 {
                             recordProgressDelta(taskId: taskId, deltaBytes: windowBytes)
                         }
@@ -1924,16 +1923,24 @@ package actor TransferEngine {
                 }
 
                 if needsURLRefresh {
-                    currentURL = try await refreshTrackURL(trackId: trackId, failedURL: failedURLSnapshot)
+                    let latest = sharedURL.get()
+                    if latest != failedURLSnapshot {
+                        currentURL = latest
+                    } else {
+                        let refreshed = try await refreshTrackURL(trackId: trackId, failedURL: failedURLSnapshot)
+                        sharedURL.updateIfMatching(failedURLSnapshot, to: refreshed)
+                        currentURL = refreshed
+                    }
                     attempt += 1
                     if attempt >= maxRetries {
-                        coordinator.requeueUnfinished(workerID: workerID, from: cursor, fallbackEnd: lease.endExclusive)
+                        coordinator.requeueUnfinished(workerID: workerID, from: cursor, fallbackEnd: knownLimit)
                         throw CloudTuneError.httpStatus(403, "下载地址刷新后仍不可用")
                     }
                     continue
                 }
 
-                let latestEnd = coordinator.currentEndExclusive(workerID: workerID, fallback: lease.endExclusive)
+                let latestEnd = coordinator.currentEndExclusive(workerID: workerID, fallback: knownLimit)
+                knownLimit = latestEnd
                 if cursor >= latestEnd {
                     coordinator.finishLease(workerID: workerID)
                     return
@@ -1944,7 +1951,7 @@ package actor TransferEngine {
                 }
                 throw CloudTuneError.protocolError("上游提前关闭连接且未返回任何分片数据")
             } catch is CancellationError {
-                coordinator.requeueUnfinished(workerID: workerID, from: cursor, fallbackEnd: lease.endExclusive)
+                coordinator.requeueUnfinished(workerID: workerID, from: cursor, fallbackEnd: knownLimit)
                 throw CancellationError()
             } catch {
                 if bytesThisAttempt > 0 {
@@ -1952,7 +1959,7 @@ package actor TransferEngine {
                 }
                 attempt += 1
                 if attempt >= maxRetries {
-                    coordinator.requeueUnfinished(workerID: workerID, from: cursor, fallbackEnd: lease.endExclusive)
+                    coordinator.requeueUnfinished(workerID: workerID, from: cursor, fallbackEnd: knownLimit)
                     throw error
                 }
                 try await Task.sleep(for: .milliseconds(retryBaseDelayMs * attempt))
@@ -1969,7 +1976,7 @@ package actor TransferEngine {
         ownerKey: String?,
         stagingFile: PositionedStagingFile
     ) async throws {
-        var currentURL = latestTrackURLs[trackId] ?? url
+        var currentURL = url
         var attempt = 0
         let maxRetries = 5
 
@@ -1987,11 +1994,8 @@ package actor TransferEngine {
                         needsURLRefresh = true
                     } else {
                         if opened.finalURL != currentURL {
-                            let preRedirectURL = currentURL
                             currentURL = opened.finalURL
-                            let cur = latestTrackURLs[trackId]
-                            if !Task.isCancelled, (cur == nil || cur == preRedirectURL || cur == opened.finalURL) {
-                                latestTrackURLs[trackId] = opened.finalURL
+                            if !Task.isCancelled {
                                 await edgeURLRecorder?(trackId, opened.finalURL)
                             }
                         }
@@ -2016,13 +2020,12 @@ package actor TransferEngine {
                             written += sliceLen
                             bytesThisAttempt += sliceLen
                             windowBytes += sliceLen
-                            if windowStart.duration(to: .now) >= Self.minSampleWindow {
+                            if windowBytes >= 262_144 && windowStart.duration(to: .now) >= Self.minSampleWindow {
                                 recordProgressDelta(taskId: taskId, deltaBytes: windowBytes)
                                 windowBytes = 0
                                 windowStart = .now
                             }
                         }
-                        stagingFile.flushSidecarNow()
                         if windowBytes > 0 {
                             recordProgressDelta(taskId: taskId, deltaBytes: windowBytes)
                         }
@@ -2118,6 +2121,14 @@ package actor TransferEngine {
         return resolved
     }
 
+    private func writePersistedManifestsBestEffort(accountHash: String, to transfersURL: URL, context: String) {
+        do {
+            try writePersistedManifests(accountHash: accountHash, to: transfersURL)
+        } catch {
+            CoreDiagLog.ioWarning(context, error: error)
+        }
+    }
+
     private func writePersistedManifests(accountHash: String, to transfersURL: URL) throws {
         let items = manifests.values.filter { $0.accountHash == accountHash }.sorted { $0.taskId < $1.taskId }
         let data = try JSONEncoder().encode(items)
@@ -2139,6 +2150,12 @@ package actor TransferEngine {
     }
 
     private func persistManifests(forAccountKey accountKey: String, accountHash: String, accountStore: AccountScopedStore) async {
-        try? await persistManifestsChecked(forAccountKey: accountKey, accountHash: accountHash, accountStore: accountStore)
+        do {
+            try await persistManifestsChecked(forAccountKey: accountKey, accountHash: accountHash, accountStore: accountStore)
+        } catch is CancellationError {
+            return
+        } catch {
+            CoreDiagLog.ioWarning("TransferEngine.persistManifests", error: error)
+        }
     }
 }

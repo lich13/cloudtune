@@ -2443,7 +2443,7 @@ class CloudTuneAppRuntime(
         debouncedLibrarySaveJob?.cancel()
         debouncedLibrarySaveJob = scope.launch {
             if (enableLiveLoops) {
-                delay(500L)
+                delay(6_000L)
             }
             runCatching {
                 libMutex.withLock {

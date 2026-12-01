@@ -54,6 +54,10 @@ package final class MediaCacheSession: @unchecked Sendable {
     private static let earlyMetadataInitialBytes: UInt64 = 65_536
     private static let earlyMetadataStepBytes: UInt64 = 131_072
     private static let earlyMetadataMaxBytes: UInt64 = 1_572_864
+    private static let sidecarPersistMinBytes: UInt64 = 1_572_864
+    private static let sidecarPersistMinInterval: Duration = .milliseconds(2500)
+    private static let windowRescheduleStrideBytes: UInt64 = 1_048_576
+    package static let defaultOversizedIdleGraceDuration: Duration = .seconds(5)
 
     package let accountHash: String
     package let trackId: String
@@ -110,22 +114,29 @@ package final class MediaCacheSession: @unchecked Sendable {
     private var activityTransitionSeq: UInt64 = 0
     private var intervals = DisjointByteIntervals()
     private var residentBlockAccessSeq: [UInt64: UInt64] = [:]
+    private var oversizedBlockFDs: [UInt64: Int32] = [:]
     private var blockAccessClock: UInt64 = 0
     private var totalSize: UInt64?
     private var supportsRange: Bool?
     private var validator: AssetVersionValidator?
     private var isOversizedBlockPool = false
     private var countsTowardQuota = true
+    private let oversizedIdleGraceDuration: Duration
+    private var oversizedIdlePurgeTask: Task<Void, Never>?
 
     private var mutationSeq: UInt64 = 0
     private var persistedSeq: UInt64 = 0
     private var dirtySidecarBytes: UInt64 = 0
+    private var lastSidecarPersistInstant: ContinuousClock.Instant = .now
     private var lastReservedQuotaBytes: UInt64 = 0
 
     private var activeReaderCount: Int = 0
     private var isPrefetching: Bool = false
     private var playheadOffset: UInt64 = 0
+    private var lastScheduledWindowCursor: UInt64 = UInt64.max
+    private var lastScheduledWindowEnd: UInt64 = 0
     private var waiters: [UUID: ReaderWaiter] = [:]
+    private var idleWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var lastWorkerError: Error?
 
     private var inFlightSlices: [ByteInterval: Task<Void, Never>] = [:]
@@ -154,6 +165,7 @@ package final class MediaCacheSession: @unchecked Sendable {
     private var lastSpeedSampleInstant: ContinuousClock.Instant = .now
     private var emaSpeedBps: Double = 0
     private var didPublishRunningStatus = false
+    private var statusSeq: UInt64 = 0
 
     private var nextEarlyMetadataThreshold: UInt64 = MediaCacheSession.earlyMetadataInitialBytes
     private var didAttemptInitialHeaderPass = false
@@ -171,8 +183,10 @@ package final class MediaCacheSession: @unchecked Sendable {
         onEdgeURLResolved: (@Sendable (String, URL) async -> Void)?,
         onStatusUpdate: (@Sendable (String, String, TransferStatus?) async -> Void)?,
         onWriteThroughCompleted: (@Sendable (String, String, URL) async -> Void)?,
-        onEarlyMetadata: (@Sendable (String, String, ParsedAudioMetadata) async -> Void)?
+        onEarlyMetadata: (@Sendable (String, String, ParsedAudioMetadata) async -> Void)?,
+        oversizedIdleGraceDuration: Duration = MediaCacheSession.defaultOversizedIdleGraceDuration
     ) async throws {
+        self.oversizedIdleGraceDuration = oversizedIdleGraceDuration
         self.accountHash = registration.accountHash
         self.trackId = registration.trackId
         self.fileName = registration.fileName
@@ -371,8 +385,32 @@ package final class MediaCacheSession: @unchecked Sendable {
         return ["mp4", "m4a", "m4v", "mov", "alac", "mkv", "webm"].contains(ext)
     }
 
+    private func closeAllOversizedBlockFDsLocked() {
+        for (_, fd) in oversizedBlockFDs {
+            if fd >= 0 { _ = Darwin.close(fd) }
+        }
+        oversizedBlockFDs.removeAll()
+    }
+
+    private func closeOversizedBlockFDLocked(index: UInt64) {
+        if let fd = oversizedBlockFDs.removeValue(forKey: index), fd >= 0 {
+            _ = Darwin.close(fd)
+        }
+    }
+
+    private func drainIdleWaitersLocked() -> [CheckedContinuation<Void, Never>] {
+        let isIdle = isRevoked || isPromoted || (activeWindowWorkers.isEmpty && inFlightSlices.isEmpty && sequentialFallbackTask == nil)
+        guard isIdle, !idleWaiters.isEmpty else { return [] }
+        let list = Array(idleWaiters.values)
+        idleWaiters.removeAll()
+        return list
+    }
+
     private func closeFDs() {
         withStorageWriteLock {
+            blockPoolFileLock.withLock {
+                closeAllOversizedBlockFDsLocked()
+            }
             let (pfd, cfd) = lock.withLock { () -> (Int32, Int32) in
                 let a = payloadFD
                 let b = promotedFD
@@ -559,6 +597,7 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     private func purgeOversizedPoolIfIdleOrRevoked() -> [Task<Void, Never>] {
         var cancelled: [Task<Void, Never>] = []
+        var idleToWake: [CheckedContinuation<Void, Never>] = []
         withStorageWriteLock {
             let shouldPurge: Bool = lock.withLock {
                 guard isOversizedBlockPool, (isRevoked || (activeReaderCount == 0 && !isPrefetching)) else {
@@ -568,6 +607,8 @@ package final class MediaCacheSession: @unchecked Sendable {
                 intervals = DisjointByteIntervals()
                 residentBlockAccessSeq.removeAll()
                 pendingWindowSlices.removeAll()
+                lastScheduledWindowCursor = UInt64.max
+                lastScheduledWindowEnd = 0
                 cancelled.append(contentsOf: inFlightSlices.values)
                 inFlightSlices.removeAll()
                 inFlightSliceTokens.removeAll()
@@ -578,23 +619,33 @@ package final class MediaCacheSession: @unchecked Sendable {
                     sequentialFallbackTask = nil
                     sequentialFallbackToken = 0
                 }
+                if let grace = oversizedIdlePurgeTask {
+                    cancelled.append(grace)
+                    oversizedIdlePurgeTask = nil
+                }
                 mutationSeq &+= 1
+                idleToWake = drainIdleWaitersLocked()
                 return true
             }
             if shouldPurge {
+                blockPoolFileLock.withLock {
+                    closeAllOversizedBlockFDsLocked()
+                }
                 Self.removeOversizedBlockFiles(in: sessionDirURL)
                 try? FileManager.default.removeItem(at: metadataURL)
             }
         }
+        for c in idleToWake { c.resume() }
         return cancelled
     }
 
     package func revokeAndCancelAll() {
         var waitersToFail: [ReaderWaiter] = []
+        var idleToWake: [CheckedContinuation<Void, Never>] = []
         var refreshWaitersToFail: [CheckedContinuation<URL, Error>] = []
         var tasksToCancel: [Task<Void, Never>] = []
         var earlyTask: Task<Void, Never>?
-        var shouldClearStatus = false
+        var clearStatusSeq: UInt64?
         var wasOversized = false
         var revokeSeq: UInt64 = 0
 
@@ -608,16 +659,24 @@ package final class MediaCacheSession: @unchecked Sendable {
             wasOversized = isOversizedBlockPool
             waitersToFail = Array(waiters.values)
             waiters.removeAll()
+            idleToWake = Array(idleWaiters.values)
+            idleWaiters.removeAll()
             tasksToCancel.append(contentsOf: inFlightSlices.values)
             inFlightSlices.removeAll()
             inFlightSliceTokens.removeAll()
             tasksToCancel.append(contentsOf: activeWindowWorkers.values)
             activeWindowWorkers.removeAll()
             pendingWindowSlices.removeAll()
+            lastScheduledWindowCursor = UInt64.max
+            lastScheduledWindowEnd = 0
             if let seq = sequentialFallbackTask {
                 tasksToCancel.append(seq)
                 sequentialFallbackTask = nil
                 sequentialFallbackToken = 0
+            }
+            if let grace = oversizedIdlePurgeTask {
+                tasksToCancel.append(grace)
+                oversizedIdlePurgeTask = nil
             }
             for refresh in inFlightRefreshEntries.values {
                 refreshWaitersToFail.append(contentsOf: refresh.waiters.values)
@@ -629,12 +688,18 @@ package final class MediaCacheSession: @unchecked Sendable {
             inFlightRefreshEntries.removeAll()
             earlyTask = earlyMetadataTask
             earlyMetadataTask = nil
-            shouldClearStatus = didPublishRunningStatus
-            didPublishRunningStatus = false
+            if didPublishRunningStatus {
+                didPublishRunningStatus = false
+                statusSeq &+= 1
+                clearStatusSeq = statusSeq
+            }
         }
 
         for w in waitersToFail {
             w.continuation.resume(throwing: CancellationError())
+        }
+        for c in idleToWake {
+            c.resume()
         }
         for rw in refreshWaitersToFail {
             rw.resume(throwing: CancellationError())
@@ -672,7 +737,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             } else {
                 await store.markSessionInactive(trackId: tid, transitionSeq: seq)
             }
-            if shouldClearStatus, let statusCB {
+            if clearStatusSeq != nil, let statusCB {
                 await statusCB("stream:\(tid)", acct, nil)
             }
         }
@@ -680,12 +745,17 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     package func attachReader(initialOffset: UInt64) {
         var promoteSeq: UInt64?
+        var cancelledGraceTask: Task<Void, Never>?
         let reactivate: (seq: UInt64, counts: Bool, oversized: Bool)? = lock.withLock {
             let wasIdle = (activeReaderCount == 0 && !isPrefetching && !isRevoked && !isPromoted)
             let shouldPromoteOwner = !isRevoked && activeReaderCount == 0
             activeReaderCount += 1
             playheadOffset = initialOffset
             lastWorkerError = nil
+            if let grace = oversizedIdlePurgeTask {
+                cancelledGraceTask = grace
+                oversizedIdlePurgeTask = nil
+            }
             if wasIdle {
                 let seq = Self.nextTransitionSeq()
                 activityTransitionSeq = seq
@@ -698,6 +768,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
             return nil
         }
+        cancelledGraceTask?.cancel()
         if let promoteSeq {
             promoteToActivePlayback(transitionSeq: promoteSeq)
         }
@@ -720,9 +791,10 @@ package final class MediaCacheSession: @unchecked Sendable {
     package func detachReader() {
         var idleWindowTasks: [Task<Void, Never>] = []
         var seqTaskToCancel: Task<Void, Never>?
-        var shouldClearStatus = false
-        var idleInfo: (allocated: UInt64?, seq: UInt64, oversized: Bool)?
+        var clearStatusSeq: UInt64?
+        var idleInfo: (allocated: UInt64?, seq: UInt64, oversized: Bool, grace: Duration)?
         var wasRevoked = false
+        var idleToWake: [CheckedContinuation<Void, Never>] = []
 
         lock.withLock {
             activeReaderCount = max(0, activeReaderCount - 1)
@@ -732,9 +804,11 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
             if activeReaderCount == 0 && !isPrefetching {
                 pendingWindowSlices.removeAll()
+                lastScheduledWindowCursor = UInt64.max
+                lastScheduledWindowEnd = 0
                 idleWindowTasks = Array(activeWindowWorkers.values)
                 activeWindowWorkers.removeAll()
-                if supportsRange == false {
+                if supportsRange == false || isOversizedBlockPool {
                     idleWindowTasks.append(contentsOf: inFlightSlices.values)
                     inFlightSlices.removeAll()
                     inFlightSliceTokens.removeAll()
@@ -746,14 +820,45 @@ package final class MediaCacheSession: @unchecked Sendable {
                 }
                 if inFlightSlices.isEmpty && didPublishRunningStatus {
                     didPublishRunningStatus = false
-                    shouldClearStatus = true
+                    statusSeq &+= 1
+                    clearStatusSeq = statusSeq
                 }
+                idleToWake = drainIdleWaitersLocked()
                 let seq = Self.nextTransitionSeq()
                 activityTransitionSeq = seq
                 let alloc: UInt64? = !isPromoted ? intervals.totalCoveredBytes : nil
-                idleInfo = (alloc, seq, isOversizedBlockPool)
+                let grace = oversizedIdleGraceDuration
+                idleInfo = (alloc, seq, isOversizedBlockPool, grace)
+                if isOversizedBlockPool && grace > .zero {
+                    oversizedIdlePurgeTask?.cancel()
+                    let graceSeq = seq
+                    oversizedIdlePurgeTask = Task<Void, Never> { [weak self] in
+                        try? await Task.sleep(for: grace)
+                        guard !Task.isCancelled, let self else { return }
+                        let shouldFinish: (Bool, UInt64) = self.lock.withLock {
+                            guard !self.isRevoked, self.activeReaderCount == 0, !self.isPrefetching,
+                                  self.activityTransitionSeq == graceSeq else {
+                                return (false, 0)
+                            }
+                            self.oversizedIdlePurgeTask = nil
+                            let purgeSeq = Self.nextTransitionSeq()
+                            self.activityTransitionSeq = purgeSeq
+                            return (true, purgeSeq)
+                        }
+                        guard shouldFinish.0 else { return }
+                        for t in self.purgeOversizedPoolIfIdleOrRevoked() {
+                            t.cancel()
+                        }
+                        await self.cacheStore.markSessionInactive(
+                            trackId: self.trackId,
+                            allocatedBytes: 0,
+                            transitionSeq: shouldFinish.1
+                        )
+                    }
+                }
             }
         }
+        for c in idleToWake { c.resume() }
         guard !wasRevoked else { return }
         for t in idleWindowTasks {
             t.cancel()
@@ -769,31 +874,40 @@ package final class MediaCacheSession: @unchecked Sendable {
                 await sem.clearPromotedOwner(tailKey, transitionSeq: clearSeq)
             }
             if idleInfo.oversized {
-                for t in purgeOversizedPoolIfIdleOrRevoked() {
-                    t.cancel()
+                if idleInfo.grace <= .zero {
+                    for t in purgeOversizedPoolIfIdleOrRevoked() {
+                        t.cancel()
+                    }
+                    let store = cacheStore
+                    let tid = trackId
+                    Task { await store.markSessionInactive(trackId: tid, allocatedBytes: 0, transitionSeq: clearSeq) }
                 }
+                // During brief grace window, session stays active in ledger so blocks stay synced & protected
+                // until either attachReader() reuses them or grace timer / revokeAndCancelAll() purges them.
             } else {
                 persistMetadataIfNeeded(force: true)
-            }
-            if let allocated = idleInfo.allocated {
-                let store = cacheStore
-                let tid = trackId
-                let seq = idleInfo.seq
-                Task { await store.markSessionInactive(trackId: tid, allocatedBytes: allocated, transitionSeq: seq) }
+                if let allocated = idleInfo.allocated {
+                    let store = cacheStore
+                    let tid = trackId
+                    Task { await store.markSessionInactive(trackId: tid, allocatedBytes: allocated, transitionSeq: clearSeq) }
+                }
             }
         } else {
             persistMetadataIfNeeded(force: true)
         }
-        if shouldClearStatus, let onStatusUpdate {
+        if let expectedStatusSeq = clearStatusSeq, let onStatusUpdate {
             let tid = trackId
             let acct = accountHash
-            Task { await onStatusUpdate("stream:\(tid)", acct, nil) }
+            Task { [weak self] in
+                guard let self, self.lock.withLock({ self.statusSeq == expectedStatusSeq }) else { return }
+                await onStatusUpdate("stream:\(tid)", acct, nil)
+            }
         }
     }
 
     package func deactivateIfIdle() async {
         var tasksToCancel: [Task<Void, Never>] = []
-        var shouldClearStatus = false
+        var clearStatusSeq: UInt64?
         var idleInfo: (allocated: UInt64, seq: UInt64, oversized: Bool)?
 
         lock.withLock {
@@ -809,9 +923,14 @@ package final class MediaCacheSession: @unchecked Sendable {
                 sequentialFallbackTask = nil
                 sequentialFallbackToken = 0
             }
+            if let grace = oversizedIdlePurgeTask {
+                tasksToCancel.append(grace)
+                oversizedIdlePurgeTask = nil
+            }
             if didPublishRunningStatus {
                 didPublishRunningStatus = false
-                shouldClearStatus = true
+                statusSeq &+= 1
+                clearStatusSeq = statusSeq
             }
             let seq = Self.nextTransitionSeq()
             activityTransitionSeq = seq
@@ -836,7 +955,8 @@ package final class MediaCacheSession: @unchecked Sendable {
             allocatedBytes: idleInfo.allocated,
             transitionSeq: idleInfo.seq
         )
-        if shouldClearStatus, let onStatusUpdate {
+        if let expectedStatusSeq = clearStatusSeq, let onStatusUpdate {
+            guard lock.withLock({ statusSeq == expectedStatusSeq }) else { return }
             await onStatusUpdate("stream:\(trackId)", accountHash, nil)
         }
     }
@@ -880,19 +1000,13 @@ package final class MediaCacheSession: @unchecked Sendable {
             try await ensureMetadataProbed(priority: .nextTrackPrefetch)
             probeSucceeded = true
             scheduleSlidingWindowIfNeeded(around: 0, priorityOverride: .nextTrackPrefetch)
-            while !Task.isCancelled {
-                let busy = lock.withLock {
-                    !isRevoked && !isPromoted && (!activeWindowWorkers.isEmpty || !inFlightSlices.isEmpty || sequentialFallbackTask != nil)
-                }
-                if !busy { break }
-                try await Task.sleep(for: .milliseconds(40))
-            }
+            await waitUntilWorkersIdleOrCancelled()
         } catch {
             // Best-effort prefetch
         }
 
         var tasksToCancel: [Task<Void, Never>] = []
-        var stopStatus = false
+        var clearStatusSeq: UInt64?
         var idleInfo: (allocated: UInt64, seq: UInt64, oversized: Bool)?
         var wasRevoked = false
         lock.withLock {
@@ -912,7 +1026,8 @@ package final class MediaCacheSession: @unchecked Sendable {
                 }
                 if didPublishRunningStatus {
                     didPublishRunningStatus = false
-                    stopStatus = true
+                    statusSeq &+= 1
+                    clearStatusSeq = statusSeq
                 }
                 if !isPromoted {
                     let seq = Self.nextTransitionSeq()
@@ -950,14 +1065,46 @@ package final class MediaCacheSession: @unchecked Sendable {
                 persistMetadataIfNeeded(force: true)
             }
         }
-        if stopStatus, let onStatusUpdate {
-            await onStatusUpdate("stream:\(trackId)", accountHash, nil)
+        if let expectedStatusSeq = clearStatusSeq, let onStatusUpdate {
+            if lock.withLock({ statusSeq == expectedStatusSeq }) {
+                await onStatusUpdate("stream:\(trackId)", accountHash, nil)
+            }
         }
         return lock.withLock {
             !isRevoked && (
                 isPromoted ||
                     (probeSucceeded && (intervals.totalCoveredBytes > 1 || (totalSize == 1 && intervals.totalCoveredBytes == 1)))
             )
+        }
+    }
+
+    private func waitUntilWorkersIdleOrCancelled() async {
+        while !Task.isCancelled {
+            let waiterID = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    let alreadyIdle = lock.withLock { () -> Bool in
+                        if Task.isCancelled || isRevoked || isPromoted ||
+                            (activeWindowWorkers.isEmpty && inFlightSlices.isEmpty && sequentialFallbackTask == nil) {
+                            return true
+                        }
+                        idleWaiters[waiterID] = cont
+                        return false
+                    }
+                    if alreadyIdle {
+                        cont.resume()
+                    }
+                }
+            } onCancel: { [weak self] in
+                guard let self else { return }
+                let removed = self.lock.withLock { self.idleWaiters.removeValue(forKey: waiterID) }
+                removed?.resume()
+            }
+            let isStillBusy = lock.withLock {
+                !Task.isCancelled && !isRevoked && !isPromoted &&
+                    (!activeWindowWorkers.isEmpty || !inFlightSlices.isEmpty || sequentialFallbackTask != nil)
+            }
+            if !isStillBusy { break }
         }
     }
 
@@ -1033,24 +1180,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                 guard fd >= 0 else {
                     throw CloudTuneError.storageError("流缓存文件已关闭")
                 }
-                try data.withUnsafeBytes { rawBuf in
-                    guard let base = rawBuf.baseAddress else { return }
-                    var rem = rawBuf.count
-                    var localOff = 0
-                    while rem > 0 {
-                        let n = Darwin.pwrite(fd, base.advanced(by: localOff), rem, off_t(offset + UInt64(localOff)))
-                        if n < 0 {
-                            if errno == EINTR { continue }
-                            throw CloudTuneError.storageError("写入流缓存失败 (errno=\(errno))")
-                        }
-                        if n == 0 {
-                            throw CloudTuneError.storageError("写入流缓存返回 0 字节")
-                        }
-                        localOff += n
-                        rem -= n
-                    }
-                }
+                _ = try POSIXFileIO.pwriteAll(fd: fd, data: data, offset: offset, errorPrefix: "写入流缓存失败")
 
+                let now = ContinuousClock.now
                 try lock.withLock {
                     if isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount == 0 && !isPrefetching) { return }
                     if let expectedEpoch, storageEpoch != expectedEpoch {
@@ -1060,8 +1192,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                     intervals.insert(start: offset, length: UInt64(data.count))
                     mutationSeq &+= 1
                     dirtySidecarBytes += UInt64(data.count)
-                    if wasEmpty || dirtySidecarBytes >= 65_536 {
+                    if wasEmpty || (dirtySidecarBytes >= Self.sidecarPersistMinBytes && lastSidecarPersistInstant.duration(to: now) >= Self.sidecarPersistMinInterval) {
                         dirtySidecarBytes = 0
+                        lastSidecarPersistInstant = now
                         shouldFlushMeta = true
                     }
                     let covered = intervals.totalCoveredBytes
@@ -1131,6 +1264,32 @@ package final class MediaCacheSession: @unchecked Sendable {
         intervals = kept
     }
 
+    private func openOrGetOversizedBlockFDLocked(index: UInt64, createIfMissing: Bool) -> Int32 {
+        if let existing = oversizedBlockFDs[index], existing >= 0 {
+            return existing
+        }
+        let url = blockFileURL(index: index)
+        let flags: Int32 = createIfMissing ? (O_CREAT | O_RDWR) : O_RDWR
+        let fd = createIfMissing
+            ? Darwin.open(url.path, flags, S_IRUSR | S_IWUSR)
+            : Darwin.open(url.path, flags)
+        if fd >= 0 {
+            if oversizedBlockFDs.count >= Self.oversizedMaxResidentBlocks {
+                // Evict least-recently-used open FD outside active block
+                let victimKey: UInt64? = lock.withLock {
+                    oversizedBlockFDs.keys
+                        .filter { $0 != index }
+                        .min { (residentBlockAccessSeq[$0] ?? 0) < (residentBlockAccessSeq[$1] ?? 0) }
+                }
+                if let victimKey {
+                    closeOversizedBlockFDLocked(index: victimKey)
+                }
+            }
+            oversizedBlockFDs[index] = fd
+        }
+        return fd
+    }
+
     private func writeBytesToOversizedPoolLockedStorage(
         _ data: Data,
         at offset: UInt64,
@@ -1147,30 +1306,16 @@ package final class MediaCacheSession: @unchecked Sendable {
                 let blockIdx = cursor / Self.oversizedBlockBytes
                 let offsetInBlock = cursor % Self.oversizedBlockBytes
                 let take = min(remaining.count, Int(Self.oversizedBlockBytes - offsetInBlock))
-                let slice = remaining.prefix(take)
+                let slice = Data(remaining.prefix(take))
                 let url = blockFileURL(index: blockIdx)
-                let fd = Darwin.open(url.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+                let fd = openOrGetOversizedBlockFDLocked(index: blockIdx, createIfMissing: true)
                 guard fd >= 0 else {
                     throw CloudTuneError.storageError("无法创建大视频滑动分块文件")
                 }
                 do {
-                    try slice.withUnsafeBytes { rawBuf in
-                        guard let base = rawBuf.baseAddress else { return }
-                        var rem = rawBuf.count
-                        var localOff = 0
-                        while rem > 0 {
-                            let n = Darwin.pwrite(fd, base.advanced(by: localOff), rem, off_t(offsetInBlock + UInt64(localOff)))
-                            if n < 0 {
-                                if errno == EINTR { continue }
-                                throw CloudTuneError.storageError("写入大视频分块失败")
-                            }
-                            localOff += n
-                            rem -= n
-                        }
-                    }
-                    _ = Darwin.close(fd)
+                    _ = try POSIXFileIO.pwriteAll(fd: fd, data: slice, offset: offsetInBlock, errorPrefix: "写入大视频分块失败")
                 } catch {
-                    _ = Darwin.close(fd)
+                    closeOversizedBlockFDLocked(index: blockIdx)
                     throw error
                 }
                 var evictedBlocks: [UInt64] = []
@@ -1216,11 +1361,13 @@ package final class MediaCacheSession: @unchecked Sendable {
                 }
                 if abortedInactive {
                     if cleanupUntrackedWrite {
+                        closeOversizedBlockFDLocked(index: blockIdx)
                         try? FileManager.default.removeItem(at: url)
                     }
                     return
                 }
                 for victim in evictedBlocks {
+                    closeOversizedBlockFDLocked(index: victim)
                     try? FileManager.default.removeItem(at: blockFileURL(index: victim))
                 }
                 cursor += UInt64(take)
@@ -1257,8 +1404,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                     guard allowedToRead > 0 else {
                         return nil
                     }
-                    let url = blockFileURL(index: blockIdx)
-                    let fd = Darwin.open(url.path, O_RDONLY)
+                    let fd = openOrGetOversizedBlockFDLocked(index: blockIdx, createIfMissing: false)
                     guard fd >= 0 else {
                         if errno == ENOENT {
                             lock.withLock {
@@ -1269,8 +1415,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                         }
                         throw CloudTuneError.storageError("大视频分块读取失败")
                     }
-                    defer { _ = Darwin.close(fd) }
-                    return try Self.preadBytes(fd: fd, offset: offsetInBlock, length: allowedToRead)
+                    return try POSIXFileIO.preadBytes(fd: fd, offset: offsetInBlock, length: allowedToRead, errorPrefix: "读取大视频分块失败")
                 }
             }
 
@@ -1297,27 +1442,8 @@ package final class MediaCacheSession: @unchecked Sendable {
             guard activeFD >= 0 else {
                 throw CloudTuneError.storageError("缓存会话文件句柄不可用")
             }
-            return try Self.preadBytes(fd: activeFD, offset: offset, length: maxLength)
+            return try POSIXFileIO.preadBytes(fd: activeFD, offset: offset, length: maxLength, errorPrefix: "读取缓存会话失败")
         }
-    }
-
-    private static func preadBytes(fd: Int32, offset: UInt64, length: Int) throws -> Data {
-        var buf = Data(count: length)
-        let n = try buf.withUnsafeMutableBytes { rawBuf -> Int in
-            guard let base = rawBuf.baseAddress else { return 0 }
-            while true {
-                let r = Darwin.pread(fd, base, length, off_t(offset))
-                if r < 0 {
-                    if errno == EINTR { continue }
-                    throw CloudTuneError.storageError("读取缓存会话失败 (errno=\(errno))")
-                }
-                return r
-            }
-        }
-        if n < length {
-            buf.removeSubrange(n..<length)
-        }
-        return buf
     }
 
     private func persistMetadataIfNeeded(force: Bool, allowWhenRevoked: Bool = false) {
@@ -1327,6 +1453,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                 if !force && mutationSeq <= persistedSeq { return nil }
                 if intervals.isEmpty && totalSize == nil { return nil }
                 dirtySidecarBytes = 0
+                lastSidecarPersistInstant = .now
                 let meta = MediaCacheSessionMetadata(
                     trackId: trackId,
                     fileName: fileName,
@@ -1344,13 +1471,16 @@ package final class MediaCacheSession: @unchecked Sendable {
             guard FileManager.default.fileExists(atPath: payloadURL.path) else {
                 return
             }
-            if let encoded = try? JSONEncoder().encode(meta),
-               (try? encoded.write(to: metadataURL, options: .atomic)) != nil {
+            do {
+                let encoded = try JSONEncoder().encode(meta)
+                try encoded.write(to: metadataURL, options: .atomic)
                 lock.withLock {
                     if seq > persistedSeq {
                         persistedSeq = seq
                     }
                 }
+            } catch {
+                CoreDiagLog.ioWarning("MediaCacheSession.persistMetadata", error: error)
             }
         }
     }
@@ -1401,6 +1531,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             )
             let readFD = Darwin.open(cacheDestinationURL.path, O_RDONLY)
             var waitersToWake: [ReaderWaiter] = []
+            var idleToWake: [CheckedContinuation<Void, Never>] = []
             withStorageWriteLock {
                 let (oldFD, closeExtra) = lock.withLock { () -> (Int32, Bool) in
                     isPromoting = false
@@ -1411,6 +1542,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                     promotedURL = cacheDestinationURL
                     waitersToWake = Array(waiters.values)
                     waiters.removeAll()
+                    idleToWake = drainIdleWaitersLocked()
                     var extra = false
                     if readFD >= 0 && !isRevoked {
                         promotedFD = readFD
@@ -1431,10 +1563,14 @@ package final class MediaCacheSession: @unchecked Sendable {
             for w in waitersToWake {
                 w.continuation.resume(returning: ())
             }
+            for c in idleToWake {
+                c.resume()
+            }
             if let onWriteThroughCompleted, !lock.withLock({ isRevoked }) {
                 await onWriteThroughCompleted(accountHash, trackId, cacheDestinationURL)
             }
         } catch {
+            CoreDiagLog.ioWarning("MediaCacheSession.promoteCompletedPayload", error: error)
             withStorageWriteLock {
                 let shouldRestore: Bool = lock.withLock {
                     isPromoting = false
@@ -1527,6 +1663,15 @@ package final class MediaCacheSession: @unchecked Sendable {
                 }
                 if richlyComplete || hitCap {
                     earlyMetadataComplete = true
+                } else if let estimatedEnd = AudioMetadataReader.estimateMetadataPrefixEnd(
+                    from: prefixData,
+                    maxCap: Int(Self.earlyMetadataMaxBytes)
+                ) {
+                    if estimatedEnd == 0 || UInt64(prefixData.count) >= UInt64(estimatedEnd) {
+                        earlyMetadataComplete = true
+                    } else {
+                        nextEarlyMetadataThreshold = min(Self.earlyMetadataMaxBytes, max(UInt64(estimatedEnd), UInt64(prefixData.count) + Self.earlyMetadataStepBytes))
+                    }
                 } else {
                     nextEarlyMetadataThreshold = min(Self.earlyMetadataMaxBytes, UInt64(prefixData.count) + Self.earlyMetadataStepBytes)
                 }
@@ -1778,27 +1923,29 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     private func recordTransferredWindowBytes(_ count: UInt64, currentOffset: UInt64) {
         guard count > 0, let onStatusUpdate else { return }
-        let payloadToPublish: TransferStatus? = lock.withLock {
+        let payloadAndSeq: (TransferStatus, UInt64)? = lock.withLock {
             guard !isRevoked else { return nil }
             windowBytesTransferred += count
             let now = ContinuousClock.now
             let elapsed = lastSpeedSampleInstant.duration(to: now)
-            let secs = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+            let secs = EMARateMeter.durationSeconds(elapsed)
             guard !didPublishRunningStatus || elapsed >= .milliseconds(200) else {
                 return nil
             }
-            let instSpeed = secs > 0.02 ? (Double(windowBytesTransferred) / secs) : Double(windowBytesTransferred * 5)
-            if emaSpeedBps <= 0 {
-                emaSpeedBps = instSpeed
-            } else {
-                let alpha = 1.0 - Foundation.exp(-max(0.02, secs) / 2.0)
-                emaSpeedBps = alpha * instSpeed + (1.0 - alpha) * emaSpeedBps
-            }
+            let effectiveSecs = secs > 0.02 ? secs : 0.2
+            emaSpeedBps = EMARateMeter.updateEMA(
+                previousEMA: emaSpeedBps,
+                windowBytes: windowBytesTransferred,
+                elapsedSeconds: effectiveSecs,
+                tauSeconds: EMARateMeter.defaultTauSeconds
+            )
             didPublishRunningStatus = true
+            statusSeq &+= 1
+            let seq = statusSeq
             windowBytesTransferred = 0
             lastSpeedSampleInstant = now
             let covered = isOversizedBlockPool ? min(currentOffset, totalSize ?? currentOffset) : intervals.totalCoveredBytes
-            return TransferStatus(
+            let payload = TransferStatus(
                 id: "stream:\(trackId)",
                 label: fileName,
                 kind: "stream",
@@ -1807,11 +1954,15 @@ package final class MediaCacheSession: @unchecked Sendable {
                 transferredBytes: totalSize.map { min(covered, $0) } ?? covered,
                 totalBytes: totalSize
             )
+            return (payload, seq)
         }
-        if let payloadToPublish {
+        if let (payloadToPublish, expectedSeq) = payloadAndSeq {
             let acct = accountHash
             let tid = trackId
-            Task { await onStatusUpdate("stream:\(tid)", acct, payloadToPublish) }
+            Task { [weak self] in
+                guard let self, self.lock.withLock({ !self.isRevoked && self.statusSeq == expectedSeq }) else { return }
+                await onStatusUpdate("stream:\(tid)", acct, payloadToPublish)
+            }
         }
     }
 
@@ -2039,6 +2190,32 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
             guard windowEnd > cursor else { return }
 
+            let nonWindowInFlight = max(0, inFlightSlices.count - activeWindowWorkers.count)
+            let maxWorkers = max(0, min(cacheThreads, AccountSettings.maxCacheThreads) - nonWindowInFlight)
+
+            // Watermark guard: skip full DisjointByteIntervals copy + slice recompute on minor sequential playhead advances
+            if lastScheduledWindowCursor != UInt64.max,
+               cursor >= lastScheduledWindowCursor,
+               cursor < lastScheduledWindowEnd,
+               (cursor - lastScheduledWindowCursor) < Self.windowRescheduleStrideBytes,
+               windowEnd <= lastScheduledWindowEnd,
+               (!pendingWindowSlices.isEmpty || activeWindowWorkers.count >= maxWorkers) {
+                if activeWindowWorkers.count < maxWorkers && !pendingWindowSlices.isEmpty {
+                    let effectivePriority: TransferPriority = priorityOverride
+                        ?? (activeReaderCount > 0 ? .activeStreamWindow : .nextTrackPrefetch)
+                    while activeWindowWorkers.count < maxWorkers && !pendingWindowSlices.isEmpty {
+                        nextWindowWorkerID &+= 1
+                        let wid = nextWindowWorkerID
+                        activeWindowWorkers[wid] = Task<Void, Never> { [weak self] in
+                            await self?.runWindowWorkerLoop(workerID: wid, defaultPriority: effectivePriority, ownerKey: ownerKey)
+                        }
+                    }
+                }
+                return
+            }
+            lastScheduledWindowCursor = cursor
+            lastScheduledWindowEnd = windowEnd
+
             var effectiveCovered = intervals
             for inflightSpan in inFlightSlices.keys {
                 effectiveCovered.insert(start: inflightSpan.start, endExclusive: inflightSpan.endExclusive)
@@ -2056,8 +2233,6 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
             pendingWindowSlices = desiredSlices
 
-            let nonWindowInFlight = max(0, inFlightSlices.count - activeWindowWorkers.count)
-            let maxWorkers = max(0, min(cacheThreads, AccountSettings.maxCacheThreads) - nonWindowInFlight)
             let effectivePriority: TransferPriority = priorityOverride
                 ?? (activeReaderCount > 0 ? .activeStreamWindow : .nextTrackPrefetch)
             while activeWindowWorkers.count < maxWorkers && !pendingWindowSlices.isEmpty {
@@ -2076,18 +2251,25 @@ package final class MediaCacheSession: @unchecked Sendable {
         ownerKey: String
     ) async {
         defer {
-            var shouldClearStatus = false
+            var clearStatusSeq: UInt64?
+            var idleToWake: [CheckedContinuation<Void, Never>] = []
             lock.withLock {
                 activeWindowWorkers.removeValue(forKey: workerID)
+                idleToWake = drainIdleWaitersLocked()
                 if activeReaderCount == 0 && !isPrefetching && activeWindowWorkers.isEmpty && inFlightSlices.isEmpty && sequentialFallbackTask == nil && didPublishRunningStatus {
                     didPublishRunningStatus = false
-                    shouldClearStatus = true
+                    statusSeq &+= 1
+                    clearStatusSeq = statusSeq
                 }
             }
-            if shouldClearStatus, let onStatusUpdate {
+            for c in idleToWake { c.resume() }
+            if let expectedSeq = clearStatusSeq, let onStatusUpdate {
                 let tid = trackId
                 let acct = accountHash
-                Task { await onStatusUpdate("stream:\(tid)", acct, nil) }
+                Task { [weak self] in
+                    guard let self, self.lock.withLock({ self.statusSeq == expectedSeq }) else { return }
+                    await onStatusUpdate("stream:\(tid)", acct, nil)
+                }
             }
         }
 
@@ -2132,9 +2314,10 @@ package final class MediaCacheSession: @unchecked Sendable {
         defer {
             if removeFromInFlightOnExit {
                 var waitersToFail: [ReaderWaiter] = []
+                var idleToWake: [CheckedContinuation<Void, Never>] = []
                 var failError: Error?
                 var retryWaiters: [ReaderWaiter] = []
-                var clearStatus = false
+                var clearStatusSeq: UInt64?
                 var refreshWindowHead: UInt64?
                 lock.withLock {
                     guard inFlightSliceTokens[slice] == sliceToken else { return }
@@ -2143,6 +2326,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                     if priority == .urgentPlayback, !isRevoked, !isPromoted, supportsRange == true, (activeReaderCount > 0 || isPrefetching) {
                         refreshWindowHead = playheadOffset
                     }
+                    idleToWake = drainIdleWaitersLocked()
                     if inFlightSlices.isEmpty && activeWindowWorkers.isEmpty && sequentialFallbackTask == nil {
                         if let err = lastWorkerError {
                             failError = err
@@ -2151,7 +2335,8 @@ package final class MediaCacheSession: @unchecked Sendable {
                         }
                         if activeReaderCount == 0 && !isPrefetching && didPublishRunningStatus {
                             didPublishRunningStatus = false
-                            clearStatus = true
+                            statusSeq &+= 1
+                            clearStatusSeq = statusSeq
                         }
                     }
                     if !isRevoked && !isPromoted && !waiters.isEmpty {
@@ -2172,13 +2357,19 @@ package final class MediaCacheSession: @unchecked Sendable {
                 for w in retryWaiters {
                     w.continuation.resume(returning: ())
                 }
+                for c in idleToWake {
+                    c.resume()
+                }
                 if let head = refreshWindowHead {
                     scheduleSlidingWindowIfNeeded(around: head)
                 }
-                if clearStatus, let onStatusUpdate {
+                if let expectedSeq = clearStatusSeq, let onStatusUpdate {
                     let tid = trackId
                     let acct = accountHash
-                    Task { await onStatusUpdate("stream:\(tid)", acct, nil) }
+                    Task { [weak self] in
+                        guard let self, self.lock.withLock({ self.statusSeq == expectedSeq }) else { return }
+                        await onStatusUpdate("stream:\(tid)", acct, nil)
+                    }
                 }
             }
         }
@@ -2342,16 +2533,19 @@ package final class MediaCacheSession: @unchecked Sendable {
         defer {
             var waitersToFail: [ReaderWaiter] = []
             var failError: Error?
+            var idleToWake: [CheckedContinuation<Void, Never>] = []
             lock.withLock {
                 guard sequentialFallbackToken == fallbackToken else { return }
                 sequentialFallbackToken = 0
                 sequentialFallbackTask = nil
+                idleToWake = drainIdleWaitersLocked()
                 if let err = lastWorkerError {
                     failError = err
                     waitersToFail = Array(waiters.values)
                     waiters.removeAll()
                 }
             }
+            for c in idleToWake { c.resume() }
             if let err = failError {
                 for w in waitersToFail {
                     w.continuation.resume(throwing: err)

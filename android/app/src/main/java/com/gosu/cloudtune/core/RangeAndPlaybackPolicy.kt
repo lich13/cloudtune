@@ -277,6 +277,7 @@ data class ByteInterval(
 
 class DisjointByteIntervals(initial: List<ByteInterval> = emptyList()) {
     private val spans = ArrayList<ByteInterval>()
+    private var cachedTotalCoveredBytes: Long = 0L
 
     init {
         for (s in initial) {
@@ -286,12 +287,17 @@ class DisjointByteIntervals(initial: List<ByteInterval> = emptyList()) {
         }
     }
 
+    private constructor(copySpans: ArrayList<ByteInterval>, total: Long) : this() {
+        spans.addAll(copySpans)
+        cachedTotalCoveredBytes = total
+    }
+
     val intervals: List<ByteInterval> get() = spans.toList()
     val isEmpty: Boolean get() = spans.isEmpty()
     val upperBoundExclusive: Long get() = spans.lastOrNull()?.endExclusive ?: 0L
-    val totalCoveredBytes: Long get() = spans.sumOf { it.length }
+    val totalCoveredBytes: Long get() = cachedTotalCoveredBytes
 
-    fun copy(): DisjointByteIntervals = DisjointByteIntervals(spans)
+    fun copy(): DisjointByteIntervals = DisjointByteIntervals(spans, cachedTotalCoveredBytes)
 
     fun insertLength(start: Long, length: Long) {
         if (length <= 0L || start < 0L) return
@@ -301,47 +307,104 @@ class DisjointByteIntervals(initial: List<ByteInterval> = emptyList()) {
 
     fun insert(start: Long, endExclusive: Long) {
         if (start < 0L || endExclusive <= start) return
-        var newStart = start
-        var newEnd = endExclusive
-        val merged = ArrayList<ByteInterval>(spans.size + 1)
-        var inserted = false
+        val count = spans.size
+        if (count == 0) {
+            spans.add(ByteInterval(start, endExclusive))
+            cachedTotalCoveredBytes = endExclusive - start
+            return
+        }
 
-        for (cur in spans) {
-            if (cur.endExclusive < newStart) {
-                merged.add(cur)
-            } else if (cur.start > newEnd) {
-                if (!inserted) {
-                    merged.add(ByteInterval(newStart, newEnd))
-                    inserted = true
-                }
-                merged.add(cur)
+        // O(1) fast path for sequential appends & tail extensions
+        val lastIdx = count - 1
+        val last = spans[lastIdx]
+        if (start > last.endExclusive) {
+            spans.add(ByteInterval(start, endExclusive))
+            cachedTotalCoveredBytes += (endExclusive - start)
+            return
+        }
+        if (start >= last.start) {
+            if (endExclusive <= last.endExclusive) return
+            val added = endExclusive - last.endExclusive
+            spans[lastIdx] = ByteInterval(last.start, endExclusive)
+            cachedTotalCoveredBytes += added
+            return
+        }
+
+        // Binary search for first index with spans[idx].endExclusive >= start
+        var lo = 0
+        var hi = count
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (spans[mid].endExclusive < start) {
+                lo = mid + 1
             } else {
-                newStart = minOf(newStart, cur.start)
-                newEnd = maxOf(newEnd, cur.endExclusive)
+                hi = mid
             }
         }
-        if (!inserted) {
-            merged.add(ByteInterval(newStart, newEnd))
+
+        // Fast-path: strictly before spans[lo] with no overlap/touch
+        if (lo < count && endExclusive < spans[lo].start) {
+            spans.add(lo, ByteInterval(start, endExclusive))
+            cachedTotalCoveredBytes += (endExclusive - start)
+            return
         }
-        spans.clear()
-        spans.addAll(merged)
+
+        var newStart = start
+        var newEnd = endExclusive
+        var mergeEnd = lo
+        var removedBytes = 0L
+        while (mergeEnd < count && spans[mergeEnd].start <= newEnd) {
+            val cur = spans[mergeEnd]
+            if (cur.start < newStart) newStart = cur.start
+            if (cur.endExclusive > newEnd) newEnd = cur.endExclusive
+            removedBytes += cur.length
+            mergeEnd += 1
+        }
+
+        val merged = ByteInterval(newStart, newEnd)
+        if (mergeEnd == lo + 1) {
+            spans[lo] = merged
+        } else {
+            spans[lo] = merged
+            spans.subList(lo + 1, mergeEnd).clear()
+        }
+        cachedTotalCoveredBytes = (cachedTotalCoveredBytes - removedBytes + merged.length).coerceAtLeast(0L)
     }
 
     fun clamp(totalSize: Long) {
         if (totalSize <= 0L) {
             spans.clear()
+            cachedTotalCoveredBytes = 0L
             return
         }
-        val clamped = ArrayList<ByteInterval>(spans.size)
-        for (s in spans) {
-            if (s.start >= totalSize) continue
-            val end = minOf(s.endExclusive, totalSize)
-            if (end > s.start) {
-                clamped.add(ByteInterval(s.start, end))
+        val last = spans.lastOrNull() ?: return
+        if (last.endExclusive <= totalSize) return
+
+        var lo = 0
+        var hi = spans.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (spans[mid].start < totalSize) {
+                lo = mid + 1
+            } else {
+                hi = mid
             }
         }
-        spans.clear()
-        spans.addAll(clamped)
+        if (lo < spans.size) {
+            for (i in lo until spans.size) {
+                cachedTotalCoveredBytes -= spans[i].length
+            }
+            spans.subList(lo, spans.size).clear()
+        }
+        if (spans.isNotEmpty()) {
+            val tailIdx = spans.size - 1
+            val tail = spans[tailIdx]
+            if (tail.endExclusive > totalSize) {
+                cachedTotalCoveredBytes -= (tail.endExclusive - totalSize)
+                spans[tailIdx] = ByteInterval(tail.start, totalSize)
+            }
+        }
+        if (cachedTotalCoveredBytes < 0L) cachedTotalCoveredBytes = 0L
     }
 
     fun contiguousAvailableFrom(offset: Long): Long {
@@ -372,14 +435,28 @@ class DisjointByteIntervals(initial: List<ByteInterval> = emptyList()) {
         if (endExclusive <= start) return emptyList()
         var cursor = start.coerceAtLeast(0L)
         val missing = ArrayList<ByteInterval>()
-        for (s in spans) {
-            if (s.endExclusive <= cursor) continue
+        var lo = 0
+        var hi = spans.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (spans[mid].endExclusive <= cursor) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        var idx = lo
+        while (idx < spans.size) {
+            val s = spans[idx]
             if (s.start >= endExclusive) break
             if (s.start > cursor) {
                 missing.add(ByteInterval(cursor, minOf(s.start, endExclusive)))
             }
-            cursor = maxOf(cursor, s.endExclusive)
+            if (s.endExclusive > cursor) {
+                cursor = s.endExclusive
+            }
             if (cursor >= endExclusive) break
+            idx += 1
         }
         if (cursor < endExclusive) {
             missing.add(ByteInterval(cursor, endExclusive))

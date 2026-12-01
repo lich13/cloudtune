@@ -92,8 +92,70 @@ object AudioMetadataHelper {
     const val MAX_INLINE_ARTWORK_BYTES = 131_072
     const val MAX_HIRES_ARTWORK_DIMENSION_PX = 1600
     const val MAX_HIRES_ARTWORK_BYTES = 1_048_576
+    private const val INITIAL_PREFIX_READ_BYTES = 65_536
     private const val RICH_PREFIX_READ_CAP_BYTES = 4 * 1024 * 1024
     private const val TRAILING_MOOV_MAX_BYTES = 16 * 1024 * 1024
+
+    /**
+     * Inspects an initial prefix (typically 64 KiB) to estimate where the container metadata header ends,
+     * avoiding blind multi-megabyte reads when headers + cover art are small or already bounded.
+     */
+    internal fun estimateMetadataPrefixEnd(prefix: ByteArray, maxCap: Int = RICH_PREFIX_READ_CAP_BYTES): Int? {
+        if (prefix.size < 12) return null
+        // 1) ID3v2 tag header (MP3/FLAC-with-ID3)
+        if (matchesAscii(prefix, 0, "ID3") && prefix.size >= 10) {
+            val tagSize = readSynchsafe32(prefix, 6)
+            val footer = if ((u8(prefix, 5) and 0x10) != 0) 10 else 0
+            val totalTag = 10L + tagSize.toLong() + footer.toLong()
+            // Include 4 KiB past ID3v2 end for first MP3 frame header
+            val target = totalTag + 4096L
+            return minOf(maxCap.toLong(), target).toInt()
+        }
+        // 2) Native FLAC metadata block chain ("fLaC")
+        if (matchesAscii(prefix, 0, "fLaC")) {
+            var pos = 4
+            while (pos + 4 <= prefix.size) {
+                val hdr = u8(prefix, pos)
+                val isLast = (hdr and 0x80) != 0
+                val blockLen = readU24BE(prefix, pos + 1)
+                val nextPos = pos.toLong() + 4L + blockLen.toLong()
+                if (isLast) {
+                    return minOf(maxCap.toLong(), nextPos).toInt()
+                }
+                if (nextPos > prefix.size.toLong()) {
+                    // At least finish this block + small slack for following blocks
+                    return minOf(maxCap.toLong(), nextPos + 65_536L).toInt()
+                }
+                pos = nextPos.toInt()
+            }
+            return null
+        }
+        // 3) ISO BMFF / MP4 / M4A / ALAC: walk top-level boxes in prefix
+        if (isMP4Header(prefix)) {
+            var pos = 0
+            while (pos + 8 <= prefix.size) {
+                val atom = readMp4AtomHeader(prefix, pos, prefix.size) ?: break
+                val boxEnd = pos.toLong() + atom.totalSize
+                if (matchesAscii(prefix, atom.typeOffset, "moov")) {
+                    return minOf(maxCap.toLong(), boxEnd).toInt()
+                }
+                if (matchesAscii(prefix, atom.typeOffset, "mdat")) {
+                    // moov is after mdat (trailing moov); initial prefix is enough for front probe
+                    return minOf(prefix.size, INITIAL_PREFIX_READ_BYTES)
+                }
+                if (boxEnd <= pos.toLong() || boxEnd > prefix.size.toLong()) {
+                    return null
+                }
+                pos = boxEnd.toInt()
+            }
+            return null
+        }
+        // 4) RIFF/WAVE: fmt + LIST/id3 chunks usually fit in first 64 KiB
+        if (matchesAscii(prefix, 0, "RIFF") && matchesAscii(prefix, 8, "WAVE")) {
+            return INITIAL_PREFIX_READ_BYTES
+        }
+        return null
+    }
 
     fun formatSampleRateKHz(hz: Int): String {
         if (hz <= 0) return ""
@@ -375,16 +437,36 @@ object AudioMetadataHelper {
         runCatching {
             RandomAccessFile(localFile, "r").use { raf ->
                 val fileLen = raf.length()
-                val toRead = minOf(fileLen, RICH_PREFIX_READ_CAP_BYTES.toLong()).toInt()
-                if (toRead > 0) {
-                    val prefix = ByteArray(toRead)
+                val readCap = minOf(fileLen, RICH_PREFIX_READ_CAP_BYTES.toLong()).toInt()
+                val initialRead = minOf(readCap, INITIAL_PREFIX_READ_BYTES)
+                if (initialRead > 0) {
+                    val initBuf = ByteArray(initialRead)
                     var off = 0
-                    while (off < toRead) {
-                        val n = raf.read(prefix, off, toRead - off)
+                    while (off < initialRead) {
+                        val n = raf.read(initBuf, off, initialRead - off)
                         if (n <= 0) break
                         off += n
                     }
-                    val trimmedPrefix = if (off == prefix.size) prefix else prefix.copyOf(off)
+                    var trimmedPrefix = if (off == initBuf.size) initBuf else initBuf.copyOf(off)
+                    if (fileLen > trimmedPrefix.size && readCap > trimmedPrefix.size) {
+                        val estimated = estimateMetadataPrefixEnd(trimmedPrefix, readCap)
+                        val desiredRead = when {
+                            estimated == null -> readCap
+                            estimated > trimmedPrefix.size -> minOf(readCap, estimated)
+                            else -> trimmedPrefix.size
+                        }
+                        if (desiredRead > trimmedPrefix.size) {
+                            val expanded = ByteArray(desiredRead)
+                            System.arraycopy(trimmedPrefix, 0, expanded, 0, trimmedPrefix.size)
+                            var expOff = trimmedPrefix.size
+                            while (expOff < desiredRead) {
+                                val n = raf.read(expanded, expOff, desiredRead - expOff)
+                                if (n <= 0) break
+                                expOff += n
+                            }
+                            trimmedPrefix = if (expOff == expanded.size) expanded else expanded.copyOf(expOff)
+                        }
+                    }
                     raw = parseRawBytes(trimmedPrefix, localFile.name)
                     if (fileLen > trimmedPrefix.size &&
                         isMP4Header(trimmedPrefix) &&

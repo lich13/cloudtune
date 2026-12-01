@@ -525,19 +525,93 @@ package enum Cloud189Protocol {
         _ url: URL,
         safetyMarginSeconds: Double = 60.0
     ) -> Double? {
-        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-           let queryItems = comps.queryItems {
-            for item in queryItems {
-                let key = item.name.lowercased()
-                if key == "expire" || key == "expires",
-                   let rawVal = item.value?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   let numeric = Double(rawVal),
-                   numeric.isFinite,
-                   numeric > 0 {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let queryItems = comps.queryItems,
+              !queryItems.isEmpty else {
+            return nil
+        }
+        var ossExpiresSeconds: Double?
+        var ossDateRaw: String?
+
+        for item in queryItems {
+            let key = item.name.lowercased()
+            guard let rawVal = item.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawVal.isEmpty else { continue }
+            if key == "expire" || key == "expires" || key == "expired" {
+                if let numeric = Double(rawVal), numeric.isFinite, numeric > 0 {
                     let seconds = numeric > 1_000_000_000_000 ? (numeric / 1000.0) : numeric
                     return seconds - safetyMarginSeconds
                 }
+            } else if key == "x-oss-expires" {
+                if let numeric = Double(rawVal), numeric.isFinite, numeric > 0 {
+                    ossExpiresSeconds = numeric
+                }
+            } else if key == "x-oss-date" {
+                ossDateRaw = rawVal
             }
+        }
+
+        if let ossExpiresSeconds, let ossDateRaw, let baseEpoch = parseOSSDateEpochSeconds(ossDateRaw) {
+            return baseEpoch + ossExpiresSeconds - safetyMarginSeconds
+        }
+        return nil
+    }
+
+    package static func isLinkNearExpiry(
+        _ url: URL,
+        nowEpochSeconds: Double = Date().timeIntervalSince1970,
+        safetyMarginSeconds: Double = 60.0
+    ) -> Bool {
+        guard let effectiveExpiry = parseLinkExpirationEpochSeconds(url, safetyMarginSeconds: safetyMarginSeconds) else {
+            return false
+        }
+        return nowEpochSeconds >= effectiveExpiry
+    }
+
+    private static func parseOSSDateEpochSeconds(_ raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        // ISO8601 basic UTC format used by OSS v4 signing: yyyyMMdd'T'HHmmss'Z'
+        if trimmed.count == 16, trimmed.hasSuffix("Z") {
+            let bytes = Array(trimmed.utf8)
+            if bytes[8] == UInt8(ascii: "T") {
+                func parseDigits(_ start: Int, _ len: Int) -> Int? {
+                    var v = 0
+                    for i in start..<(start + len) {
+                        let c = bytes[i]
+                        guard c >= 48 && c <= 57 else { return nil }
+                        v = v * 10 + Int(c - 48)
+                    }
+                    return v
+                }
+                if let year = parseDigits(0, 4),
+                   let month = parseDigits(4, 2),
+                   let day = parseDigits(6, 2),
+                   let hour = parseDigits(9, 2),
+                   let minute = parseDigits(11, 2),
+                   let second = parseDigits(13, 2) {
+                    var dc = DateComponents()
+                    dc.calendar = Calendar(identifier: .gregorian)
+                    dc.timeZone = TimeZone(secondsFromGMT: 0)
+                    dc.year = year
+                    dc.month = month
+                    dc.day = day
+                    dc.hour = hour
+                    dc.minute = minute
+                    dc.second = second
+                    if let date = dc.date {
+                        return date.timeIntervalSince1970
+                    }
+                }
+            }
+        }
+        // Fallback: RFC1123 HTTP date (e.g. "Tue, 15 Nov 1994 08:12:31 GMT")
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        fmt.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        if let date = fmt.date(from: trimmed) {
+            return date.timeIntervalSince1970
         }
         return nil
     }

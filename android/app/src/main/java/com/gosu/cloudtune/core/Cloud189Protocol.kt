@@ -458,21 +458,77 @@ object Cloud189Protocol {
     ): Long? {
         val rawQuery = runCatching { URI(rawUrl).rawQuery }.getOrNull()
             ?: rawUrl.substringAfter('?', "").substringBefore('#')
-        if (rawQuery.isNotEmpty()) {
-            for (pair in rawQuery.split('&')) {
-                val eq = pair.indexOf('=')
-                if (eq <= 0) continue
-                val key = pair.substring(0, eq).trim().lowercase(Locale.US)
-                if (key == "expire" || key == "expires") {
-                    val value = pair.substring(eq + 1).trim().toLongOrNull()
-                    if (value != null && value > 0L) {
-                        val millis = if (value > 1_000_000_000_000L) value else value * 1000L
-                        return millis - safetyMarginMillis
-                    }
+        if (rawQuery.isEmpty()) return null
+
+        var ossExpiresSeconds: Long? = null
+        var ossDateRaw: String? = null
+        for (pair in rawQuery.split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            val key = pair.substring(0, eq).trim().lowercase(Locale.US)
+            val rawVal = runCatching {
+                java.net.URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
+            }.getOrElse { pair.substring(eq + 1) }.trim()
+            if (rawVal.isEmpty()) continue
+
+            if (key == "expire" || key == "expires" || key == "expired") {
+                val value = rawVal.toLongOrNull()
+                if (value != null && value > 0L) {
+                    val millis = if (value > 1_000_000_000_000L) value else value * 1000L
+                    return millis - safetyMarginMillis
                 }
+            } else if (key == "x-oss-expires") {
+                val value = rawVal.toLongOrNull()
+                if (value != null && value > 0L) {
+                    ossExpiresSeconds = value
+                }
+            } else if (key == "x-oss-date") {
+                ossDateRaw = rawVal
+            }
+        }
+        val relSec = ossExpiresSeconds
+        val dateStr = ossDateRaw
+        if (relSec != null && dateStr != null) {
+            val baseMillis = parseOssDateEpochMillis(dateStr)
+            if (baseMillis != null) {
+                return baseMillis + relSec * 1000L - safetyMarginMillis
             }
         }
         return null
+    }
+
+    fun isLinkNearExpiry(
+        rawUrl: String,
+        nowEpochMillis: Long = System.currentTimeMillis(),
+        safetyMarginMillis: Long = 60_000L
+    ): Boolean {
+        val effectiveExpiry = parseLinkExpirationEpochMillis(rawUrl, safetyMarginMillis) ?: return false
+        return nowEpochMillis >= effectiveExpiry
+    }
+
+    private fun parseOssDateEpochMillis(raw: String): Long? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.length == 16 && trimmed[8] == 'T' && trimmed[15] == 'Z') {
+            val year = trimmed.substring(0, 4).toIntOrNull()
+            val month = trimmed.substring(4, 6).toIntOrNull()
+            val day = trimmed.substring(6, 8).toIntOrNull()
+            val hour = trimmed.substring(9, 11).toIntOrNull()
+            val minute = trimmed.substring(11, 13).toIntOrNull()
+            val second = trimmed.substring(13, 15).toIntOrNull()
+            if (year != null && month != null && day != null && hour != null && minute != null && second != null) {
+                val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"), Locale.US).apply {
+                    isLenient = false
+                    clear()
+                    set(year, month - 1, day, hour, minute, second)
+                }
+                return runCatching { cal.timeInMillis }.getOrNull()
+            }
+        }
+        val fmt = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
+        return runCatching { fmt.parse(trimmed)?.time }.getOrNull()
     }
 
     fun isInvalidSessionKeyResponse(statusCode: Int, body: String): Boolean {

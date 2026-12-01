@@ -438,7 +438,12 @@ class TransferEngine(
         }
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, err ->
+        if (err !is CancellationException) {
+            runCatching { android.util.Log.w("CloudTuneCore", "TransferEngine uncaught: ${err.javaClass.simpleName}") }
+        }
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
     private val persistLock = Any()
     private val cacheDownloadLock = Any()
     private val notifyLock = Any()
@@ -1075,9 +1080,12 @@ class TransferEngine(
         } else {
             resolvedIntervalsObj.totalCoveredBytes
         }
-        manifests[id] = m.copy(state = "paused", completedIntervals = intervals)
+        val previousStatus = statuses[id]
+        val previousAccountHash = statusAccountHashes[id]
+        val pausedManifest = m.copy(state = "paused", completedIntervals = intervals)
+        manifests[id] = pausedManifest
         statusAccountHashes[id] = m.accountHash
-        statuses[id]?.let {
+        previousStatus?.let {
             statuses[id] = it.copy(
                 state = "paused",
                 canPause = false,
@@ -1086,7 +1094,16 @@ class TransferEngine(
                 transferredBytes = maxOf(it.transferredBytes, completedBytes)
             )
         }
-        persistManifests(m.accountHash, manifestsFile)
+        try {
+            persistManifests(m.accountHash, manifestsFile)
+        } catch (err: Throwable) {
+            // Rollback manifest on disk-full (ENOSPC) so in-memory state stays consistent with disk.
+            manifests[id] = m
+            if (previousStatus != null) statuses[id] = previousStatus else statuses.remove(id)
+            if (previousAccountHash != null) statusAccountHashes[id] = previousAccountHash else statusAccountHashes.remove(id)
+            notifyActivityChanged(force = true)
+            throw err
+        }
         notifyActivityChanged(force = true)
     }
 
@@ -1098,15 +1115,25 @@ class TransferEngine(
         exporter: StagedFileExporter
     ) {
         val current = manifests[id] ?: return
+        val previousStatus = statuses[id]
+        val previousAccountHash = statusAccountHashes[id]
         val nextTreeUri = updatedExportTreeUri?.takeIf { it.isNotBlank() } ?: current.exportTreeUri
         val m = current.copy(state = "running", exportTreeUri = nextTreeUri)
         val accountKey = manifestAccountKeys[id] ?: m.accountHash
         manifests[id] = m
         statusAccountHashes[id] = m.accountHash
-        statuses[id]?.let {
+        previousStatus?.let {
             statuses[id] = it.copy(state = "running", canPause = true, canResume = false)
         }
-        persistManifests(m.accountHash, manifestsFile)
+        try {
+            persistManifests(m.accountHash, manifestsFile)
+        } catch (err: Throwable) {
+            manifests[id] = current
+            if (previousStatus != null) statuses[id] = previousStatus else statuses.remove(id)
+            if (previousAccountHash != null) statusAccountHashes[id] = previousAccountHash else statusAccountHashes.remove(id)
+            notifyActivityChanged(force = true)
+            throw err
+        }
         notifyActivityChanged(force = true)
         pendingExports.add(
             PendingExportWork(
@@ -1126,16 +1153,26 @@ class TransferEngine(
         jobs.remove(id)?.cancel()
         speedCounters.remove(id)
         val removedManifest = manifests.remove(id)
-        manifestAccountKeys.remove(id)
-        statuses.remove(id)
-        statusAccountHashes.remove(id)
+        val removedAccountKey = manifestAccountKeys.remove(id)
+        val removedStatus = statuses.remove(id)
+        val removedStatusHash = statusAccountHashes.remove(id)
+        if (removedManifest != null) {
+            try {
+                // Persist updated manifest BEFORE removing staging files so ENOSPC rolls back cleanly without orphan loss!
+                persistManifests(removedManifest.accountHash, manifestsFile)
+            } catch (err: Throwable) {
+                manifests[id] = removedManifest
+                if (removedAccountKey != null) manifestAccountKeys[id] = removedAccountKey
+                if (removedStatus != null) statuses[id] = removedStatus
+                if (removedStatusHash != null) statusAccountHashes[id] = removedStatusHash
+                notifyActivityChanged(force = true)
+                throw err
+            }
+        }
         val safe = Cloud189Protocol.sanitizeFileName(id)
         File(stagingRootDir, "$safe.part").delete()
         File(stagingRootDir, "$safe.part.intervals.json").delete()
         File(stagingRootDir, "$safe.merged").delete()
-        if (removedManifest != null) {
-            persistManifests(removedManifest.accountHash, manifestsFile)
-        }
         notifyActivityChanged(force = true)
     }
 

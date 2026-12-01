@@ -81,6 +81,15 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     private struct StaleStorageEpochError: Error {}
 
+    private struct ScopedWorkerError {
+        let error: Error
+        let range: ByteInterval?
+        let epoch: UInt64
+    }
+
+    private static let memoryChunkBytes: UInt64 = 65_536
+    private static let maxMemoryChunks: Int = 64 // 4 MiB bounded in-memory passthrough on ENOSPC
+
     private static let transitionSeqLock = NSLock()
     nonisolated(unsafe) private static var transitionSeqCounter: UInt64 = 0
 
@@ -137,7 +146,13 @@ package final class MediaCacheSession: @unchecked Sendable {
     private var lastScheduledWindowEnd: UInt64 = 0
     private var waiters: [UUID: ReaderWaiter] = [:]
     private var idleWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-    private var lastWorkerError: Error?
+    private var scopedWorkerError: ScopedWorkerError?
+    private var memoryPassthroughMode = false
+    private var memoryIntervals = DisjointByteIntervals()
+    private var memoryChunks: [UInt64: Data] = [:]
+    private var memoryChunkAccessSeq: [UInt64: UInt64] = [:]
+    private var memoryChunkClock: UInt64 = 0
+    package var simulateDiskFullOnWriteForTest = false
 
     private var inFlightSlices: [ByteInterval: Task<Void, Never>] = [:]
     private var inFlightSliceTokens: [ByteInterval: UInt64] = [:]
@@ -315,6 +330,14 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     package var usesOversizedBlockPool: Bool {
         lock.withLock { isOversizedBlockPool }
+    }
+
+    package var isMemoryPassthroughActive: Bool {
+        lock.withLock { memoryPassthroughMode }
+    }
+
+    package var memoryPassthroughCoveredBytes: UInt64 {
+        lock.withLock { memoryIntervals.totalCoveredBytes }
     }
 
     package var hasActiveActivity: Bool {
@@ -751,7 +774,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             let shouldPromoteOwner = !isRevoked && activeReaderCount == 0
             activeReaderCount += 1
             playheadOffset = initialOffset
-            lastWorkerError = nil
+            scopedWorkerError = nil
             if let grace = oversizedIdlePurgeTask {
                 cancelledGraceTask = grace
                 oversizedIdlePurgeTask = nil
@@ -1145,6 +1168,136 @@ package final class MediaCacheSession: @unchecked Sendable {
         sessionDirURL.appendingPathComponent(String(format: "block-%06llu.bin", index), isDirectory: false)
     }
 
+    private static func isDiskFullError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSPOSIXErrorDomain && (ns.code == Int(ENOSPC) || ns.code == Int(EDQUOT)) {
+            return true
+        }
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError {
+            return true
+        }
+        if case let .storageError(msg) = error as? CloudTuneError {
+            let lower = msg.lowercased()
+            if lower.contains("errno=\(ENOSPC)") || lower.contains("errno=\(EDQUOT)")
+                || lower.contains("enospc") || lower.contains("no space left") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func availableBytesLocked(from offset: UInt64) -> UInt64 {
+        if isPromoted, let t = totalSize, offset < t {
+            return t - offset
+        }
+        let diskAvail = intervals.contiguousAvailable(from: offset)
+        if !memoryPassthroughMode {
+            return diskAvail
+        }
+        let memAvail = memoryIntervals.contiguousAvailable(from: offset)
+        return max(diskAvail, memAvail)
+    }
+
+    private func matchingScopedErrorLocked(forOffset offset: UInt64) -> Error? {
+        guard let err = scopedWorkerError, err.epoch == storageEpoch else { return nil }
+        if sequentialFallbackTask != nil { return nil }
+        if inFlightSlices.keys.contains(where: { $0.start <= offset && $0.endExclusive > offset }) {
+            return nil
+        }
+        if let range = err.range {
+            guard offset >= range.start && offset < range.endExclusive else {
+                return nil
+            }
+            return err.error
+        }
+        if !inFlightSlices.isEmpty || !activeWindowWorkers.isEmpty {
+            return nil
+        }
+        return err.error
+    }
+
+    private static func removeSpanInterval(_ intervals: inout DisjointByteIntervals, start vStart: UInt64, endExclusive vEnd: UInt64) {
+        var kept = DisjointByteIntervals()
+        for span in intervals.intervals {
+            if span.endExclusive <= vStart || span.start >= vEnd {
+                kept.insert(start: span.start, endExclusive: span.endExclusive)
+            } else {
+                if span.start < vStart {
+                    kept.insert(start: span.start, endExclusive: vStart)
+                }
+                if span.endExclusive > vEnd {
+                    kept.insert(start: vEnd, endExclusive: span.endExclusive)
+                }
+            }
+        }
+        intervals = kept
+    }
+
+    private func writeBytesToMemoryPassthroughLocked(_ data: Data, at offset: UInt64) {
+        memoryPassthroughMode = true
+        var rem = data[...]
+        var cursor = offset
+        while !rem.isEmpty {
+            let chunkIdx = cursor / Self.memoryChunkBytes
+            let offInChunk = Int(cursor % Self.memoryChunkBytes)
+            let take = min(rem.count, Int(Self.memoryChunkBytes) - offInChunk)
+            var block = memoryChunks[chunkIdx] ?? Data(repeating: 0, count: Int(Self.memoryChunkBytes))
+            if block.count < offInChunk + take {
+                block.append(Data(repeating: 0, count: (offInChunk + take) - block.count))
+            }
+            block.replaceSubrange(offInChunk..<(offInChunk + take), with: rem.prefix(take))
+            memoryChunks[chunkIdx] = block
+            memoryChunkClock &+= 1
+            memoryChunkAccessSeq[chunkIdx] = memoryChunkClock
+            memoryIntervals.insert(start: cursor, length: UInt64(take))
+
+            if memoryChunks.count > Self.maxMemoryChunks {
+                let currentChunk = playheadOffset / Self.memoryChunkBytes
+                let candidates = memoryChunkAccessSeq
+                    .filter { $0.key != chunkIdx && $0.key != currentChunk && $0.key != (currentChunk + 1) }
+                    .sorted { a, b in
+                        let aBehind = a.key < currentChunk
+                        let bBehind = b.key < currentChunk
+                        if aBehind != bBehind { return aBehind }
+                        return a.value < b.value
+                    }
+                for (victim, _) in candidates {
+                    if memoryChunks.count <= Self.maxMemoryChunks { break }
+                    memoryChunks.removeValue(forKey: victim)
+                    memoryChunkAccessSeq.removeValue(forKey: victim)
+                    let vStart = victim * Self.memoryChunkBytes
+                    Self.removeSpanInterval(&memoryIntervals, start: vStart, endExclusive: vStart + Self.memoryChunkBytes)
+                }
+            }
+            cursor += UInt64(take)
+            rem = rem.dropFirst(take)
+        }
+    }
+
+    private func readBytesFromMemoryPassthroughLocked(at offset: UInt64, maxLength: Int) -> Data? {
+        let avail = memoryIntervals.contiguousAvailable(from: offset)
+        guard avail > 0 else { return nil }
+        let want = min(maxLength, Int(min(avail, UInt64(Int.max))))
+        var out = Data()
+        out.reserveCapacity(want)
+        var cursor = offset
+        var remaining = want
+        while remaining > 0 {
+            let chunkIdx = cursor / Self.memoryChunkBytes
+            let offInChunk = Int(cursor % Self.memoryChunkBytes)
+            let take = min(remaining, Int(Self.memoryChunkBytes) - offInChunk)
+            guard let block = memoryChunks[chunkIdx], block.count >= offInChunk + take else {
+                break
+            }
+            memoryChunkClock &+= 1
+            memoryChunkAccessSeq[chunkIdx] = memoryChunkClock
+            out.append(block.subdata(in: offInChunk..<(offInChunk + take)))
+            cursor += UInt64(take)
+            remaining -= take
+        }
+        return out.isEmpty ? nil : out
+    }
+
     private func writeBytesToStorage(_ data: Data, at offset: UInt64, expectedEpoch: UInt64? = nil) throws {
         guard !data.isEmpty else { return }
 
@@ -1157,30 +1310,82 @@ package final class MediaCacheSession: @unchecked Sendable {
         var triggerEarlyMeta = false
 
         try withStorageReadLock {
-            let precheck: (aborted: Bool, useBlockPool: Bool, fd: Int32) = try lock.withLock {
+            let precheck: (aborted: Bool, useBlockPool: Bool, fd: Int32, alreadyMemOnly: Bool, forceFull: Bool) = try lock.withLock {
                 if isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount == 0 && !isPrefetching) {
-                    return (true, false, -1)
+                    return (true, false, -1, false, false)
                 }
                 if let expectedEpoch, storageEpoch != expectedEpoch {
                     throw StaleStorageEpochError()
                 }
-                return (false, isOversizedBlockPool, payloadFD)
+                return (false, isOversizedBlockPool, payloadFD, memoryPassthroughMode, simulateDiskFullOnWriteForTest)
             }
             if precheck.aborted { return }
 
+            if precheck.alreadyMemOnly || precheck.forceFull {
+                try lock.withLock {
+                    if isRevoked || isPromoted || isPromoting { return }
+                    if let expectedEpoch, storageEpoch != expectedEpoch {
+                        throw StaleStorageEpochError()
+                    }
+                    writeBytesToMemoryPassthroughLocked(data, at: offset)
+                    for (id, waiter) in waiters {
+                        if availableBytesLocked(from: waiter.offset) > 0 {
+                            waiters.removeValue(forKey: id)
+                            waitersToWake.append(waiter)
+                        }
+                    }
+                }
+                return
+            }
+
             if precheck.useBlockPool {
-                try writeBytesToOversizedPoolLockedStorage(
-                    data,
-                    at: offset,
-                    expectedEpoch: expectedEpoch,
-                    waitersToWake: &waitersToWake
-                )
+                do {
+                    try writeBytesToOversizedPoolLockedStorage(
+                        data,
+                        at: offset,
+                        expectedEpoch: expectedEpoch,
+                        waitersToWake: &waitersToWake
+                    )
+                } catch where Self.isDiskFullError(error) {
+                    CoreDiagLog.ioWarning("MediaCacheSession.oversizedENOSPCFallback", error: error)
+                    try lock.withLock {
+                        if isRevoked || isPromoted || isPromoting { return }
+                        if let expectedEpoch, storageEpoch != expectedEpoch {
+                            throw StaleStorageEpochError()
+                        }
+                        writeBytesToMemoryPassthroughLocked(data, at: offset)
+                        for (id, waiter) in waiters {
+                            if availableBytesLocked(from: waiter.offset) > 0 {
+                                waiters.removeValue(forKey: id)
+                                waitersToWake.append(waiter)
+                            }
+                        }
+                    }
+                }
             } else {
                 let fd = precheck.fd
                 guard fd >= 0 else {
                     throw CloudTuneError.storageError("流缓存文件已关闭")
                 }
-                _ = try POSIXFileIO.pwriteAll(fd: fd, data: data, offset: offset, errorPrefix: "写入流缓存失败")
+                do {
+                    _ = try POSIXFileIO.pwriteAll(fd: fd, data: data, offset: offset, errorPrefix: "写入流缓存失败")
+                } catch where Self.isDiskFullError(error) {
+                    CoreDiagLog.ioWarning("MediaCacheSession.diskFullFallbackToMemory", error: error)
+                    try lock.withLock {
+                        if isRevoked || isPromoted || isPromoting { return }
+                        if let expectedEpoch, storageEpoch != expectedEpoch {
+                            throw StaleStorageEpochError()
+                        }
+                        writeBytesToMemoryPassthroughLocked(data, at: offset)
+                        for (id, waiter) in waiters {
+                            if availableBytesLocked(from: waiter.offset) > 0 {
+                                waiters.removeValue(forKey: id)
+                                waitersToWake.append(waiter)
+                            }
+                        }
+                    }
+                    return
+                }
 
                 let now = ContinuousClock.now
                 try lock.withLock {
@@ -1202,7 +1407,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                         lastReservedQuotaBytes = covered
                         reserveRequest = (covered, countsTowardQuota)
                     }
-                    if !isOversizedBlockPool, !isPromoted, !isPromoting, let total = totalSize, total > 0, intervals.isComplete(totalSize: total) {
+                    if !isOversizedBlockPool, !memoryPassthroughMode, !isPromoted, !isPromoting, let total = totalSize, total > 0, intervals.isComplete(totalSize: total) {
                         shouldPromote = true
                         promoteSize = total
                         promoteEpoch = storageEpoch
@@ -1215,7 +1420,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                         }
                     }
                     for (id, waiter) in waiters {
-                        if intervals.contiguousAvailable(from: waiter.offset) > 0 {
+                        if availableBytesLocked(from: waiter.offset) > 0 {
                             waiters.removeValue(forKey: id)
                             waitersToWake.append(waiter)
                         }
@@ -1387,6 +1592,12 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     private func readBytesFromStorage(at offset: UInt64, maxLength: Int) throws -> Data? {
         guard maxLength > 0 else { return Data() }
+        if let memChunk = lock.withLock({ () -> Data? in
+            guard memoryPassthroughMode else { return nil }
+            return readBytesFromMemoryPassthroughLocked(at: offset, maxLength: maxLength)
+        }) {
+            return memChunk
+        }
         return try withStorageReadLock {
             let useBlockPool = lock.withLock { isOversizedBlockPool }
             if useBlockPool {
@@ -1736,10 +1947,7 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     package func readCachedImmediate(at offset: UInt64, maxLength: Int) throws -> Data? {
         let avail: UInt64 = lock.withLock {
-            if isPromoted, let total = totalSize, offset < total {
-                return total - offset
-            }
-            return intervals.contiguousAvailable(from: offset)
+            availableBytesLocked(from: offset)
         }
         guard avail > 0 else { return nil }
         let take = Int(min(UInt64(maxLength), avail))
@@ -1755,7 +1963,9 @@ package final class MediaCacheSession: @unchecked Sendable {
         var fastWaitersToWake: [ReaderWaiter] = []
         let fastEpoch: UInt64? = lock.withLock {
             var needsReset = false
-            if let existingVal = self.validator, let inc = incomingValidator, !existingVal.matches(inc) {
+            // RFC 9110 §15.3.7.3: if a previous strong validator exists and incoming omits it or mismatches,
+            // NEVER blind-splice — reset storage conservatively!
+            if let existingVal = self.validator, !existingVal.matches(incomingValidator) {
                 needsReset = true
             }
             if let existingTotal = self.totalSize, existingTotal > 0,
@@ -1811,7 +2021,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                     return storageEpoch
                 }
                 var resetStorage = false
-                if let existingVal = self.validator, let inc = incomingValidator, !existingVal.matches(inc) {
+                if let existingVal = self.validator, !existingVal.matches(incomingValidator) {
                     resetStorage = true
                 }
                 if let existingTotal = self.totalSize, existingTotal > 0,
@@ -1827,7 +2037,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                 } else if self.supportsRange == nil {
                     self.supportsRange = false
                 }
-                if let inc = incomingValidator {
+                if resetStorage {
+                    self.validator = incomingValidator
+                } else if let inc = incomingValidator {
                     self.validator = inc
                 }
                 let wantOversized = Self.shouldUseOversizedBlockPool(
@@ -1846,6 +2058,10 @@ package final class MediaCacheSession: @unchecked Sendable {
                 if resetStorage || switchToOversized {
                     storageEpoch &+= 1
                     intervals = DisjointByteIntervals()
+                    memoryIntervals = DisjointByteIntervals()
+                    memoryChunks.removeAll()
+                    memoryChunkAccessSeq.removeAll()
+                    scopedWorkerError = nil
                     residentBlockAccessSeq.removeAll()
                     eofReachedForUnknownTotal = false
                     tailWarmupScheduled = false
@@ -1973,46 +2189,174 @@ package final class MediaCacheSession: @unchecked Sendable {
         if alreadyKnown { return }
 
         let ownerKey = "session:\(accountHash):\(trackId)"
-        var heldPermit: TransferPriority?
-        defer {
-            if let p = heldPermit {
-                Task { await semaphore.release(priority: p) }
+        let deadline = ContinuousClock.now + .seconds(RecoveryRetryPolicy.defaultStreamSliceDeadlineSeconds)
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            var heldPermit: TransferPriority?
+            func releaseHeldPermit() async {
+                if let p = heldPermit {
+                    heldPermit = nil
+                    await semaphore.release(priority: p)
+                }
+            }
+            do {
+                let opened = try await openUpstreamWithRefresh(
+                    rangeHeader: "bytes=0-0",
+                    priority: priority,
+                    ownerKey: ownerKey,
+                    heldPermit: &heldPermit
+                )
+                if opened.statusCode == 206 {
+                    let cr = RangeHeaderValidator.parseContentRange(opened.headers["content-range"])
+                    guard let cr, cr.start == 0 else {
+                        await releaseHeldPermit()
+                        throw CloudTuneError.protocolError("上游 206 Content-Range 头无效")
+                    }
+                    let probeEpoch = try applyUpstreamMetadata(
+                        totalSize: cr.totalLength ?? opened.totalSize,
+                        supportsRange: true,
+                        validator: opened.validator
+                    )
+                    var probeByte = Data()
+                    for try await ch in opened.chunks {
+                        if probeByte.isEmpty, let first = ch.first {
+                            probeByte.append(first)
+                        }
+                        if !probeByte.isEmpty { break }
+                    }
+                    await releaseHeldPermit()
+                    if !probeByte.isEmpty {
+                        try? writeBytesToStorage(probeByte, at: 0, expectedEpoch: probeEpoch)
+                    }
+                    return
+                } else if opened.statusCode == 200 {
+                    _ = try applyUpstreamMetadata(
+                        totalSize: opened.totalSize,
+                        supportsRange: opened.supportsRange,
+                        validator: opened.validator
+                    )
+                    await releaseHeldPermit()
+                    return
+                } else {
+                    let retryAfter = opened.statusCode == 429
+                        ? RecoveryRetryPolicy.parseRetryAfterSeconds(from: opened.headers)
+                        : nil
+                    await releaseHeldPermit()
+                    let statusErr = CloudTuneError.httpStatus(opened.statusCode, "探测媒体流失败")
+                    if RecoveryRetryPolicy.retryableTransientStatusCodes.contains(opened.statusCode) {
+                        attempt += 1
+                        let remMs = Int(EMARateMeter.durationSeconds(ContinuousClock.now.duration(to: deadline)) * 1000.0)
+                        if attempt <= 4,
+                           let waitMs = RecoveryRetryPolicy.backoffDelayMilliseconds(
+                               attempt: attempt,
+                               baseMs: 80,
+                               maxMs: 2_000,
+                               retryAfterSeconds: retryAfter,
+                               remainingDeadlineMs: remMs
+                           ) {
+                            try await Task.sleep(for: .milliseconds(waitMs))
+                            continue
+                        }
+                    }
+                    throw statusErr
+                }
+            } catch is CancellationError {
+                await releaseHeldPermit()
+                throw CancellationError()
+            } catch {
+                await releaseHeldPermit()
+                attempt += 1
+                let remMs = Int(EMARateMeter.durationSeconds(ContinuousClock.now.duration(to: deadline)) * 1000.0)
+                if attempt <= 4,
+                   let waitMs = RecoveryRetryPolicy.backoffDelayMilliseconds(
+                       attempt: attempt,
+                       baseMs: 80,
+                       maxMs: 2_000,
+                       remainingDeadlineMs: remMs
+                   ) {
+                    if attempt == 1, urlRefresher != nil {
+                        let staleURL = lock.withLock { remoteURL }
+                        _ = try? await refreshRemoteURLSingleFlight(failedURL: staleURL)
+                    }
+                    try await Task.sleep(for: .milliseconds(waitMs))
+                    continue
+                }
+                throw error
             }
         }
-        let opened = try await openUpstreamWithRefresh(
-            rangeHeader: "bytes=0-0",
-            priority: priority,
-            ownerKey: ownerKey,
-            heldPermit: &heldPermit
-        )
-        if opened.statusCode == 206 {
-            let cr = RangeHeaderValidator.parseContentRange(opened.headers["content-range"])
-            guard let cr, cr.start == 0 else {
-                throw CloudTuneError.protocolError("上游 206 Content-Range 头无效")
+    }
+
+    /// Drives the shared `MediaCacheSession` to full completion & cache promotion (used by `DOWNLOAD_FIRST`
+    /// so incomplete progress survives restart and hot-fallback to `STREAM_CACHE` reuses 100% of downloaded bytes).
+    package func ensureFullyCached(
+        priority: TransferPriority = .activeStreamWindow,
+        parallelThreads: Int
+    ) async throws -> URL {
+        if let already = lock.withLock({ isPromoted ? (promotedURL ?? cacheDestinationURL) : nil }) {
+            return already
+        }
+        lock.withLock {
+            cacheThreads = max(cacheThreads, min(max(1, parallelThreads), AccountSettings.maxDownloadThreads))
+        }
+        attachReader(initialOffset: 0)
+        var wasCancelled = false
+        defer {
+            detachReader()
+            if wasCancelled {
+                Task { await self.deactivateIfIdle() }
             }
-            let probeEpoch = try applyUpstreamMetadata(
-                totalSize: cr.totalLength ?? opened.totalSize,
-                supportsRange: true,
-                validator: opened.validator
-            )
-            var probeByte = Data()
-            for try await ch in opened.chunks {
-                if probeByte.isEmpty, let first = ch.first {
-                    probeByte.append(first)
+        }
+
+        do {
+            try await ensureMetadataProbed(priority: priority)
+            guard let total = lock.withLock({ totalSize }), total > 0 else {
+                // Unknown total length: pull sequentially until EOF triggers promotion
+                var cursor: UInt64 = 0
+                while true {
+                    try Task.checkCancellation()
+                    let chunk = try await readThroughSession(at: cursor, maxLength: 131_072, windowCapEnd: nil)
+                    if chunk.isEmpty { break }
+                    cursor += UInt64(chunk.count)
                 }
-                if !probeByte.isEmpty { break }
+                if let promoted = lock.withLock({ isPromoted ? (promotedURL ?? cacheDestinationURL) : nil }) {
+                    return promoted
+                }
+                throw CloudTuneError.storageError("无法完成共享缓存晋升")
             }
-            if !probeByte.isEmpty {
-                try? writeBytesToStorage(probeByte, at: 0, expectedEpoch: probeEpoch)
+
+            var cursor: UInt64 = 0
+            while cursor < total {
+                try Task.checkCancellation()
+                let chunk = try await readThroughSession(at: cursor, maxLength: 262_144, windowCapEnd: total)
+                if chunk.isEmpty { break }
+                cursor += UInt64(chunk.count)
             }
-        } else if opened.statusCode == 200 {
-            _ = try applyUpstreamMetadata(
-                totalSize: opened.totalSize,
-                supportsRange: opened.supportsRange,
-                validator: opened.validator
-            )
-        } else {
-            throw CloudTuneError.httpStatus(opened.statusCode, "探测媒体流失败")
+            if lock.withLock({ memoryPassthroughMode }) {
+                throw CloudTuneError.storageError("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
+            }
+            let waitDeadline = ContinuousClock.now + .seconds(10)
+            while ContinuousClock.now < waitDeadline {
+                if let promoted = lock.withLock({ isPromoted ? (promotedURL ?? cacheDestinationURL) : nil }) {
+                    return promoted
+                }
+                if lock.withLock({ isRevoked }) {
+                    throw CancellationError()
+                }
+                let complete = lock.withLock { intervals.isComplete(totalSize: total) }
+                if complete {
+                    let epoch = lock.withLock { storageEpoch }
+                    await promoteCompletedPayloadIfReady(expectedSize: total, expectedEpoch: epoch)
+                    if let promoted = lock.withLock({ isPromoted ? (promotedURL ?? cacheDestinationURL) : nil }) {
+                        return promoted
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            throw CloudTuneError.storageError("等待共享缓存晋升超时")
+        } catch is CancellationError {
+            wasCancelled = true
+            throw CancellationError()
         }
     }
 
@@ -2026,13 +2370,9 @@ package final class MediaCacheSession: @unchecked Sendable {
             try Task.checkCancellation()
             let checkState = lock.withLock { () -> (revoked: Bool, total: UInt64?, avail: UInt64, err: Error?, supports: Bool?, eofUnknown: Bool) in
                 playheadOffset = offset
-                let avail: UInt64
-                if isPromoted, let t = totalSize, offset < t {
-                    avail = t - offset
-                } else {
-                    avail = intervals.contiguousAvailable(from: offset)
-                }
-                return (isRevoked, totalSize, avail, lastWorkerError, supportsRange, eofReachedForUnknownTotal)
+                let avail = availableBytesLocked(from: offset)
+                let matchingErr = avail == 0 ? matchingScopedErrorLocked(forOffset: offset) : nil
+                return (isRevoked, totalSize, avail, matchingErr, supportsRange, eofReachedForUnknownTotal)
             }
             if checkState.revoked {
                 throw CancellationError()
@@ -2056,13 +2396,13 @@ package final class MediaCacheSession: @unchecked Sendable {
                 return Data()
             }
             if let err = checkState.err {
-                let noActiveWorkers = lock.withLock {
-                    inFlightSlices.isEmpty && activeWindowWorkers.isEmpty && sequentialFallbackTask == nil
+                lock.withLock {
+                    if let cur = scopedWorkerError, cur.epoch == storageEpoch,
+                       cur.range == nil || (offset >= cur.range!.start && offset < cur.range!.endExclusive) {
+                        scopedWorkerError = nil
+                    }
                 }
-                if noActiveWorkers {
-                    lock.withLock { lastWorkerError = nil }
-                    throw err
-                }
+                throw err
             }
 
             if checkState.supports == false {
@@ -2081,7 +2421,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                             immediateResume = .failure(CancellationError())
                             return
                         }
-                        if isPromoted || intervals.contiguousAvailable(from: offset) > 0 || eofReachedForUnknownTotal {
+                        if availableBytesLocked(from: offset) > 0 || eofReachedForUnknownTotal {
                             immediateResume = .success(())
                             return
                         }
@@ -2089,9 +2429,8 @@ package final class MediaCacheSession: @unchecked Sendable {
                             immediateResume = .success(())
                             return
                         }
-                        if let err = lastWorkerError,
-                           inFlightSlices.isEmpty && activeWindowWorkers.isEmpty && sequentialFallbackTask == nil {
-                            lastWorkerError = nil
+                        if let err = matchingScopedErrorLocked(forOffset: offset) {
+                            scopedWorkerError = nil
                             immediateResume = .failure(err)
                             return
                         }
@@ -2113,11 +2452,12 @@ package final class MediaCacheSession: @unchecked Sendable {
         var promoteCoveredWaiter = false
         lock.withLock {
             guard !isRevoked, !isPromoted, supportsRange != false else { return }
-            if intervals.contiguousAvailable(from: offset) > 0 { return }
+            if availableBytesLocked(from: offset) > 0 { return }
             let total = totalSize ?? UInt64.max
             guard offset < total else { return }
             let rawEnd = min(total, offset + Self.urgentSliceBytes)
-            let missing = intervals.missingRanges(in: offset, endExclusive: rawEnd)
+            let coveredRef = memoryPassthroughMode ? memoryIntervals : intervals
+            let missing = coveredRef.missingRanges(in: offset, endExclusive: rawEnd)
             guard let firstMissing = missing.first else { return }
             let alreadyCoveredByInFlight = inFlightSlices.keys.contains {
                 $0.start <= firstMissing.start && $0.endExclusive > firstMissing.start
@@ -2313,9 +2653,8 @@ package final class MediaCacheSession: @unchecked Sendable {
     ) async {
         defer {
             if removeFromInFlightOnExit {
-                var waitersToFail: [ReaderWaiter] = []
+                var waitersToFail: [(ReaderWaiter, Error)] = []
                 var idleToWake: [CheckedContinuation<Void, Never>] = []
-                var failError: Error?
                 var retryWaiters: [ReaderWaiter] = []
                 var clearStatusSeq: UInt64?
                 var refreshWindowHead: UInt64?
@@ -2327,32 +2666,30 @@ package final class MediaCacheSession: @unchecked Sendable {
                         refreshWindowHead = playheadOffset
                     }
                     idleToWake = drainIdleWaitersLocked()
-                    if inFlightSlices.isEmpty && activeWindowWorkers.isEmpty && sequentialFallbackTask == nil {
-                        if let err = lastWorkerError {
-                            failError = err
-                            waitersToFail = Array(waiters.values)
-                            waiters.removeAll()
+                    if !isRevoked && !isPromoted && !waiters.isEmpty {
+                        // Only fail parked waiters whose offset falls inside the failed slice & epoch (never poison unrelated readers!)
+                        for (id, waiter) in waiters {
+                            if let err = matchingScopedErrorLocked(forOffset: waiter.offset) {
+                                waiters.removeValue(forKey: id)
+                                waitersToFail.append((waiter, err))
+                            } else if waiter.offset >= slice.start && waiter.offset < slice.endExclusive,
+                                      availableBytesLocked(from: waiter.offset) == 0,
+                                      !inFlightSlices.keys.contains(where: { $0.start <= waiter.offset && $0.endExclusive > waiter.offset }) {
+                                waiters.removeValue(forKey: id)
+                                retryWaiters.append(waiter)
+                            }
                         }
+                    }
+                    if inFlightSlices.isEmpty && activeWindowWorkers.isEmpty && sequentialFallbackTask == nil {
                         if activeReaderCount == 0 && !isPrefetching && didPublishRunningStatus {
                             didPublishRunningStatus = false
                             statusSeq &+= 1
                             clearStatusSeq = statusSeq
                         }
                     }
-                    if !isRevoked && !isPromoted && !waiters.isEmpty {
-                        for (id, waiter) in waiters where waiter.offset >= slice.start && waiter.offset < slice.endExclusive {
-                            if intervals.contiguousAvailable(from: waiter.offset) == 0 &&
-                                !inFlightSlices.keys.contains(where: { $0.start <= waiter.offset && $0.endExclusive > waiter.offset }) {
-                                waiters.removeValue(forKey: id)
-                                retryWaiters.append(waiter)
-                            }
-                        }
-                    }
                 }
-                if let err = failError {
-                    for w in waitersToFail {
-                        w.continuation.resume(throwing: err)
-                    }
+                for (w, err) in waitersToFail {
+                    w.continuation.resume(throwing: err)
                 }
                 for w in retryWaiters {
                     w.continuation.resume(returning: ())
@@ -2378,11 +2715,12 @@ package final class MediaCacheSession: @unchecked Sendable {
         let targetEndExclusive = slice.endExclusive
         var attempt = 0
         var epochResetCount = 0
+        let sliceDeadline = ContinuousClock.now + .seconds(RecoveryRetryPolicy.defaultStreamSliceDeadlineSeconds)
 
         while cursor < targetEndExclusive && !Task.isCancelled {
             let skipAvail = lock.withLock { () -> UInt64? in
                 if isRevoked || isPromoted { return nil }
-                return intervals.contiguousAvailable(from: cursor)
+                return availableBytesLocked(from: cursor)
             }
             guard let avail = skipAvail else { return }
             if avail > 0 {
@@ -2452,6 +2790,25 @@ package final class MediaCacheSession: @unchecked Sendable {
                         return
                     }
 
+                    if opened.statusCode == 429 {
+                        let retryAfter = RecoveryRetryPolicy.parseRetryAfterSeconds(from: opened.headers)
+                        await releaseHeldPermit()
+                        attempt += 1
+                        let remMs = Int(EMARateMeter.durationSeconds(ContinuousClock.now.duration(to: sliceDeadline)) * 1000.0)
+                        if attempt <= 4,
+                           let waitMs = RecoveryRetryPolicy.backoffDelayMilliseconds(
+                               attempt: attempt,
+                               baseMs: 120,
+                               maxMs: 4_000,
+                               retryAfterSeconds: retryAfter,
+                               remainingDeadlineMs: remMs
+                           ) {
+                            try await Task.sleep(for: .milliseconds(waitMs))
+                            continue
+                        }
+                        throw CloudTuneError.httpStatus(429, "上游限流 (429)")
+                    }
+
                     try RangeHeaderValidator.validateResumeResponse(
                         expectedStartOffset: cursor,
                         statusCode: opened.statusCode,
@@ -2484,6 +2841,13 @@ package final class MediaCacheSession: @unchecked Sendable {
                         cursor += written
                         bytesReadThisOpen += written
                         attempt = 0
+                        lock.withLock {
+                            // Clear scoped error only if our successful slice overlaps it!
+                            if let cur = scopedWorkerError, cur.epoch == streamEpoch,
+                               let r = cur.range, r.start < cursor && r.endExclusive > slice.start {
+                                scopedWorkerError = nil
+                            }
+                        }
                         if cursor >= clampedStopExclusive { break }
                     }
                     await releaseHeldPermit()
@@ -2500,18 +2864,41 @@ package final class MediaCacheSession: @unchecked Sendable {
             } catch is StaleStorageEpochError {
                 epochResetCount += 1
                 if epochResetCount > 4 {
-                    lock.withLock { lastWorkerError = CloudTuneError.protocolError("上游媒体版本频繁变更") }
+                    lock.withLock {
+                        scopedWorkerError = ScopedWorkerError(
+                            error: CloudTuneError.protocolError("上游媒体版本频繁变更"),
+                            range: slice,
+                            epoch: storageEpoch
+                        )
+                    }
                     return
                 }
                 cursor = slice.start
                 continue
             } catch {
                 attempt += 1
-                if attempt > 4 {
-                    lock.withLock { lastWorkerError = error }
+                let remMs = Int(EMARateMeter.durationSeconds(ContinuousClock.now.duration(to: sliceDeadline)) * 1000.0)
+                if attempt > 4 || remMs <= 0 {
+                    lock.withLock {
+                        scopedWorkerError = ScopedWorkerError(
+                            error: error,
+                            range: slice,
+                            epoch: storageEpoch
+                        )
+                    }
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(50 * attempt))
+                if attempt == 2, urlRefresher != nil {
+                    let staleURL = lock.withLock { remoteURL }
+                    _ = try? await refreshRemoteURLSingleFlight(failedURL: staleURL)
+                }
+                let waitMs = RecoveryRetryPolicy.backoffDelayMilliseconds(
+                    attempt: attempt,
+                    baseMs: 60,
+                    maxMs: 2_000,
+                    remainingDeadlineMs: remMs
+                ) ?? 60
+                try? await Task.sleep(for: .milliseconds(waitMs))
             }
         }
     }
@@ -2539,8 +2926,8 @@ package final class MediaCacheSession: @unchecked Sendable {
                 sequentialFallbackToken = 0
                 sequentialFallbackTask = nil
                 idleToWake = drainIdleWaitersLocked()
-                if let err = lastWorkerError {
-                    failError = err
+                if let err = scopedWorkerError, err.epoch == storageEpoch, err.range == nil {
+                    failError = err.error
                     waitersToFail = Array(waiters.values)
                     waiters.removeAll()
                 }
@@ -2553,59 +2940,107 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
         }
 
-        var heldPermit: TransferPriority?
-        defer {
-            if let p = heldPermit {
-                Task { await semaphore.release(priority: p) }
-            }
-        }
-        do {
-            let opened = try await openUpstreamWithRefresh(
-                rangeHeader: nil,
-                priority: .urgentPlayback,
-                ownerKey: ownerKey,
-                heldPermit: &heldPermit
-            )
-            guard (200..<300).contains(opened.statusCode) else {
-                throw CloudTuneError.httpStatus(opened.statusCode, "顺序回退媒体流响应失败")
-            }
-            let expectedFullLen: UInt64? = {
-                if let raw = opened.headers["content-length"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   let parsed = UInt64(raw) {
-                    return parsed
+        let deadline = ContinuousClock.now + .seconds(RecoveryRetryPolicy.defaultStreamSliceDeadlineSeconds)
+        var attempt = 0
+        while !Task.isCancelled {
+            var heldPermit: TransferPriority?
+            func releaseHeldPermit() async {
+                if let p = heldPermit {
+                    heldPermit = nil
+                    await semaphore.release(priority: p)
                 }
-                return opened.totalSize
-            }()
-            let streamEpoch = try applyUpstreamMetadata(
-                totalSize: opened.totalSize,
-                supportsRange: opened.supportsRange,
-                validator: opened.validator
-            )
-            var seqCursor: UInt64 = 0
-            var stoppedEarly = false
-            for try await chunk in opened.chunks {
+            }
+            do {
+                let opened = try await openUpstreamWithRefresh(
+                    rangeHeader: nil,
+                    priority: .urgentPlayback,
+                    ownerKey: ownerKey,
+                    heldPermit: &heldPermit
+                )
+                guard (200..<300).contains(opened.statusCode) else {
+                    let retryAfter = opened.statusCode == 429
+                        ? RecoveryRetryPolicy.parseRetryAfterSeconds(from: opened.headers)
+                        : nil
+                    await releaseHeldPermit()
+                    let statusErr = CloudTuneError.httpStatus(opened.statusCode, "顺序回退媒体流响应失败")
+                    if RecoveryRetryPolicy.retryableTransientStatusCodes.contains(opened.statusCode) {
+                        attempt += 1
+                        let remMs = Int(EMARateMeter.durationSeconds(ContinuousClock.now.duration(to: deadline)) * 1000.0)
+                        if attempt <= 3,
+                           let waitMs = RecoveryRetryPolicy.backoffDelayMilliseconds(
+                               attempt: attempt,
+                               baseMs: 100,
+                               maxMs: 2_500,
+                               retryAfterSeconds: retryAfter,
+                               remainingDeadlineMs: remMs
+                           ) {
+                            try await Task.sleep(for: .milliseconds(waitMs))
+                            continue
+                        }
+                    }
+                    throw statusErr
+                }
+                let expectedFullLen: UInt64? = {
+                    if let raw = opened.headers["content-length"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       let parsed = UInt64(raw) {
+                        return parsed
+                    }
+                    return opened.totalSize
+                }()
+                let streamEpoch = try applyUpstreamMetadata(
+                    totalSize: opened.totalSize,
+                    supportsRange: opened.supportsRange,
+                    validator: opened.validator
+                )
+                var seqCursor: UInt64 = 0
+                var stoppedEarly = false
+                for try await chunk in opened.chunks {
+                    try Task.checkCancellation()
+                    if lock.withLock({ isRevoked }) {
+                        stoppedEarly = true
+                        break
+                    }
+                    guard !chunk.isEmpty else { continue }
+                    try recordDirectStreamChunk(chunk, at: seqCursor, expectedEpoch: streamEpoch)
+                    seqCursor += UInt64(chunk.count)
+                }
+                await releaseHeldPermit()
                 try Task.checkCancellation()
-                if lock.withLock({ isRevoked }) {
-                    stoppedEarly = true
-                    break
+                if !stoppedEarly && !Task.isCancelled && !lock.withLock({ isRevoked }) {
+                    if let expectedFullLen, seqCursor < expectedFullLen {
+                        throw CloudTuneError.protocolError("无 Range 顺序回退流提前断开 (\(seqCursor)/\(expectedFullLen))")
+                    }
+                    await finalizeUnknownLengthStreamAtEOF(finalBytes: seqCursor, expectedEpoch: streamEpoch)
                 }
-                guard !chunk.isEmpty else { continue }
-                try recordDirectStreamChunk(chunk, at: seqCursor, expectedEpoch: streamEpoch)
-                seqCursor += UInt64(chunk.count)
-            }
-            try Task.checkCancellation()
-            if !stoppedEarly && !Task.isCancelled && !lock.withLock({ isRevoked }) {
-                if let expectedFullLen, seqCursor < expectedFullLen {
-                    throw CloudTuneError.protocolError("无 Range 顺序回退流提前断开 (\(seqCursor)/\(expectedFullLen))")
+                return
+            } catch is CancellationError {
+                await releaseHeldPermit()
+                return
+            } catch is StaleStorageEpochError {
+                await releaseHeldPermit()
+                return
+            } catch {
+                await releaseHeldPermit()
+                attempt += 1
+                let remMs = Int(EMARateMeter.durationSeconds(ContinuousClock.now.duration(to: deadline)) * 1000.0)
+                if attempt > 3 || remMs <= 0 {
+                    lock.withLock {
+                        scopedWorkerError = ScopedWorkerError(error: error, range: nil, epoch: storageEpoch)
+                    }
+                    return
                 }
-                await finalizeUnknownLengthStreamAtEOF(finalBytes: seqCursor, expectedEpoch: streamEpoch)
+                if attempt == 1, urlRefresher != nil {
+                    let staleURL = lock.withLock { remoteURL }
+                    _ = try? await refreshRemoteURLSingleFlight(failedURL: staleURL)
+                }
+                let waitMs = RecoveryRetryPolicy.backoffDelayMilliseconds(
+                    attempt: attempt,
+                    baseMs: 100,
+                    maxMs: 2_500,
+                    remainingDeadlineMs: remMs
+                ) ?? 100
+                try? await Task.sleep(for: .milliseconds(waitMs))
             }
-        } catch is CancellationError {
-            return
-        } catch is StaleStorageEpochError {
-            return
-        } catch {
-            lock.withLock { lastWorkerError = error }
         }
     }
 
@@ -2649,12 +3084,20 @@ package final class MediaCacheSession: @unchecked Sendable {
         heldPermit: inout TransferPriority?
     ) async throws -> OpenedUpstreamStream {
         var currentURL = lock.withLock { remoteURL }
+        // Proactively refresh near-expired signed CDN URLs BEFORE issuing a doomed slice request!
+        if urlRefresher != nil, Cloud189Protocol.isLinkNearExpiry(currentURL) {
+            if let p = heldPermit {
+                heldPermit = nil
+                await semaphore.release(priority: p)
+            }
+            currentURL = try await refreshRemoteURLSingleFlight(failedURL: currentURL)
+        }
         if heldPermit == nil {
             heldPermit = try await semaphore.acquire(priority: priority, ownerKey: ownerKey)
         }
         let initial = try await fetcher.openUpstream(url: currentURL, rangeHeader: rangeHeader)
 
-        if [403, 404, 410].contains(initial.statusCode), urlRefresher != nil {
+        if RecoveryRetryPolicy.shouldTriggerURLRefresh(statusCode: initial.statusCode), urlRefresher != nil {
             // Release transfer permit BEFORE awaiting single-flight URL refresh to prevent multi-slice deadlock!
             if let p = heldPermit {
                 heldPermit = nil

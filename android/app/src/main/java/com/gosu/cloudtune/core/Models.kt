@@ -244,8 +244,8 @@ data class AccountSettings(
         const val MIN_CACHE_LIMIT_MB = 256L
         const val MAX_DOWNLOAD_THREADS = 32
         const val MAX_CACHE_THREADS = 16
-        const val DEFAULT_DOWNLOAD_THREADS = 16
-        const val DEFAULT_CACHE_THREADS = 6
+        const val DEFAULT_DOWNLOAD_THREADS = 8
+        const val DEFAULT_CACHE_THREADS = 4
     }
 }
 

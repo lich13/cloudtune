@@ -925,8 +925,8 @@ class AlacDecoder(
     }
 
     companion object {
-        private const val NUM_BUFFERS = 8
-        private const val MAX_INITIAL_INPUT_BUFFER_BYTES = 2 * 1024 * 1024
+        private const val NUM_BUFFERS = 4
+        private const val MAX_INITIAL_INPUT_BUFFER_BYTES = 256 * 1024
         private const val ID_SCE = 0
         private const val ID_CPE = 1
         private const val ID_LFE = 3
@@ -965,14 +965,228 @@ class AlacDecoder(
     }
 }
 
+/**
+ * Wraps the primary high-res/float [AudioSink] for ALAC and transparently falls back to a standard
+ * 16-bit PCM [AudioSink] if the device AudioTrack rejects 24-bit/32-bit/float initialization
+ * ([AudioSink.InitializationException] / `ERROR_CODE_AUDIO_TRACK_INIT_FAILED`).
+ */
+@OptIn(UnstableApi::class)
+internal class Pcm16FallbackAudioSink(
+    private val primary: AudioSink,
+    private val fallback16: AudioSink
+) : AudioSink {
+    private var usingFallback: Boolean = false
+    private var lastConfiguredFormat: Format? = null
+    private var lastSpecifiedBufferSize: Int = 0
+    private var lastOutputChannels: IntArray? = null
+    private var listenerRef: AudioSink.Listener? = null
+    private var scratchPcm16: ByteArray = ByteArray(0)
+
+    private val active: AudioSink
+        get() = if (usingFallback) fallback16 else primary
+
+    override fun setListener(listener: AudioSink.Listener) {
+        listenerRef = listener
+        primary.setListener(listener)
+        fallback16.setListener(listener)
+    }
+
+    override fun setPlayerId(playerId: androidx.media3.exoplayer.analytics.PlayerId?) {
+        primary.setPlayerId(playerId)
+        fallback16.setPlayerId(playerId)
+    }
+
+    override fun setClock(clock: androidx.media3.common.util.Clock) {
+        primary.setClock(clock)
+        fallback16.setClock(clock)
+    }
+
+    override fun supportsFormat(format: Format): Boolean =
+        primary.supportsFormat(format) ||
+            fallback16.supportsFormat(
+                Util.getPcmFormat(C.ENCODING_PCM_16BIT, format.channelCount, format.sampleRate)
+            )
+
+    override fun getFormatSupport(format: Format): Int {
+        val primarySupport = primary.getFormatSupport(format)
+        if (primarySupport != AudioSink.SINK_FORMAT_UNSUPPORTED) return primarySupport
+        return fallback16.getFormatSupport(
+            Util.getPcmFormat(C.ENCODING_PCM_16BIT, format.channelCount, format.sampleRate)
+        )
+    }
+
+    override fun getCurrentPositionUs(sourceEnded: Boolean): Long = active.getCurrentPositionUs(sourceEnded)
+
+    override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
+        lastConfiguredFormat = inputFormat
+        lastSpecifiedBufferSize = specifiedBufferSize
+        lastOutputChannels = outputChannels
+        if (usingFallback) {
+            configureFallback16(inputFormat, outputChannels)
+            return
+        }
+        try {
+            primary.configure(inputFormat, specifiedBufferSize, outputChannels)
+        } catch (cfgErr: AudioSink.ConfigurationException) {
+            if (inputFormat.pcmEncoding == C.ENCODING_PCM_24BIT || inputFormat.pcmEncoding == C.ENCODING_PCM_32BIT) {
+                usingFallback = true
+                configureFallback16(inputFormat, outputChannels)
+            } else {
+                throw cfgErr
+            }
+        }
+    }
+
+    private fun configureFallback16(inputFormat: Format, outputChannels: IntArray?) {
+        val pcm16Format = Util.getPcmFormat(C.ENCODING_PCM_16BIT, inputFormat.channelCount, inputFormat.sampleRate)
+        fallback16.configure(pcm16Format, 0, outputChannels)
+    }
+
+    override fun play() = active.play()
+
+    override fun handleDiscontinuity() = active.handleDiscontinuity()
+
+    override fun handleBuffer(
+        buffer: java.nio.ByteBuffer,
+        presentationTimeUs: Long,
+        encodedAccessUnitCount: Int
+    ): Boolean {
+        if (!usingFallback) {
+            return try {
+                primary.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+            } catch (initErr: AudioSink.InitializationException) {
+                val fmt = lastConfiguredFormat
+                if (fmt != null && (fmt.pcmEncoding == C.ENCODING_PCM_24BIT || fmt.pcmEncoding == C.ENCODING_PCM_32BIT)) {
+                    runCatching { primary.reset() }
+                    usingFallback = true
+                    configureFallback16(fmt, lastOutputChannels)
+                    fallback16.play()
+                    val downConverted = downConvertToPcm16(buffer, fmt.pcmEncoding)
+                    val handled = fallback16.handleBuffer(downConverted, presentationTimeUs, encodedAccessUnitCount)
+                    if (handled) {
+                        buffer.position(buffer.limit())
+                    }
+                    handled
+                } else {
+                    throw initErr
+                }
+            }
+        }
+        val fmt = lastConfiguredFormat
+        if (fmt != null && (fmt.pcmEncoding == C.ENCODING_PCM_24BIT || fmt.pcmEncoding == C.ENCODING_PCM_32BIT)) {
+            val downConverted = downConvertToPcm16(buffer, fmt.pcmEncoding)
+            val handled = fallback16.handleBuffer(downConverted, presentationTimeUs, encodedAccessUnitCount)
+            if (handled) {
+                buffer.position(buffer.limit())
+            }
+            return handled
+        }
+        return fallback16.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+    }
+
+    private fun downConvertToPcm16(src: java.nio.ByteBuffer, pcmEncoding: Int): java.nio.ByteBuffer {
+        val bytesPerSrcSample = if (pcmEncoding == C.ENCODING_PCM_24BIT) 3 else 4
+        val startPos = src.position()
+        val remaining = src.remaining()
+        val sampleCount = remaining / bytesPerSrcSample
+        val outBytes = sampleCount * 2
+        if (scratchPcm16.size < outBytes) {
+            scratchPcm16 = ByteArray(outBytes)
+        }
+        var inOff = startPos
+        var outOff = 0
+        if (pcmEncoding == C.ENCODING_PCM_24BIT) {
+            // 24-bit signed little-endian -> top 16 bits (bytes 1 and 2)
+            for (i in 0 until sampleCount) {
+                scratchPcm16[outOff] = src.get(inOff + 1)
+                scratchPcm16[outOff + 1] = src.get(inOff + 2)
+                inOff += 3
+                outOff += 2
+            }
+        } else {
+            // 32-bit signed little-endian -> top 16 bits (bytes 2 and 3)
+            for (i in 0 until sampleCount) {
+                scratchPcm16[outOff] = src.get(inOff + 2)
+                scratchPcm16[outOff + 1] = src.get(inOff + 3)
+                inOff += 4
+                outOff += 2
+            }
+        }
+        return java.nio.ByteBuffer.wrap(scratchPcm16, 0, outBytes).order(ByteOrder.LITTLE_ENDIAN)
+    }
+
+    override fun playToEndOfStream() = active.playToEndOfStream()
+    override fun isEnded(): Boolean = active.isEnded()
+    override fun hasPendingData(): Boolean = active.hasPendingData()
+    override fun setPlaybackParameters(playbackParameters: androidx.media3.common.PlaybackParameters) {
+        primary.setPlaybackParameters(playbackParameters)
+        fallback16.setPlaybackParameters(playbackParameters)
+    }
+    override fun getPlaybackParameters(): androidx.media3.common.PlaybackParameters = active.playbackParameters
+    override fun setSkipSilenceEnabled(skipSilenceEnabled: Boolean) {
+        primary.setSkipSilenceEnabled(skipSilenceEnabled)
+        fallback16.setSkipSilenceEnabled(skipSilenceEnabled)
+    }
+    override fun getSkipSilenceEnabled(): Boolean = active.skipSilenceEnabled
+    override fun setAudioAttributes(audioAttributes: androidx.media3.common.AudioAttributes) {
+        primary.setAudioAttributes(audioAttributes)
+        fallback16.setAudioAttributes(audioAttributes)
+    }
+    override fun getAudioAttributes(): androidx.media3.common.AudioAttributes? = active.audioAttributes
+    override fun setAudioSessionId(audioSessionId: Int) {
+        primary.setAudioSessionId(audioSessionId)
+        fallback16.setAudioSessionId(audioSessionId)
+    }
+    override fun setAuxEffectInfo(auxEffectInfo: androidx.media3.common.AuxEffectInfo) {
+        primary.setAuxEffectInfo(auxEffectInfo)
+        fallback16.setAuxEffectInfo(auxEffectInfo)
+    }
+    override fun setPreferredDevice(audioDeviceInfo: android.media.AudioDeviceInfo?) {
+        primary.setPreferredDevice(audioDeviceInfo)
+        fallback16.setPreferredDevice(audioDeviceInfo)
+    }
+    override fun enableTunnelingV21() {
+        primary.enableTunnelingV21()
+        fallback16.enableTunnelingV21()
+    }
+    override fun disableTunneling() {
+        primary.disableTunneling()
+        fallback16.disableTunneling()
+    }
+    override fun setVolume(volume: Float) {
+        primary.setVolume(volume)
+        fallback16.setVolume(volume)
+    }
+    override fun pause() = active.pause()
+    override fun getAudioTrackBufferSizeUs(): Long = active.audioTrackBufferSizeUs
+    override fun flush() {
+        primary.flush()
+        fallback16.flush()
+    }
+    override fun reset() {
+        usingFallback = false
+        primary.reset()
+        fallback16.reset()
+    }
+    override fun release() {
+        primary.release()
+        fallback16.release()
+    }
+}
+
 @OptIn(UnstableApi::class)
 class AlacAudioRenderer(
     context: Context,
     eventHandler: Handler? = null,
     eventListener: AudioRendererEventListener? = null,
-    audioSink: AudioSink = DefaultAudioSink.Builder(context.applicationContext)
-        .setEnableFloatOutput(true)
-        .build()
+    audioSink: AudioSink = Pcm16FallbackAudioSink(
+        primary = DefaultAudioSink.Builder(context.applicationContext)
+            .setEnableFloatOutput(true)
+            .build(),
+        fallback16 = DefaultAudioSink.Builder(context.applicationContext)
+            .setEnableFloatOutput(false)
+            .build()
+    )
 ) : DecoderAudioRenderer<AlacDecoder>(eventHandler, eventListener, audioSink) {
 
     override fun getName(): String = "CloudTuneAlacAudioRenderer"

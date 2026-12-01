@@ -835,6 +835,20 @@ package actor Cloud189Client {
         }
     }
 
+    package func invalidateAllEdgeURLs() {
+        for (key, var entry) in resolvedLinks {
+            if entry.edgeURL != nil {
+                if entry.gatewayURL == entry.edgeURL {
+                    resolvedLinks.removeValue(forKey: key)
+                    resolvedLinkOrder.removeAll { $0 == key }
+                } else {
+                    entry.edgeURL = nil
+                    resolvedLinks[key] = entry
+                }
+            }
+        }
+    }
+
     private func clearResolvedLinkState() {
         let entries = Array(inFlightLinkResolutions.values)
         inFlightLinkResolutions.removeAll()
@@ -922,9 +936,12 @@ package actor Cloud189Client {
     }
 
     private func performLinkResolutionRequest(key: ResolvedLinkKey) async throws -> URL {
+        // Callers (CloudTuneViewModel / MediaCacheSession / TransferEngine) manage unified recovery deadlines;
+        // avoid layered retry multiplication on getFileDownloadUrl.action.
         let json = try await self.signedGetJSON(
             path: "/getFileDownloadUrl.action",
-            query: [("fileId", key.fileId), ("dt", "3"), ("flag", "1")]
+            query: [("fileId", key.fileId), ("dt", "3"), ("flag", "1")],
+            maxTransientRetries: 0
         )
         guard self.authCycleId == key.authCycleId, self.activeSession != nil else {
             throw CancellationError()
@@ -1435,25 +1452,56 @@ package actor Cloud189Client {
         }
     }
 
-    private func signedGetJSON(path: String, query: [(String, String)]) async throws -> [String: Any] {
-        for attempt in 0..<2 {
+    private func signedGetJSON(
+        path: String,
+        query: [(String, String)],
+        maxTransientRetries: Int = 2
+    ) async throws -> [String: Any] {
+        let deadline = ContinuousClock.now + .seconds(RecoveryRetryPolicy.defaultApiDeadlineSeconds)
+        var didRenewSession = false
+        var transientAttempt = 0
+
+        while true {
+            try Task.checkCancellation()
             guard let session = activeSession else {
                 throw CloudTuneError.unauthenticated
             }
             let requestEpoch = sessionEpoch
             let requestAuthCycle = authCycleId
-            let resp = try await sendSignedGetRaw(
-                sessionKey: session.sessionKey,
-                sessionSecret: session.sessionSecret,
-                path: path,
-                query: query
-            )
+            let resp: CloudHTTPResponse
+            do {
+                resp = try await sendSignedGetRaw(
+                    sessionKey: session.sessionKey,
+                    sessionSecret: session.sessionSecret,
+                    path: path,
+                    query: query
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                transientAttempt += 1
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                let remMs = Int(EMARateMeter.durationSeconds(remaining) * 1000.0)
+                if transientAttempt <= maxTransientRetries,
+                   let waitMs = RecoveryRetryPolicy.backoffDelayMilliseconds(
+                       attempt: transientAttempt,
+                       baseMs: 250,
+                       maxMs: 2_000,
+                       remainingDeadlineMs: remMs
+                   ) {
+                    try await Task.sleep(for: .milliseconds(waitMs))
+                    continue
+                }
+                throw error
+            }
+
             guard authCycleId == requestAuthCycle else {
                 throw CancellationError()
             }
             let body = resp.text
             if Cloud189Protocol.isInvalidSessionKeyResponse(statusCode: resp.statusCode, body: body) {
-                if attempt == 0 {
+                if !didRenewSession {
+                    didRenewSession = true
                     try await renewSessionSingleFlight(
                         failedEpoch: requestEpoch,
                         authCycle: requestAuthCycle,
@@ -1462,6 +1510,25 @@ package actor Cloud189Client {
                     continue
                 }
                 throw CloudTuneError.sessionExpired
+            }
+            if RecoveryRetryPolicy.retryableTransientStatusCodes.contains(resp.statusCode) {
+                transientAttempt += 1
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                let remMs = Int(EMARateMeter.durationSeconds(remaining) * 1000.0)
+                let retryAfter = resp.statusCode == 429
+                    ? RecoveryRetryPolicy.parseRetryAfterSeconds(from: resp.headers)
+                    : nil
+                if transientAttempt <= maxTransientRetries,
+                   let waitMs = RecoveryRetryPolicy.backoffDelayMilliseconds(
+                       attempt: transientAttempt,
+                       baseMs: 300,
+                       maxMs: 3_000,
+                       retryAfterSeconds: retryAfter,
+                       remainingDeadlineMs: remMs
+                   ) {
+                    try await Task.sleep(for: .milliseconds(waitMs))
+                    continue
+                }
             }
             if let err = Cloud189Protocol.extractAPIErrorMessage(body) {
                 throw CloudTuneError.protocolError(err)
@@ -1475,7 +1542,6 @@ package actor Cloud189Client {
             }
             return json
         }
-        throw CloudTuneError.sessionExpired
     }
 
     private func clientSuffixItems() -> [URLQueryItem] {

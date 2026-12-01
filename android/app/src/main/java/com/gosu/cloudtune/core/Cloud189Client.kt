@@ -334,7 +334,12 @@ class Cloud189Client(
 
     private val mutex = Mutex()
     private val sessionLock = Any()
-    private val singleFlightScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val singleFlightExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, err ->
+        if (err !is CancellationException) {
+            runCatching { android.util.Log.w("CloudTuneCore", "Cloud189Client uncaught: ${err.javaClass.simpleName}") }
+        }
+    }
+    private val singleFlightScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + singleFlightExceptionHandler)
     @Volatile var sessionEpoch: Int = 0
         private set
     @Volatile private var authCycleId: Long = 0L
@@ -884,6 +889,23 @@ class Cloud189Client(
         return fetchDownloadUrlSingleFlight(key)
     }
 
+    fun invalidateAllEdgeUrls() {
+        synchronized(sessionLock) {
+            val iter = resolvedLinks.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                val v = entry.value
+                if (v.edgeUrl != null) {
+                    if (v.gatewayUrl == v.edgeUrl) {
+                        iter.remove()
+                    } else {
+                        entry.setValue(v.copy(edgeUrl = null))
+                    }
+                }
+            }
+        }
+    }
+
     fun recordResolvedEdgeUrl(fileId: String, finalUrl: String) {
         val normalized = Cloud189Protocol.normalizeMediaStreamUrl(finalUrl)
         if (normalized.isEmpty()) return
@@ -930,9 +952,12 @@ class Cloud189Client(
         if (shouldLaunch) {
             val launchedJob = singleFlightScope.launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
+                    // Callers (CloudTuneViewModel / MediaCacheSession / TransferEngine) manage unified recovery deadlines;
+                    // avoid layered retry multiplication on getFileDownloadUrl.action.
                     val json = signedGetJson(
                         path = "/getFileDownloadUrl.action",
-                        query = listOf("fileId" to key.fileId, "dt" to "3", "flag" to "1")
+                        query = listOf("fileId" to key.fileId, "dt" to "3", "flag" to "1"),
+                        maxTransientRetries = 0
                     )
                     val raw = Cloud189Protocol.optNonBlank(json, "fileDownloadUrl")
                         ?: throw CloudTuneException("没有获取到文件下载地址")
@@ -1475,24 +1500,54 @@ class Cloud189Client(
         }
     }
 
-    private suspend fun signedGetJson(path: String, query: List<Pair<String, String>>): JSONObject {
-        for (attempt in 0 until 2) {
+    private suspend fun signedGetJson(
+        path: String,
+        query: List<Pair<String, String>>,
+        maxTransientRetries: Int = 2
+    ): JSONObject {
+        val deadlineMs = System.currentTimeMillis() + RecoveryRetryPolicy.DEFAULT_API_DEADLINE_MS
+        var didRenewSession = false
+        var transientAttempt = 0
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
             val (session, requestEpoch, requestAuthCycle) = synchronized(sessionLock) {
                 val active = activeSession ?: throw CloudTuneException("请先登录天翼云盘")
                 Triple(active, sessionEpoch, authCycleId)
             }
-            val resp = sendSignedGetRaw(
-                sessionKey = session.sessionKey,
-                sessionSecret = session.sessionSecret,
-                path = path,
-                query = query
-            )
+            val resp = try {
+                sendSignedGetRaw(
+                    sessionKey = session.sessionKey,
+                    sessionSecret = session.sessionSecret,
+                    path = path,
+                    query = query
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                transientAttempt += 1
+                val remMs = deadlineMs - System.currentTimeMillis()
+                val waitMs = if (transientAttempt <= maxTransientRetries && err is java.io.IOException) {
+                    RecoveryRetryPolicy.backoffDelayMillis(
+                        attempt = transientAttempt,
+                        baseMs = 250L,
+                        maxMs = 2_000L,
+                        remainingDeadlineMs = remMs
+                    )
+                } else null
+                if (waitMs != null) {
+                    kotlinx.coroutines.delay(waitMs)
+                    continue
+                }
+                throw err
+            }
             if (synchronized(sessionLock) { authCycleId != requestAuthCycle }) {
                 throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
             }
             val body = resp.text
             if (Cloud189Protocol.isInvalidSessionKeyResponse(resp.statusCode, body)) {
-                if (attempt == 0) {
+                if (!didRenewSession) {
+                    didRenewSession = true
                     renewSessionSingleFlight(
                         failedEpoch = requestEpoch,
                         authCycle = requestAuthCycle,
@@ -1502,6 +1557,26 @@ class Cloud189Client(
                 }
                 throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
             }
+            if (resp.statusCode in RecoveryRetryPolicy.RETRYABLE_TRANSIENT_STATUS_CODES) {
+                transientAttempt += 1
+                val remMs = deadlineMs - System.currentTimeMillis()
+                val retryAfter = if (resp.statusCode == 429) {
+                    RecoveryRetryPolicy.parseRetryAfterMillis(resp.headers)
+                } else null
+                val waitMs = if (transientAttempt <= maxTransientRetries) {
+                    RecoveryRetryPolicy.backoffDelayMillis(
+                        attempt = transientAttempt,
+                        baseMs = 300L,
+                        maxMs = 3_000L,
+                        retryAfterMs = retryAfter,
+                        remainingDeadlineMs = remMs
+                    )
+                } else null
+                if (waitMs != null) {
+                    kotlinx.coroutines.delay(waitMs)
+                    continue
+                }
+            }
             Cloud189Protocol.extractApiErrorMessage(body)?.let { throw CloudTuneException(it) }
             if (resp.statusCode !in 200..299) {
                 throw CloudTuneException("读取天翼云盘接口失败 (HTTP ${resp.statusCode})", httpStatusCode = resp.statusCode)
@@ -1510,7 +1585,6 @@ class Cloud189Client(
                 throw CloudTuneException("读取天翼云盘接口失败 (HTTP ${resp.statusCode})")
             }
         }
-        throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
     }
 
     private fun clientSuffix(): List<Pair<String, String>> = listOf(

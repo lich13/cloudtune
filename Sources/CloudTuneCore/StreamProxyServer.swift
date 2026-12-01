@@ -55,13 +55,36 @@ package struct AssetVersionValidator: Codable, Equatable, Sendable {
         return AssetVersionValidator(etag: etag, lastModified: lastMod)
     }
 
+    package static func normalizeEtag(_ raw: String?) -> String? {
+        guard var trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("W/") || trimmed.hasPrefix("w/") {
+            trimmed = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     package func matches(_ other: AssetVersionValidator?) -> Bool {
-        guard let other else { return true }
-        if let e1 = etag, let e2 = other.etag {
+        // RFC 9110 §15.3.7.3: Never blind-splice when one node provides a validator (e.g. ETag)
+        // and another node omits it or mismatches. Normalize weak W/ prefixes only.
+        let e1 = Self.normalizeEtag(etag)
+        let e2 = Self.normalizeEtag(other?.etag)
+        if let e1 {
+            guard let e2 else { return false }
             return e1 == e2
         }
-        if let m1 = lastModified, let m2 = other.lastModified {
+        if e2 != nil {
+            return false
+        }
+        let m1 = lastModified?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let m2 = other?.lastModified?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let m1, !m1.isEmpty {
+            guard let m2, !m2.isEmpty else { return false }
             return m1 == m2
+        }
+        if let m2, !m2.isEmpty {
+            return false
         }
         return true
     }
@@ -112,6 +135,7 @@ private final class UpstreamTaskContext: @unchecked Sendable {
     private let lock = NSLock()
     private weak var task: URLSessionDataTask?
     private let originalURL: URL
+    let networkEpoch: UInt64
     private let highWaterMarkBytes: Int
     private let lowWaterMarkBytes: Int
 
@@ -128,9 +152,16 @@ private final class UpstreamTaskContext: @unchecked Sendable {
     private var responseContinuation: CheckedContinuation<(Int, [String: String], URL), Error>?
     private var chunkContinuation: CheckedContinuation<Data?, Error>?
 
-    init(task: URLSessionDataTask, originalURL: URL, highWaterMarkBytes: Int, lowWaterMarkBytes: Int) {
+    init(
+        task: URLSessionDataTask,
+        originalURL: URL,
+        networkEpoch: UInt64,
+        highWaterMarkBytes: Int,
+        lowWaterMarkBytes: Int
+    ) {
         self.task = task
         self.originalURL = originalURL
+        self.networkEpoch = networkEpoch
         self.highWaterMarkBytes = max(16 * 1024, highWaterMarkBytes)
         self.lowWaterMarkBytes = max(4 * 1024, min(lowWaterMarkBytes, self.highWaterMarkBytes / 2))
     }
@@ -302,13 +333,14 @@ private final class UpstreamTaskContext: @unchecked Sendable {
         }
     }
 
-    func cancel() {
+    func cancel(with error: Error = CancellationError()) {
         var respCont: CheckedContinuation<(Int, [String: String], URL), Error>?
         var chunkCont: CheckedContinuation<Data?, Error>?
 
         lock.withLock {
             guard !isCancelled else { return }
             isCancelled = true
+            completionError = error
             chunks.removeAll(keepingCapacity: false)
             headIndex = 0
             queuedBytes = 0
@@ -328,8 +360,8 @@ private final class UpstreamTaskContext: @unchecked Sendable {
             chunkContinuation = nil
         }
 
-        respCont?.resume(throwing: CancellationError())
-        chunkCont?.resume(throwing: CancellationError())
+        respCont?.resume(throwing: error)
+        chunkCont?.resume(throwing: error)
     }
 }
 
@@ -415,6 +447,7 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
             let ctx = UpstreamTaskContext(
                 task: dataTask,
                 originalURL: normalizedInitial,
+                networkEpoch: pool.currentNetworkEpoch(),
                 highWaterMarkBytes: highWaterMarkBytes,
                 lowWaterMarkBytes: lowWaterMarkBytes
             )
@@ -454,6 +487,28 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
             contextsByTaskID.removeValue(forKey: id)
         }
         (removed ?? fallbackContext)?.cancel()
+    }
+
+    @discardableResult
+    func cancelTasksOlderThan(epoch: UInt64) -> Int {
+        let (staleContexts, activeSession) = lock.withLock { () -> ([UpstreamTaskContext], URLSession?) in
+            var stale: [UpstreamTaskContext] = []
+            var staleIDs: [Int] = []
+            for (id, ctx) in contextsByTaskID where ctx.networkEpoch < epoch {
+                stale.append(ctx)
+                staleIDs.append(id)
+            }
+            for id in staleIDs {
+                contextsByTaskID.removeValue(forKey: id)
+            }
+            return (stale, _session)
+        }
+        let resetErr = URLError(.networkConnectionLost)
+        for ctx in staleContexts {
+            ctx.cancel(with: resetErr)
+        }
+        activeSession?.flush {}
+        return staleContexts.count
     }
 
     func urlSession(
@@ -525,6 +580,7 @@ private final class UpstreamSessionPool: @unchecked Sendable {
 
     private let lock = NSLock()
     private var nextShardCursor: UInt64 = 0
+    private var activeNetworkEpoch: UInt64 = 1
     private var reusedConnections: Int = 0
     private var freshConnections: Int = 0
     private var shards: [UpstreamSessionShard] = []
@@ -534,6 +590,25 @@ private final class UpstreamSessionPool: @unchecked Sendable {
         self.shards = (0..<count).map { idx in
             UpstreamSessionShard(shardIndex: idx, pool: self)
         }
+    }
+
+    func currentNetworkEpoch() -> UInt64 {
+        lock.withLock { activeNetworkEpoch }
+    }
+
+    @discardableResult
+    func onNetworkEpochAdvanced(_ newEpoch: UInt64) -> Int {
+        let effectiveEpoch: UInt64 = lock.withLock {
+            if newEpoch > activeNetworkEpoch {
+                activeNetworkEpoch = newEpoch
+            }
+            return activeNetworkEpoch
+        }
+        var cancelled = 0
+        for shard in shards {
+            cancelled += shard.cancelTasksOlderThan(epoch: effectiveEpoch)
+        }
+        return cancelled
     }
 
     func selectShard(for url: URL? = nil) -> UpstreamSessionShard {
@@ -597,6 +672,11 @@ package struct URLSessionUpstreamStreamFetcher: UpstreamStreamFetcher {
 
     package static func connectionMetricsSnapshot() -> UpstreamConnectionMetricsSnapshot {
         UpstreamSessionPool.shared.metricsSnapshot()
+    }
+
+    @discardableResult
+    package static func onNetworkEpochAdvanced(_ newEpoch: UInt64) -> Int {
+        UpstreamSessionPool.shared.onNetworkEpochAdvanced(newEpoch)
     }
 
     package func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
@@ -722,10 +802,15 @@ package actor StreamProxyServer {
     private static let maxRegisteredSources = 128
     private static let localCacheSliceBytes = 64 * 1024
 
-    package nonisolated let port: UInt16
+    package nonisolated var port: UInt16 {
+        listenerLock.withLock { currentPort }
+    }
+    private nonisolated let listenerLock = NSLock()
+    private nonisolated(unsafe) var currentPort: UInt16 = 0
+    private nonisolated(unsafe) var currentListenFD: Int32 = -1
+    private nonisolated(unsafe) var currentAcceptSource: DispatchSourceRead?
     private nonisolated let acceptQueue: DispatchQueue
     private nonisolated let clientIOQueue: DispatchQueue
-    private nonisolated let acceptSource: DispatchSourceRead
     private nonisolated let semaphore: GlobalTransferSemaphore
     private nonisolated let fetcher: UpstreamStreamFetcher
     private nonisolated let urlRefresher: (@Sendable (String, URL?) async throws -> URL)?
@@ -754,6 +839,36 @@ package actor StreamProxyServer {
         onEdgeURLResolved: (@Sendable (String, URL) async -> Void)? = nil,
         onEarlyMetadata: (@Sendable (String, String, ParsedAudioMetadata) async -> Void)? = nil
     ) throws {
+        let (fd, boundPort) = try Self.createListeningSocket(preferredPort: 0)
+        self.currentPort = boundPort
+        self.currentListenFD = fd
+        self.semaphore = semaphore
+        self.fetcher = fetcher
+        self.onAccountStreamStatusUpdate = onAccountStreamStatusUpdate
+        self.onWriteThroughCompleted = onWriteThroughCompleted
+        self.urlRefresher = urlRefresher
+        self.onEdgeURLResolved = onEdgeURLResolved
+        self.onEarlyMetadata = onEarlyMetadata
+
+        let acceptQ = DispatchQueue(label: "com.gosu.cloudtune.proxy.accept.\(boundPort)", qos: .userInitiated)
+        let ioQ = DispatchQueue(label: "com.gosu.cloudtune.proxy.io.\(boundPort)", qos: .userInitiated, attributes: .concurrent)
+        self.acceptQueue = acceptQ
+        self.clientIOQueue = ioQ
+        self.currentAcceptSource = nil
+        installAcceptSource(fd: fd, queue: acceptQ)
+    }
+
+    deinit {
+        let src = listenerLock.withLock { () -> DispatchSourceRead? in
+            let s = currentAcceptSource
+            currentAcceptSource = nil
+            currentListenFD = -1
+            return s
+        }
+        src?.cancel()
+    }
+
+    private static func createListeningSocket(preferredPort: UInt16) throws -> (Int32, UInt16) {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw CloudTuneError.storageError("无法创建本地流代理套接字")
@@ -769,12 +884,20 @@ package actor StreamProxyServer {
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
+        addr.sin_port = preferredPort.bigEndian
         addr.sin_addr.s_addr = inet_addr("127.0.0.1")
 
-        let bindRes = withUnsafePointer(to: &addr) { ptr in
+        var bindRes = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if bindRes != 0 && preferredPort != 0 {
+            addr.sin_port = 0
+            bindRes = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
             }
         }
         guard bindRes == 0, Darwin.listen(fd, 64) == 0 else {
@@ -789,22 +912,11 @@ package actor StreamProxyServer {
                 Darwin.getsockname(fd, $0, &len)
             }
         }
-        self.port = UInt16(bigEndian: bound.sin_port)
-        self.semaphore = semaphore
-        self.fetcher = fetcher
-        self.onAccountStreamStatusUpdate = onAccountStreamStatusUpdate
-        self.onWriteThroughCompleted = onWriteThroughCompleted
-        self.urlRefresher = urlRefresher
-        self.onEdgeURLResolved = onEdgeURLResolved
-        self.onEarlyMetadata = onEarlyMetadata
+        return (fd, UInt16(bigEndian: bound.sin_port))
+    }
 
-        let acceptQ = DispatchQueue(label: "com.gosu.cloudtune.proxy.accept.\(self.port)", qos: .userInitiated)
-        let ioQ = DispatchQueue(label: "com.gosu.cloudtune.proxy.io.\(self.port)", qos: .userInitiated, attributes: .concurrent)
-        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQ)
-        self.acceptQueue = acceptQ
-        self.clientIOQueue = ioQ
-        self.acceptSource = source
-
+    private nonisolated func installAcceptSource(fd: Int32, queue: DispatchQueue) {
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         source.setCancelHandler {
             _ = Darwin.shutdown(fd, SHUT_RDWR)
             _ = Darwin.close(fd)
@@ -840,11 +952,47 @@ package actor StreamProxyServer {
                 }
             }
         }
+        let oldSource = listenerLock.withLock { () -> DispatchSourceRead? in
+            let prev = currentAcceptSource
+            currentAcceptSource = source
+            currentListenFD = fd
+            return prev
+        }
+        oldSource?.cancel()
         source.resume()
     }
 
-    deinit {
-        acceptSource.cancel()
+    /// Probes the loopback listening socket and re-binds cleanly if iOS background suspension invalidated it.
+    /// Returns the active listening port (reusing the existing port when possible).
+    @discardableResult
+    package nonisolated func ensureListeningSocketHealthy() -> UInt16 {
+        let (fd, prevPort): (Int32, UInt16) = listenerLock.withLock { (currentListenFD, currentPort) }
+        if fd >= 0 {
+            var soErr: Int32 = 0
+            var soErrLen = socklen_t(MemoryLayout<Int32>.size)
+            var bound = sockaddr_in()
+            var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let optOk = Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soErrLen) == 0 && soErr == 0
+            let nameOk = withUnsafeMutablePointer(to: &bound) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(fd, $0, &boundLen) == 0
+                }
+            }
+            if optOk && nameOk && UInt16(bigEndian: bound.sin_port) != 0 {
+                return prevPort
+            }
+        }
+        do {
+            let (newFD, newPort) = try Self.createListeningSocket(preferredPort: prevPort)
+            listenerLock.withLock {
+                currentPort = newPort
+            }
+            installAcceptSource(fd: newFD, queue: acceptQueue)
+            return newPort
+        } catch {
+            CoreDiagLog.ioWarning("StreamProxyServer.rebindListeningSocket", error: error)
+            return prevPort
+        }
     }
 
     package var registeredSourceCount: Int {
@@ -1022,6 +1170,61 @@ package actor StreamProxyServer {
         sessionsByKey[key]?.promoteToActivePlayback()
     }
 
+    package func hasActiveOrWarmSession(accountHash: String, trackId: String) -> Bool {
+        let key = Self.sessionKey(accountHash: accountHash, trackId: trackId)
+        guard let sess = sessionsByKey[key], !sess.isSessionRevoked else { return false }
+        return true
+    }
+
+    /// Acquires or creates a shared `MediaCacheSession` for `(accountHash, trackId)` so `DOWNLOAD_FIRST`,
+    /// `STREAM_CACHE`, and next-track prefetch share the exact same `.part` + `session.json` intervals!
+    package func acquireOrCreateSharedSession(
+        registration: StreamSourceRegistration,
+        cacheStore: CacheStore
+    ) async throws -> MediaCacheSession {
+        cacheStoresByAccount[registration.accountHash] = cacheStore
+        let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
+        while true {
+            try Task.checkCancellation()
+            if let existing = sessionsByKey[key] {
+                if !existing.isSessionRevoked && existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
+                    existing.updateRegistration(registration)
+                    return existing
+                }
+                sessionsByKey.removeValue(forKey: key)
+                existing.revokeAndCancelAll()
+            }
+            if inFlightSessionCreations[key] != nil {
+                await awaitInFlightSessionCreation(forKey: key)
+                continue
+            }
+            let gate = InFlightSessionCreation()
+            inFlightSessionCreations[key] = gate
+            defer { finishInFlightSessionCreation(key: key, gate: gate) }
+            let created = try await MediaCacheSession(
+                registration: registration,
+                cacheStore: cacheStore,
+                semaphore: semaphore,
+                fetcher: fetcher,
+                urlRefresher: urlRefresher,
+                onEdgeURLResolved: onEdgeURLResolved,
+                onStatusUpdate: onAccountStreamStatusUpdate,
+                onWriteThroughCompleted: onWriteThroughCompleted,
+                onEarlyMetadata: onEarlyMetadata
+            )
+            if let raced = sessionsByKey[key] {
+                if !raced.isSessionRevoked && raced.hasValidBackingOnDisk && raced.isCompatible(withExpectedSize: registration.expectedSize) {
+                    created.revokeAndCancelAll()
+                    raced.updateRegistration(registration)
+                    return raced
+                }
+                raced.revokeAndCancelAll()
+            }
+            sessionsByKey[key] = created
+            return created
+        }
+    }
+
     package func registerSource(_ registration: StreamSourceRegistration, cacheStore: CacheStore) -> URL {
         let previousReg = sourcesByToken[registration.token]
         if previousReg != nil {
@@ -1125,14 +1328,26 @@ package actor StreamProxyServer {
         for conn in connectionRegistry.drainAll() {
             conn.revokeAndShutdownSocket()
         }
-        acceptSource.cancel()
+        let src = listenerLock.withLock { () -> DispatchSourceRead? in
+            let s = currentAcceptSource
+            currentAcceptSource = nil
+            currentListenFD = -1
+            return s
+        }
+        src?.cancel()
     }
 
     package nonisolated func shutdownImmediate() {
         for conn in connectionRegistry.drainAll() {
             conn.revokeAndShutdownSocket()
         }
-        acceptSource.cancel()
+        let src = listenerLock.withLock { () -> DispatchSourceRead? in
+            let s = currentAcceptSource
+            currentAcceptSource = nil
+            currentListenFD = -1
+            return s
+        }
+        src?.cancel()
         Task { await self.clearSourcesOnTermination() }
     }
 
@@ -1612,12 +1827,12 @@ package actor StreamProxyServer {
         let estimatedTotal = session.knownTotalSize ?? source.expectedSize
         let isTinyProbe = (requestedRange != nil && !requestedRange!.isSuffix && requestedRange!.start == 0 && (requestedRange!.end ?? UInt64.max) <= 1)
 
-        // 3) Multi-connection MediaCacheSession path for >= 1 MiB assets (P0 urgent + P1 sliding window, 0 permits while paused)
+        // 3) Multi-connection MediaCacheSession path for >= 1 MiB assets (P0 urgent + P1 sliding window, 0 permits while paused),
+        // including seamless skip-from-0 sequential resume for 200-only upstreams.
         if !isHead,
            requestedRange?.isSuffix != true,
            !isTinyProbe,
-           (estimatedTotal >= MediaCacheSession.multiConnectionThresholdBytes || session.usesOversizedBlockPool),
-           session.knownSupportsRange != false {
+           (estimatedTotal >= MediaCacheSession.multiConnectionThresholdBytes || session.usesOversizedBlockPool) {
             let initialOffset = requestedRange?.start ?? 0
             session.attachReader(initialOffset: initialOffset)
             defer { session.detachReader() }
@@ -1628,10 +1843,6 @@ package actor StreamProxyServer {
                     try await session.ensureMetadataProbed(priority: .urgentPlayback)
                 }
                 guard !conn.isRevoked, !Task.isCancelled else { return false }
-                if initialOffset > 0 && session.knownSupportsRange == false {
-                    _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
-                    return false
-                }
 
                 let mime = Cloud189Protocol.guessMimeType(for: source.fileName)
                 if let totalLength = session.knownTotalSize, totalLength > 0 {
@@ -1687,6 +1898,27 @@ package actor StreamProxyServer {
                         await session.flushPendingEarlyMetadata(forceFinal: cursor > sliceEnd)
                     }
                     return cursor > sliceEnd && !wantsClose && !conn.isRevoked
+                } else {
+                    // Unknown total length (200-only without Content-Length): stream sequentially through session
+                    let respHeader = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nConnection: close\r\n\r\n"
+                    guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, Data(respHeader.utf8)) else {
+                        return false
+                    }
+                    headersSent = true
+                    var cursor = initialOffset
+                    while !conn.isRevoked && !Task.isCancelled {
+                        let chunk = try await session.readThroughSession(
+                            at: cursor,
+                            maxLength: Self.localCacheSliceBytes,
+                            windowCapEnd: nil
+                        )
+                        if chunk.isEmpty { break }
+                        if !(await writeSocketAsync(clientFD, chunk)) {
+                            return false
+                        }
+                        cursor += UInt64(chunk.count)
+                    }
+                    return false
                 }
             } catch is CancellationError {
                 return false

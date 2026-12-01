@@ -55,17 +55,36 @@ data class AssetVersionValidator(
     val lastModified: String? = null
 ) {
     fun matches(other: AssetVersionValidator?): Boolean {
-        if (other == null) return true
-        if (!etag.isNullOrBlank() && !other.etag.isNullOrBlank()) {
-            return etag == other.etag
+        // RFC 9110 §15.3.7.3: Never blind-splice when one node provides a validator (e.g. ETag)
+        // and another node omits it or mismatches. Normalize weak W/ prefixes only.
+        val e1 = normalizeEtag(etag)
+        val e2 = normalizeEtag(other?.etag)
+        if (e1 != null) {
+            return e2 != null && e1 == e2
         }
-        if (!lastModified.isNullOrBlank() && !other.lastModified.isNullOrBlank()) {
-            return lastModified == other.lastModified
+        if (e2 != null) {
+            return false
+        }
+        val m1 = lastModified?.trim()?.takeIf { it.isNotEmpty() }
+        val m2 = other?.lastModified?.trim()?.takeIf { it.isNotEmpty() }
+        if (m1 != null) {
+            return m2 != null && m1 == m2
+        }
+        if (m2 != null) {
+            return false
         }
         return true
     }
 
     companion object {
+        fun normalizeEtag(raw: String?): String? {
+            var trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (trimmed.startsWith("W/", ignoreCase = true)) {
+                trimmed = trimmed.substring(2).trim()
+            }
+            return trimmed.takeIf { it.isNotEmpty() }
+        }
+
         fun fromHeaders(headers: Map<String, String>): AssetVersionValidator? {
             val etag = Cloud189Protocol.headerValue(headers, "etag")
             val lastMod = Cloud189Protocol.headerValue(headers, "last-modified")
@@ -505,7 +524,12 @@ class LocalStreamServer(
         get() = ensureLoopbackServerStarted()
     internal val isLoopbackServerRunning: Boolean
         get() = lazyServerSocket?.let { !it.isClosed } == true
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, err ->
+        if (err !is CancellationException) {
+            runCatching { android.util.Log.w("CloudTuneCore", "LocalStreamServer uncaught: ${err.javaClass.simpleName}") }
+        }
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
     private val stateLock = Any()
     private val sources = LinkedHashMap<String, Pair<StreamSourceRegistration, CacheManager>>()
     private val cacheSessionsByKey = HashMap<String, MediaCacheSession>()

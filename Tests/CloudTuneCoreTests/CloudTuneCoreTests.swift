@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 import MediaPlayer
 #endif
 
-private struct MockUpstreamFetcher: UpstreamStreamFetcher {
+struct MockUpstreamFetcher: UpstreamStreamFetcher {
     let handler: @Sendable (URL, String?) async throws -> (Int, [String: String], AsyncThrowingStream<Data, Error>)
 
     func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
@@ -5323,7 +5323,7 @@ private actor CoreAsyncGate {
     }
 }
 
-private final class LockedBox<T>: @unchecked Sendable {
+final class LockedBox<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: T
     init(_ value: T) { self.value = value }
@@ -5332,7 +5332,7 @@ private final class LockedBox<T>: @unchecked Sendable {
     }
 }
 
-private final class OneShotLoopbackServer: @unchecked Sendable {
+final class OneShotLoopbackServer: @unchecked Sendable {
     let port: UInt16
     private let listenFD: Int32
     private let acceptQueue: DispatchQueue

@@ -16,6 +16,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.ParserException
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -25,19 +26,26 @@ import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.FileDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
 import com.gosu.cloudtune.MainActivity
 import com.gosu.cloudtune.R
 import com.gosu.cloudtune.core.Cloud189Protocol
 import com.gosu.cloudtune.core.LocalStreamServer
 import com.gosu.cloudtune.core.MediaCacheSession
+import com.gosu.cloudtune.core.RecoveryRetryPolicy
 import com.gosu.cloudtune.ui.CloudTuneAppRuntime
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -1414,9 +1422,8 @@ class CloudTuneCacheDataSource(
             if (total != null && dataSpec.position > total) {
                 throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
             }
-            if (dataSpec.position > 0L && session.knownSupportsRange == false && (total == null || dataSpec.position < total)) {
-                throw IOException("上游不支持非零偏移拖动")
-            }
+            // Note: even when upstream is 200-only (knownSupportsRange == false) and dataSpec.position > 0,
+            // MediaCacheSession seamlessly serves local intervals or runs sequential skip-from-0 recovery.
             cursorOffset = dataSpec.position
             val boundedEnd = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
                 if (Long.MAX_VALUE - dataSpec.position < dataSpec.length) {
@@ -1554,6 +1561,38 @@ class CloudTuneMediaDataSourceFactory(
 }
 
 @OptIn(UnstableApi::class)
+class CloudTuneLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
+    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+        val err = loadErrorInfo.exception
+        if (err is ParserException || err is FileNotFoundException) {
+            return C.TIME_UNSET
+        }
+        if (err is DataSourceException && err.reason == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE) {
+            return C.TIME_UNSET
+        }
+        val msg = err.message.orEmpty()
+        if (msg.contains("已失效") || msg.contains("已取消") || msg.contains("已切换账号")) {
+            return C.TIME_UNSET
+        }
+        if (loadErrorInfo.errorCount > MAX_LOAD_RETRIES) {
+            return C.TIME_UNSET
+        }
+        return RecoveryRetryPolicy.backoffDelayMillis(
+            attempt = loadErrorInfo.errorCount,
+            baseMs = 300L,
+            maxMs = 3_000L,
+            remainingDeadlineMs = RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
+        ) ?: C.TIME_UNSET
+    }
+
+    override fun getMinimumLoadableRetryCount(dataType: Int): Int = MAX_LOAD_RETRIES
+
+    companion object {
+        private const val MAX_LOAD_RETRIES = 4
+    }
+}
+
+@OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
     private var exoPlayer: ExoPlayer? = null
     private var boundRuntime: CloudTuneAppRuntime? = null
@@ -1577,10 +1616,22 @@ class PlaybackService : MediaSessionService() {
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 60_000,
+                /* maxBufferMs = */ 180_000,
+                /* bufferForPlaybackMs = */ 1_500,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_500
+            )
+            .setTargetBufferBytes(32 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
         val rawPlayer = ExoPlayer.Builder(this, CloudTuneRenderersFactory(applicationContext))
             .setMediaSourceFactory(runtime.createMediaSourceFactory(applicationContext))
+            .setLoadControl(loadControl)
             .setAudioAttributes(audioAttrs, true)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
         exoPlayer = rawPlayer
         runtime.bindRawServicePlayer(rawPlayer)
@@ -1665,8 +1716,23 @@ class PlaybackService : MediaSessionService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val sessionCallback = object : MediaSession.Callback {
+            override fun onPlaybackResumption(
+                mediaSession: MediaSession,
+                controller: MediaSession.ControllerInfo
+            ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+                val restored = runtime.preparePlaybackResumptionSnapshot()
+                return if (restored != null) {
+                    Futures.immediateFuture(restored)
+                } else {
+                    Futures.immediateFailedFuture(UnsupportedOperationException("无可恢复的播放进度"))
+                }
+            }
+        }
+
         mediaSession = MediaSession.Builder(this, forwardingPlayer)
             .setSessionActivity(sessionPendingIntent)
+            .setCallback(sessionCallback)
             .build()
         runtime.bindSkipBridge()
         runtime.bootstrap()
@@ -1676,7 +1742,12 @@ class PlaybackService : MediaSessionService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = mediaSession?.player
-        if (player == null || !player.playWhenReady || player.mediaItemCount == 0 || player.playbackState == Player.STATE_ENDED) {
+        val runtimeActive = boundRuntime?.hasActiveOrRecoveringPlayback() == true
+        val playerActive = player != null &&
+            player.playWhenReady &&
+            player.mediaItemCount > 0 &&
+            player.playbackState != Player.STATE_ENDED
+        if (!runtimeActive && !playerActive) {
             stopSelf()
         }
     }

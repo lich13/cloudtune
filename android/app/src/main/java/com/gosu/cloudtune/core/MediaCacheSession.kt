@@ -54,6 +54,12 @@ class MediaCacheSession(
 
     private class StaleStorageEpochException : IOException("存储世代已过期")
 
+    private data class ScopedWorkerError(
+        val error: Throwable,
+        val range: ByteInterval?,
+        val epoch: Long
+    )
+
     internal class RevokeFinalizationHandle(
         val seqSnapshot: Long,
         val wasOversized: Boolean,
@@ -75,7 +81,12 @@ class MediaCacheSession(
     val cacheDestination: File = registration.cacheDestination
     val cacheLimitBytes: Long = registration.cacheLimitBytes
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, err ->
+        if (err !is CancellationException) {
+            logIoWarning("MediaCacheSession.scope", err)
+        }
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
     @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private val lock = Object()
     private val sidecarLock = Any()
@@ -129,7 +140,13 @@ class MediaCacheSession(
     private val coroutineWaiters = HashMap<UUID, CoroutineWaiter>()
     private val idleWaiters = HashMap<UUID, CompletableDeferred<Unit>>()
     private val blockingProbeLatches = HashSet<CountDownLatch>()
-    private var lastWorkerError: Throwable? = null
+    private var scopedWorkerError: ScopedWorkerError? = null
+    private var memoryPassthroughMode: Boolean = false
+    private var memoryIntervals = DisjointByteIntervals()
+    private val memoryChunks = HashMap<Long, ByteArray>()
+    private val memoryChunkAccessSeq = HashMap<Long, Long>()
+    private var memoryChunkClock: Long = 0L
+    @Volatile var simulateDiskFullOnWriteForTest: Boolean = false
 
     private val inFlightSlices = HashMap<ByteInterval, Job>()
     private val inFlightSliceTokens = HashMap<ByteInterval, Long>()
@@ -241,6 +258,8 @@ class MediaCacheSession(
     val isPrefetchingActive: Boolean get() = synchronized(lock) { !isRevoked && isPrefetching }
     val currentStorageEpoch: Long get() = synchronized(lock) { storageEpoch }
     val usesOversizedBlockPool: Boolean get() = synchronized(lock) { isOversizedBlockPool }
+    val isMemoryPassthroughActive: Boolean get() = synchronized(lock) { memoryPassthroughMode }
+    val memoryPassthroughCoveredBytes: Long get() = synchronized(lock) { memoryIntervals.totalCoveredBytes }
     val hasActiveActivity: Boolean get() = synchronized(lock) { !isRevoked && (activeReaderCount > 0 || isPrefetching) }
     val residentOversizedBlockCount: Int get() = synchronized(lock) { residentBlockAccessSeq.size }
     internal val parkedWaiterCount: Int get() = synchronized(lock) { coroutineWaiters.size }
@@ -709,7 +728,7 @@ class MediaCacheSession(
             val shouldPromoteOwner = !isRevoked && activeReaderCount == 0
             activeReaderCount += 1
             playheadOffset = initialOffset
-            lastWorkerError = null
+            scopedWorkerError = null
             oversizedIdlePurgeJob?.let {
                 cancelledGraceJob = it
                 oversizedIdlePurgeJob = null
@@ -1069,6 +1088,109 @@ class MediaCacheSession(
     private fun blockFile(index: Long): File =
         File(sessionDir, String.format("block-%06d.bin", index))
 
+    private fun isDiskFullError(err: Throwable): Boolean {
+        var cur: Throwable? = err
+        while (cur != null) {
+            if (cur is android.system.ErrnoException &&
+                (cur.errno == android.system.OsConstants.ENOSPC || cur.errno == android.system.OsConstants.EDQUOT)
+            ) {
+                return true
+            }
+            val msg = cur.message?.lowercase(java.util.Locale.US).orEmpty()
+            if (msg.contains("enospc") || msg.contains("no space left") || msg.contains("disk full") || msg.contains("edquot")) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
+    }
+
+    private fun availableBytesLocked(offset: Long): Long {
+        val t = totalSize
+        if (isPromoted && t != null && offset < t) {
+            return t - offset
+        }
+        val diskAvail = intervals.contiguousAvailableFrom(offset)
+        if (!memoryPassthroughMode) return diskAvail
+        val memAvail = memoryIntervals.contiguousAvailableFrom(offset)
+        return maxOf(diskAvail, memAvail)
+    }
+
+    private fun matchingScopedErrorLocked(offset: Long): Throwable? {
+        val err = scopedWorkerError ?: return null
+        if (err.epoch != storageEpoch) return null
+        if (sequentialFallbackJob != null) return null
+        if (inFlightSlices.keys.any { it.start <= offset && it.endExclusive > offset }) return null
+        val r = err.range
+        if (r != null) {
+            return if (offset >= r.start && offset < r.endExclusive) err.error else null
+        }
+        if (inFlightSlices.isNotEmpty() || activeWindowWorkers.isNotEmpty()) return null
+        return err.error
+    }
+
+    private fun writeBytesToMemoryPassthroughLocked(bytes: ByteArray, offsetInBuf: Int, length: Int, fileOffset: Long) {
+        memoryPassthroughMode = true
+        var rem = length
+        var bufOff = offsetInBuf
+        var cursor = fileOffset
+        while (rem > 0) {
+            val chunkIdx = cursor / MEMORY_CHUNK_BYTES
+            val offInChunk = (cursor % MEMORY_CHUNK_BYTES).toInt()
+            val take = minOf(rem.toLong(), MEMORY_CHUNK_BYTES - offInChunk.toLong()).toInt()
+            val block = memoryChunks.getOrPut(chunkIdx) { ByteArray(MEMORY_CHUNK_BYTES.toInt()) }
+            System.arraycopy(bytes, bufOff, block, offInChunk, take)
+            memoryChunkClock += 1L
+            memoryChunkAccessSeq[chunkIdx] = memoryChunkClock
+            memoryIntervals.insertLength(cursor, take.toLong())
+
+            if (memoryChunks.size > MAX_MEMORY_CHUNKS) {
+                val curChunk = playheadOffset / MEMORY_CHUNK_BYTES
+                val candidates = memoryChunkAccessSeq.entries
+                    .filter { (idx, _) -> idx != chunkIdx && idx != curChunk && idx != curChunk + 1L }
+                    .sortedWith { a, b ->
+                        val aBehind = a.key < curChunk
+                        val bBehind = b.key < curChunk
+                        if (aBehind != bBehind) if (aBehind) -1 else 1 else a.value.compareTo(b.value)
+                    }
+                for ((victim, _) in candidates) {
+                    if (memoryChunks.size <= MAX_MEMORY_CHUNKS) break
+                    memoryChunks.remove(victim)
+                    memoryChunkAccessSeq.remove(victim)
+                    val vStart = victim * MEMORY_CHUNK_BYTES
+                    memoryIntervals = removeSpanInterval(memoryIntervals, vStart, vStart + MEMORY_CHUNK_BYTES)
+                }
+            }
+            cursor += take.toLong()
+            bufOff += take
+            rem -= take
+        }
+    }
+
+    private fun readBytesFromMemoryPassthroughLocked(fileOffset: Long, dest: ByteArray, destOffset: Int, maxLength: Int): Int {
+        val avail = memoryIntervals.contiguousAvailableFrom(fileOffset)
+        if (avail <= 0L) return 0
+        val want = minOf(maxLength.toLong(), avail).toInt()
+        var cursor = fileOffset
+        var remaining = want
+        var outOff = destOffset
+        var total = 0
+        while (remaining > 0) {
+            val chunkIdx = cursor / MEMORY_CHUNK_BYTES
+            val offInChunk = (cursor % MEMORY_CHUNK_BYTES).toInt()
+            val take = minOf(remaining.toLong(), MEMORY_CHUNK_BYTES - offInChunk.toLong()).toInt()
+            val block = memoryChunks[chunkIdx] ?: break
+            memoryChunkClock += 1L
+            memoryChunkAccessSeq[chunkIdx] = memoryChunkClock
+            System.arraycopy(block, offInChunk, dest, outOff, take)
+            cursor += take.toLong()
+            outOff += take
+            remaining -= take
+            total += take
+        }
+        return total
+    }
+
     private fun writeBytesToStorage(
         bytes: ByteArray,
         offsetInBuf: Int,
@@ -1090,11 +1212,13 @@ class MediaCacheSession(
             val useBlockPool: Boolean
             val ch: FileChannel?
             val aborted: Boolean
+            val useMemoryOnly: Boolean
             synchronized(lock) {
                 if (isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching)) {
                     aborted = true
                     useBlockPool = false
                     ch = null
+                    useMemoryOnly = false
                 } else {
                     if (expectedEpoch != null && storageEpoch != expectedEpoch) {
                         throw StaleStorageEpochException()
@@ -1102,69 +1226,134 @@ class MediaCacheSession(
                     aborted = false
                     useBlockPool = isOversizedBlockPool
                     ch = payloadChannel
+                    useMemoryOnly = memoryPassthroughMode || simulateDiskFullOnWriteForTest
                 }
             }
             if (aborted) return
 
-            if (useBlockPool) {
-                writeBytesToOversizedPoolLockedStorage(
-                    bytes,
-                    offsetInBuf,
-                    length,
-                    fileOffset,
-                    expectedEpoch,
-                    waitersToWake
-                )
-            } else {
-                val activeCh = ch ?: throw IOException("流缓存会话文件已关闭")
-                val buf = ByteBuffer.wrap(bytes, offsetInBuf, length)
-                var pos = fileOffset
-                while (buf.hasRemaining()) {
-                    val n = activeCh.write(buf, pos)
-                    if (n <= 0) throw IOException("写入流缓存返回 $n 字节")
-                    pos += n.toLong()
-                }
-
+            if (useMemoryOnly) {
                 synchronized(lock) {
-                    if (isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching)) return
+                    if (isRevoked || isPromoted || isPromoting) return
                     if (expectedEpoch != null && storageEpoch != expectedEpoch) {
                         throw StaleStorageEpochException()
                     }
-                    val wasEmpty = intervals.isEmpty
-                    intervals.insertLength(fileOffset, length.toLong())
-                    mutationSeq += 1L
-                    dirtySidecarBytes += length.toLong()
-                    val nowNs = System.nanoTime()
-                    if (wasEmpty || (dirtySidecarBytes >= SIDECAR_FLUSH_MIN_BYTES && (nowNs - lastSidecarPersistNs) >= SIDECAR_FLUSH_MIN_INTERVAL_NS)) {
-                        dirtySidecarBytes = 0L
-                        lastSidecarPersistNs = nowNs
-                        shouldFlushMeta = true
-                    }
-                    val covered = intervals.totalCoveredBytes
-                    if (countsTowardQuota && (covered >= lastReservedQuotaBytes + 524_288L || (totalSize != null && covered == totalSize))) {
-                        lastReservedQuotaBytes = covered
-                        reserveRequest = covered to countsTowardQuota
-                    }
-                    val knownTotal = totalSize
-                    if (!isOversizedBlockPool && !isPromoted && !isPromoting && knownTotal != null && knownTotal > 0L && intervals.isComplete(knownTotal)) {
-                        shouldPromote = knownTotal to storageEpoch
-                    }
-                    if (!earlyMetadataComplete) {
-                        val prefixAvail = intervals.contiguousAvailableFrom(0L)
-                        val cap = minOf(knownTotal ?: EARLY_METADATA_MAX_BYTES, EARLY_METADATA_MAX_BYTES)
-                        if (prefixAvail >= nextEarlyMetadataThreshold || (prefixAvail >= cap && prefixAvail > 0L)) {
-                            triggerEarlyMeta = true
-                        }
-                    }
+                    writeBytesToMemoryPassthroughLocked(bytes, offsetInBuf, length, fileOffset)
                     val iter = coroutineWaiters.entries.iterator()
                     while (iter.hasNext()) {
                         val entry = iter.next()
-                        if (intervals.contiguousAvailableFrom(entry.value.offset) > 0L) {
+                        if (availableBytesLocked(entry.value.offset) > 0L) {
                             waitersToWake.add(entry.value)
                             iter.remove()
                         }
                     }
                     lock.notifyAll()
+                }
+            } else if (useBlockPool) {
+                try {
+                    writeBytesToOversizedPoolLockedStorage(
+                        bytes,
+                        offsetInBuf,
+                        length,
+                        fileOffset,
+                        expectedEpoch,
+                        waitersToWake
+                    )
+                } catch (err: Throwable) {
+                    if (!isDiskFullError(err)) throw err
+                    logIoWarning("MediaCacheSession.oversizedENOSPCFallback", err)
+                    synchronized(lock) {
+                        if (isRevoked || isPromoted || isPromoting) return
+                        if (expectedEpoch != null && storageEpoch != expectedEpoch) {
+                            throw StaleStorageEpochException()
+                        }
+                        writeBytesToMemoryPassthroughLocked(bytes, offsetInBuf, length, fileOffset)
+                        val iter = coroutineWaiters.entries.iterator()
+                        while (iter.hasNext()) {
+                            val entry = iter.next()
+                            if (availableBytesLocked(entry.value.offset) > 0L) {
+                                waitersToWake.add(entry.value)
+                                iter.remove()
+                            }
+                        }
+                        lock.notifyAll()
+                    }
+                }
+            } else {
+                val activeCh = ch ?: throw IOException("流缓存会话文件已关闭")
+                val diskWriteErr = try {
+                    val buf = ByteBuffer.wrap(bytes, offsetInBuf, length)
+                    var pos = fileOffset
+                    while (buf.hasRemaining()) {
+                        val n = activeCh.write(buf, pos)
+                        if (n <= 0) throw IOException("写入流缓存返回 $n 字节")
+                        pos += n.toLong()
+                    }
+                    null
+                } catch (err: Throwable) {
+                    if (!isDiskFullError(err)) throw err
+                    err
+                }
+
+                if (diskWriteErr != null) {
+                    logIoWarning("MediaCacheSession.diskFullFallbackToMemory", diskWriteErr)
+                    synchronized(lock) {
+                        if (isRevoked || isPromoted || isPromoting) return
+                        if (expectedEpoch != null && storageEpoch != expectedEpoch) {
+                            throw StaleStorageEpochException()
+                        }
+                        writeBytesToMemoryPassthroughLocked(bytes, offsetInBuf, length, fileOffset)
+                        val iter = coroutineWaiters.entries.iterator()
+                        while (iter.hasNext()) {
+                            val entry = iter.next()
+                            if (availableBytesLocked(entry.value.offset) > 0L) {
+                                waitersToWake.add(entry.value)
+                                iter.remove()
+                            }
+                        }
+                        lock.notifyAll()
+                    }
+                } else {
+                    synchronized(lock) {
+                        if (isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching)) return
+                        if (expectedEpoch != null && storageEpoch != expectedEpoch) {
+                            throw StaleStorageEpochException()
+                        }
+                        val wasEmpty = intervals.isEmpty
+                        intervals.insertLength(fileOffset, length.toLong())
+                        mutationSeq += 1L
+                        dirtySidecarBytes += length.toLong()
+                        val nowNs = System.nanoTime()
+                        if (wasEmpty || (dirtySidecarBytes >= SIDECAR_FLUSH_MIN_BYTES && (nowNs - lastSidecarPersistNs) >= SIDECAR_FLUSH_MIN_INTERVAL_NS)) {
+                            dirtySidecarBytes = 0L
+                            lastSidecarPersistNs = nowNs
+                            shouldFlushMeta = true
+                        }
+                        val covered = intervals.totalCoveredBytes
+                        if (countsTowardQuota && (covered >= lastReservedQuotaBytes + 524_288L || (totalSize != null && covered == totalSize))) {
+                            lastReservedQuotaBytes = covered
+                            reserveRequest = covered to countsTowardQuota
+                        }
+                        val knownTotal = totalSize
+                        if (!isOversizedBlockPool && !memoryPassthroughMode && !isPromoted && !isPromoting && knownTotal != null && knownTotal > 0L && intervals.isComplete(knownTotal)) {
+                            shouldPromote = knownTotal to storageEpoch
+                        }
+                        if (!earlyMetadataComplete) {
+                            val prefixAvail = intervals.contiguousAvailableFrom(0L)
+                            val cap = minOf(knownTotal ?: EARLY_METADATA_MAX_BYTES, EARLY_METADATA_MAX_BYTES)
+                            if (prefixAvail >= nextEarlyMetadataThreshold || (prefixAvail >= cap && prefixAvail > 0L)) {
+                                triggerEarlyMeta = true
+                            }
+                        }
+                        val iter = coroutineWaiters.entries.iterator()
+                        while (iter.hasNext()) {
+                            val entry = iter.next()
+                            if (availableBytesLocked(entry.value.offset) > 0L) {
+                                waitersToWake.add(entry.value)
+                                iter.remove()
+                            }
+                        }
+                        lock.notifyAll()
+                    }
                 }
             }
         } finally {
@@ -1299,6 +1488,14 @@ class MediaCacheSession(
 
     private fun readBytesFromStorage(fileOffset: Long, dest: ByteArray, destOffset: Int, maxLength: Int): Int {
         if (maxLength <= 0) return 0
+        val memRead = synchronized(lock) {
+            if (memoryPassthroughMode) {
+                readBytesFromMemoryPassthroughLocked(fileOffset, dest, destOffset, maxLength)
+            } else {
+                0
+            }
+        }
+        if (memRead > 0) return memRead
         val rl = storageRwLock.readLock()
         rl.lock()
         try {
@@ -1663,7 +1860,14 @@ class MediaCacheSession(
             pendingEarlyMetadataEval = true
             if (earlyMetadataJob != null) return@synchronized null
             val job = scope.launch(start = CoroutineStart.LAZY) {
-                runEarlyMetadataLoop()
+                try {
+                    runEarlyMetadataLoop()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    logIoWarning("MediaCacheSession.runEarlyMetadataLoop", err)
+                    synchronized(lock) { earlyMetadataJob = null }
+                }
             }
             earlyMetadataJob = job
             job
@@ -1777,14 +1981,7 @@ class MediaCacheSession(
     }
 
     fun readCachedImmediate(fileOffset: Long, dest: ByteArray, destOffset: Int, maxLength: Int): Int {
-        val avail = synchronized(lock) {
-            val t = totalSize
-            if (isPromoted && t != null && fileOffset < t) {
-                t - fileOffset
-            } else {
-                intervals.contiguousAvailableFrom(fileOffset)
-            }
-        }
+        val avail = synchronized(lock) { availableBytesLocked(fileOffset) }
         if (avail <= 0L) return 0
         val take = minOf(maxLength.toLong(), avail).toInt()
         val n = readBytesFromStorage(fileOffset, dest, destOffset, take)
@@ -1800,7 +1997,9 @@ class MediaCacheSession(
         val fastEpoch: Long? = synchronized(lock) {
             var needsReset = false
             val existingVal = validator
-            if (existingVal != null && incomingValidator != null && !existingVal.matches(incomingValidator)) {
+            // RFC 9110 §15.3.7.3: if a strong validator existed previously and incoming omits or mismatches it,
+            // NEVER blind-splice — reset storage conservatively!
+            if (existingVal != null && !existingVal.matches(incomingValidator)) {
                 needsReset = true
             }
             val existingTotal = totalSize
@@ -1865,7 +2064,7 @@ class MediaCacheSession(
                 }
                 var resetStorage = false
                 val existingVal = validator
-                if (existingVal != null && incomingValidator != null && !existingVal.matches(incomingValidator)) {
+                if (existingVal != null && !existingVal.matches(incomingValidator)) {
                     resetStorage = true
                 }
                 val existingTotal = totalSize
@@ -1883,7 +2082,9 @@ class MediaCacheSession(
                 } else if (supportsRange == null) {
                     supportsRange = false
                 }
-                if (incomingValidator != null) {
+                if (resetStorage) {
+                    validator = incomingValidator
+                } else if (incomingValidator != null) {
                     validator = incomingValidator
                 }
                 val wantOversized = shouldUseOversizedBlockPool(fileName, totalSize, cacheLimitBytes)
@@ -1900,6 +2101,10 @@ class MediaCacheSession(
                 if (resetStorage || switchToOversized) {
                     storageEpoch += 1L
                     intervals = DisjointByteIntervals()
+                    memoryIntervals = DisjointByteIntervals()
+                    memoryChunks.clear()
+                    memoryChunkAccessSeq.clear()
+                    scopedWorkerError = null
                     residentBlockAccessSeq.clear()
                     lastScheduledWindowCursor = -1L
                     lastScheduledWindowEnd = 0L
@@ -2026,41 +2231,152 @@ class MediaCacheSession(
         val known = synchronized(lock) { totalSize != null && supportsRange != null }
         if (known) return
 
-        var heldPermit: TransferPriority? = null
-        try {
-            val opened = openUpstreamWithRefresh(
-                rangeHeader = "bytes=0-0",
-                priority = priority,
-                onPermitChanged = { heldPermit = it }
-            )
-            opened.useWithCancelAbort(isExternallyRevoked = { isSessionRevoked }) { _ ->
-                if (opened.statusCode == 206) {
-                    val cr = RangeHeaderValidator.parseContentRange(opened.headers["content-range"])
-                    if (cr == null || cr.start != 0L) {
-                        throw CloudTuneException("上游 206 Content-Range 响应无效")
+        val deadlineMs = System.currentTimeMillis() + RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
+        var attempt = 0
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            var heldPermit: TransferPriority? = null
+            try {
+                val opened = openUpstreamWithRefresh(
+                    rangeHeader = "bytes=0-0",
+                    priority = priority,
+                    onPermitChanged = { heldPermit = it }
+                )
+                var retryAfterMs: Long? = null
+                var retryableStatus = false
+                var statusToFail: Int? = null
+                opened.useWithCancelAbort(isExternallyRevoked = { isSessionRevoked }) { _ ->
+                    if (opened.statusCode == 206) {
+                        val cr = RangeHeaderValidator.parseContentRange(opened.headers["content-range"])
+                        if (cr == null || cr.start != 0L) {
+                            throw CloudTuneException("上游 206 Content-Range 响应无效")
+                        }
+                        val probeEpoch = applyUpstreamMetadata(
+                            newTotal = cr.totalLength ?: opened.totalSize,
+                            newSupportsRange = true,
+                            incomingValidator = opened.validator
+                        )
+                        val one = ByteArray(1)
+                        val n = opened.bodyStream.read(one, 0, 1)
+                        if (n == 1) {
+                            runCatching { writeBytesToStorage(one, 0, 1, 0L, probeEpoch) }
+                        }
+                    } else if (opened.statusCode == 200) {
+                        applyUpstreamMetadata(
+                            newTotal = opened.totalSize,
+                            newSupportsRange = opened.supportsRange,
+                            incomingValidator = opened.validator
+                        )
+                    } else if (opened.statusCode in RecoveryRetryPolicy.RETRYABLE_TRANSIENT_STATUS_CODES) {
+                        retryableStatus = true
+                        statusToFail = opened.statusCode
+                        retryAfterMs = if (opened.statusCode == 429) {
+                            RecoveryRetryPolicy.parseRetryAfterMillis(opened.headers)
+                        } else null
+                    } else {
+                        throw CloudTuneException("媒体流探测失败 (HTTP ${opened.statusCode})", httpStatusCode = opened.statusCode)
                     }
-                    val probeEpoch = applyUpstreamMetadata(
-                        newTotal = cr.totalLength ?: opened.totalSize,
-                        newSupportsRange = true,
-                        incomingValidator = opened.validator
-                    )
-                    val one = ByteArray(1)
-                    val n = opened.bodyStream.read(one, 0, 1)
-                    if (n == 1) {
-                        runCatching { writeBytesToStorage(one, 0, 1, 0L, probeEpoch) }
-                    }
-                } else if (opened.statusCode == 200) {
-                    applyUpstreamMetadata(
-                        newTotal = opened.totalSize,
-                        newSupportsRange = opened.supportsRange,
-                        incomingValidator = opened.validator
-                    )
-                } else {
-                    throw CloudTuneException("媒体流探测失败 (HTTP ${opened.statusCode})")
                 }
+                if (!retryableStatus) return
+                heldPermit?.let { limiter.release(it); heldPermit = null }
+                attempt += 1
+                val remMs = deadlineMs - System.currentTimeMillis()
+                val waitMs = if (attempt <= 4) {
+                    RecoveryRetryPolicy.backoffDelayMillis(
+                        attempt = attempt,
+                        baseMs = 80L,
+                        maxMs = 2_000L,
+                        retryAfterMs = retryAfterMs,
+                        remainingDeadlineMs = remMs
+                    )
+                } else null
+                if (waitMs != null) {
+                    delay(waitMs)
+                    continue
+                }
+                throw CloudTuneException("媒体流探测失败 (HTTP ${statusToFail ?: 503})", httpStatusCode = statusToFail)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                heldPermit?.let { limiter.release(it); heldPermit = null }
+                attempt += 1
+                val remMs = deadlineMs - System.currentTimeMillis()
+                val waitMs = if (attempt <= 4) {
+                    RecoveryRetryPolicy.backoffDelayMillis(
+                        attempt = attempt,
+                        baseMs = 80L,
+                        maxMs = 2_000L,
+                        remainingDeadlineMs = remMs
+                    )
+                } else null
+                if (waitMs != null) {
+                    if (attempt == 1 && urlRefresher != null) {
+                        val staleUrl = synchronized(lock) { remoteUrl }
+                        runCatching { refreshRemoteUrlSingleFlight(staleUrl) }
+                    }
+                    delay(waitMs)
+                    continue
+                }
+                throw err
+            } finally {
+                heldPermit?.let { limiter.release(it) }
             }
+        }
+    }
+
+    /**
+     * Drives this shared [MediaCacheSession] to full completion & cache promotion (used by `DOWNLOAD_FIRST`
+     * so incomplete progress survives restart and hot-fallback to `STREAM_CACHE` reuses 100% of downloaded bytes).
+     */
+    suspend fun ensureFullyCached(
+        priority: TransferPriority = TransferPriority.ACTIVE_STREAM_WINDOW,
+        parallelThreads: Int
+    ): File {
+        synchronized(lock) {
+            if (isPromoted) return promotedFile ?: cacheDestination
+            cacheThreads = maxOf(cacheThreads, parallelThreads.coerceIn(1, AccountSettings.MAX_DOWNLOAD_THREADS))
+        }
+        attachReader(0L)
+        var cancelled = false
+        try {
+            ensureMetadataProbed(priority)
+            val total = synchronized(lock) { totalSize }
+            val buf = ByteArray(262_144)
+            var cursor = 0L
+            while (total == null || cursor < total) {
+                currentCoroutineContext().ensureActive()
+                val n = readThroughSession(cursor, buf, 0, buf.size, total)
+                if (n <= 0) break
+                cursor += n.toLong()
+            }
+            if (synchronized(lock) { memoryPassthroughMode }) {
+                throw IOException("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
+            }
+            val waitDeadline = System.nanoTime() + 10_000_000_000L
+            while (System.nanoTime() < waitDeadline) {
+                val doneFile = synchronized(lock) {
+                    if (isRevoked) throw CancellationException("流缓存已取消")
+                    if (isPromoted) (promotedFile ?: cacheDestination) else null
+                }
+                if (doneFile != null) return doneFile
+                val (complete, targetSize, ep) = synchronized(lock) {
+                    val t = totalSize ?: cursor
+                    Triple(t > 0L && intervals.isComplete(t), t, storageEpoch)
+                }
+                if (complete) {
+                    promoteCompletedPayloadIfReady(targetSize, ep)
+                }
+                delay(25L)
+            }
+            throw IOException("等待共享缓存晋升超时")
+        } catch (ce: CancellationException) {
+            cancelled = true
+            throw ce
         } finally {
-            heldPermit?.let { limiter.release(it) }
+            detachReader()
+            if (cancelled) {
+                deactivateIfIdle()
+            }
         }
     }
 
@@ -2131,25 +2447,19 @@ class MediaCacheSession(
                 if (isRevoked) throw CancellationException("流缓存已撤销")
                 playheadOffset = offset
                 val t = totalSize
-                val curAvail = if (isPromoted && t != null && offset < t) {
-                    t - offset
-                } else {
-                    intervals.contiguousAvailableFrom(offset)
-                }
+                val curAvail = availableBytesLocked(offset)
                 if ((t != null && t > 0L && offset >= t) || (t == null && eofReachedForUnknownTotal && curAvail <= 0L)) {
                     shouldReturnZero = true
                     return@synchronized
                 }
                 immediateAvail = curAvail
                 supports = supportsRange
-                if (immediateAvail <= 0L &&
-                    lastWorkerError != null &&
-                    inFlightSlices.isEmpty() &&
-                    activeWindowWorkers.isEmpty() &&
-                    sequentialFallbackJob == null
-                ) {
-                    fatalErr = lastWorkerError
-                    lastWorkerError = null
+                if (immediateAvail <= 0L) {
+                    val err = matchingScopedErrorLocked(offset)
+                    if (err != null) {
+                        fatalErr = err
+                        scopedWorkerError = null
+                    }
                 }
             }
             if (shouldReturnZero) return -1
@@ -2183,7 +2493,7 @@ class MediaCacheSession(
                         cont.cancel(CancellationException("流缓存已撤销"))
                         return@suspendCancellableCoroutine
                     }
-                    if (isPromoted || intervals.contiguousAvailableFrom(offset) > 0L) {
+                    if (availableBytesLocked(offset) > 0L) {
                         cont.resume(Unit)
                         return@suspendCancellableCoroutine
                     }
@@ -2192,9 +2502,9 @@ class MediaCacheSession(
                         cont.resume(Unit)
                         return@suspendCancellableCoroutine
                     }
-                    val err = lastWorkerError
-                    if (err != null && inFlightSlices.isEmpty() && activeWindowWorkers.isEmpty() && sequentialFallbackJob == null) {
-                        lastWorkerError = null
+                    val err = matchingScopedErrorLocked(offset)
+                    if (err != null) {
+                        scopedWorkerError = null
                         cont.resumeWithException(IOException(err.message ?: "流缓存分片异常", err))
                         return@suspendCancellableCoroutine
                     }
@@ -2228,25 +2538,19 @@ class MediaCacheSession(
                 if (isRevoked) throw IOException("流缓存会话已取消")
                 playheadOffset = offset
                 val t = totalSize
-                val curAvail = if (isPromoted && t != null && offset < t) {
-                    t - offset
-                } else {
-                    intervals.contiguousAvailableFrom(offset)
-                }
+                val curAvail = availableBytesLocked(offset)
                 if ((t != null && t > 0L && offset >= t) || (t == null && eofReachedForUnknownTotal && curAvail <= 0L)) {
                     eof = true
                     return@synchronized
                 }
                 avail = curAvail
                 supports = supportsRange
-                if (avail <= 0L &&
-                    lastWorkerError != null &&
-                    inFlightSlices.isEmpty() &&
-                    activeWindowWorkers.isEmpty() &&
-                    sequentialFallbackJob == null
-                ) {
-                    fatalErr = lastWorkerError
-                    lastWorkerError = null
+                if (avail <= 0L) {
+                    val err = matchingScopedErrorLocked(offset)
+                    if (err != null) {
+                        fatalErr = err
+                        scopedWorkerError = null
+                    }
                 }
             }
             if (eof) return -1
@@ -2278,8 +2582,8 @@ class MediaCacheSession(
                 if (!isRevoked &&
                     !isPromoted &&
                     !reachedKnownEnd &&
-                    intervals.contiguousAvailableFrom(offset) <= 0L &&
-                    !(lastWorkerError != null && inFlightSlices.isEmpty() && activeWindowWorkers.isEmpty() && sequentialFallbackJob == null)
+                    availableBytesLocked(offset) <= 0L &&
+                    matchingScopedErrorLocked(offset) == null
                 ) {
                     try {
                         lock.wait(200L)
@@ -2296,11 +2600,12 @@ class MediaCacheSession(
         var promoteCoveredWaiter = false
         val jobToStart: Job? = synchronized(lock) {
             if (isRevoked || isPromoted || supportsRange == false) return@synchronized null
-            if (intervals.contiguousAvailableFrom(offset) > 0L) return@synchronized null
+            if (availableBytesLocked(offset) > 0L) return@synchronized null
             val total = totalSize ?: Long.MAX_VALUE
             if (offset >= total) return@synchronized null
             val rawEnd = if (Long.MAX_VALUE - offset < URGENT_SLICE_BYTES) total else minOf(total, offset + URGENT_SLICE_BYTES)
-            val firstMissing = intervals.missingRanges(offset, rawEnd).firstOrNull() ?: return@synchronized null
+            val coveredRef = if (memoryPassthroughMode) memoryIntervals else intervals
+            val firstMissing = coveredRef.missingRanges(offset, rawEnd).firstOrNull() ?: return@synchronized null
             val covered = inFlightSlices.keys.any { it.start <= firstMissing.start && it.endExclusive > firstMissing.start }
             if (covered) {
                 promoteCoveredWaiter = true
@@ -2480,6 +2785,7 @@ class MediaCacheSession(
         ownerKeyOverride: String? = null
     ) {
         val buf = ByteArray(131_072)
+        val sliceDeadlineMs = System.currentTimeMillis() + RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
         try {
             var cursor = slice.start
             val targetEndExclusive = slice.endExclusive
@@ -2488,7 +2794,7 @@ class MediaCacheSession(
 
             while (cursor < targetEndExclusive) {
                 val skipAvail: Long? = synchronized(lock) {
-                    if (isRevoked || isPromoted) null else intervals.contiguousAvailableFrom(cursor)
+                    if (isRevoked || isPromoted) null else availableBytesLocked(cursor)
                 }
                 if (skipAvail == null) return
                 if (skipAvail > 0L) {
@@ -2507,6 +2813,8 @@ class MediaCacheSession(
 
                 try {
                     var heldPermit: TransferPriority? = null
+                    var retryAfter429Ms: Long? = null
+                    var hit429 = false
                     try {
                         val opened = openUpstreamWithRefresh(
                             rangeHeader = rangeSpec,
@@ -2546,6 +2854,12 @@ class MediaCacheSession(
                                 return@useWithCancelAbort true
                             }
 
+                            if (opened.statusCode == 429) {
+                                hit429 = true
+                                retryAfter429Ms = RecoveryRetryPolicy.parseRetryAfterMillis(opened.headers)
+                                return@useWithCancelAbort false
+                            }
+
                             RangeHeaderValidator.validateResumeResponse(
                                 expectedStartOffset = cursor,
                                 statusCode = opened.statusCode,
@@ -2574,6 +2888,14 @@ class MediaCacheSession(
                                 cursor += n.toLong()
                                 readThisOpen += n.toLong()
                                 attempt = 0
+                                synchronized(lock) {
+                                    val curErr = scopedWorkerError
+                                    if (curErr != null && curErr.epoch == streamEpoch &&
+                                        curErr.range != null && curErr.range.start < cursor && curErr.range.endExclusive > slice.start
+                                    ) {
+                                        scopedWorkerError = null
+                                    }
+                                }
                             }
                             currentCoroutineContext().ensureActive()
                             if (cursor >= targetEndExclusive) return@useWithCancelAbort true
@@ -2586,13 +2908,31 @@ class MediaCacheSession(
                     } finally {
                         heldPermit?.let { limiter.release(it) }
                     }
+                    if (hit429) {
+                        attempt += 1
+                        val remMs = sliceDeadlineMs - System.currentTimeMillis()
+                        val waitMs = if (attempt <= 4) {
+                            RecoveryRetryPolicy.backoffDelayMillis(
+                                attempt = attempt,
+                                baseMs = 120L,
+                                maxMs = 4_000L,
+                                retryAfterMs = retryAfter429Ms,
+                                remainingDeadlineMs = remMs
+                            )
+                        } else null
+                        if (waitMs != null) {
+                            delay(waitMs)
+                            continue
+                        }
+                        throw CloudTuneException("上游限流 (HTTP 429)", httpStatusCode = 429)
+                    }
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (stale: StaleStorageEpochException) {
                     epochResetCount += 1
                     if (epochResetCount > 4) {
                         synchronized(lock) {
-                            lastWorkerError = stale
+                            scopedWorkerError = ScopedWorkerError(stale, slice, storageEpoch)
                             lock.notifyAll()
                         }
                         return
@@ -2601,21 +2941,31 @@ class MediaCacheSession(
                     continue
                 } catch (err: Throwable) {
                     attempt += 1
-                    if (attempt > 4) {
+                    val remMs = sliceDeadlineMs - System.currentTimeMillis()
+                    if (attempt > 4 || remMs <= 0L) {
                         synchronized(lock) {
-                            lastWorkerError = err
+                            scopedWorkerError = ScopedWorkerError(err, slice, storageEpoch)
                             lock.notifyAll()
                         }
                         return
                     }
-                    delay(50L * attempt)
+                    if (attempt == 2 && urlRefresher != null) {
+                        val staleUrl = synchronized(lock) { remoteUrl }
+                        runCatching { refreshRemoteUrlSingleFlight(staleUrl) }
+                    }
+                    val waitMs = RecoveryRetryPolicy.backoffDelayMillis(
+                        attempt = attempt,
+                        baseMs = 60L,
+                        maxMs = 2_000L,
+                        remainingDeadlineMs = remMs
+                    ) ?: 60L
+                    delay(waitMs)
                 }
             }
         } finally {
             if (removeOnExit) {
-                var waitersToFail: List<CoroutineWaiter> = emptyList()
+                val waitersToFail = ArrayList<Pair<CoroutineWaiter, Throwable>>()
                 val idleToWake = ArrayList<CompletableDeferred<Unit>>()
-                var failErr: Throwable? = null
                 val retryWaiters = ArrayList<CoroutineWaiter>()
                 var clearStatus = false
                 var headForWindowRefill = -1L
@@ -2629,24 +2979,18 @@ class MediaCacheSession(
                         headForWindowRefill = playheadOffset
                     }
                     idleToWake.addAll(drainIdleWaitersLocked())
-                    if (inFlightSlices.isEmpty() && activeWindowWorkers.isEmpty() && sequentialFallbackJob == null) {
-                        if (lastWorkerError != null) {
-                            failErr = lastWorkerError
-                            waitersToFail = coroutineWaiters.values.toList()
-                            coroutineWaiters.clear()
-                        }
-                        if (activeReaderCount <= 0 && !isPrefetching && didPublishRunningStatus) {
-                            didPublishRunningStatus = false
-                            clearStatus = true
-                        }
-                    }
                     if (!isRevoked && !isPromoted && coroutineWaiters.isNotEmpty()) {
+                        // Only fail parked waiters whose offset matches this scoped error & epoch!
                         val iter = coroutineWaiters.entries.iterator()
                         while (iter.hasNext()) {
                             val w = iter.next().value
-                            if (w.offset >= slice.start &&
+                            val scopedErr = matchingScopedErrorLocked(w.offset)
+                            if (scopedErr != null) {
+                                waitersToFail.add(w to scopedErr)
+                                iter.remove()
+                            } else if (w.offset >= slice.start &&
                                 w.offset < slice.endExclusive &&
-                                intervals.contiguousAvailableFrom(w.offset) <= 0L &&
+                                availableBytesLocked(w.offset) <= 0L &&
                                 inFlightSlices.keys.none { it.start <= w.offset && it.endExclusive > w.offset }
                             ) {
                                 retryWaiters.add(w)
@@ -2654,15 +2998,18 @@ class MediaCacheSession(
                             }
                         }
                     }
+                    if (inFlightSlices.isEmpty() && activeWindowWorkers.isEmpty() && sequentialFallbackJob == null) {
+                        if (activeReaderCount <= 0 && !isPrefetching && didPublishRunningStatus) {
+                            didPublishRunningStatus = false
+                            clearStatus = true
+                        }
+                    }
                     lock.notifyAll()
                 }
                 for (w in idleToWake) w.complete(Unit)
-                val errObj = failErr
-                if (errObj != null) {
+                for ((w, errObj) in waitersToFail) {
                     val ioErr = IOException(errObj.message ?: "流缓存异常", errObj)
-                    for (w in waitersToFail) {
-                        w.cont.resumeWithException(ioErr)
-                    }
+                    w.cont.resumeWithException(ioErr)
                 }
                 for (w in retryWaiters) {
                     w.cont.resume(Unit)
@@ -2739,57 +3086,113 @@ class MediaCacheSession(
     }
 
     private suspend fun runSequentialFallback(fallbackToken: Long) {
-        var heldPermit: TransferPriority? = null
         val buf = ByteArray(65_536)
+        val deadlineMs = System.currentTimeMillis() + RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
+        var attempt = 0
         try {
-            val opened = openUpstreamWithRefresh(
-                rangeHeader = null,
-                priority = TransferPriority.URGENT_PLAYBACK,
-                onPermitChanged = { heldPermit = it }
-            )
-            opened.useWithCancelAbort(isExternallyRevoked = { isSessionRevoked }) { abortedFlag ->
-                if (opened.statusCode !in 200..299) {
-                    throw IOException("顺序回退流失败 (HTTP ${opened.statusCode})")
-                }
-                val expectedFullLen = opened.headers["content-length"]?.trim()?.toLongOrNull()?.takeIf { it >= 0L }
-                    ?: opened.totalSize
-                val streamEpoch = applyUpstreamMetadata(
-                    newTotal = opened.totalSize,
-                    newSupportsRange = opened.supportsRange,
-                    incomingValidator = opened.validator
-                )
-                var seqCursor = 0L
-                var stoppedEarly = false
-                while (!isSessionRevoked && !abortedFlag.get() && currentCoroutineContext().isActive) {
-                    val n = opened.bodyStream.read(buf)
-                    if (isSessionRevoked || abortedFlag.get() || !currentCoroutineContext().isActive) {
-                        stoppedEarly = true
-                        break
+            while (currentCoroutineContext().isActive && !isSessionRevoked) {
+                var heldPermit: TransferPriority? = null
+                try {
+                    val opened = openUpstreamWithRefresh(
+                        rangeHeader = null,
+                        priority = TransferPriority.URGENT_PLAYBACK,
+                        onPermitChanged = { heldPermit = it }
+                    )
+                    var retryAfterMs: Long? = null
+                    var retryableStatus = false
+                    var statusCodeToFail = 0
+                    opened.useWithCancelAbort(isExternallyRevoked = { isSessionRevoked }) { abortedFlag ->
+                        if (opened.statusCode in RecoveryRetryPolicy.RETRYABLE_TRANSIENT_STATUS_CODES) {
+                            retryableStatus = true
+                            statusCodeToFail = opened.statusCode
+                            retryAfterMs = if (opened.statusCode == 429) {
+                                RecoveryRetryPolicy.parseRetryAfterMillis(opened.headers)
+                            } else null
+                            return@useWithCancelAbort
+                        }
+                        if (opened.statusCode !in 200..299) {
+                            throw IOException("顺序回退流失败 (HTTP ${opened.statusCode})")
+                        }
+                        val expectedFullLen = opened.headers["content-length"]?.trim()?.toLongOrNull()?.takeIf { it >= 0L }
+                            ?: opened.totalSize
+                        val streamEpoch = applyUpstreamMetadata(
+                            newTotal = opened.totalSize,
+                            newSupportsRange = opened.supportsRange,
+                            incomingValidator = opened.validator
+                        )
+                        var seqCursor = 0L
+                        var stoppedEarly = false
+                        while (!isSessionRevoked && !abortedFlag.get() && currentCoroutineContext().isActive) {
+                            val n = opened.bodyStream.read(buf)
+                            if (isSessionRevoked || abortedFlag.get() || !currentCoroutineContext().isActive) {
+                                stoppedEarly = true
+                                break
+                            }
+                            if (n < 0) break
+                            if (n == 0) continue
+                            recordDirectStreamChunk(buf, 0, n, seqCursor, streamEpoch)
+                            seqCursor += n.toLong()
+                        }
+                        currentCoroutineContext().ensureActive()
+                        if (!stoppedEarly && !isSessionRevoked && !abortedFlag.get() && currentCoroutineContext().isActive) {
+                            if (expectedFullLen != null && seqCursor < expectedFullLen) {
+                                throw IOException("顺序回退流提前 EOF ($seqCursor / $expectedFullLen)")
+                            }
+                            finalizeUnknownLengthStreamAtEof(seqCursor, streamEpoch)
+                        }
                     }
-                    if (n < 0) break
-                    if (n == 0) continue
-                    recordDirectStreamChunk(buf, 0, n, seqCursor, streamEpoch)
-                    seqCursor += n.toLong()
-                }
-                currentCoroutineContext().ensureActive()
-                if (!stoppedEarly && !isSessionRevoked && !abortedFlag.get() && currentCoroutineContext().isActive) {
-                    if (expectedFullLen != null && seqCursor < expectedFullLen) {
-                        throw IOException("顺序回退流提前 EOF ($seqCursor / $expectedFullLen)")
+                    if (!retryableStatus) return
+                    heldPermit?.let { limiter.release(it); heldPermit = null }
+                    attempt += 1
+                    val remMs = deadlineMs - System.currentTimeMillis()
+                    val waitMs = if (attempt <= 3) {
+                        RecoveryRetryPolicy.backoffDelayMillis(
+                            attempt = attempt,
+                            baseMs = 100L,
+                            maxMs = 2_500L,
+                            retryAfterMs = retryAfterMs,
+                            remainingDeadlineMs = remMs
+                        )
+                    } else null
+                    if (waitMs != null) {
+                        delay(waitMs)
+                        continue
                     }
-                    finalizeUnknownLengthStreamAtEof(seqCursor, streamEpoch)
+                    throw IOException("顺序回退流失败 (HTTP $statusCodeToFail)")
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: StaleStorageEpochException) {
+                    return
+                } catch (t: Throwable) {
+                    heldPermit?.let { limiter.release(it); heldPermit = null }
+                    attempt += 1
+                    val remMs = deadlineMs - System.currentTimeMillis()
+                    val waitMs = if (attempt <= 3) {
+                        RecoveryRetryPolicy.backoffDelayMillis(
+                            attempt = attempt,
+                            baseMs = 100L,
+                            maxMs = 2_500L,
+                            remainingDeadlineMs = remMs
+                        )
+                    } else null
+                    if (waitMs != null) {
+                        if (attempt == 1 && urlRefresher != null) {
+                            val staleUrl = synchronized(lock) { remoteUrl }
+                            runCatching { refreshRemoteUrlSingleFlight(staleUrl) }
+                        }
+                        delay(waitMs)
+                        continue
+                    }
+                    synchronized(lock) {
+                        scopedWorkerError = ScopedWorkerError(t, null, storageEpoch)
+                        lock.notifyAll()
+                    }
+                    return
+                } finally {
+                    heldPermit?.let { limiter.release(it) }
                 }
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: StaleStorageEpochException) {
-            return
-        } catch (t: Throwable) {
-            synchronized(lock) {
-                lastWorkerError = t
-                lock.notifyAll()
             }
         } finally {
-            heldPermit?.let { limiter.release(it) }
             var waitersToFail: List<CoroutineWaiter> = emptyList()
             val idleToWake = ArrayList<CompletableDeferred<Unit>>()
             var failErr: Throwable? = null
@@ -2798,8 +3201,9 @@ class MediaCacheSession(
                     sequentialFallbackToken = 0L
                     sequentialFallbackJob = null
                     idleToWake.addAll(drainIdleWaitersLocked())
-                    if (lastWorkerError != null) {
-                        failErr = lastWorkerError
+                    val curErr = scopedWorkerError
+                    if (curErr != null && curErr.epoch == storageEpoch && curErr.range == null) {
+                        failErr = curErr.error
                         waitersToFail = coroutineWaiters.values.toList()
                         coroutineWaiters.clear()
                     }
@@ -2825,12 +3229,16 @@ class MediaCacheSession(
     ): OpenedUpstreamStream {
         val effectiveOwner = ownerKeyOverride ?: ownerKey()
         var currentUrl = synchronized(lock) { remoteUrl }
+        // Proactively refresh near-expired signed CDN URLs BEFORE issuing a doomed slice request!
+        if (urlRefresher != null && Cloud189Protocol.isLinkNearExpiry(currentUrl)) {
+            currentUrl = refreshRemoteUrlSingleFlight(currentUrl)
+        }
         var localPermit: TransferPriority? = limiter.acquire(priority = priority, ownerKey = effectiveOwner)
         onPermitChanged(localPermit)
         try {
             val initial = opener.openWithCancelAbort(currentUrl, rangeHeader)
 
-            if (initial.statusCode in listOf(403, 404, 410) && urlRefresher != null) {
+            if (RecoveryRetryPolicy.shouldTriggerUrlRefresh(initial.statusCode) && urlRefresher != null) {
                 val failedUrl = currentUrl
                 initial.abortImmediately()
                 // Release permit BEFORE awaiting single-flight URL refresh to prevent multi-slice deadlock!
@@ -2970,15 +3378,15 @@ class MediaCacheSession(
         const val SIDECAR_FLUSH_MIN_BYTES = 1_572_864L
         const val SIDECAR_FLUSH_MIN_INTERVAL_NS = 2_500_000_000L
         const val WINDOW_RESCHEDULE_STRIDE_BYTES = 1_048_576L
+        private const val MEMORY_CHUNK_BYTES = 65_536L
+        private const val MAX_MEMORY_CHUNKS = 64 // 4 MiB bounded in-memory passthrough on ENOSPC
         val OVERSIZED_VIDEO_WINDOW_BLOCKS: Long = maxOf(2, OVERSIZED_MAX_RESIDENT_BLOCKS - 3).toLong()
         private const val OVERSIZED_BLOCK_EVICTED_RETRY = -2
         private const val EARLY_METADATA_INITIAL_BYTES = 65_536L
         private const val EARLY_METADATA_STEP_BYTES = 131_072L
         private const val EARLY_METADATA_MAX_BYTES = 1_572_864L
 
-        private fun removeBlockInterval(intervals: DisjointByteIntervals, blockIndex: Long): DisjointByteIntervals {
-            val vStart = blockIndex * OVERSIZED_BLOCK_BYTES
-            val vEnd = vStart + OVERSIZED_BLOCK_BYTES
+        private fun removeSpanInterval(intervals: DisjointByteIntervals, vStart: Long, vEnd: Long): DisjointByteIntervals {
             val kept = DisjointByteIntervals()
             for (span in intervals.intervals) {
                 if (span.endExclusive <= vStart || span.start >= vEnd) {
@@ -2989,6 +3397,11 @@ class MediaCacheSession(
                 }
             }
             return kept
+        }
+
+        private fun removeBlockInterval(intervals: DisjointByteIntervals, blockIndex: Long): DisjointByteIntervals {
+            val vStart = blockIndex * OVERSIZED_BLOCK_BYTES
+            return removeSpanInterval(intervals, vStart, vStart + OVERSIZED_BLOCK_BYTES)
         }
 
         fun shouldUseOversizedBlockPool(

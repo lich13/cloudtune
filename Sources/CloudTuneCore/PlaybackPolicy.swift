@@ -688,6 +688,59 @@ package enum RangeHeaderValidator {
     }
 }
 
+package enum PlaybackRecoveryState: String, Equatable, Sendable {
+    case idle
+    case playing
+    case bufferingRetry
+    case waitingForNetwork
+    case onlineBackoffRetry
+    case recoveringPosition
+    case failedPermanent
+}
+
+package enum RecoveryRetryPolicy {
+    package static let defaultStreamSliceDeadlineSeconds: Double = 18.0
+    package static let defaultApiDeadlineSeconds: Double = 12.0
+    package static let urlRefreshTriggerStatusCodes: Set<Int> = [401, 403, 404, 410, 502, 503, 504]
+    package static let retryableTransientStatusCodes: Set<Int> = [408, 429, 500, 502, 503, 504]
+
+    package static func shouldTriggerURLRefresh(statusCode: Int) -> Bool {
+        urlRefreshTriggerStatusCodes.contains(statusCode)
+    }
+
+    package static func parseRetryAfterSeconds(from headers: [String: String], maxCapSeconds: Double = 10.0) -> Double? {
+        guard let raw = Cloud189Protocol.headerValue(in: headers, name: "retry-after") else {
+            return nil
+        }
+        if let secs = Double(raw), secs.isFinite, secs >= 0 {
+            return min(secs, maxCapSeconds)
+        }
+        return nil
+    }
+
+    package static func backoffDelayMilliseconds(
+        attempt: Int,
+        baseMs: Int = 250,
+        maxMs: Int = 4_000,
+        retryAfterSeconds: Double? = nil,
+        remainingDeadlineMs: Int
+    ) -> Int? {
+        guard remainingDeadlineMs > 0 else { return nil }
+        let clampedAttempt = max(1, min(attempt, 8))
+        let expMs = min(maxMs, baseMs * (1 << (clampedAttempt - 1)))
+        let jitterSpan = max(1, expMs / 4)
+        let jittered = expMs - jitterSpan / 2 + Int.random(in: 0...jitterSpan)
+        let requestedMs = retryAfterSeconds.map { Int(($0 * 1000.0).rounded()) } ?? jittered
+        let finalMs = max(50, min(requestedMs, remainingDeadlineMs))
+        return finalMs
+    }
+
+    package static func onlineBackoffDelayMilliseconds(attempt: Int, baseMs: Int = 2_000, maxMs: Int = 30_000) -> Int {
+        let clamped = max(1, min(attempt, 6))
+        return min(maxMs, baseMs * (1 << (clamped - 1)))
+    }
+}
+
 package enum PlaybackFailureAction: Equatable, Sendable {
     case fallbackToStreamProxyOnce
     case fallbackToFullDownloadOnce
@@ -712,24 +765,58 @@ package enum PlaybackDecisionPolicy {
         return mode == .downloadFirst
     }
 
+    private static func buildUnsupportedCodecStop(
+        fileName: String,
+        wasLoopbackStream: Bool,
+        isDecodeOrContainerCorrupt: Bool,
+        diagnosticDetail: String?
+    ) -> PlaybackFailureAction {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        let suffix = ext.isEmpty ? "当前格式" : ".\(ext)"
+        let diag = diagnosticDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let diagPart = (diag?.isEmpty == false) ? " [\(diag!)]" : ""
+        if isDecodeOrContainerCorrupt {
+            let prefix = wasLoopbackStream ? "音频流解码或封装异常" : "本地完整文件解码或封装异常"
+            return .stopImmediatelyUnsupportedCodec(
+                "\(prefix)（\(suffix)），已停止自动重试，请确认文件完整或使用外部播放器打开。\(diagPart)"
+            )
+        }
+        let prefix = wasLoopbackStream ? "音频编码不受系统解码器支持" : "本地完整文件编码不受系统解码器支持"
+        return .stopImmediatelyUnsupportedCodec(
+            "\(prefix)（\(suffix)），已停止自动重试，请使用外部播放器打开。\(diagPart)"
+        )
+    }
+
     package static func classifyPlaybackFailure(
         fileName: String,
         wasLoopbackStream: Bool,
         wasDownloadPhaseTimeout: Bool,
         isDecodeOrFormatUnsupported: Bool,
-        priorAttemptCount: Int
+        priorAttemptCount: Int,
+        isDefinitiveCodecUnsupported: Bool = false,
+        isDecodeOrContainerCorrupt: Bool = false,
+        diagnosticDetail: String? = nil
     ) -> PlaybackFailureAction {
         if wasDownloadPhaseTimeout && !wasLoopbackStream && priorAttemptCount == 0 {
             return .fallbackToStreamProxyOnce
+        }
+        if isDefinitiveCodecUnsupported {
+            return buildUnsupportedCodecStop(
+                fileName: fileName,
+                wasLoopbackStream: wasLoopbackStream,
+                isDecodeOrContainerCorrupt: false,
+                diagnosticDetail: diagnosticDetail
+            )
         }
         if isDecodeOrFormatUnsupported {
             if wasLoopbackStream && priorAttemptCount == 0 {
                 return .fallbackToFullDownloadOnce
             }
-            let ext = (fileName as NSString).pathExtension.lowercased()
-            let suffix = ext.isEmpty ? "当前格式" : ".\(ext)"
-            return .stopImmediatelyUnsupportedCodec(
-                "本地完整文件编码不受系统解码器支持（\(suffix)），已停止自动重试，请使用外部播放器打开。"
+            return buildUnsupportedCodecStop(
+                fileName: fileName,
+                wasLoopbackStream: wasLoopbackStream,
+                isDecodeOrContainerCorrupt: isDecodeOrContainerCorrupt,
+                diagnosticDetail: diagnosticDetail
             )
         }
         if priorAttemptCount >= maxRecoveryAttempts {

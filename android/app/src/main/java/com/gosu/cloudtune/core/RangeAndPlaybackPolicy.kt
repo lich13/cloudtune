@@ -633,6 +633,54 @@ object RangeHeaderValidator {
     }
 }
 
+enum class PlaybackRecoveryState {
+    IDLE,
+    PLAYING,
+    BUFFERING_RETRY,
+    WAITING_FOR_NETWORK,
+    ONLINE_BACKOFF_RETRY,
+    RECOVERING_POSITION,
+    FAILED_PERMANENT
+}
+
+object RecoveryRetryPolicy {
+    const val DEFAULT_STREAM_SLICE_DEADLINE_MS: Long = 18_000L
+    const val DEFAULT_API_DEADLINE_MS: Long = 12_000L
+    val URL_REFRESH_TRIGGER_STATUS_CODES: Set<Int> = setOf(401, 403, 404, 410, 502, 503, 504)
+    val RETRYABLE_TRANSIENT_STATUS_CODES: Set<Int> = setOf(408, 429, 500, 502, 503, 504)
+
+    fun shouldTriggerUrlRefresh(statusCode: Int): Boolean =
+        statusCode in URL_REFRESH_TRIGGER_STATUS_CODES
+
+    fun parseRetryAfterMillis(headers: Map<String, String>, maxCapMs: Long = 10_000L): Long? {
+        val raw = Cloud189Protocol.headerValue(headers, "retry-after") ?: return null
+        val secs = raw.toDoubleOrNull() ?: return null
+        if (!secs.isFinite() || secs < 0.0) return null
+        return minOf((secs * 1000.0).toLong(), maxCapMs)
+    }
+
+    fun backoffDelayMillis(
+        attempt: Int,
+        baseMs: Long = 250L,
+        maxMs: Long = 4_000L,
+        retryAfterMs: Long? = null,
+        remainingDeadlineMs: Long
+    ): Long? {
+        if (remainingDeadlineMs <= 0L) return null
+        val clamped = attempt.coerceIn(1, 8)
+        val expMs = minOf(maxMs, baseMs * (1L shl (clamped - 1)))
+        val jitterSpan = maxOf(1L, expMs / 4L)
+        val jittered = expMs - jitterSpan / 2L + kotlin.random.Random.nextLong(0L, jitterSpan + 1L)
+        val requested = retryAfterMs ?: jittered
+        return minOf(maxOf(50L, requested), remainingDeadlineMs)
+    }
+
+    fun onlineBackoffDelayMillis(attempt: Int, baseMs: Long = 2_000L, maxMs: Long = 30_000L): Long {
+        val clamped = attempt.coerceIn(1, 6)
+        return minOf(maxMs, baseMs * (1L shl (clamped - 1)))
+    }
+}
+
 sealed interface PlaybackFailureAction {
     data object FallbackToStreamProxyOnce : PlaybackFailureAction
     data object FallbackToFullDownloadOnce : PlaybackFailureAction

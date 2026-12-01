@@ -371,13 +371,164 @@ struct Slice3UninterruptedPlaybackTests {
         #expect(monitor.networkEpoch == initialEpoch + 1)
 
         var didThrow = false
+        var threwNetworkLost = false
         do {
             _ = try await fetchTask.value
         } catch {
             didThrow = true
+            if let urlErr = error as? URLError, urlErr.code == .networkConnectionLost {
+                threwNetworkLost = true
+            }
         }
         let elapsed = start.duration(to: .now)
         #expect(didThrow == true)
+        #expect(threwNetworkLost == true, "Epoch abort must surface URLError.networkConnectionLost, not CancellationError")
         #expect(elapsed < .seconds(4))
+    }
+
+    @Test("ENOSPC >=4MiB sliding-window memory passthrough never loops infinitely, unknown-length ensureFullyCached promotes, and oversized ensureFullyCached fails fast")
+    func verifyLargeTrackEnospcNoThrashAndEnsureFullyCachedEdgeCases() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-edge-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = try CacheStore(cacheDirectory: tempDir)
+        let sem = GlobalTransferSemaphore(maxPermits: 4)
+        let freshURL = URL(string: "https://cdn.example.invalid/large.flac?expired=2100000000")!
+
+        // 1) 5 MiB track (>= 4 MiB multiConnectionThresholdBytes) under ENOSPC: read 1.5 MiB and verify bounded upstream hits!
+        let largeTotal: UInt64 = 5 * 1024 * 1024
+        let upstreamOpens = LockedBox(0)
+        let largeFetcher = MockUpstreamFetcher { _, rangeHeader in
+            upstreamOpens.withValue { $0 += 1 }
+            let parsed = rangeHeader.flatMap { RangeHeaderValidator.parseRequestRange($0) }
+            let resolved = parsed?.resolve(totalLength: largeTotal) ?? (start: 0, end: largeTotal - 1)
+            let len = Int(resolved.end - resolved.start + 1)
+            let startByte = UInt8(resolved.start & 0xFF)
+            var bytes = Data(count: len)
+            bytes.withUnsafeMutableBytes { raw in
+                guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                for i in 0..<len {
+                    ptr[i] = startByte &+ UInt8(i & 0xFF)
+                }
+            }
+            return (
+                206,
+                ["content-range": "bytes \(resolved.start)-\(resolved.end)/\(largeTotal)", "content-length": "\(len)"],
+                AsyncThrowingStream { $0.yield(bytes); $0.finish() }
+            )
+        }
+        let destLarge = await store.cacheFileURL(trackId: "enospc-5mb", originalFileName: "enospc5mb.flac")
+        let largeSess = try await MediaCacheSession(
+            registration: StreamSourceRegistration(
+                accountHash: "acctEdge",
+                trackId: "enospc-5mb",
+                remoteURL: freshURL,
+                cacheDestinationURL: destLarge,
+                expectedSize: largeTotal,
+                fileName: "enospc5mb.flac",
+                cacheLimitBytes: 64 * 1024 * 1024,
+                cacheThreads: 2
+            ),
+            cacheStore: store,
+            semaphore: sem,
+            fetcher: largeFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        defer { largeSess.revokeAndCancelAll() }
+        largeSess.simulateDiskFullOnWriteForTest = true
+        largeSess.attachReader(initialOffset: 0)
+        try await largeSess.ensureMetadataProbed()
+        let readChunk = try await readExact(largeSess, at: 0, length: 1_572_864)
+        #expect(readChunk.count == 1_572_864)
+        #expect(largeSess.isMemoryPassthroughActive == true)
+        #expect(largeSess.currentCoveredIntervals.totalCoveredBytes == 0)
+        let opensAfterRead = upstreamOpens.withValue { $0 }
+        #expect(opensAfterRead <= 20, "Bounded RAM window must not thrash or loop infinitely, opens=\(opensAfterRead)")
+        largeSess.detachReader()
+
+        // 2) Unknown-length 200 OK stream promotes cleanly in ensureFullyCached (does not race async promotion!)
+        let unknownPayload = Data((0..<120_000).map { UInt8(($0 * 11) & 0xFF) })
+        let unknownFetcher = MockUpstreamFetcher { _, _ in
+            return (
+                200,
+                [:],
+                AsyncThrowingStream { cont in
+                    cont.yield(unknownPayload.prefix(60_000))
+                    cont.yield(unknownPayload.suffix(60_000))
+                    cont.finish()
+                }
+            )
+        }
+        let destUnknown = await store.cacheFileURL(trackId: "unknown-len-1", originalFileName: "unknown.flac")
+        let unknownSess = try await MediaCacheSession(
+            registration: StreamSourceRegistration(
+                accountHash: "acctEdge",
+                trackId: "unknown-len-1",
+                remoteURL: freshURL,
+                cacheDestinationURL: destUnknown,
+                expectedSize: 0,
+                fileName: "unknown.flac",
+                cacheLimitBytes: 64 * 1024 * 1024,
+                cacheThreads: 1
+            ),
+            cacheStore: store,
+            semaphore: sem,
+            fetcher: unknownFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        defer { unknownSess.revokeAndCancelAll() }
+        let promotedUnknown = try await unknownSess.ensureFullyCached(priority: .activeStreamWindow, parallelThreads: 1)
+        #expect(try Data(contentsOf: promotedUnknown) == unknownPayload)
+
+        // 3) Oversized video session fails fast in ensureFullyCached (< 2s, never hangs 10s waiting for impossible promotion!)
+        let oversizedTotal: UInt64 = 20 * 1024 * 1024
+        let oversizedFetcher = MockUpstreamFetcher { _, rangeHeader in
+            let parsed = rangeHeader.flatMap { RangeHeaderValidator.parseRequestRange($0) }
+            let resolved = parsed?.resolve(totalLength: oversizedTotal) ?? (start: 0, end: 1)
+            let len = Int(min(UInt64(64), resolved.end - resolved.start + 1))
+            return (
+                206,
+                ["content-range": "bytes \(resolved.start)-\(resolved.start + UInt64(len - 1))/\(oversizedTotal)", "content-length": "\(len)"],
+                AsyncThrowingStream { $0.yield(Data(repeating: 0xAA, count: len)); $0.finish() }
+            )
+        }
+        let destOversized = await store.cacheFileURL(trackId: "oversized-vid", originalFileName: "movie.mp4")
+        let oversizedSess = try await MediaCacheSession(
+            registration: StreamSourceRegistration(
+                accountHash: "acctEdge",
+                trackId: "oversized-vid",
+                remoteURL: freshURL,
+                cacheDestinationURL: destOversized,
+                expectedSize: oversizedTotal,
+                fileName: "movie.mp4",
+                cacheLimitBytes: 16 * 1024 * 1024,
+                cacheThreads: 1
+            ),
+            cacheStore: store,
+            semaphore: sem,
+            fetcher: oversizedFetcher,
+            urlRefresher: nil,
+            onEdgeURLResolved: nil,
+            onStatusUpdate: nil,
+            onWriteThroughCompleted: nil,
+            onEarlyMetadata: nil
+        )
+        defer { oversizedSess.revokeAndCancelAll() }
+        let fastStart = ContinuousClock.now
+        var oversizedThrew = false
+        do {
+            _ = try await oversizedSess.ensureFullyCached(priority: .activeStreamWindow, parallelThreads: 1)
+        } catch {
+            oversizedThrew = true
+        }
+        #expect(oversizedThrew == true)
+        #expect(fastStart.duration(to: .now) < .seconds(2))
     }
 }

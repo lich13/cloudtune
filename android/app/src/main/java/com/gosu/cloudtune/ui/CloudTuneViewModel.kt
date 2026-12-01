@@ -610,37 +610,42 @@ class CloudTuneAppRuntime(
             if (cachedThumbnailMissKeys.contains(key)) return null
         }
         val expectedEpoch = authEpoch
-        val decoded: ImageBitmap? = withContext(ioDispatcher) {
+        val (hadLocalFile, decoded) = withContext<Pair<Boolean, ImageBitmap?>>(ioDispatcher) {
             val sidecarFile = coverFileId?.trim()?.takeIf { it.isNotEmpty() }?.let { cid ->
                 val safeId = Cloud189Protocol.sanitizeFileName(cid)
                 cm.existingCachedFile("cov-$safeId")
                     ?: File(cm.cacheDir, "cov-$safeId.img").takeIf { it.isFile && it.length() in 1L..MAX_COVER_SIDECAR_BYTES.toLong() }
             }
+            val audioFile = if (sidecarFile == null) cm.existingCachedFile(trackId) else null
+            if (sidecarFile == null && audioFile == null) {
+                return@withContext (false to null)
+            }
             val bmp: Bitmap? = if (sidecarFile != null && sidecarFile.isFile) {
                 val raw = runCatching { sidecarFile.readBytes() }.getOrNull()
                 AudioMetadataHelper.decodeSampledBitmap(raw, maxDimensionPx = 256)
-            } else {
-                val audioFile = cm.existingCachedFile(trackId)
-                if (audioFile != null && audioFile.isFile) {
-                    val meta = runCatching {
-                        AudioMetadataHelper.extract(
-                            localFile = audioFile,
-                            fallbackTitle = "",
-                            fallbackArtist = null,
-                            fallbackAlbum = ""
-                        )
-                    }.getOrNull()
-                    AudioMetadataHelper.decodeSampledBitmap(
-                        meta?.hiResArtworkBytes ?: meta?.artworkBytes,
-                        maxDimensionPx = 256
+            } else if (audioFile != null && audioFile.isFile) {
+                val meta = runCatching {
+                    AudioMetadataHelper.extract(
+                        localFile = audioFile,
+                        fallbackTitle = "",
+                        fallbackArtist = null,
+                        fallbackAlbum = ""
                     )
-                } else {
-                    null
-                }
+                }.getOrNull()
+                AudioMetadataHelper.decodeSampledBitmap(
+                    meta?.hiResArtworkBytes ?: meta?.artworkBytes,
+                    maxDimensionPx = 256
+                )
+            } else {
+                null
             }
-            bmp?.asImageBitmap()
+            true to bmp?.asImageBitmap()
         }
         if (!isAuthenticated || authEpoch != expectedEpoch) return null
+        if (!hadLocalFile) {
+            // Never poison miss cache for tracks that simply haven't been cached to disk yet.
+            return null
+        }
         synchronized(cachedThumbnailLruLock) {
             if (decoded != null) {
                 cachedThumbnailLru.put(key, decoded)
@@ -871,9 +876,9 @@ class CloudTuneAppRuntime(
     }
 
     private suspend fun awaitNetworkOnlineOrEpochAdvance() {
-        while (!networkMonitor.isOnline) {
+        while (!networkMonitor.isOnline && !userPausedOrInterrupted && isAuthenticated) {
             val signal = synchronized(networkSignalLock) {
-                if (networkMonitor.isOnline) null else networkWakeSignal
+                if (networkMonitor.isOnline || userPausedOrInterrupted || !isAuthenticated) null else networkWakeSignal
             } ?: break
             signal.await()
         }
@@ -906,7 +911,7 @@ class CloudTuneAppRuntime(
     }
 
     @OptIn(UnstableApi::class)
-    fun preparePlaybackResumptionSnapshot(): MediaSession.MediaItemsWithStartPosition? {
+    fun preparePlaybackResumptionSnapshot(isForPlayback: Boolean = true): MediaSession.MediaItemsWithStartPosition? {
         val prefs = uiPrefs ?: return null
         val savedAcct = prefs.getString(KEY_RESUME_ACCOUNT, null)?.takeIf { it.isNotBlank() } ?: return null
         val savedTrackId = prefs.getString(KEY_RESUME_TRACK_ID, null)?.takeIf { it.isNotBlank() } ?: return null
@@ -924,11 +929,25 @@ class CloudTuneAppRuntime(
             folderPath = "",
             sizeBytes = cachedFile.length()
         )
+        val resolvedTitle = track.title?.takeIf { it.isNotBlank() } ?: track.name
+        val resolvedArtist = track.displayArtist
+        val resolvedAlbum = track.album?.takeIf { it.isNotBlank() } ?: "CloudTune"
+        if (isForPlayback && currentTrackId == null) {
+            playbackGeneration += 1
+            activeTrack = track
+            currentTrackId = track.id
+            nowPlayingTitle = resolvedTitle
+            nowPlayingArtist = resolvedArtist
+            nowPlayingAlbum = resolvedAlbum
+            updateCurrentTimeAndSyncThreshold(savedPosMs / 1000.0)
+            recoveryState = PlaybackRecoveryState.RECOVERING_POSITION
+            userPausedOrInterrupted = false
+        }
         val meta = buildMediaMetadata(
             track = track,
-            title = track.title?.takeIf { it.isNotBlank() } ?: track.name,
-            artist = track.displayArtist,
-            album = track.album?.takeIf { it.isNotBlank() } ?: "CloudTune",
+            title = resolvedTitle,
+            artist = resolvedArtist,
+            album = resolvedAlbum,
             artworkBytes = null,
             generation = playbackGeneration
         )
@@ -1064,6 +1083,7 @@ class CloudTuneAppRuntime(
             }.onSuccess { prunedUsage ->
                 if (isAuthenticated && activeAccountKey == expectedAccount && cm === cacheManager) {
                     cacheUsageBytes = prunedUsage
+                    clearCachedArtworkThumbnails()
                 }
             }.onFailure { err ->
                 if (err is CancellationException) throw err
@@ -2940,6 +2960,7 @@ class CloudTuneAppRuntime(
                         }
                     }.getOrNull()
                     if (covBytes != null && covBytes.isNotEmpty()) {
+                        invalidateCachedArtworkMiss(track.id)
                         val (bmp, palette, compactThumb) = withContext(ioDispatcher) {
                             val decoded = decodeUiArtworkBitmap(covBytes)
                             val pal = if (decoded != null) ArtworkPaletteExtractor.extractFromBitmap(decoded) else null
@@ -3194,10 +3215,11 @@ class CloudTuneAppRuntime(
                 isPlaying = false
                 updateUiProgressClock()
                 if (!isAuthenticated || playbackGeneration != failedGeneration || userPausedOrInterrupted) return
+                val onlineAttempt = maxOf(1, recoveryAttempts - PlaybackDecisionPolicy.MAX_RECOVERY_ATTEMPTS)
                 if (!networkMonitor.isOnline) {
                     launchWaitForNetworkRecovery(track, failedGeneration, savedResumeMs)
-                } else if (allowIndefiniteOnlineBackoff) {
-                    launchOnlineBackoffRecovery(track, failedGeneration, savedResumeMs, onlineAttempt = 1)
+                } else if (allowIndefiniteOnlineBackoff && onlineAttempt <= RecoveryRetryPolicy.MAX_ONLINE_BACKOFF_ATTEMPTS) {
+                    launchOnlineBackoffRecovery(track, failedGeneration, savedResumeMs, onlineAttempt = onlineAttempt)
                 } else {
                     recoveryState = PlaybackRecoveryState.FAILED_PERMANENT
                     setStatus("播放异常，已停止自动重试《${track.name}》", StatusKind.ERROR)
@@ -3292,6 +3314,7 @@ class CloudTuneAppRuntime(
         var selfRetryJob: Job? = null
         val retryJob = scope.launch {
             try {
+                val epochBeforeWait = networkMonitor.networkEpoch
                 if (delayMs > 0L) {
                     // Interruptible immediately if network switches or reconnects!
                     val signal = synchronized(networkSignalLock) { networkWakeSignal }
@@ -3308,6 +3331,10 @@ class CloudTuneAppRuntime(
                     }
                     launchWaitForNetworkRecovery(track, failedGeneration, savedResumeMs)
                     return@launch
+                }
+                if (networkMonitor.networkEpoch > epochBeforeWait) {
+                    // Fresh network interface or reconnect gets a full recovery budget.
+                    recoveryAttempts = 0
                 }
                 if (selfRetryJob != null && retryRecoveryJob === selfRetryJob) {
                     retryRecoveryJob = null
@@ -4091,14 +4118,23 @@ class CloudTuneAppRuntime(
     }
 
     fun pauseTransfer(id: String) {
+        if (!isAuthenticated) return
         val acct = activeAccountKey ?: return
         scope.launch {
-            val snap = withContext(ioDispatcher) {
-                transferEngine.pauseTransfer(id, accountStore.paths(acct).transfersFile)
-                transferEngine.snapshot()
-            }
-            if (isAuthenticated && activeAccountKey == acct) {
-                transferSnapshot = snap
+            try {
+                val snap = withContext(ioDispatcher) {
+                    transferEngine.pauseTransfer(id, accountStore.paths(acct).transfersFile)
+                    transferEngine.snapshot()
+                }
+                if (isAuthenticated && activeAccountKey == acct) {
+                    transferSnapshot = snap
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                if (isAuthenticated && activeAccountKey == acct) {
+                    setStatus("暂停传输失败：${err.message ?: "磁盘写入异常"}", StatusKind.ERROR)
+                }
             }
         }
     }
@@ -4108,25 +4144,34 @@ class CloudTuneAppRuntime(
         id: String,
         treeUriString: String? = null
     ) {
+        if (!isAuthenticated) return
         val appContextRef = context.applicationContext ?: context
         val acct = activeAccountKey ?: return
         val explicitTreeUri = treeUriString?.takeIf { it.isNotBlank() }
         val fallbackTreeUri = committedSettings.exportTreeUri
         val safExporter = buildSafStagedExporter(appContextRef, acct, explicitTreeUri, fallbackTreeUri)
         scope.launch {
-            val snap = withContext(ioDispatcher) {
-                val paths = accountStore.paths(acct)
-                transferEngine.resumeTransfer(
-                    id = id,
-                    stagingRootDir = paths.stagingDir,
-                    manifestsFile = paths.transfersFile,
-                    updatedExportTreeUri = explicitTreeUri,
-                    exporter = safExporter
-                )
-                transferEngine.snapshot()
-            }
-            if (isAuthenticated && activeAccountKey == acct) {
-                transferSnapshot = snap
+            try {
+                val snap = withContext(ioDispatcher) {
+                    val paths = accountStore.paths(acct)
+                    transferEngine.resumeTransfer(
+                        id = id,
+                        stagingRootDir = paths.stagingDir,
+                        manifestsFile = paths.transfersFile,
+                        updatedExportTreeUri = explicitTreeUri,
+                        exporter = safExporter
+                    )
+                    transferEngine.snapshot()
+                }
+                if (isAuthenticated && activeAccountKey == acct) {
+                    transferSnapshot = snap
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                if (isAuthenticated && activeAccountKey == acct) {
+                    setStatus("恢复传输失败：${err.message ?: "磁盘写入异常"}", StatusKind.ERROR)
+                }
             }
         }
     }
@@ -4135,13 +4180,21 @@ class CloudTuneAppRuntime(
         if (!isAuthenticated) return
         val acct = activeAccountKey ?: return
         scope.launch {
-            val snap = withContext(ioDispatcher) {
-                val paths = accountStore.paths(acct)
-                transferEngine.deleteTransfer(id, paths.stagingDir, paths.transfersFile)
-                transferEngine.snapshot()
-            }
-            if (isAuthenticated && activeAccountKey == acct) {
-                transferSnapshot = snap
+            try {
+                val snap = withContext(ioDispatcher) {
+                    val paths = accountStore.paths(acct)
+                    transferEngine.deleteTransfer(id, paths.stagingDir, paths.transfersFile)
+                    transferEngine.snapshot()
+                }
+                if (isAuthenticated && activeAccountKey == acct) {
+                    transferSnapshot = snap
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                if (isAuthenticated && activeAccountKey == acct) {
+                    setStatus("删除传输任务失败：${err.message ?: "磁盘写入异常"}", StatusKind.ERROR)
+                }
             }
         }
     }

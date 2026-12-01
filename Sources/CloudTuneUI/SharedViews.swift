@@ -503,7 +503,7 @@ package struct CachedTrackArtworkView: View {
             cornerRadius: cornerRadius,
             palette: palette
         )
-        .task(id: cacheKey) {
+        .task(id: "\(cacheKey)|\(explicitArtworkData == nil)") {
             guard explicitArtworkData == nil, let loadCachedThumbnail else {
                 loadedThumbnail = nil
                 return
@@ -1076,6 +1076,7 @@ package struct SyncedLyricsView: View {
     @State private var resumeAutoScrollTask: Task<Void, Never>?
     #if os(macOS)
     @State private var isHoveredForScrollWheel: Bool = false
+    @State private var isDocumentSynchronized: Bool = false
     @State private var scrollWheelMonitor: Any?
     #endif
 
@@ -1235,9 +1236,10 @@ package struct SyncedLyricsView: View {
                         proxy.scrollTo(activeIdx, anchor: .center)
                     }
                     #if os(macOS)
+                    isDocumentSynchronized = document.isSynchronized
                     if scrollWheelMonitor == nil {
                         scrollWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
-                            if isHoveredForScrollWheel && document.isSynchronized && (abs(event.scrollingDeltaY) > 0.5 || abs(event.deltaY) > 0.05) {
+                            if isHoveredForScrollWheel && isDocumentSynchronized && (abs(event.scrollingDeltaY) > 0.5 || abs(event.deltaY) > 0.05) {
                                 pauseAutoScrollForManualBrowse()
                             }
                             return event
@@ -1259,6 +1261,9 @@ package struct SyncedLyricsView: View {
                     resumeAutoScrollTask?.cancel()
                     resumeAutoScrollTask = nil
                     isUserScrollingPaused = false
+                    #if os(macOS)
+                    isDocumentSynchronized = nextDoc.isSynchronized
+                    #endif
                     timeline.updateLyricsDocument(nextDoc)
                 }
                 .onChange(of: activeIdx) { _, nextIdx in

@@ -167,18 +167,18 @@ private final class UpstreamTaskContext: @unchecked Sendable {
     }
 
     func startOrFailIfCancelled(continuation: CheckedContinuation<(Int, [String: String], URL), Error>) {
-        let shouldStart = lock.withLock { () -> Bool in
+        let cancelErr: Error? = lock.withLock {
             if isCancelled {
-                return false
+                return completionError ?? CancellationError()
             }
             responseContinuation = continuation
             hasStarted = true
-            return true
+            return nil
         }
-        if shouldStart {
-            task?.resume()
+        if let cancelErr {
+            continuation.resume(throwing: cancelErr)
         } else {
-            continuation.resume(throwing: CancellationError())
+            task?.resume()
         }
     }
 
@@ -204,20 +204,20 @@ private final class UpstreamTaskContext: @unchecked Sendable {
         }
         let resolvedFinalURL = Cloud189Protocol.normalizeMediaStreamURL(http.url ?? originalURL)
 
-        let (allow, pending) = lock.withLock { () -> (Bool, CheckedContinuation<(Int, [String: String], URL), Error>?) in
+        let (cancelErr, pending) = lock.withLock { () -> (Error?, CheckedContinuation<(Int, [String: String], URL), Error>?) in
             let cont = responseContinuation
             responseContinuation = nil
             if isCancelled {
-                return (false, cont)
+                return (completionError ?? CancellationError(), cont)
             }
-            return (true, cont)
+            return (nil, cont)
         }
-        if allow {
+        if let cancelErr {
+            completionHandler(.cancel)
+            pending?.resume(throwing: cancelErr)
+        } else {
             completionHandler(.allow)
             pending?.resume(returning: (http.statusCode, headers, resolvedFinalURL))
-        } else {
-            completionHandler(.cancel)
-            pending?.resume(throwing: CancellationError())
         }
     }
 
@@ -250,11 +250,17 @@ private final class UpstreamTaskContext: @unchecked Sendable {
         var chunkCont: CheckedContinuation<Data?, Error>?
         var shouldFailWithoutHeaders = false
 
+        var cancelErrIfAny: Error?
         lock.withLock {
             guard !isFinished else { return }
             isFinished = true
             isSuspended = false
-            completionError = error
+            if completionError == nil {
+                completionError = error
+            }
+            if isCancelled {
+                cancelErrIfAny = completionError ?? CancellationError()
+            }
             if let rc = responseContinuation {
                 responseContinuation = nil
                 respCont = rc
@@ -266,13 +272,15 @@ private final class UpstreamTaskContext: @unchecked Sendable {
         }
 
         if let respCont {
-            if isCancelled {
-                respCont.resume(throwing: CancellationError())
+            if let cancelErrIfAny {
+                respCont.resume(throwing: cancelErrIfAny)
             } else if shouldFailWithoutHeaders {
                 respCont.resume(throwing: error ?? CloudTuneError.protocolError("媒体流无响应头"))
             }
         } else if let chunkCont {
-            if let error {
+            if let cancelErrIfAny {
+                chunkCont.resume(throwing: cancelErrIfAny)
+            } else if let error {
                 chunkCont.resume(throwing: error)
             } else {
                 chunkCont.resume(returning: nil)
@@ -287,7 +295,7 @@ private final class UpstreamTaskContext: @unchecked Sendable {
 
                 lock.withLock {
                     if isCancelled {
-                        immediateResult = .failure(CancellationError())
+                        immediateResult = .failure(completionError ?? CancellationError())
                         return
                     }
                     if headIndex < chunks.count {
@@ -368,7 +376,7 @@ private final class UpstreamTaskContext: @unchecked Sendable {
 private final class UpstreamStreamLifetimeBox: @unchecked Sendable {
     private let taskID: Int
     private let context: UpstreamTaskContext
-    private unowned let shard: UpstreamSessionShard
+    private let shard: UpstreamSessionShard
 
     init(taskID: Int, context: UpstreamTaskContext, shard: UpstreamSessionShard) {
         self.taskID = taskID
@@ -440,19 +448,30 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
         }
 
-        let (taskID, context) = lock.withLock { () -> (Int, UpstreamTaskContext) in
+        let (taskID, context, alreadyStale) = lock.withLock { () -> (Int, UpstreamTaskContext, Bool) in
             let activeSession = ensureSessionLocked()
             let dataTask = activeSession.dataTask(with: req)
             let id = dataTask.taskIdentifier
+            let capturedEpoch = pool?.currentNetworkEpoch() ?? 1
             let ctx = UpstreamTaskContext(
                 task: dataTask,
                 originalURL: normalizedInitial,
-                networkEpoch: pool?.currentNetworkEpoch() ?? 1,
+                networkEpoch: capturedEpoch,
                 highWaterMarkBytes: highWaterMarkBytes,
                 lowWaterMarkBytes: lowWaterMarkBytes
             )
             contextsByTaskID[id] = ctx
-            return (id, ctx)
+            // Double-check against a concurrent onNetworkEpochAdvanced() so stale tasks never slip through.
+            let latestEpoch = pool?.currentNetworkEpoch() ?? capturedEpoch
+            if capturedEpoch < latestEpoch {
+                contextsByTaskID.removeValue(forKey: id)
+                return (id, ctx, true)
+            }
+            return (id, ctx, false)
+        }
+        if alreadyStale {
+            context.cancel(with: URLError(.networkConnectionLost))
+            throw URLError(.networkConnectionLost)
         }
 
         let (statusCode, headers, finalURL): (Int, [String: String], URL)
@@ -1205,50 +1224,11 @@ package actor StreamProxyServer {
         registration: StreamSourceRegistration,
         cacheStore: CacheStore
     ) async throws -> MediaCacheSession {
-        cacheStoresByAccount[registration.accountHash] = cacheStore
-        let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
-        while true {
-            try Task.checkCancellation()
-            if let existing = sessionsByKey[key] {
-                if !existing.isSessionRevoked && existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
-                    existing.updateRegistration(registration)
-                    return existing
-                }
-                sessionsByKey.removeValue(forKey: key)
-                existing.revokeAndCancelAll()
-            }
-            if inFlightSessionCreations[key] != nil {
-                await awaitInFlightSessionCreation(forKey: key)
-                continue
-            }
-            let gate = InFlightSessionCreation()
-            inFlightSessionCreations[key] = gate
-            defer { finishInFlightSessionCreation(key: key, gate: gate) }
-            let created = try await MediaCacheSession(
-                registration: registration,
-                cacheStore: cacheStore,
-                semaphore: semaphore,
-                fetcher: fetcher,
-                urlRefresher: urlRefresher,
-                onEdgeURLResolved: onEdgeURLResolved,
-                onStatusUpdate: onAccountStreamStatusUpdate,
-                onWriteThroughCompleted: onWriteThroughCompleted,
-                onEarlyMetadata: onEarlyMetadata
-            )
-            if let raced = sessionsByKey[key] {
-                if !raced.isSessionRevoked && raced.hasValidBackingOnDisk && raced.isCompatible(withExpectedSize: registration.expectedSize) {
-                    created.revokeAndCancelAll()
-                    raced.updateRegistration(registration)
-                    return raced
-                }
-                raced.revokeAndCancelAll()
-            }
-            sessionsByKey[key] = created
-            return created
-        }
+        try await obtainOrCreateSession(for: registration, cacheStore: cacheStore)
     }
 
     package func registerSource(_ registration: StreamSourceRegistration, cacheStore: CacheStore) -> URL {
+        let activePort = ensureListeningSocketHealthy()
         let previousReg = sourcesByToken[registration.token]
         if previousReg != nil {
             tokenInsertionOrder.removeAll { $0 == registration.token }
@@ -1276,7 +1256,7 @@ package actor StreamProxyServer {
 
         let encodedName = Cloud189Protocol.sanitizeFileName(registration.fileName)
             .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "track.bin"
-        return URL(string: "http://127.0.0.1:\(port)/stream/\(registration.token)/\(encodedName)")!
+        return URL(string: "http://127.0.0.1:\(activePort)/stream/\(registration.token)/\(encodedName)")!
     }
 
     private func evictInactiveSourcesIfNeeded(preservingToken: String?) {
@@ -1990,6 +1970,14 @@ package actor StreamProxyServer {
                     )
                     if candidate.statusCode >= 500 && resumeAttempt < maxRetries && !conn.isRevoked && !Task.isCancelled {
                         resumeAttempt += 1
+                        if let waitMs = RecoveryRetryPolicy.backoffDelayMilliseconds(
+                            attempt: resumeAttempt,
+                            baseMs: 100,
+                            maxMs: 1_500,
+                            remainingDeadlineMs: 4_000
+                        ) {
+                            try? await Task.sleep(for: .milliseconds(waitMs))
+                        }
                         continue
                     }
                     opened = candidate
@@ -2326,11 +2314,22 @@ package actor StreamProxyServer {
         heldPermit: inout TransferPriority?
     ) async throws -> OpenedUpstreamStream {
         let ownerKey = "session:\(source.accountHash):\(source.trackId)"
+        if let refresher = urlRefresher, Cloud189Protocol.isLinkNearExpiry(source.remoteURL) {
+            let expiredURL = source.remoteURL
+            if let p = heldPermit {
+                heldPermit = nil
+                await semaphore.release(priority: p)
+            }
+            if let newURL = try? await refresher(source.trackId, expiredURL) {
+                source.remoteURL = newURL
+                _ = await updateSourceURL(token: source.token, registrationID: source.registrationID, newURL: newURL)
+            }
+        }
         if heldPermit == nil {
             heldPermit = try await semaphore.acquire(priority: .urgentPlayback, ownerKey: ownerKey)
         }
         let initial = try await fetcher.openUpstream(url: source.remoteURL, rangeHeader: rangeHeader)
-        if [403, 404, 410].contains(initial.statusCode), let refresher = urlRefresher {
+        if RecoveryRetryPolicy.shouldTriggerURLRefresh(statusCode: initial.statusCode), let refresher = urlRefresher {
             let failedURL = source.remoteURL
             // Always release transfer permit BEFORE awaiting URL refresh to prevent multi-stream deadlock.
             if let p = heldPermit {

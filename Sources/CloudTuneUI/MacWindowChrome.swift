@@ -229,6 +229,23 @@ package enum MacWindowChrome {
     @MainActor
     private static var activePreferencesHeightWindows: [ObjectIdentifier: Int] = [:]
 
+    private final class NotificationObserverHolder: NSObject {
+        private var tokens: [NSObjectProtocol]
+
+        init(tokens: [NSObjectProtocol]) {
+            self.tokens = tokens
+        }
+
+        deinit {
+            let nc = NotificationCenter.default
+            for token in tokens {
+                nc.removeObserver(token)
+            }
+        }
+    }
+
+    private nonisolated(unsafe) static var preferencesObserversKey: UInt8 = 0
+
     @MainActor
     package static func makePreferencesWindow(
         viewModel: CloudTuneViewModel,
@@ -247,7 +264,7 @@ package enum MacWindowChrome {
         window.appearance = resolvedAppearance(for: viewModel.appearancePreference)
         syncPreferencesWindowHeight(window)
         startObservingPreferencesWindowHeight(window: window, viewModel: viewModel)
-        NotificationCenter.default.addObserver(
+        let willCloseToken = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification,
             object: window,
             queue: .main
@@ -257,7 +274,7 @@ package enum MacWindowChrome {
                 stopObservingPreferencesWindowHeight(window: window)
             }
         }
-        NotificationCenter.default.addObserver(
+        let didBecomeKeyToken = NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification,
             object: window,
             queue: .main
@@ -268,6 +285,8 @@ package enum MacWindowChrome {
                 startObservingPreferencesWindowHeight(window: window, viewModel: viewModel)
             }
         }
+        let holder = NotificationObserverHolder(tokens: [willCloseToken, didBecomeKeyToken])
+        objc_setAssociatedObject(window, &preferencesObserversKey, holder, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         return window
     }
 

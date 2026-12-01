@@ -499,7 +499,6 @@ class SafExportAndMediaRuntimeTest {
             assertTrue("Download-and-open completing after logout must not launch intent", Shadows.shadowOf(activity as android.app.Activity).nextStartedActivity == null)
             assertTrue("busyLabel must remain null after logout", runtime.busyLabel == null)
             assertTrue("statusMessage must keep logout notice", runtime.statusMessage == "已退出登录并清理当前会话")
-            Unit
         } finally {
             controller.pause().stop().destroy()
             tempRoot.deleteRecursively()
@@ -666,7 +665,6 @@ class SafExportAndMediaRuntimeTest {
             assertNull(runtime.pendingExternalVideoAction)
             assertEquals("vid-inapp", runtime.activeVideoTrack?.id)
             runtime.closeVideoPlayer()
-            Unit
         } finally {
             controller.pause().stop().destroy()
             scopedFilesRoot.deleteRecursively()

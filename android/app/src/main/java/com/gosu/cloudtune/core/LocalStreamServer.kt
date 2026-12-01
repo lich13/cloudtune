@@ -1811,10 +1811,25 @@ class LocalStreamServer(
         var localPermit: TransferPriority? = existingPermit ?: limiter.acquire(TransferPriority.URGENT_PLAYBACK, ownerKey)
         onPermitStateChanged(localPermit)
         try {
-            val initialRequestedUrl = source.remoteUrl
-            val initial = opener.openWithCancelAbort(initialRequestedUrl, rangeHeader)
             val refresher = urlRefresher
-            if (initial.statusCode in listOf(403, 404, 410) && refresher != null) {
+            var initialRequestedUrl = source.remoteUrl
+            if (refresher != null && Cloud189Protocol.isLinkNearExpiry(initialRequestedUrl)) {
+                localPermit?.let { limiter.release(it) }
+                localPermit = null
+                onPermitStateChanged(null)
+                val proactivelyRefreshed = runCatching { refresher.invoke(source.trackId, initialRequestedUrl) }.getOrNull()
+                val regranted = limiter.acquire(TransferPriority.URGENT_PLAYBACK, ownerKey)
+                localPermit = regranted
+                onPermitStateChanged(regranted)
+                if (!proactivelyRefreshed.isNullOrBlank()) {
+                    if (isSourceStillRegistered(source) && source.remoteUrl == initialRequestedUrl) {
+                        source.remoteUrl = proactivelyRefreshed
+                    }
+                    initialRequestedUrl = proactivelyRefreshed
+                }
+            }
+            val initial = opener.openWithCancelAbort(initialRequestedUrl, rangeHeader)
+            if (RecoveryRetryPolicy.shouldTriggerUrlRefresh(initial.statusCode) && refresher != null) {
                 val failedUrl = initialRequestedUrl
                 initial.abortImmediately()
                 // Release transfer permit BEFORE awaiting URL refresh to prevent multi-stream deadlock.

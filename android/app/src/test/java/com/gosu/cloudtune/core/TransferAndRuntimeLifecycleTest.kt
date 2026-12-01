@@ -562,8 +562,7 @@ class TransferAndRuntimeLifecycleTest {
             )
 
             runtime.logout()
-            runtime.streamServer?.close()
-            Unit
+            runtime.streamServer.close()
         } finally {
             tempRoot.deleteRecursively()
         }
@@ -711,7 +710,6 @@ class TransferAndRuntimeLifecycleTest {
             assertEquals(ModuleTab.MUSIC, runtime.activeModule)
             assertFalse(runtime.isShowingWebLoginDialog)
             runtime.streamServer?.close()
-            Unit
         } finally {
             tempRoot.deleteRecursively()
         }
@@ -932,7 +930,6 @@ class TransferAndRuntimeLifecycleTest {
             rt.playAdjacent(1)
             awaitUntil { rt.currentTrackId == "lib-1" }
             assertEquals("lib-1", rt.currentTrack?.id)
-            Unit
         } finally {
             tempRoot.deleteRecursively()
         }
@@ -1261,7 +1258,7 @@ class TransferAndRuntimeLifecycleTest {
                 assertNull(runtime.loadingTrackId)
                 assertFalse(runtime.isPlaying)
                 assertFalse(runtime.canTogglePlayback)
-                assertEquals(0, runtime.streamServer!!.registeredSourceCount())
+                assertEquals(0, runtime.streamServer.registeredSourceCount())
                 assertEquals("已退出登录并清理当前会话", runtime.statusMessage)
             } finally {
                 runtime.streamServer?.close()

@@ -60,7 +60,8 @@ class CloudTuneNetworkMonitor(
             ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         }.getOrNull() ?: return
 
-        // Seed initial online state synchronously so early recovery checks never assume wrong state.
+        // Seed initial online state synchronously so early recovery checks never assume wrong state,
+        // and mark initial state seeded so a cold-boot offline -> online onAvailable() advances networkEpoch.
         runCatching {
             val active = cm.activeNetwork
             val caps = active?.let { cm.getNetworkCapabilities(it) }
@@ -69,16 +70,18 @@ class CloudTuneNetworkMonitor(
                 currentOnline = online
                 currentNetworkHandle = active?.networkHandle
                 currentTransportKey = transportKeyFor(caps, online)
+                hasReceivedInitialCallback = true
             }
         }
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                val usable = caps == null || isNetworkValidatedOrUsable(caps)
                 applyTransition(
-                    online = true,
-                    networkHandle = network.networkHandle,
-                    transportKey = transportKeyFor(caps, true)
+                    online = usable,
+                    networkHandle = if (usable) network.networkHandle else null,
+                    transportKey = transportKeyFor(caps, usable)
                 )
             }
 
@@ -213,7 +216,8 @@ class CloudTuneNetworkMonitor(
         }
 
         private fun transportKeyFor(caps: NetworkCapabilities?, online: Boolean): String {
-            if (!online || caps == null) return "offline"
+            if (!online) return "offline"
+            if (caps == null) return "initial"
             return when {
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "wired"
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"

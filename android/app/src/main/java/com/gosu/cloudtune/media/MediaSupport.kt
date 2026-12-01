@@ -1577,11 +1577,13 @@ class CloudTuneLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
         if (loadErrorInfo.errorCount > MAX_LOAD_RETRIES) {
             return C.TIME_UNSET
         }
+        val elapsedMs = loadErrorInfo.loadEventInfo.loadDurationMs.coerceAtLeast(0L)
+        val remainingMs = RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS - elapsedMs
         return RecoveryRetryPolicy.backoffDelayMillis(
             attempt = loadErrorInfo.errorCount,
             baseMs = 300L,
             maxMs = 3_000L,
-            remainingDeadlineMs = RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
+            remainingDeadlineMs = remainingMs
         ) ?: C.TIME_UNSET
     }
 
@@ -1719,9 +1721,10 @@ class PlaybackService : MediaSessionService() {
         val sessionCallback = object : MediaSession.Callback {
             override fun onPlaybackResumption(
                 mediaSession: MediaSession,
-                controller: MediaSession.ControllerInfo
+                controller: MediaSession.ControllerInfo,
+                isForPlayback: Boolean
             ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
-                val restored = runtime.preparePlaybackResumptionSnapshot()
+                val restored = runtime.preparePlaybackResumptionSnapshot(isForPlayback = isForPlayback)
                 return if (restored != null) {
                     Futures.immediateFuture(restored)
                 } else {

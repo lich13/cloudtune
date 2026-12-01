@@ -1892,4 +1892,110 @@ class AlacDecoderAndExoPlaybackTest {
         }
     }
 
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun verifyPcm16FallbackAudioSinkPreservesBufferIdentityAcrossPartialWrites() {
+        val pcm24Format = androidx.media3.common.util.Util.getPcmFormat(
+            androidx.media3.common.C.ENCODING_PCM_24BIT,
+            2,
+            48_000
+        )
+        var primaryInitFailedOnce = false
+        var fallbackConfiguredEncoding = 0
+        var firstFallbackBuf: java.nio.ByteBuffer? = null
+        var fallbackCalls = 0
+        var deliveredPcm16: ByteArray? = null
+
+        fun makeStubSink(
+            throwOnHandle: Boolean,
+            simulatePartialOnce: Boolean
+        ): androidx.media3.exoplayer.audio.AudioSink = object : androidx.media3.exoplayer.audio.AudioSink {
+            override fun setListener(listener: androidx.media3.exoplayer.audio.AudioSink.Listener) {}
+            override fun supportsFormat(format: androidx.media3.common.Format): Boolean = true
+            override fun getFormatSupport(format: androidx.media3.common.Format): Int =
+                androidx.media3.exoplayer.audio.AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY
+            override fun getCurrentPositionUs(sourceEnded: Boolean): Long = 0L
+            override fun configure(config: androidx.media3.exoplayer.audio.AudioSink.AudioSinkConfig) {
+                if (!throwOnHandle) {
+                    fallbackConfiguredEncoding = config.format.pcmEncoding
+                }
+            }
+            override fun play() {}
+            override fun handleDiscontinuity() {}
+            override fun handleBuffer(
+                buffer: java.nio.ByteBuffer,
+                presentationTimeUs: Long,
+                encodedAccessUnitCount: Int
+            ): Boolean {
+                if (throwOnHandle) {
+                    primaryInitFailedOnce = true
+                    throw androidx.media3.exoplayer.audio.AudioSink.InitializationException(
+                        0,
+                        48_000,
+                        2,
+                        androidx.media3.common.C.ENCODING_PCM_24BIT,
+                        4096,
+                        pcm24Format,
+                        false,
+                        null
+                    )
+                }
+                fallbackCalls += 1
+                if (simulatePartialOnce && fallbackCalls == 1) {
+                    firstFallbackBuf = buffer
+                    return false
+                }
+                assertTrue(
+                    "DefaultAudioSink requires exact same ByteBuffer instance on retry after returning false",
+                    firstFallbackBuf === buffer
+                )
+                val out = ByteArray(buffer.remaining())
+                buffer.get(out)
+                deliveredPcm16 = out
+                return true
+            }
+            override fun playToEndOfStream() {}
+            override fun isEnded(): Boolean = false
+            override fun hasPendingData(): Boolean = false
+            override fun setPlaybackParameters(playbackParameters: androidx.media3.common.PlaybackParameters) {}
+            override fun getPlaybackParameters(): androidx.media3.common.PlaybackParameters =
+                androidx.media3.common.PlaybackParameters.DEFAULT
+            override fun setSkipSilenceEnabled(skipSilenceEnabled: Boolean) {}
+            override fun getSkipSilenceEnabled(): Boolean = false
+            override fun setAudioAttributes(audioAttributes: androidx.media3.common.AudioAttributes) {}
+            override fun getAudioAttributes(): androidx.media3.common.AudioAttributes? = null
+            override fun setAudioSessionId(audioSessionId: Int) {}
+            override fun setAuxEffectInfo(auxEffectInfo: androidx.media3.common.AuxEffectInfo) {}
+            override fun enableTunnelingV21() {}
+            override fun disableTunneling() {}
+            override fun setVolume(volume: Float) {}
+            override fun pause() {}
+            override fun getAudioTrackBufferSizeUs(): Long = 0L
+            override fun flush() {}
+            override fun reset() {}
+        }
+
+        val sink = com.gosu.cloudtune.media.Pcm16FallbackAudioSink(
+            primary = makeStubSink(throwOnHandle = true, simulatePartialOnce = false),
+            fallback16 = makeStubSink(throwOnHandle = false, simulatePartialOnce = true)
+        )
+        sink.configure(androidx.media3.exoplayer.audio.AudioSink.AudioSinkConfig.Builder(pcm24Format).build())
+
+        // 2 samples of 24-bit signed LE: [0x11, 0x22, 0x33], [0xAA, 0xBB, 0xCC] -> top 16 bits: [0x22, 0x33, 0xBB, 0xCC]
+        val src = java.nio.ByteBuffer.wrap(byteArrayOf(0x11, 0x22, 0x33, 0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte()))
+        val firstAttempt = sink.handleBuffer(src, 0L, 1)
+        assertTrue(primaryInitFailedOnce)
+        assertEquals(androidx.media3.common.C.ENCODING_PCM_16BIT, fallbackConfiguredEncoding)
+        assertFalse("First partial write must return false without consuming source buffer", firstAttempt)
+        assertEquals(0, src.position())
+
+        val secondAttempt = sink.handleBuffer(src, 0L, 1)
+        assertTrue("Second attempt must reuse exact ByteBuffer and complete", secondAttempt)
+        assertEquals(src.limit(), src.position())
+        org.junit.Assert.assertArrayEquals(
+            byteArrayOf(0x22, 0x33, 0xBB.toByte(), 0xCC.toByte()),
+            deliveredPcm16
+        )
+    }
+
 }

@@ -26,7 +26,7 @@ import okhttp3.OkHttpClient
  *   on Wi-Fi <-> cellular transitions so stale connections release transfer permits immediately.
  */
 object CloudTuneHttp {
-    private val networkEpochCounter = AtomicLong(0L)
+    private val networkEpochCounter = AtomicLong(1L)
     private val activeCalls = ConcurrentHashMap<Call, Long>()
 
     val sharedConnectionPool: ConnectionPool = ConnectionPool(12, 60L, TimeUnit.SECONDS)
@@ -60,6 +60,12 @@ object CloudTuneHttp {
 
     internal fun registerActiveCall(call: Call, epoch: Long = currentNetworkEpoch) {
         activeCalls[call] = epoch
+        // Re-check after map insertion so a concurrent onNetworkEpochAdvanced() never leaves a stale Call uncancelled.
+        if (epoch < networkEpochCounter.get()) {
+            if (activeCalls.remove(call) != null) {
+                runCatching { call.cancel() }
+            }
+        }
     }
 
     internal fun unregisterActiveCall(call: Call) {

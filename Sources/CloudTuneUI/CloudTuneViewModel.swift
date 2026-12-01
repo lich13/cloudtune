@@ -489,7 +489,7 @@ public final class CloudTuneViewModel {
     private var activePlaybackTaskId: UUID?
     private var activeInAppVideoTask: Task<Void, Never>?
     private var activeInAppVideoTaskId: UUID?
-    private var retrySleepTask: Task<Void, Error>?
+    private var retrySleepTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
     private var sidecarLoadTask: Task<Void, Never>?
     private var libraryPersistTask: Task<Void, Never>?
@@ -728,11 +728,11 @@ public final class CloudTuneViewModel {
     }
 
     private func awaitNetworkOnlineOrEpochAdvance() async {
-        while !networkMonitor.isOnline && !Task.isCancelled {
+        while !networkMonitor.isOnline && !Task.isCancelled && !userPausedOrInterrupted && isAuthenticated {
             let waiterID = UUID()
             await withTaskCancellationHandler {
                 await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    if networkMonitor.isOnline || Task.isCancelled {
+                    if networkMonitor.isOnline || Task.isCancelled || userPausedOrInterrupted || !isAuthenticated {
                         cont.resume()
                         return
                     }
@@ -743,6 +743,45 @@ public final class CloudTuneViewModel {
                     if let removed = self?.networkWakeWaiters.removeValue(forKey: waiterID) {
                         removed.resume()
                     }
+                }
+            }
+        }
+    }
+
+    private func sleepInterruptibleByNetworkWake(milliseconds: Int) async {
+        guard milliseconds > 0, !Task.isCancelled else { return }
+        let waiterID = UUID()
+        let timerTask = Task<Void, Never> { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(milliseconds))
+            } catch {
+                return
+            }
+            if let cont = self?.networkWakeWaiters.removeValue(forKey: waiterID) {
+                cont.resume()
+            }
+        }
+        retrySleepTask?.cancel()
+        retrySleepTask = timerTask
+        defer {
+            timerTask.cancel()
+            if retrySleepTask == timerTask {
+                retrySleepTask = nil
+            }
+        }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled || userPausedOrInterrupted || !isAuthenticated {
+                    cont.resume()
+                    return
+                }
+                networkWakeWaiters[waiterID] = cont
+            }
+        } onCancel: {
+            timerTask.cancel()
+            Task { @MainActor [weak self] in
+                if let removed = self?.networkWakeWaiters.removeValue(forKey: waiterID) {
+                    removed.resume()
                 }
             }
         }
@@ -1239,6 +1278,8 @@ public final class CloudTuneViewModel {
                 let pruned = try await capturedStore.pruneToLimit(limitBytes: committedSettings.cacheLimitBytes)
                 if isAuthenticated, activeAccountKey == expectedAccount, cacheStore === capturedStore {
                     cacheUsageBytes = pruned
+                    cachedTrackArtworkLRU.removeAllObjects()
+                    cachedArtworkNegativeKeys.removeAll()
                 }
             } catch {
                 if isAuthenticated, activeAccountKey == expectedAccount {
@@ -1267,6 +1308,8 @@ public final class CloudTuneViewModel {
                 let pruned = try await capturedStore.pruneToLimit(limitBytes: committedSettings.cacheLimitBytes)
                 if isAuthenticated, activeAccountKey == expectedAccount, cacheStore === capturedStore {
                     cacheUsageBytes = pruned
+                    cachedTrackArtworkLRU.removeAllObjects()
+                    cachedArtworkNegativeKeys.removeAll()
                 }
             } catch {
                 if isAuthenticated, activeAccountKey == expectedAccount {
@@ -3203,6 +3246,9 @@ public final class CloudTuneViewModel {
                     self.activeAccountKey == expectedAccount,
                     self.cacheStore === capturedStore {
                         self.cacheUsageBytes = usage
+                        self.cachedArtworkNegativeKeys = self.cachedArtworkNegativeKeys.filter {
+                            !$0.hasPrefix("\(trackId)|") && !$0.hasSuffix("|\(coverFileId)")
+                        }
                     }
                 }
                 coverData = compacted
@@ -3417,6 +3463,7 @@ public final class CloudTuneViewModel {
         case .stopAfterMaxRetries:
             isPlaying = false
             guard isAuthenticated, playbackGeneration == failedGeneration, !userPausedOrInterrupted else { return }
+            let onlineAttempt = max(1, recoveryAttempts - PlaybackDecisionPolicy.maxRecoveryAttempts)
             if !networkMonitor.isOnline {
                 await scheduleWaitForNetworkRecovery(
                     track: track,
@@ -3424,10 +3471,10 @@ public final class CloudTuneViewModel {
                     failedGeneration: failedGeneration,
                     withinManagedTaskId: withinManagedTaskId
                 )
-            } else if allowIndefiniteOnlineBackoff {
+            } else if allowIndefiniteOnlineBackoff && onlineAttempt <= RecoveryRetryPolicy.maxOnlineBackoffAttempts {
                 recoveryState = .onlineBackoffRetry
                 let delayMs = RecoveryRetryPolicy.onlineBackoffDelayMilliseconds(
-                    attempt: max(1, recoveryAttempts - PlaybackDecisionPolicy.maxRecoveryAttempts),
+                    attempt: onlineAttempt,
                     baseMs: max(200, min(retryBaseDelayMs * 2, 2_000))
                 )
                 setStatus("云端服务波动，稍后自动原位续播《\(track.name)》", kind: .info)
@@ -3473,13 +3520,57 @@ public final class CloudTuneViewModel {
         failedGeneration: Int,
         withinManagedTaskId: UUID?
     ) async {
+        if let existingTaskId = withinManagedTaskId {
+            await performWaitForNetworkRecovery(
+                track: track,
+                resumeTime: resumeTime,
+                failedGeneration: failedGeneration,
+                managedTaskId: existingTaskId
+            )
+        } else {
+            activePlaybackTask?.cancel()
+            activePlaybackTask = nil
+            activePlaybackTaskId = nil
+            let recoveryTaskId = UUID()
+            let recoveryTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    if self.activePlaybackTaskId == recoveryTaskId {
+                        self.activePlaybackTask = nil
+                        self.activePlaybackTaskId = nil
+                    }
+                }
+                await self.performWaitForNetworkRecovery(
+                    track: track,
+                    resumeTime: resumeTime,
+                    failedGeneration: failedGeneration,
+                    managedTaskId: recoveryTaskId
+                )
+            }
+            activePlaybackTask = recoveryTask
+            activePlaybackTaskId = recoveryTaskId
+            await withTaskCancellationHandler {
+                await recoveryTask.value
+            } onCancel: {
+                recoveryTask.cancel()
+            }
+        }
+    }
+
+    private func performWaitForNetworkRecovery(
+        track: TrackSummary,
+        resumeTime: Double,
+        failedGeneration: Int,
+        managedTaskId: UUID
+    ) async {
         recoveryState = .waitingForNetwork
         setStatus("网络已断开，恢复网络后自动续播《\(track.name)》", kind: .info)
         await awaitNetworkOnlineOrEpochAdvance()
         guard !Task.isCancelled,
               isAuthenticated,
               playbackGeneration == failedGeneration,
-              !userPausedOrInterrupted else {
+              !userPausedOrInterrupted,
+              networkMonitor.isOnline else {
             return
         }
         recoveryAttempts = 0
@@ -3490,7 +3581,7 @@ public final class CloudTuneViewModel {
             forceStreamProxy: false,
             resumeTime: resumeTime,
             isRecoveryRetry: true,
-            withinManagedTaskId: withinManagedTaskId
+            withinManagedTaskId: managedTaskId
         )
     }
 
@@ -3547,26 +3638,9 @@ public final class CloudTuneViewModel {
         failedGeneration: Int,
         managedTaskId: UUID
     ) async {
+        let epochBeforeWait = networkMonitor.networkEpoch
         if delayMs > 0 {
-            let sleepTask = Task {
-                try await Task.sleep(for: .milliseconds(delayMs))
-            }
-            retrySleepTask?.cancel()
-            retrySleepTask = sleepTask
-            defer {
-                if retrySleepTask == sleepTask {
-                    retrySleepTask = nil
-                }
-            }
-            do {
-                try await withTaskCancellationHandler {
-                    try await sleepTask.value
-                } onCancel: {
-                    sleepTask.cancel()
-                }
-            } catch {
-                return
-            }
+            await sleepInterruptibleByNetworkWake(milliseconds: delayMs)
         }
         guard !Task.isCancelled,
               isAuthenticated,
@@ -3575,13 +3649,17 @@ public final class CloudTuneViewModel {
             return
         }
         if !networkMonitor.isOnline {
-            await scheduleWaitForNetworkRecovery(
+            await performWaitForNetworkRecovery(
                 track: track,
                 resumeTime: resumeTime,
                 failedGeneration: failedGeneration,
-                withinManagedTaskId: managedTaskId
+                managedTaskId: managedTaskId
             )
             return
+        }
+        if networkMonitor.networkEpoch > epochBeforeWait {
+            // Fresh network interface or reconnect resets recovery attempt budget.
+            recoveryAttempts = 0
         }
         recoveryState = .recoveringPosition
         await runPlaybackPreparation(
@@ -4360,9 +4438,9 @@ public final class CloudTuneViewModel {
                     self?.handleAudioInterruptionBegan()
                 }
             },
-            onInterruptionEndedShouldResume: { [weak self] in
+            onInterruptionEnded: { [weak self] shouldResume in
                 Task { @MainActor in
-                    await self?.handleAudioInterruptionEnded(shouldResume: true)
+                    await self?.handleAudioInterruptionEnded(shouldResume: shouldResume)
                 }
             },
             onOldAudioDeviceUnavailable: { [weak self] in

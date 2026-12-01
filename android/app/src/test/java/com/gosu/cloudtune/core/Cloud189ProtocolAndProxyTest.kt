@@ -166,8 +166,9 @@ class Cloud189ProtocolAndProxyTest {
         assertTrue(parsedSuffix!!.isSuffix)
         assertEquals(suffixHeader, parsedSuffix.headerValue)
         assertEquals(expectedSuffixStart to expectedSuffixEnd, parsedSuffix.resolve(suffixTotal))
+        val suffixLen = parsedSuffix.suffixLength!!
         val validatedSuffixCr = RangeHeaderValidator.validateSuffixResponse(
-            parsedSuffix.suffixLength!!,
+            suffixLen,
             206,
             validSuffixCr
         )
@@ -175,10 +176,10 @@ class Cloud189ProtocolAndProxyTest {
         assertEquals(expectedSuffixEnd, validatedSuffixCr.end)
         assertEquals(suffixTotal, validatedSuffixCr.totalLength)
         assertThrows(CloudTuneException::class.java) {
-            RangeHeaderValidator.validateSuffixResponse(parsedSuffix.suffixLength!!, 206, mismatchedSuffixCr)
+            RangeHeaderValidator.validateSuffixResponse(suffixLen, 206, mismatchedSuffixCr)
         }
         assertThrows(CloudTuneException::class.java) {
-            RangeHeaderValidator.validateSuffixResponse(parsedSuffix.suffixLength!!, 200, validSuffixCr)
+            RangeHeaderValidator.validateSuffixResponse(suffixLen, 200, validSuffixCr)
         }
         assertNull(RangeHeaderValidator.parseRequestRange("bytes=-0"))
 
@@ -271,7 +272,7 @@ class Cloud189ProtocolAndProxyTest {
             assertEquals("""{"v":1}""", target.readText(Charsets.UTF_8))
             AtomicFileIO.writeText(target, """{"v":2}""")
             assertEquals("""{"v":2}""", target.readText(Charsets.UTF_8))
-            assertTrue(target.parentFile.list().orEmpty().none { it.endsWith(".tmp") })
+            assertTrue(target.parentFile?.list().orEmpty().none { it.endsWith(".tmp") })
         } finally {
             atomicRoot.deleteRecursively()
         }

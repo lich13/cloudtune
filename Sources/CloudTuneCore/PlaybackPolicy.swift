@@ -701,6 +701,7 @@ package enum PlaybackRecoveryState: String, Equatable, Sendable {
 package enum RecoveryRetryPolicy {
     package static let defaultStreamSliceDeadlineSeconds: Double = 18.0
     package static let defaultApiDeadlineSeconds: Double = 12.0
+    package static let maxOnlineBackoffAttempts: Int = 12
     package static let urlRefreshTriggerStatusCodes: Set<Int> = [401, 403, 404, 410, 502, 503, 504]
     package static let retryableTransientStatusCodes: Set<Int> = [408, 429, 500, 502, 503, 504]
 

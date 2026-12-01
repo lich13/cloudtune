@@ -458,8 +458,8 @@ internal fun SyncedLyricsSection(
         }
     }
 
-    LaunchedEffect(manualBrowseSeq) {
-        if (manualBrowseSeq > 0 && isUserScrollingPaused) {
+    LaunchedEffect(isDragged, listState.isScrollInProgress, manualBrowseSeq, isUserScrollingPaused) {
+        if (!isDragged && !listState.isScrollInProgress && manualBrowseSeq > 0 && isUserScrollingPaused) {
             delay(5_000L)
             isUserScrollingPaused = false
         }

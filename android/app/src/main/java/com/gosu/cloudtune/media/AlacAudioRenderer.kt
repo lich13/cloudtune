@@ -976,14 +976,19 @@ internal class Pcm16FallbackAudioSink(
     private val fallback16: AudioSink
 ) : AudioSink {
     private var usingFallback: Boolean = false
-    private var lastConfiguredFormat: Format? = null
-    private var lastSpecifiedBufferSize: Int = 0
-    private var lastOutputChannels: IntArray? = null
+    private var lastConfiguredConfig: AudioSink.AudioSinkConfig? = null
     private var listenerRef: AudioSink.Listener? = null
     private var scratchPcm16: ByteArray = ByteArray(0)
+    private var pendingSourceBuffer: java.nio.ByteBuffer? = null
+    private var pendingDownConvertedBuffer: java.nio.ByteBuffer? = null
 
     private val active: AudioSink
         get() = if (usingFallback) fallback16 else primary
+
+    private fun clearPendingDownConverted() {
+        pendingSourceBuffer = null
+        pendingDownConvertedBuffer = null
+    }
 
     override fun setListener(listener: AudioSink.Listener) {
         listenerRef = listener
@@ -1017,29 +1022,36 @@ internal class Pcm16FallbackAudioSink(
 
     override fun getCurrentPositionUs(sourceEnded: Boolean): Long = active.getCurrentPositionUs(sourceEnded)
 
-    override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
-        lastConfiguredFormat = inputFormat
-        lastSpecifiedBufferSize = specifiedBufferSize
-        lastOutputChannels = outputChannels
+    override fun configure(config: AudioSink.AudioSinkConfig) {
+        clearPendingDownConverted()
+        lastConfiguredConfig = config
         if (usingFallback) {
-            configureFallback16(inputFormat, outputChannels)
+            configureFallback16(config)
             return
         }
         try {
-            primary.configure(inputFormat, specifiedBufferSize, outputChannels)
+            primary.configure(config)
         } catch (cfgErr: AudioSink.ConfigurationException) {
-            if (inputFormat.pcmEncoding == C.ENCODING_PCM_24BIT || inputFormat.pcmEncoding == C.ENCODING_PCM_32BIT) {
+            if (config.format.pcmEncoding == C.ENCODING_PCM_24BIT || config.format.pcmEncoding == C.ENCODING_PCM_32BIT) {
                 usingFallback = true
-                configureFallback16(inputFormat, outputChannels)
+                configureFallback16(config)
             } else {
                 throw cfgErr
             }
         }
     }
 
-    private fun configureFallback16(inputFormat: Format, outputChannels: IntArray?) {
-        val pcm16Format = Util.getPcmFormat(C.ENCODING_PCM_16BIT, inputFormat.channelCount, inputFormat.sampleRate)
-        fallback16.configure(pcm16Format, 0, outputChannels)
+    private fun configureFallback16(config: AudioSink.AudioSinkConfig) {
+        val pcm16Format = Util.getPcmFormat(
+            C.ENCODING_PCM_16BIT,
+            config.format.channelCount,
+            config.format.sampleRate
+        )
+        val builder = AudioSink.AudioSinkConfig.Builder(pcm16Format)
+            .setTimeline(config.timeline)
+        config.outputChannelMapping?.let { builder.setOutputChannelMapping(it) }
+        config.mediaPeriodId?.let { builder.setMediaPeriodId(it) }
+        fallback16.configure(builder.build())
     }
 
     override fun play() = active.play()
@@ -1055,33 +1067,48 @@ internal class Pcm16FallbackAudioSink(
             return try {
                 primary.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
             } catch (initErr: AudioSink.InitializationException) {
-                val fmt = lastConfiguredFormat
-                if (fmt != null && (fmt.pcmEncoding == C.ENCODING_PCM_24BIT || fmt.pcmEncoding == C.ENCODING_PCM_32BIT)) {
+                val cfg = lastConfiguredConfig
+                val fmt = cfg?.format
+                if (cfg != null && fmt != null && (fmt.pcmEncoding == C.ENCODING_PCM_24BIT || fmt.pcmEncoding == C.ENCODING_PCM_32BIT)) {
                     runCatching { primary.reset() }
+                    clearPendingDownConverted()
                     usingFallback = true
-                    configureFallback16(fmt, lastOutputChannels)
+                    configureFallback16(cfg)
                     fallback16.play()
-                    val downConverted = downConvertToPcm16(buffer, fmt.pcmEncoding)
-                    val handled = fallback16.handleBuffer(downConverted, presentationTimeUs, encodedAccessUnitCount)
-                    if (handled) {
-                        buffer.position(buffer.limit())
-                    }
-                    handled
+                    handleDownConvertedBuffer(buffer, fmt.pcmEncoding, presentationTimeUs, encodedAccessUnitCount)
                 } else {
                     throw initErr
                 }
             }
         }
-        val fmt = lastConfiguredFormat
+        val fmt = lastConfiguredConfig?.format
         if (fmt != null && (fmt.pcmEncoding == C.ENCODING_PCM_24BIT || fmt.pcmEncoding == C.ENCODING_PCM_32BIT)) {
-            val downConverted = downConvertToPcm16(buffer, fmt.pcmEncoding)
-            val handled = fallback16.handleBuffer(downConverted, presentationTimeUs, encodedAccessUnitCount)
-            if (handled) {
-                buffer.position(buffer.limit())
-            }
-            return handled
+            return handleDownConvertedBuffer(buffer, fmt.pcmEncoding, presentationTimeUs, encodedAccessUnitCount)
         }
         return fallback16.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+    }
+
+    private fun handleDownConvertedBuffer(
+        sourceBuffer: java.nio.ByteBuffer,
+        pcmEncoding: Int,
+        presentationTimeUs: Long,
+        encodedAccessUnitCount: Int
+    ): Boolean {
+        // Media3 DefaultAudioSink requires the exact same ByteBuffer instance on retries after returning false.
+        val downConverted = if (pendingSourceBuffer === sourceBuffer && pendingDownConvertedBuffer != null) {
+            pendingDownConvertedBuffer!!
+        } else {
+            val converted = downConvertToPcm16(sourceBuffer, pcmEncoding)
+            pendingSourceBuffer = sourceBuffer
+            pendingDownConvertedBuffer = converted
+            converted
+        }
+        val handled = fallback16.handleBuffer(downConverted, presentationTimeUs, encodedAccessUnitCount)
+        if (handled) {
+            clearPendingDownConverted()
+            sourceBuffer.position(sourceBuffer.limit())
+        }
+        return handled
     }
 
     private fun downConvertToPcm16(src: java.nio.ByteBuffer, pcmEncoding: Int): java.nio.ByteBuffer {
@@ -1160,15 +1187,18 @@ internal class Pcm16FallbackAudioSink(
     override fun pause() = active.pause()
     override fun getAudioTrackBufferSizeUs(): Long = active.audioTrackBufferSizeUs
     override fun flush() {
+        clearPendingDownConverted()
         primary.flush()
         fallback16.flush()
     }
     override fun reset() {
+        clearPendingDownConverted()
         usingFallback = false
         primary.reset()
         fallback16.reset()
     }
     override fun release() {
+        clearPendingDownConverted()
         primary.release()
         fallback16.release()
     }

@@ -104,8 +104,9 @@ class AuthAndRecoveryTest {
         assertEquals(0, transport.countContaining("getSessionForPC.action"))
         assertEquals(1, transport.countContaining("listFiles.action"))
         assertNotNull(res.initialRootBrowse)
-        assertEquals("l1", res.initialRootBrowse!!.audioFiles.first().lyricsFileId)
-        assertEquals("c1", res.initialRootBrowse!!.audioFiles.first().coverFileId)
+        val rootBrowse = res.initialRootBrowse!!
+        assertEquals("l1", rootBrowse.audioFiles.first().lyricsFileId)
+        assertEquals("c1", rootBrowse.audioFiles.first().coverFileId)
 
         // HTML 200 login redirect page on Tier 1 MUST throw without downgrading to Tier 2/3
         val fullCred = PersistedRefreshCredential.createOrNull(

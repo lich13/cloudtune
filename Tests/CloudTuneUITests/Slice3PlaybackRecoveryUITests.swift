@@ -49,7 +49,7 @@ struct Slice3PlaybackRecoveryUITests {
         #expect(vm.isPlaying == false)
         #expect(vm.recoveryState == .idle)
 
-        // 3) AVAudioSession interruption with shouldResume == false MUST NEVER auto-resume!
+        // 3) AVAudioSession interruption with shouldResume == false MUST NEVER auto-resume AND must clear wasPlayingBeforeInterruption!
         vm.isPlaying = true
         vm.recoveryState = .playing
         vm.handleAudioInterruptionBegan()
@@ -58,5 +58,25 @@ struct Slice3PlaybackRecoveryUITests {
         await vm.handleAudioInterruptionEnded(shouldResume: false)
         #expect(vm.isPlaying == false)
         #expect(vm.recoveryState == .idle)
+        // A stray later ended(shouldResume: true) without a new began must NOT resume because the prior false cleared state!
+        await vm.handleAudioInterruptionEnded(shouldResume: true)
+        #expect(vm.isPlaying == false)
+
+        // 4) Bounded ONLINE_BACKOFF_RETRY transitions to .failedPermanent once maxOnlineBackoffAttempts is exceeded!
+        vm.networkMonitor.simulatePathChangeForTest(isOnline: true, interfaceKey: "wifi")
+        vm.allowIndefiniteOnlineBackoff = true
+        vm.retryBaseDelayMs = 0
+        await vm.playTrack(track)
+        let totalAttemptsToExceedBound = PlaybackDecisionPolicy.maxRecoveryAttempts + RecoveryRetryPolicy.maxOnlineBackoffAttempts + 2
+        for _ in 0..<totalAttemptsToExceedBound {
+            if vm.recoveryState == .failedPermanent { break }
+            await vm.handlePlaybackPreparationFailure(
+                track: track,
+                error: URLError(.timedOut),
+                wasLoopback: true,
+                resumeTime: 10.0
+            )
+        }
+        #expect(vm.recoveryState == .failedPermanent)
     }
 }

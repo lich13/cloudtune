@@ -646,6 +646,7 @@ enum class PlaybackRecoveryState {
 object RecoveryRetryPolicy {
     const val DEFAULT_STREAM_SLICE_DEADLINE_MS: Long = 18_000L
     const val DEFAULT_API_DEADLINE_MS: Long = 12_000L
+    const val MAX_ONLINE_BACKOFF_ATTEMPTS: Int = 12
     val URL_REFRESH_TRIGGER_STATUS_CODES: Set<Int> = setOf(401, 403, 404, 410, 502, 503, 504)
     val RETRYABLE_TRANSIENT_STATUS_CODES: Set<Int> = setOf(408, 429, 500, 502, 503, 504)
 

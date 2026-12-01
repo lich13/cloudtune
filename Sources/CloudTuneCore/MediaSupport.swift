@@ -1369,7 +1369,7 @@ package struct RemoteCommandCallbacks: Sendable {
     package var onSeekDelta: @Sendable (TimeInterval) -> Void
     package var onSeekToPosition: @Sendable (TimeInterval) -> Void
     package var onInterruptionBegan: @Sendable () -> Void
-    package var onInterruptionEndedShouldResume: @Sendable () -> Void
+    package var onInterruptionEnded: @Sendable (Bool) -> Void
     package var onOldAudioDeviceUnavailable: @Sendable () -> Void
 
     package init(
@@ -1381,7 +1381,7 @@ package struct RemoteCommandCallbacks: Sendable {
         onSeekDelta: @escaping @Sendable (TimeInterval) -> Void,
         onSeekToPosition: @escaping @Sendable (TimeInterval) -> Void,
         onInterruptionBegan: @escaping @Sendable () -> Void = {},
-        onInterruptionEndedShouldResume: @escaping @Sendable () -> Void = {},
+        onInterruptionEnded: @escaping @Sendable (Bool) -> Void = { _ in },
         onOldAudioDeviceUnavailable: @escaping @Sendable () -> Void = {}
     ) {
         self.onPlay = onPlay
@@ -1392,7 +1392,7 @@ package struct RemoteCommandCallbacks: Sendable {
         self.onSeekDelta = onSeekDelta
         self.onSeekToPosition = onSeekToPosition
         self.onInterruptionBegan = onInterruptionBegan
-        self.onInterruptionEndedShouldResume = onInterruptionEndedShouldResume
+        self.onInterruptionEnded = onInterruptionEnded
         self.onOldAudioDeviceUnavailable = onOldAudioDeviceUnavailable
     }
 }
@@ -1670,9 +1670,7 @@ package final class NowPlayingCoordinator {
                 callbacks.onInterruptionBegan()
             case .ended:
                 let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
-                if options.contains(.shouldResume) {
-                    callbacks.onInterruptionEndedShouldResume()
-                }
+                callbacks.onInterruptionEnded(options.contains(.shouldResume))
             @unknown default:
                 break
             }

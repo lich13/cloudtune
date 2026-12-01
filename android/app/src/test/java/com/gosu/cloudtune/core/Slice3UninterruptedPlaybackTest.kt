@@ -459,4 +459,144 @@ class Slice3UninterruptedPlaybackTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun verifyLargeTrackEnospcBoundedRequestsOversizedFastFailStaleEpochCancelAndBoundedOnlineBackoff() = runBlocking {
+        // 1) Stale-epoch registerActiveCall immediately cancels the Call (prevents concurrent epoch-advance race)
+        val curEpoch = CloudTuneHttp.currentNetworkEpoch
+        val dummyCall = CloudTuneHttp.mediaClient.newCall(
+            okhttp3.Request.Builder().url("http://127.0.0.1:1/never").build()
+        )
+        CloudTuneHttp.registerActiveCall(dummyCall, epoch = curEpoch - 1L)
+        assertTrue("Call registered with stale epoch must be cancelled immediately", dummyCall.isCanceled())
+
+        val root = Files.createTempDirectory("cloudtune-s3-edge-android").toFile()
+        try {
+            val cm = CacheManager(root)
+            val limiter = GlobalTransferLimiter(maxPermits = 4)
+            val freshUrl = "https://cdn.example.invalid/large.flac?expired=2100000000"
+
+            // 2) 5 MiB track (>= 4 MiB MULTI_CONNECTION_THRESHOLD_BYTES) under ENOSPC must NOT loop infinitely!
+            val largeTotal = 5L * 1024L * 1024L
+            val upstreamOpens = AtomicInteger(0)
+            val largeOpener = UpstreamStreamOpener { _, rangeHeader ->
+                upstreamOpens.incrementAndGet()
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHeader)
+                val resolved = parsed?.resolve(largeTotal) ?: (0L to (largeTotal - 1L))
+                val len = (resolved.second - resolved.first + 1L).toInt()
+                val startByte = (resolved.first and 0xFFL).toInt()
+                val slice = ByteArray(len) { i -> ((startByte + i) and 0xFF).toByte() }
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "content-range" to "bytes ${resolved.first}-${resolved.second}/$largeTotal",
+                        "content-length" to len.toString()
+                    ),
+                    bodyStream = ByteArrayInputStream(slice),
+                    totalSize = largeTotal,
+                    supportsRange = true
+                )
+            }
+            MediaCacheSession(
+                registration = StreamSourceRegistration(
+                    accountHash = "acctEdge",
+                    trackId = "enospc-5mb",
+                    remoteUrl = freshUrl,
+                    cacheDestination = cm.cacheFile("enospc-5mb", "enospc5mb.flac"),
+                    expectedSize = largeTotal,
+                    fileName = "enospc5mb.flac",
+                    cacheLimitBytes = 64L * 1024L * 1024L,
+                    cacheThreads = 2
+                ),
+                cacheManager = cm,
+                limiter = limiter,
+                opener = largeOpener
+            ).use { sess ->
+                sess.simulateDiskFullOnWriteForTest = true
+                sess.attachReader(0L)
+                sess.ensureMetadataProbed()
+                val chunk = readExact(sess, 0L, 1_572_864)
+                assertEquals(1_572_864, chunk.size)
+                assertTrue(sess.isMemoryPassthroughActive)
+                assertEquals(0L, sess.currentCoveredIntervals().totalCoveredBytes)
+                assertTrue("Bounded RAM window must not loop/thrash, opens=${upstreamOpens.get()}", upstreamOpens.get() <= 20)
+                sess.detachReader()
+            }
+
+            // 3) Oversized video ensureFullyCached fails fast (< 2s, never hangs 10s!)
+            val oversizedTotal = 20L * 1024L * 1024L
+            val oversizedOpener = UpstreamStreamOpener { _, rangeHeader ->
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHeader)
+                val resolved = parsed?.resolve(oversizedTotal) ?: (0L to 1L)
+                val len = minOf(64L, resolved.second - resolved.first + 1L).toInt()
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf(
+                        "content-range" to "bytes ${resolved.first}-${resolved.first + len - 1}/$oversizedTotal",
+                        "content-length" to len.toString()
+                    ),
+                    bodyStream = ByteArrayInputStream(ByteArray(len) { 0x55 }),
+                    totalSize = oversizedTotal,
+                    supportsRange = true
+                )
+            }
+            MediaCacheSession(
+                registration = StreamSourceRegistration(
+                    accountHash = "acctEdge",
+                    trackId = "oversized-vid",
+                    remoteUrl = freshUrl,
+                    cacheDestination = cm.cacheFile("oversized-vid", "movie.mp4"),
+                    expectedSize = oversizedTotal,
+                    fileName = "movie.mp4",
+                    cacheLimitBytes = 16L * 1024L * 1024L,
+                    cacheThreads = 1
+                ),
+                cacheManager = cm,
+                limiter = limiter,
+                opener = oversizedOpener
+            ).use { oversizedSess ->
+                val startNs = System.nanoTime()
+                var threw = false
+                try {
+                    oversizedSess.ensureFullyCached(TransferPriority.ACTIVE_STREAM_WINDOW, parallelThreads = 1)
+                } catch (_: IOException) {
+                    threw = true
+                }
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                assertTrue("Oversized ensureFullyCached must throw fast", threw)
+                assertTrue("Oversized ensureFullyCached must fail fast (<2000ms), actual=${elapsedMs}ms", elapsedMs < 2_000L)
+            }
+
+            // 4) Bounded ONLINE_BACKOFF_RETRY transitions to FAILED_PERMANENT once MAX_ONLINE_BACKOFF_ATTEMPTS is exceeded
+            val rt = CloudTuneAppRuntime(
+                appContext = null,
+                accountStore = AccountStore(root),
+                credentialStore = null,
+                enableLiveLoops = false
+            )
+            rt.isAuthenticated = true
+            rt.accountStorageKey = "s3-bound@example.invalid"
+            rt.allowIndefiniteOnlineBackoff = true
+            rt.retryBaseDelayMs = 1L
+            rt.networkMonitor.simulateNetworkTransitionForTest(online = true, transportKey = "wifi", networkHandle = 77L)
+            val track = TrackSummary("t-bound", "Bound.flac", "Music", 1_048_576L)
+            rt.activeTrack = track
+            rt.currentTrackId = track.id
+            val totalToExceed = PlaybackDecisionPolicy.MAX_RECOVERY_ATTEMPTS + RecoveryRetryPolicy.MAX_ONLINE_BACKOFF_ATTEMPTS + 2
+            repeat(totalToExceed) {
+                if (rt.recoveryState != PlaybackRecoveryState.FAILED_PERMANENT) {
+                    rt.handlePlaybackError(
+                        track = track,
+                        message = "HTTP 503",
+                        wasLoopback = true,
+                        explicitIsDecode = false,
+                        resumePositionMs = 5_000L
+                    )
+                }
+            }
+            assertEquals(PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }

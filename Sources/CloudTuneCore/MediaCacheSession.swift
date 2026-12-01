@@ -2310,27 +2310,27 @@ package final class MediaCacheSession: @unchecked Sendable {
 
         do {
             try await ensureMetadataProbed(priority: priority)
-            guard let total = lock.withLock({ totalSize }), total > 0 else {
+            let (probedTotal, oversized) = lock.withLock { (totalSize, isOversizedBlockPool) }
+            if oversized {
+                throw CloudTuneError.storageError("超大媒体采用滑动块池，不执行整曲落盘晋升")
+            }
+
+            var cursor: UInt64 = 0
+            if let total = probedTotal, total > 0 {
+                while cursor < total {
+                    try Task.checkCancellation()
+                    let chunk = try await readThroughSession(at: cursor, maxLength: 262_144, windowCapEnd: total)
+                    if chunk.isEmpty { break }
+                    cursor += UInt64(chunk.count)
+                }
+            } else {
                 // Unknown total length: pull sequentially until EOF triggers promotion
-                var cursor: UInt64 = 0
                 while true {
                     try Task.checkCancellation()
                     let chunk = try await readThroughSession(at: cursor, maxLength: 131_072, windowCapEnd: nil)
                     if chunk.isEmpty { break }
                     cursor += UInt64(chunk.count)
                 }
-                if let promoted = lock.withLock({ isPromoted ? (promotedURL ?? cacheDestinationURL) : nil }) {
-                    return promoted
-                }
-                throw CloudTuneError.storageError("无法完成共享缓存晋升")
-            }
-
-            var cursor: UInt64 = 0
-            while cursor < total {
-                try Task.checkCancellation()
-                let chunk = try await readThroughSession(at: cursor, maxLength: 262_144, windowCapEnd: total)
-                if chunk.isEmpty { break }
-                cursor += UInt64(chunk.count)
             }
             if lock.withLock({ memoryPassthroughMode }) {
                 throw CloudTuneError.storageError("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
@@ -2343,10 +2343,12 @@ package final class MediaCacheSession: @unchecked Sendable {
                 if lock.withLock({ isRevoked }) {
                     throw CancellationError()
                 }
-                let complete = lock.withLock { intervals.isComplete(totalSize: total) }
+                let (complete, targetSize, epoch): (Bool, UInt64, UInt64) = lock.withLock {
+                    let target = totalSize ?? cursor
+                    return (target > 0 && intervals.isComplete(totalSize: target), target, storageEpoch)
+                }
                 if complete {
-                    let epoch = lock.withLock { storageEpoch }
-                    await promoteCompletedPayloadIfReady(expectedSize: total, expectedEpoch: epoch)
+                    await promoteCompletedPayloadIfReady(expectedSize: targetSize, expectedEpoch: epoch)
                     if let promoted = lock.withLock({ isPromoted ? (promotedURL ?? cacheDestinationURL) : nil }) {
                         return promoted
                     }
@@ -2493,7 +2495,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             guard let total = totalSize, total >= Self.multiConnectionThresholdBytes else { return }
             guard activeReaderCount > 0 || isPrefetching else { return }
 
-            if !tailWarmupScheduled && Self.isSeekTableTailContainer(fileName) && total >= 2 * Self.windowSliceBytes {
+            if !tailWarmupScheduled && !memoryPassthroughMode && Self.isSeekTableTailContainer(fileName) && total >= 2 * Self.windowSliceBytes {
                 tailWarmupScheduled = true
                 let tailStart = total > Self.seekTailWarmupBytes ? (total - Self.seekTailWarmupBytes) : 0
                 if !intervals.contains(start: tailStart, endExclusive: total) {
@@ -2518,7 +2520,9 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
 
             var windowEnd: UInt64
-            if isOversizedBlockPool {
+            if memoryPassthroughMode {
+                windowEnd = min(total, cursor + 2 * 1024 * 1024)
+            } else if isOversizedBlockPool {
                 let cursorBlock = cursor / Self.oversizedBlockBytes
                 windowEnd = min(total, (cursorBlock + Self.oversizedVideoWindowBlocks) * Self.oversizedBlockBytes)
             } else {
@@ -2556,7 +2560,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             lastScheduledWindowCursor = cursor
             lastScheduledWindowEnd = windowEnd
 
-            var effectiveCovered = intervals
+            var effectiveCovered = memoryPassthroughMode ? memoryIntervals : intervals
             for inflightSpan in inFlightSlices.keys {
                 effectiveCovered.insert(start: inflightSpan.start, endExclusive: inflightSpan.endExclusive)
             }
@@ -2623,7 +2627,8 @@ package final class MediaCacheSession: @unchecked Sendable {
                 guard let selfTask = activeWindowWorkers[workerID] else { return nil }
                 while !pendingWindowSlices.isEmpty {
                     let next = pendingWindowSlices.removeFirst()
-                    if intervals.contains(start: next.start, endExclusive: next.endExclusive) {
+                    let coveredRef = memoryPassthroughMode ? memoryIntervals : intervals
+                    if coveredRef.contains(start: next.start, endExclusive: next.endExclusive) {
                         continue
                     }
                     let prio: TransferPriority = activeReaderCount > 0 ? .activeStreamWindow : defaultPriority
@@ -3057,14 +3062,17 @@ package final class MediaCacheSession: @unchecked Sendable {
             if totalSize == nil {
                 if finalBytes > 0 {
                     totalSize = finalBytes
-                    promoteTarget = (finalBytes, storageEpoch)
+                    if !isOversizedBlockPool && !memoryPassthroughMode && intervals.isComplete(totalSize: finalBytes) {
+                        promoteTarget = (finalBytes, storageEpoch)
+                    }
                 } else {
                     eofReachedForUnknownTotal = true
                 }
-            } else if let known = totalSize, known > 0, finalBytes >= known {
+            } else if let known = totalSize, known > 0, finalBytes >= known,
+                      !isOversizedBlockPool && !memoryPassthroughMode && intervals.isComplete(totalSize: known) {
                 promoteTarget = (known, storageEpoch)
             }
-            for (id, waiter) in waiters where waiter.offset >= finalBytes {
+            for (id, waiter) in waiters where waiter.offset >= finalBytes || availableBytesLocked(from: waiter.offset) > 0 {
                 waiters.removeValue(forKey: id)
                 eofWaiters.append(waiter)
             }

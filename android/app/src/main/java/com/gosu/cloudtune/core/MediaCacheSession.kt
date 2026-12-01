@@ -114,6 +114,7 @@ class MediaCacheSession(
     private var intervals = DisjointByteIntervals()
     private val residentBlockAccessSeq = LinkedHashMap<Long, Long>()
     private val oversizedBlockChannels = LinkedHashMap<Long, Pair<RandomAccessFile, FileChannel>>(16, 0.75f, true)
+    private var sessionDirEnsured: Boolean = false
     private var blockAccessClock: Long = 0L
     private var totalSize: Long? = null
     private var supportsRange: Boolean? = null
@@ -536,6 +537,7 @@ class MediaCacheSession(
                 runCatching { entry.first.close() }
             }
             oversizedBlockChannels.clear()
+            sessionDirEnsured = false
         }
     }
 
@@ -1386,8 +1388,11 @@ class MediaCacheSession(
         waitersToWake: ArrayList<CoroutineWaiter>
     ) {
         synchronized(blockPoolFileLock) {
-            if (!sessionDir.isDirectory) {
-                sessionDir.mkdirs()
+            if (!sessionDirEnsured) {
+                if (!sessionDir.isDirectory) {
+                    sessionDir.mkdirs()
+                }
+                sessionDirEnsured = true
             }
             var rem = length
             var bufOff = offsetInBuf
@@ -1396,7 +1401,6 @@ class MediaCacheSession(
                 val blockIdx = cursor / OVERSIZED_BLOCK_BYTES
                 val offsetInBlock = cursor % OVERSIZED_BLOCK_BYTES
                 val take = minOf(rem.toLong(), OVERSIZED_BLOCK_BYTES - offsetInBlock).toInt()
-                val bf = blockFile(blockIdx)
                 val ch = getOrOpenOversizedBlockChannelLocked(blockIdx, createIfMissing = true)
                     ?: throw IOException("无法打开大视频分块文件")
                 val bb = ByteBuffer.wrap(bytes, bufOff, take)
@@ -1456,7 +1460,7 @@ class MediaCacheSession(
                 if (abortedInactive) {
                     if (cleanupUntrackedWrite) {
                         closeOversizedBlockChannelLocked(blockIdx)
-                        bf.delete()
+                        blockFile(blockIdx).delete()
                     }
                     return
                 }
@@ -1518,7 +1522,6 @@ class MediaCacheSession(
                     if (allowedToRead <= 0) {
                         return@synchronized OVERSIZED_BLOCK_EVICTED_RETRY
                     }
-                    val bf = blockFile(blockIdx)
                     try {
                         val ch = getOrOpenOversizedBlockChannelLocked(blockIdx, createIfMissing = false)
                         if (ch == null) {
@@ -1540,6 +1543,7 @@ class MediaCacheSession(
                         total
                     } catch (fnf: FileNotFoundException) {
                         closeOversizedBlockChannelLocked(blockIdx)
+                        val bf = blockFile(blockIdx)
                         if (!bf.exists() && Files.notExists(bf.toPath())) {
                             synchronized(lock) {
                                 residentBlockAccessSeq.remove(blockIdx)
@@ -2340,7 +2344,10 @@ class MediaCacheSession(
         var cancelled = false
         try {
             ensureMetadataProbed(priority)
-            val total = synchronized(lock) { totalSize }
+            val (total, isOversized) = synchronized(lock) { totalSize to isOversizedBlockPool }
+            if (isOversized) {
+                throw IOException("超大媒体采用滑动块池，不执行整曲落盘晋升")
+            }
             val buf = ByteArray(262_144)
             var cursor = 0L
             while (total == null || cursor < total) {
@@ -2636,7 +2643,7 @@ class MediaCacheSession(
             if (total < MULTI_CONNECTION_THRESHOLD_BYTES) return
             if (activeReaderCount <= 0 && !isPrefetching) return
 
-            if (!tailWarmupScheduled && isSeekTableTailContainer(fileName) && total >= 2L * WINDOW_SLICE_BYTES) {
+            if (!tailWarmupScheduled && !memoryPassthroughMode && isSeekTableTailContainer(fileName) && total >= 2L * WINDOW_SLICE_BYTES) {
                 tailWarmupScheduled = true
                 val tailStart = (total - SEEK_TAIL_WARMUP_BYTES).coerceAtLeast(0L)
                 if (!intervals.contains(tailStart, total)) {
@@ -2665,7 +2672,9 @@ class MediaCacheSession(
                 }
             }
 
-            val windowEnd: Long = if (isOversizedBlockPool) {
+            val windowEnd: Long = if (memoryPassthroughMode) {
+                minOf(total, cursor + 2L * 1024L * 1024L)
+            } else if (isOversizedBlockPool) {
                 val cursorBlock = cursor / OVERSIZED_BLOCK_BYTES
                 minOf(total, (cursorBlock + OVERSIZED_VIDEO_WINDOW_BLOCKS) * OVERSIZED_BLOCK_BYTES)
             } else {
@@ -2690,7 +2699,7 @@ class MediaCacheSession(
                 if (!canReuseWindow) {
                     lastScheduledWindowCursor = cursor
                     lastScheduledWindowEnd = windowEnd
-                    val effectiveCovered = intervals.copy()
+                    val effectiveCovered = (if (memoryPassthroughMode) memoryIntervals else intervals).copy()
                     for (inflight in inFlightSlices.keys) {
                         effectiveCovered.insert(inflight.start, inflight.endExclusive)
                     }
@@ -2738,9 +2747,10 @@ class MediaCacheSession(
                         return@synchronized null
                     }
                     val selfJob = activeWindowWorkers[workerId] ?: return@synchronized null
+                    val coveredRef = if (memoryPassthroughMode) memoryIntervals else intervals
                     while (pendingWindowSlices.isNotEmpty()) {
                         val next = pendingWindowSlices.removeFirst()
-                        if (intervals.contains(next.start, next.endExclusive)) continue
+                        if (coveredRef.contains(next.start, next.endExclusive)) continue
                         val prio = if (activeReaderCount > 0) TransferPriority.ACTIVE_STREAM_WINDOW else defaultPriority
                         nextWorkerToken += 1L
                         val token = nextWorkerToken
@@ -3037,7 +3047,7 @@ class MediaCacheSession(
             if (totalSize == null) {
                 if (finalBytes > 0L) {
                     totalSize = finalBytes
-                    if (!isOversizedBlockPool && !isPromoted && !isPromoting && intervals.isComplete(finalBytes)) {
+                    if (!isOversizedBlockPool && !memoryPassthroughMode && !isPromoted && !isPromoting && intervals.isComplete(finalBytes)) {
                         promoteTarget = finalBytes to storageEpoch
                     }
                 } else {
@@ -3045,7 +3055,7 @@ class MediaCacheSession(
                 }
             } else {
                 val knownTotal = totalSize
-                if (!isOversizedBlockPool && !isPromoted && !isPromoting && knownTotal != null && knownTotal > 0L && intervals.isComplete(knownTotal)) {
+                if (!isOversizedBlockPool && !memoryPassthroughMode && !isPromoted && !isPromoting && knownTotal != null && knownTotal > 0L && intervals.isComplete(knownTotal)) {
                     promoteTarget = knownTotal to storageEpoch
                 }
             }
@@ -3056,7 +3066,7 @@ class MediaCacheSession(
                 val wOff = entry.value.offset
                 if (eofReachedForUnknownTotal ||
                     (effectiveTotal != null && wOff >= effectiveTotal) ||
-                    intervals.contiguousAvailableFrom(wOff) > 0L
+                    availableBytesLocked(wOff) > 0L
                 ) {
                     waitersToWake.add(entry.value)
                     iter.remove()

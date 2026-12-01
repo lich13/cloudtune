@@ -11,6 +11,17 @@ extension Notification.Name {
     package static let cloudTuneLocateCurrentTrack = Notification.Name("com.gosu.cloudtune.locateCurrentTrack")
 }
 
+#if DEBUG
+@MainActor
+package enum MacWorkspaceStageProbe {
+    package static var authStageFrames: [ObjectIdentifier: CGRect] = [:]
+
+    package static func reset() {
+        authStageFrames.removeAll()
+    }
+}
+#endif
+
 @MainActor
 private func presentMacPanelAsync(
     _ panel: NSSavePanel,
@@ -560,6 +571,18 @@ package struct MacWorkspaceView: View {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .strokeBorder(palette.cardBorder, lineWidth: 1)
             )
+            #if DEBUG
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .global)
+            } action: { frame in
+                if !viewModel.isAuthenticated {
+                    MacWorkspaceStageProbe.authStageFrames[ObjectIdentifier(viewModel)] = frame
+                }
+            }
+            .onDisappear {
+                MacWorkspaceStageProbe.authStageFrames.removeValue(forKey: ObjectIdentifier(viewModel))
+            }
+            #endif
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

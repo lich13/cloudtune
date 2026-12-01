@@ -450,6 +450,7 @@ package actor TransferEngine {
     private var statusAccountHashes: [String: String] = [:]
     private var manifests: [String: StagedDownloadManifest] = [:]
     private var manifestAccountKeys: [String: String] = [:]
+    private var cancelEpochs: [String: UInt64] = [:]
     private var pendingExportQueue: [PendingExportWork] = []
     private var runningTasks: [String: Task<Void, Error>] = [:]
     private var runningTaskTokens: [String: UUID] = [:]
@@ -776,6 +777,7 @@ package actor TransferEngine {
 
     package func cancelAll(forAccountId accountId: String) {
         let targetHash = Cloud189Protocol.accountBucketHash(for: accountId)
+        cancelEpochs[targetHash, default: 0] &+= 1
         pendingExportQueue.removeAll { $0.accountHash == targetHash }
         for (id, manifest) in manifests where manifest.accountHash == targetHash {
             runningTasks[id]?.cancel()
@@ -1237,17 +1239,35 @@ package actor TransferEngine {
         runningTaskTokens.removeValue(forKey: id)
         clearSpeedTracking(for: id)
         if var m = manifests[id] {
+            let startEpoch = cancelEpochs[m.accountHash, default: 0]
             m.state = "paused"
             if let liveStaging {
                 m.completedIntervals = liveStaging.currentIntervals
-            } else if let accountKey = manifestAccountKeys[id],
-                      let paths = try? await accountStore.paths(for: accountKey) {
-                m.completedIntervals = loadEffectiveIntervalsForManifest(m, stagingDir: paths.stagingDir)
             }
             manifests[id] = m
-            let completedBytes = m.totalSize > 0
-                ? min(m.completedIntervals.totalCoveredBytes, m.totalSize)
-                : m.completedIntervals.totalCoveredBytes
+            let accountKey = manifestAccountKeys[id]
+            let paths: AccountPaths?
+            if let accountKey {
+                paths = try? await accountStore.paths(for: accountKey)
+            } else {
+                paths = nil
+            }
+            guard cancelEpochs[m.accountHash, default: 0] == startEpoch,
+                  var current = manifests[id],
+                  current.state == "paused" else {
+                pumpPendingExportsIfNeeded()
+                return
+            }
+            if liveStaging == nil, let paths {
+                current.completedIntervals = loadEffectiveIntervalsForManifest(current, stagingDir: paths.stagingDir)
+            }
+            manifests[id] = current
+            if let paths {
+                try? writePersistedManifests(accountHash: current.accountHash, to: paths.transfersURL)
+            }
+            let completedBytes = current.totalSize > 0
+                ? min(current.completedIntervals.totalCoveredBytes, current.totalSize)
+                : current.completedIntervals.totalCoveredBytes
             if var s = statuses[id] {
                 s.state = "paused"
                 s.canPause = false
@@ -1256,25 +1276,34 @@ package actor TransferEngine {
                 s.transferredBytes = max(s.transferredBytes, completedBytes)
                 statuses[id] = s
             }
-            if let accountKey = manifestAccountKeys[id] {
-                await persistManifests(forAccountKey: accountKey, accountHash: m.accountHash, accountStore: accountStore)
-            }
             notifyActivityChanged(force: true)
         }
         pumpPendingExportsIfNeeded()
     }
 
     package func resumeTransfer(id: String, explicitDirectoryURL: URL? = nil, accountStore: AccountScopedStore) async {
-        guard var m = manifests[id], let accountKey = manifestAccountKeys[id] else { return }
-        if let explicitDirectoryURL,
-           let refreshedBookmark = await accountStore.captureExportBookmarkData(
-               explicitDirectoryURL: explicitDirectoryURL,
-               for: accountKey
-           ) {
+        guard let initialManifest = manifests[id], let accountKey = manifestAccountKeys[id] else { return }
+        let startEpoch = cancelEpochs[initialManifest.accountHash, default: 0]
+        var refreshedBookmark: Data?
+        if let explicitDirectoryURL {
+            refreshedBookmark = await accountStore.captureExportBookmarkData(
+                explicitDirectoryURL: explicitDirectoryURL,
+                for: accountKey
+            )
+        }
+        let paths = try? await accountStore.paths(for: accountKey)
+        guard cancelEpochs[initialManifest.accountHash, default: 0] == startEpoch,
+              var m = manifests[id] else {
+            return
+        }
+        if let refreshedBookmark {
             m.exportBookmarkData = refreshedBookmark
         }
         m.state = "running"
         manifests[id] = m
+        if let paths {
+            try? writePersistedManifests(accountHash: m.accountHash, to: paths.transfersURL)
+        }
         statusAccountHashes[id] = m.accountHash
         let initialCompleted = statuses[id]?.transferredBytes ?? m.completedIntervals.totalCoveredBytes
         if var s = statuses[id] {
@@ -1284,7 +1313,6 @@ package actor TransferEngine {
             statuses[id] = s
         }
         ensureSpeedTrackingStarted(for: id, initialBytes: initialCompleted)
-        await persistManifests(forAccountKey: accountKey, accountHash: m.accountHash, accountStore: accountStore)
         notifyActivityChanged(force: true)
         pendingExportQueue.removeAll { $0.taskId == id }
         pendingExportQueue.append(
@@ -1307,16 +1335,19 @@ package actor TransferEngine {
         clearSpeedTracking(for: id)
         let manifest = manifests.removeValue(forKey: id)
         let accountKey = manifestAccountKeys.removeValue(forKey: id)
-        statuses.removeValue(forKey: id)
-        statusAccountHashes.removeValue(forKey: id)
+        let startEpoch = manifest.map { cancelEpochs[$0.accountHash, default: 0] }
         if let accountKey, let manifest, let paths = try? await accountStore.paths(for: accountKey) {
             let safeKey = Cloud189Protocol.sanitizeFileName(id)
             try? fm.removeItem(at: paths.stagingDir.appendingPathComponent("\(safeKey).part"))
             try? fm.removeItem(at: paths.stagingDir.appendingPathComponent("\(safeKey).part.intervals.json"))
             try? fm.removeItem(at: paths.stagingDir.appendingPathComponent("\(safeKey).parts"))
             try? fm.removeItem(at: paths.stagingDir.appendingPathComponent("\(safeKey).merged"))
-            await persistManifests(forAccountKey: accountKey, accountHash: manifest.accountHash, accountStore: accountStore)
+            if cancelEpochs[manifest.accountHash, default: 0] == startEpoch {
+                try? writePersistedManifests(accountHash: manifest.accountHash, to: paths.transfersURL)
+            }
         }
+        statuses.removeValue(forKey: id)
+        statusAccountHashes.removeValue(forKey: id)
         notifyActivityChanged(force: true)
         pumpPendingExportsIfNeeded()
     }
@@ -1375,6 +1406,7 @@ package actor TransferEngine {
         accountStore: AccountScopedStore
     ) async {
         let id = manifest.taskId
+        var resolvedPaths: AccountPaths?
         defer {
             if runningTaskTokens[id] == runToken {
                 runningTasks.removeValue(forKey: id)
@@ -1385,6 +1417,7 @@ package actor TransferEngine {
         do {
             guard isActiveExportRun(id: id, runToken: runToken) else { return }
             let paths = try await accountStore.paths(for: accountKey)
+            resolvedPaths = paths
             let safeKey = Cloud189Protocol.sanitizeFileName(id)
             let stagedFileURL = paths.stagingDir.appendingPathComponent("\(safeKey).part", isDirectory: false)
             let sidecarURL = paths.stagingDir.appendingPathComponent("\(safeKey).part.intervals.json", isDirectory: false)
@@ -1415,6 +1448,7 @@ package actor TransferEngine {
                 clearSpeedTracking(for: id)
                 manifests.removeValue(forKey: id)
                 manifestAccountKeys.removeValue(forKey: id)
+                try? writePersistedManifests(accountHash: manifest.accountHash, to: paths.transfersURL)
                 statusAccountHashes[id] = manifest.accountHash
                 statuses[id] = TransferStatus(
                     id: id,
@@ -1429,7 +1463,6 @@ package actor TransferEngine {
                     transferredBytes: cachedSize,
                     totalBytes: cachedSize
                 )
-                await persistManifests(forAccountKey: accountKey, accountHash: manifest.accountHash, accountStore: accountStore)
                 notifyActivityChanged(force: true)
                 return
             }
@@ -1479,7 +1512,7 @@ package actor TransferEngine {
             }
             updatedManifest.completedIntervals = stagingFile.currentIntervals
             manifests[id] = updatedManifest
-            await persistManifests(forAccountKey: accountKey, accountHash: manifest.accountHash, accountStore: accountStore)
+            try? writePersistedManifests(accountHash: manifest.accountHash, to: paths.transfersURL)
 
             let resumedCompleted = totalSize > 0
                 ? min(updatedManifest.completedIntervals.totalCoveredBytes, totalSize)
@@ -1534,6 +1567,7 @@ package actor TransferEngine {
             clearSpeedTracking(for: id)
             manifests.removeValue(forKey: id)
             manifestAccountKeys.removeValue(forKey: id)
+            try? writePersistedManifests(accountHash: manifest.accountHash, to: paths.transfersURL)
             statusAccountHashes[id] = manifest.accountHash
             statuses[id] = TransferStatus(
                 id: id,
@@ -1548,7 +1582,6 @@ package actor TransferEngine {
                 transferredBytes: totalSize,
                 totalBytes: totalSize > 0 ? totalSize : nil
             )
-            await persistManifests(forAccountKey: accountKey, accountHash: manifest.accountHash, accountStore: accountStore)
             notifyActivityChanged(force: true)
         } catch is CancellationError {
             if runningTaskTokens[id] == runToken {
@@ -1560,11 +1593,15 @@ package actor TransferEngine {
             clearSpeedTracking(for: id)
             if var m = manifests[id] {
                 m.state = "paused"
-                if let paths = try? await accountStore.paths(for: accountKey) {
+                if let paths = resolvedPaths {
                     m.completedIntervals = loadEffectiveIntervalsForManifest(m, stagingDir: paths.stagingDir)
+                    manifests[id] = m
+                    try? writePersistedManifests(accountHash: m.accountHash, to: paths.transfersURL)
+                } else {
+                    manifests[id] = m
+                    await persistManifests(forAccountKey: accountKey, accountHash: m.accountHash, accountStore: accountStore)
+                    guard statuses[id] != nil else { return }
                 }
-                manifests[id] = m
-                await persistManifests(forAccountKey: accountKey, accountHash: m.accountHash, accountStore: accountStore)
             }
             if var s = statuses[id] {
                 s.state = "failed: \(error.localizedDescription)"
@@ -2157,15 +2194,24 @@ package actor TransferEngine {
         return resolved
     }
 
+    private func writePersistedManifests(accountHash: String, to transfersURL: URL) throws {
+        let items = manifests.values.filter { $0.accountHash == accountHash }.sorted { $0.taskId < $1.taskId }
+        let data = try JSONEncoder().encode(items)
+        try fm.createDirectory(at: transfersURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: transfersURL, options: .atomic)
+    }
+
     private func persistManifestsChecked(
         forAccountKey accountKey: String,
         accountHash: String,
         accountStore: AccountScopedStore
     ) async throws {
+        let startEpoch = cancelEpochs[accountHash, default: 0]
         let paths = try await accountStore.paths(for: accountKey)
-        let items = manifests.values.filter { $0.accountHash == accountHash }.sorted { $0.taskId < $1.taskId }
-        let data = try JSONEncoder().encode(items)
-        try data.write(to: paths.transfersURL, options: .atomic)
+        guard cancelEpochs[accountHash, default: 0] == startEpoch else {
+            throw CancellationError()
+        }
+        try writePersistedManifests(accountHash: accountHash, to: paths.transfersURL)
     }
 
     private func persistManifests(forAccountKey accountKey: String, accountHash: String, accountStore: AccountScopedStore) async {

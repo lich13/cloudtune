@@ -5047,6 +5047,271 @@ struct CloudTuneCoreTests {
         #expect(reopenedAfterExtRevoke !== extRevokedSession)
         #expect(!reopenedAfterExtRevoke.isSessionRevoked)
     }
+
+    @Test("Export completion flushes transfers.json before hasActiveItems becomes false (normal and cached fast-path)")
+    func verifyExportCompletionFlushesManifestBeforeHasActiveItemsBecomesFalse() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-export-flush-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let store = try AccountScopedStore(rootDirectory: tempDir.appendingPathComponent("app-support", isDirectory: true))
+        let accountId = "export-flush-acct"
+        let paths = try await store.paths(for: accountId)
+        let exportDir = tempDir.appendingPathComponent("exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+
+        let payloadA = Data(repeating: 0x31, count: 48 * 1024)
+        let payloadB = Data(repeating: 0x32, count: 64 * 1024)
+        let cachedFileURL = tempDir.appendingPathComponent("cached.flac")
+        let cachedPayload = Data(repeating: 0x44, count: 32 * 1024)
+        try cachedPayload.write(to: cachedFileURL)
+
+        let engine = TransferEngine(
+            semaphore: GlobalTransferSemaphore(maxPermits: 4),
+            fetcher: MockUpstreamFetcher { url, rangeHeader in
+                let data = url.lastPathComponent == "a.flac" ? payloadA : payloadB
+                if rangeHeader == "bytes=0-0" {
+                    return (
+                        206,
+                        ["content-range": "bytes 0-0/\(data.count)", "content-length": "1"],
+                        AsyncThrowingStream { $0.yield(data.prefix(1)); $0.finish() }
+                    )
+                }
+                if let rangeHeader, let parsed = RangeHeaderValidator.parseRequestRange(rangeHeader) {
+                    let start = Int(parsed.start)
+                    let end = Int(parsed.end ?? UInt64(data.count - 1))
+                    let sub = data.subdata(in: start..<(end + 1))
+                    return (
+                        206,
+                        ["content-range": "bytes \(start)-\(end)/\(data.count)", "content-length": "\(sub.count)"],
+                        AsyncThrowingStream { $0.yield(sub); $0.finish() }
+                    )
+                }
+                return (
+                    200,
+                    ["content-length": "\(data.count)"],
+                    AsyncThrowingStream { $0.yield(data); $0.finish() }
+                )
+            },
+            cachedFileResolver: { _, trackId in
+                trackId == "cached-track" ? cachedFileURL : nil
+            },
+            urlResolver: { trackId in
+                URL(string: "https://media.example.invalid/\(trackId == "a" ? "a.flac" : "b.flac")")!
+            }
+        )
+
+        for round in 0..<10 {
+            let roundDir = exportDir.appendingPathComponent("round-\(round)", isDirectory: true)
+            try FileManager.default.createDirectory(at: roundDir, withIntermediateDirectories: true)
+            let isCachedRound = (round % 2 == 1)
+            let items: [(TrackSummary, String)] = isCachedRound
+                ? [(TrackSummary(id: "cached-track", name: "Cached.flac", folderPath: "Album", sizeBytes: UInt64(cachedPayload.count)), "Cached.flac")]
+                : [
+                    (TrackSummary(id: "a", name: "A.flac", folderPath: "Album", sizeBytes: UInt64(payloadA.count)), "A.flac"),
+                    (TrackSummary(id: "b", name: "B.flac", folderPath: "Album", sizeBytes: UInt64(payloadB.count)), "B.flac")
+                ]
+
+            _ = try await engine.enqueueExportDownloads(
+                accountId: accountId,
+                items: items,
+                parallelThreads: 2,
+                explicitDirectoryURL: roundDir,
+                accountStore: store
+            )
+            let deadline = ContinuousClock.now + .seconds(5)
+            while await engine.snapshot().hasActiveItems && ContinuousClock.now < deadline {
+                await Task.yield()
+            }
+            #expect(await engine.snapshot().hasActiveItems == false)
+
+            // Immediately upon hasActiveItems == false, transfers.json must ALREADY be flushed to []
+            // so a subsequent write + restorePersistedDownloads cannot be overwritten by a late persistManifests.
+            let persistedBeforeWrite = try JSONDecoder().decode([StagedDownloadManifest].self, from: Data(contentsOf: paths.transfersURL))
+            #expect(persistedBeforeWrite.isEmpty, "round \(round): transfers.json must be empty as soon as hasActiveItems becomes false")
+
+            let keptTaskId = "download:keep-\(round)"
+            let keptPartsDir = paths.stagingDir.appendingPathComponent("\(Cloud189Protocol.sanitizeFileName(keptTaskId)).parts", isDirectory: true)
+            try FileManager.default.createDirectory(at: keptPartsDir, withIntermediateDirectories: true)
+            try Data("partial-\(round)".utf8).write(to: keptPartsDir.appendingPathComponent("00.part"))
+            let keptManifest = StagedDownloadManifest(
+                taskId: keptTaskId,
+                accountHash: paths.bucketHash,
+                trackId: "t-keep-\(round)",
+                fileName: "Keep.flac",
+                relativeExportSubpath: "Keep.flac",
+                totalSize: 1000,
+                partCount: 1,
+                state: "paused"
+            )
+            try JSONEncoder().encode([keptManifest]).write(to: paths.transfersURL, options: .atomic)
+            await engine.restorePersistedDownloads(for: accountId, accountStore: store)
+            #expect(
+                FileManager.default.fileExists(atPath: keptPartsDir.appendingPathComponent("00.part").path),
+                "round \(round): late persistManifests must not overwrite transfers.json and orphan keptPartsDir"
+            )
+            await engine.deleteTransfer(id: keptTaskId, accountStore: store)
+        }
+    }
+
+    @Test("Concurrent cancelAll during export completion never wipes persisted paused manifests")
+    func verifyCancelAllDuringExportCompletionPreservesPausedManifests() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-cancel-persist-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let store = try AccountScopedStore(rootDirectory: tempDir.appendingPathComponent("app-support", isDirectory: true))
+        let accountId = "cancel-persist-acct"
+        let paths = try await store.paths(for: accountId)
+        let exportDir = tempDir.appendingPathComponent("exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+
+        let cachedFileURL = tempDir.appendingPathComponent("cached.flac")
+        let cachedPayload = Data(repeating: 0x55, count: 16 * 1024)
+        try cachedPayload.write(to: cachedFileURL)
+
+        let pausedManifest = StagedDownloadManifest(
+            taskId: "download:paused-keep",
+            accountHash: paths.bucketHash,
+            trackId: "t-paused",
+            fileName: "Paused.flac",
+            relativeExportSubpath: "Paused.flac",
+            totalSize: 1024,
+            partCount: 1,
+            state: "paused"
+        )
+
+        // Create a dummy staging marker for the export task right after enqueue; runExportWorkflow
+        // deletes `<safeKey>.part` right AFTER passing `guard isActiveExportRun` and right BEFORE
+        // suspending on `await persistManifests(...)`. Meanwhile, keep AccountScopedStore busy with
+        // a heavy directory/export workload on a second account so `await accountStore.paths(for:)`
+        // deterministically suspends the completion task!
+        let busyBlob = Data(repeating: 0xAA, count: 4 * 1024 * 1024)
+        let busySrcURL = tempDir.appendingPathComponent("busy-src.bin")
+        try busyBlob.write(to: busySrcURL)
+        let busyExportDir = tempDir.appendingPathComponent("busy-exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: busyExportDir, withIntermediateDirectories: true)
+
+        let keepHammering = LockedBox(true)
+        let hammerTasks = (0..<4).map { workerIdx in
+            Task.detached {
+                var iter = 0
+                while keepHammering.withValue({ $0 }) {
+                    _ = try? await store.exportStagedParts(
+                        partURLs: [busySrcURL],
+                        expectedTotalBytes: UInt64(busyBlob.count),
+                        relativeSubpath: "busy-\(workerIdx)-\(iter % 2).bin",
+                        explicitDirectoryURL: busyExportDir,
+                        manifestBookmarkData: nil,
+                        consumeSingleStagedFile: false,
+                        for: "other-busy-acct"
+                    )
+                    iter += 1
+                }
+            }
+        }
+        defer {
+            keepHammering.withValue { $0 = false }
+            for t in hammerTasks { t.cancel() }
+        }
+
+        for round in 0..<10 {
+            let roundDir = exportDir.appendingPathComponent("round-\(round)", isDirectory: true)
+            try FileManager.default.createDirectory(at: roundDir, withIntermediateDirectories: true)
+            try JSONEncoder().encode([pausedManifest]).write(to: paths.transfersURL, options: .atomic)
+
+            let resolverGate = CoreAsyncGate()
+            let gatingEngine = TransferEngine(
+                semaphore: GlobalTransferSemaphore(maxPermits: 4),
+                fetcher: MockUpstreamFetcher { _, _ in
+                    (200, ["content-length": "0"], AsyncThrowingStream { $0.finish() })
+                },
+                cachedFileResolver: { _, _ in
+                    await resolverGate.enterAndWaitIfClosed()
+                    return cachedFileURL
+                },
+                urlResolver: { _ in URL(string: "https://media.example.invalid/unused.flac")! }
+            )
+            await gatingEngine.restorePersistedDownloads(for: accountId, accountStore: store)
+
+            let exportedId = try await gatingEngine.enqueueExportDownload(
+                accountId: accountId,
+                track: TrackSummary(id: "cached-\(round)", name: "Cached.flac", folderPath: "Album", sizeBytes: UInt64(cachedPayload.count)),
+                relativeExportSubpath: "Cached.flac",
+                parallelThreads: 1,
+                explicitDirectoryURL: roundDir,
+                accountStore: store
+            )
+            let safeKey = Cloud189Protocol.sanitizeFileName(exportedId)
+            let markerPartURL = paths.stagingDir.appendingPathComponent("\(safeKey).part")
+            try Data("marker".utf8).write(to: markerPartURL)
+            await resolverGate.open()
+
+            // Spin until runExportWorkflow removes markerPartURL (meaning it passed isActiveExportRun
+            // and reached manifest completion), then immediately fire logout cancelAll!
+            let waitDeadline = ContinuousClock.now + .seconds(5)
+            while FileManager.default.fileExists(atPath: markerPartURL.path) && ContinuousClock.now < waitDeadline {
+                await Task.yield()
+            }
+            await gatingEngine.cancelAll(forAccountId: accountId)
+            try await Task.sleep(for: .milliseconds(30))
+
+            let persisted = try JSONDecoder().decode([StagedDownloadManifest].self, from: Data(contentsOf: paths.transfersURL))
+            #expect(
+                persisted.contains(where: { $0.taskId == pausedManifest.taskId }),
+                "round \(round): logout cancelAll must never allow an in-flight persistManifests to wipe persisted paused manifests (got \(persisted.map(\.taskId)))"
+            )
+        }
+
+        // Also verify pauseTransfer & deleteTransfer flush transfers.json BEFORE hasActiveItems becomes false under contention.
+        for op in ["pause", "delete"] {
+            try JSONEncoder().encode([StagedDownloadManifest]()).write(to: paths.transfersURL, options: .atomic)
+            let holdGate = CoreAsyncGate()
+            let opEngine = TransferEngine(
+                semaphore: GlobalTransferSemaphore(maxPermits: 4),
+                fetcher: MockUpstreamFetcher { _, _ in
+                    await holdGate.enterAndWaitIfClosed()
+                    return (200, ["content-length": "0"], AsyncThrowingStream { $0.finish() })
+                },
+                urlResolver: { _ in URL(string: "https://media.example.invalid/hold.flac")! }
+            )
+            let taskId = try await opEngine.enqueueExportDownload(
+                accountId: accountId,
+                track: TrackSummary(id: "op-\(op)", name: "Hold.flac", folderPath: "Album", sizeBytes: 4096),
+                relativeExportSubpath: "Hold.flac",
+                parallelThreads: 1,
+                explicitDirectoryURL: exportDir,
+                accountStore: store
+            )
+            await holdGate.waitUntilEntered()
+            let opTask = Task {
+                if op == "pause" {
+                    await opEngine.pauseTransfer(id: taskId, accountStore: store)
+                } else {
+                    await opEngine.deleteTransfer(id: taskId, accountStore: store)
+                }
+            }
+            let opDeadline = ContinuousClock.now + .seconds(5)
+            while await opEngine.snapshot().hasActiveItems && ContinuousClock.now < opDeadline {
+                await Task.yield()
+            }
+            #expect(await opEngine.snapshot().hasActiveItems == false)
+            let persistedOnInactive = try? JSONDecoder().decode([StagedDownloadManifest].self, from: Data(contentsOf: paths.transfersURL))
+            await holdGate.open()
+            await opTask.value
+            await opEngine.cancelAll(forAccountId: accountId)
+            if op == "pause" {
+                #expect(persistedOnInactive?.first(where: { $0.taskId == taskId })?.state == "paused")
+            } else {
+                #expect(persistedOnInactive?.isEmpty == true)
+            }
+        }
+
+        keepHammering.withValue { $0 = false }
+        for t in hammerTasks {
+            await t.value
+        }
+    }
 }
 
 private extension Task where Success == Never, Failure == Never {

@@ -101,29 +101,85 @@ def resolve_network_security_config_paths(
         raise ValueError("missing aapt2 resources dump required to resolve android:networkSecurityConfig")
     with zipfile.ZipFile(apk_path) as package:
         names = set(package.namelist())
-    target_pattern = re.compile(rf"\bresource\s+{re.escape(manifest_res_id.lower())}\b")
-    resolved: list[str] = []
+
     lines = resources_text.splitlines()
-    for idx, line in enumerate(lines):
-        if target_pattern.search(line.lower()):
-            for sub in lines[idx + 1 :]:
-                sub_stripped = sub.lstrip()
-                if (
-                    sub_stripped.startswith("resource ")
-                    or sub_stripped.startswith("type ")
-                    or sub_stripped.startswith("Package ")
-                ):
-                    break
-                file_match = re.search(r"\(file\)\s+(res/[^\s]+\.xml)", sub)
-                if file_match:
-                    candidate = file_match.group(1)
-                    if candidate not in names:
-                        raise ValueError(
-                            f"android:networkSecurityConfig resource {manifest_res_id} points to missing APK entry {candidate}"
-                        )
-                    if candidate not in resolved:
-                        resolved.append(candidate)
-            break
+    blocks_by_id: dict[str, list[str]] = {}
+    id_by_symbolic_name: dict[str, str] = {}
+    current_id: str | None = None
+    resource_header_re = re.compile(r"^resource\s+(0x[0-9a-fA-F]+)(?:\s+([^\s]+))?")
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        lowered = stripped.lower()
+        if lowered.startswith(("type ", "package ", "binary apk")):
+            current_id = None
+            continue
+        header_match = resource_header_re.match(stripped)
+        if header_match:
+            current_id = header_match.group(1).lower()
+            blocks_by_id.setdefault(current_id, [])
+            sym_name = header_match.group(2)
+            if sym_name:
+                sym_lower = sym_name.lower()
+                id_by_symbolic_name[sym_lower] = current_id
+                if ":" in sym_lower:
+                    id_by_symbolic_name[sym_lower.split(":", 1)[1]] = current_id
+            continue
+        if current_id is not None:
+            blocks_by_id[current_id].append(stripped)
+
+    resolved: list[str] = []
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def resolve_id(res_id: str) -> None:
+        normalized = res_id.lower()
+        if normalized in visiting:
+            raise ValueError(
+                f"cyclic android:networkSecurityConfig resource alias involving {normalized}"
+            )
+        if normalized in visited:
+            return
+        entries = blocks_by_id.get(normalized)
+        if entries is None:
+            raise ValueError(
+                f"failed to resolve android:networkSecurityConfig resource {normalized} in APK resource table"
+            )
+        visiting.add(normalized)
+        for entry in entries:
+            file_match = re.search(r"\(file\)\s+([^\s]+)", entry)
+            if file_match:
+                candidate = file_match.group(1)
+                if candidate not in names:
+                    raise ValueError(
+                        f"android:networkSecurityConfig resource {normalized} points to missing APK entry {candidate}"
+                    )
+                if candidate not in resolved:
+                    resolved.append(candidate)
+                continue
+            hex_alias_match = re.search(r"@(0x[0-9a-fA-F]+)\b", entry)
+            if hex_alias_match:
+                resolve_id(hex_alias_match.group(1))
+                continue
+            sym_alias_match = re.search(r"@((?:[a-zA-Z0-9_.-]+:)?[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.$]+)", entry)
+            if sym_alias_match:
+                sym_target = sym_alias_match.group(1).lower()
+                target_id = id_by_symbolic_name.get(sym_target)
+                if not target_id:
+                    raise ValueError(
+                        f"failed to resolve android:networkSecurityConfig alias @{sym_target} from {normalized}"
+                    )
+                resolve_id(target_id)
+                continue
+            raise ValueError(
+                f"unsupported android:networkSecurityConfig resource entry for {normalized}: {entry!r}"
+            )
+        visiting.remove(normalized)
+        visited.add(normalized)
+
+    resolve_id(manifest_res_id)
     if not resolved:
         raise ValueError(
             f"failed to resolve android:networkSecurityConfig resource {manifest_res_id} in APK resource table"

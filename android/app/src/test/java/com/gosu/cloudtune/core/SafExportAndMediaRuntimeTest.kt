@@ -1125,4 +1125,373 @@ class SafExportAndMediaRuntimeTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun verifyColdResumeBootstrapGenerationIdleNonClobberBackwardClockAndFallbackLeakCleanup() = kotlinx.coroutines.runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-resumption-edge-test").toFile()
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val prefsName = "test_resumption_edge_prefs_${System.nanoTime()}"
+        val prefs = ctx.getSharedPreferences(prefsName, android.content.Context.MODE_PRIVATE)
+        try {
+            val secretAccount = "cold-resume@example.invalid"
+            val expectedHash = Cloud189Protocol.accountBucketHash(secretAccount)
+            val accountStore = com.gosu.cloudtune.data.AccountStore(tempRoot)
+            val track = TrackSummary(
+                id = "t-cold-1",
+                name = "ColdResume.flac",
+                folderPath = "Music",
+                sizeBytes = 4096L,
+                title = "Cold Track",
+                artist = "Cold Artist",
+                album = "Cold Album"
+            )
+            accountStore.saveLibrary(secretAccount, listOf(track))
+            val acctPaths = accountStore.paths(secretAccount)
+            val cm = CacheManager(acctPaths.cacheDir)
+            val cachedDest = cm.cacheFile(track.id, track.name)
+            cachedDest.parentFile?.mkdirs()
+            cachedDest.writeBytes(ByteArray(4096) { 0x31 })
+            cm.recordCompletedFile(track.id, cachedDest, 4096L, 64L * 1024L * 1024L)
+
+            prefs.edit()
+                .putString(CloudTuneAppRuntime.KEY_RESUME_ACCOUNT_HASH, expectedHash)
+                .putString(CloudTuneAppRuntime.KEY_RESUME_TRACK_ID, track.id)
+                .putLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, 54_000L)
+                .apply()
+
+            // 1) Cold resumption followed by bootstrap()->activateAccount() for the SAME account MUST preserve
+            //    playbackGeneration so live cold-resumed MediaItem events (seek/pause/teardown) are NOT dropped!
+            val coldRuntime = CloudTuneAppRuntime(
+                appContext = null,
+                accountStore = accountStore,
+                credentialStore = null,
+                limiter = GlobalTransferLimiter(4),
+                enableLiveLoops = true,
+                dispatcher = Dispatchers.Default,
+                ioDispatcher = Dispatchers.IO
+            )
+            coldRuntime.uiPrefs = prefs
+            coldRuntime.resumePersistIntervalMs = 5_000L
+            val clockMs = java.util.concurrent.atomic.AtomicLong(10_000L)
+            coldRuntime.resumeClockMs = { clockMs.get() }
+            try {
+                val snap = coldRuntime.preparePlaybackResumptionSnapshot(isForPlayback = true)
+                assertNotNull(snap)
+                val resumedItem = snap!!.mediaItems[0]
+                val genAtResume = coldRuntime.currentPlaybackGenerationForTest
+
+                val listeners = java.util.concurrent.CopyOnWriteArrayList<androidx.media3.common.Player.Listener>()
+                val fakePlaying = java.util.concurrent.atomic.AtomicBoolean(true)
+                val fakePosMs = java.util.concurrent.atomic.AtomicLong(54_000L)
+                val fakeState = java.util.concurrent.atomic.AtomicInteger(androidx.media3.common.Player.STATE_READY)
+                val fakeItemCount = java.util.concurrent.atomic.AtomicInteger(1)
+                val fakeItemRef = java.util.concurrent.atomic.AtomicReference<androidx.media3.common.MediaItem?>(resumedItem)
+
+                val rawPlayer = java.lang.reflect.Proxy.newProxyInstance(
+                    androidx.media3.common.Player::class.java.classLoader,
+                    arrayOf(androidx.media3.common.Player::class.java)
+                ) { _, method, args ->
+                    when (method.name) {
+                        "addListener" -> {
+                            (args?.get(0) as? androidx.media3.common.Player.Listener)?.let { listeners.add(it) }
+                            null
+                        }
+                        "removeListener" -> {
+                            (args?.get(0) as? androidx.media3.common.Player.Listener)?.let { listeners.remove(it) }
+                            null
+                        }
+                        "isPlaying" -> fakePlaying.get()
+                        "getPlayWhenReady" -> fakePlaying.get()
+                        "getCurrentPosition" -> fakePosMs.get()
+                        "getPlaybackState" -> fakeState.get()
+                        "getCurrentMediaItem" -> fakeItemRef.get()
+                        "getMediaItemCount" -> fakeItemCount.get()
+                        "hashCode" -> System.identityHashCode(listeners)
+                        "equals" -> false
+                        "toString" -> "FakeColdResumePlayer"
+                        else -> when (method.returnType) {
+                            Boolean::class.javaPrimitiveType -> false
+                            Int::class.javaPrimitiveType -> 0
+                            Long::class.javaPrimitiveType -> 0L
+                            Float::class.javaPrimitiveType -> 0f
+                            Double::class.javaPrimitiveType -> 0.0
+                            else -> null
+                        }
+                    }
+                } as androidx.media3.common.Player
+
+                coldRuntime.bindRawServicePlayer(rawPlayer)
+
+                // Simulate PlaybackService bootstrap() finishing and activating the same account
+                coldRuntime.activateAccount(secretAccount, "Cold User")
+                assertEquals(
+                    "activateAccount for same cold-resumed account must preserve playbackGeneration",
+                    genAtResume,
+                    coldRuntime.currentPlaybackGenerationForTest
+                )
+
+                // Seek & pause events on the original cold-resumed MediaItem must still be honored
+                val oldPos = androidx.media3.common.Player.PositionInfo(null, 0, resumedItem, null, 0, 54_000L, 54_000L, -1, -1)
+                val newPos = androidx.media3.common.Player.PositionInfo(null, 0, resumedItem, null, 0, 68_000L, 68_000L, -1, -1)
+                fakePosMs.set(68_000L)
+                listeners.forEach {
+                    it.onPositionDiscontinuity(oldPos, newPos, androidx.media3.common.Player.DISCONTINUITY_REASON_SEEK)
+                }
+                assertEquals(68_000L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+
+                // Backward clock jump must NOT stall non-forced resumption saves
+                clockMs.set(1_000L)
+                fakePosMs.set(79_000L)
+                listeners.forEach { it.onIsPlayingChanged(true) }
+                assertEquals(79_000L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+
+                // Pause persists 84_000L
+                fakePosMs.set(84_000L)
+                fakePlaying.set(false)
+                listeners.forEach { it.onIsPlayingChanged(false) }
+                assertEquals(84_000L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+
+                // 2) STATE_IDLE (0ms), STATE_ENDED (240_000ms), or stale MediaItem must NEVER clobber saved position on teardown!
+                fakeState.set(androidx.media3.common.Player.STATE_IDLE)
+                fakeItemCount.set(0)
+                fakePosMs.set(0L)
+                assertFalse(coldRuntime.persistActiveResumptionFromPlayer(rawPlayer, force = true))
+                assertEquals(84_000L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+
+                fakeState.set(androidx.media3.common.Player.STATE_ENDED)
+                fakeItemCount.set(1)
+                fakePosMs.set(240_000L)
+                assertFalse(coldRuntime.persistActiveResumptionFromPlayer(rawPlayer, force = true))
+                assertEquals(84_000L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+
+                val staleItem = androidx.media3.common.MediaItem.Builder()
+                    .setMediaId("other-track")
+                    .setUri("file:///tmp/other.flac")
+                    .build()
+                fakeState.set(androidx.media3.common.Player.STATE_READY)
+                fakeItemRef.set(staleItem)
+                fakePosMs.set(5_000L)
+                assertFalse(coldRuntime.persistActiveResumptionFromPlayer(rawPlayer, force = true))
+                assertEquals(84_000L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+
+                coldRuntime.unbindRawServicePlayer(rawPlayer)
+                assertEquals(84_000L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+            } finally {
+                coldRuntime.logout()
+                coldRuntime.streamServer?.close()
+                coldRuntime.networkMonitor.stop()
+            }
+
+            // 3) Real Robolectric PlaybackService.onCreate() + onDestroy() lifecycle using isolated runtime:
+            //    (a) STATE_IDLE destroy must NOT clobber saved position with 0ms
+            //    (b) STATE_READY real ExoPlayer seeked to a valid WAV position MUST flush that position on onDestroy()
+            val wavFile = File(acctPaths.cacheDir, "t-svc-wav.wav")
+            wavFile.parentFile?.mkdirs()
+            run {
+                // 3-second 8kHz 16-bit mono PCM WAV (48,000 bytes PCM) so real ExoPlayer reaches STATE_READY & seeks cleanly
+                val pcmBytes = 48_000
+                val wavBuf = java.nio.ByteBuffer.allocate(44 + pcmBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                wavBuf.put("RIFF".toByteArray(Charsets.US_ASCII))
+                wavBuf.putInt(36 + pcmBytes)
+                wavBuf.put("WAVE".toByteArray(Charsets.US_ASCII))
+                wavBuf.put("fmt ".toByteArray(Charsets.US_ASCII))
+                wavBuf.putInt(16)
+                wavBuf.putShort(1) // PCM
+                wavBuf.putShort(1) // mono
+                wavBuf.putInt(8000) // sample rate
+                wavBuf.putInt(16000) // byte rate
+                wavBuf.putShort(2) // block align
+                wavBuf.putShort(16) // bits per sample
+                wavBuf.put("data".toByteArray(Charsets.US_ASCII))
+                wavBuf.putInt(pcmBytes)
+                wavFile.writeBytes(wavBuf.array())
+            }
+            val svcTrack = TrackSummary("t-svc-wav", "ServiceDestroy.wav", "Music", wavFile.length())
+            cm.recordCompletedFile(svcTrack.id, wavFile, wavFile.length(), 64L * 1024L * 1024L)
+            accountStore.saveLibrary(secretAccount, listOf(track, svcTrack))
+
+            prefs.edit()
+                .putString(CloudTuneAppRuntime.KEY_RESUME_ACCOUNT_HASH, expectedHash)
+                .putString(CloudTuneAppRuntime.KEY_RESUME_TRACK_ID, svcTrack.id)
+                .putLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, 84_000L)
+                .apply()
+
+            val svcRuntime = CloudTuneAppRuntime(
+                appContext = null,
+                accountStore = accountStore,
+                credentialStore = null,
+                limiter = GlobalTransferLimiter(4),
+                enableLiveLoops = false,
+                dispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.IO
+            )
+            svcRuntime.uiPrefs = prefs
+            CloudTuneAppRuntime.setSharedInstanceForTest(svcRuntime)
+            try {
+                // (a) Destroy while ExoPlayer is STATE_IDLE must NOT clobber 84_000L with 0L
+                svcRuntime.activateAccount(secretAccount, "Service User")
+                svcRuntime.activeTrack = svcTrack
+                svcRuntime.currentTrackId = svcTrack.id
+                val idleSvc = Robolectric.buildService(com.gosu.cloudtune.media.PlaybackService::class.java).create()
+                idleSvc.destroy()
+                assertEquals(
+                    "PlaybackService.onDestroy() while ExoPlayer is STATE_IDLE must not clobber saved position with 0ms",
+                    84_000L,
+                    prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L)
+                )
+
+                // (b) Destroy while real ExoPlayer is STATE_READY at 1_500ms MUST flush 1_500ms on onDestroy()
+                val readySvc = Robolectric.buildService(com.gosu.cloudtune.media.PlaybackService::class.java).create()
+                val svcPlayer = readySvc.get().activePlayerForTest
+                assertNotNull("PlaybackService must initialize ExoPlayer on create", svcPlayer)
+                val extras = android.os.Bundle().apply {
+                    putInt(CloudTuneAppRuntime.EXTRA_PLAYBACK_GENERATION, svcRuntime.currentPlaybackGenerationForTest)
+                }
+                val wavItem = androidx.media3.common.MediaItem.Builder()
+                    .setMediaId(svcTrack.id)
+                    .setUri(android.net.Uri.fromFile(wavFile))
+                    .setMediaMetadata(
+                        androidx.media3.common.MediaMetadata.Builder()
+                            .setTitle("ServiceDestroy")
+                            .setExtras(extras)
+                            .build()
+                    )
+                    .build()
+                svcPlayer!!.setMediaItem(wavItem, 1_500L)
+                svcPlayer.prepare()
+                val mainShadow = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+                val playbackShadow = org.robolectric.Shadows.shadowOf(svcPlayer.playbackLooper)
+                val readyDeadline = System.nanoTime() + 5_000_000_000L
+                while (svcPlayer.playbackState != androidx.media3.common.Player.STATE_READY && System.nanoTime() < readyDeadline) {
+                    mainShadow.idleFor(Duration.ofMillis(50))
+                    playbackShadow.idle()
+                    Thread.sleep(10L)
+                }
+                val trackSummary = svcPlayer.currentTracks.groups.joinToString { g ->
+                    "type=${g.type},supported=${g.isSupported},selected=${g.isSelected},fmt=${g.getTrackFormat(0).sampleMimeType}/${g.getTrackFormat(0).sampleRate}/${g.getTrackFormat(0).channelCount}"
+                }
+                assertEquals(
+                    "ExoPlayer failed to reach STATE_READY (state=${svcPlayer.playbackState}, err=${svcPlayer.playerError}, dur=${svcPlayer.duration}, buf=${svcPlayer.bufferedPosition}, totalBuf=${svcPlayer.totalBufferedDuration}, pos=${svcPlayer.currentPosition}, loading=${svcPlayer.isLoading}, suppress=${svcPlayer.playbackSuppressionReason}, tracks=[$trackSummary])",
+                    androidx.media3.common.Player.STATE_READY,
+                    svcPlayer.playbackState
+                )
+                // Verify onTaskRemoved flushes position immediately even before destroy (84_000L -> 1_500L)
+                readySvc.get().onTaskRemoved(null)
+                assertEquals(1_500L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+                // Seek to 2_100ms, let ExoPlayer settle back to STATE_READY, roll persisted checkpoint back to 1_234L,
+                // then destroy() — PlaybackService.onDestroy() MUST flush 2_100ms (1_234L -> 2_100L)
+                svcPlayer.seekTo(2_100L)
+                val seekDeadline = System.nanoTime() + 5_000_000_000L
+                while (
+                    (svcPlayer.playbackState != androidx.media3.common.Player.STATE_READY || svcPlayer.currentPosition < 2_000L) &&
+                    System.nanoTime() < seekDeadline
+                ) {
+                    mainShadow.idleFor(Duration.ofMillis(50))
+                    playbackShadow.idle()
+                    Thread.sleep(10L)
+                }
+                assertEquals(androidx.media3.common.Player.STATE_READY, svcPlayer.playbackState)
+                svcRuntime.persistActiveResumptionPosition(positionMs = 1_234L, force = true)
+                assertEquals(1_234L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+                readySvc.destroy()
+                assertEquals(
+                    "PlaybackService.onDestroy() must flush active STATE_READY ExoPlayer position to SharedPreferences",
+                    2_100L,
+                    prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L)
+                )
+            } finally {
+                CloudTuneAppRuntime.setSharedInstanceForTest(null)
+                svcRuntime.logout()
+                svcRuntime.streamServer?.close()
+                svcRuntime.networkMonitor.stop()
+            }
+
+            // 4) DOWNLOAD_FIRST -> FallbackToStreamProxyOnce where follow-up resolveDownloadUrl FAILS before
+            //    registerInProcessSource MUST still release the preserved shared MediaCacheSession!
+            val fallbackTrack = TrackSummary("t-fb-leak", "FallbackFail.flac", "Music", 512_000L)
+            val dlUrlCalls = java.util.concurrent.atomic.AtomicInteger(0)
+            java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1")).use { failServer ->
+                val failPort = failServer.localPort
+                val stopFailServer = java.util.concurrent.atomic.AtomicBoolean(false)
+                val acceptThread = Thread {
+                    while (!stopFailServer.get() && !failServer.isClosed) {
+                        val sock = runCatching { failServer.accept() }.getOrNull() ?: break
+                        try {
+                            val reader = sock.getInputStream().bufferedReader(Charsets.US_ASCII)
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                            }
+                            // Return HTTP 503 so ensureFullyCached fails with a download-phase transient error -> FallbackToStreamProxyOnce
+                            val hdr = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            sock.getOutputStream().write(hdr.toByteArray(Charsets.US_ASCII))
+                            sock.getOutputStream().flush()
+                        } catch (_: Throwable) {
+                        } finally {
+                            runCatching { sock.close() }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+
+                val fbTransport = ScriptedHttpTransport { url, _, _, _, _ ->
+                    when {
+                        url.contains("getSessionForPC.action") ->
+                            CloudHttpResponse(200, emptyMap(), """{"res_code":0,"loginName":"$secretAccount","sessionKey":"sk","sessionSecret":"ss"}""".toByteArray())
+                        url.contains("getFileDownloadUrl.action") -> {
+                            val call = dlUrlCalls.incrementAndGet()
+                            if (call == 1) {
+                                CloudHttpResponse(200, emptyMap(), """{"res_code":0,"fileDownloadUrl":"http://127.0.0.1:$failPort/fb.flac"}""".toByteArray())
+                            } else {
+                                // Second call (inside FallbackToStreamProxyOnce forceStreamProxy=true retry) fails before registerInProcessSource
+                                CloudHttpResponse(500, emptyMap(), """{"res_code":-1,"res_message":"upstream boom"}""".toByteArray())
+                            }
+                        }
+                        else -> CloudHttpResponse(200, emptyMap(), "{}".toByteArray())
+                    }
+                }
+                val fbClient = Cloud189Client(fbTransport)
+                fbClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=fb")
+                val fbRuntime = CloudTuneAppRuntime(
+                    appContext = null,
+                    cloudClient = fbClient,
+                    accountStore = accountStore,
+                    credentialStore = null,
+                    limiter = GlobalTransferLimiter(4),
+                    enableLiveLoops = true,
+                    dispatcher = Dispatchers.Default,
+                    ioDispatcher = Dispatchers.IO
+                )
+                try {
+                    fbRuntime.activateAccount(secretAccount, "Fallback User")
+                    fbRuntime.playTrack(fallbackTrack, modeOverride = PlaybackMode.DOWNLOAD_FIRST)
+                    val fbDeadline = System.nanoTime() + 10_000_000_000L
+                    while ((dlUrlCalls.get() < 2 || fbRuntime.loadingTrackId != null) && System.nanoTime() < fbDeadline) {
+                        kotlinx.coroutines.delay(20L)
+                    }
+                    assertTrue("FallbackToStreamProxyOnce retry must have invoked resolveDownloadUrl a second time", dlUrlCalls.get() >= 2)
+                    val srv = fbRuntime.streamServer
+                    assertNotNull(srv)
+                    val releaseDeadline = System.nanoTime() + 5_000_000_000L
+                    while (srv!!.hasActiveOrWarmSession(expectedHash, fallbackTrack.id) && System.nanoTime() < releaseDeadline) {
+                        kotlinx.coroutines.delay(20L)
+                    }
+                    srv.awaitPendingSessionFinalizerForTest(expectedHash, fallbackTrack.id)
+                    assertFalse(
+                        "Preserved shared MediaCacheSession must be released when FallbackToStreamProxyOnce retry fails before registerInProcessSource",
+                        srv.hasActiveOrWarmSession(expectedHash, fallbackTrack.id)
+                    )
+                } finally {
+                    stopFailServer.set(true)
+                    runCatching { failServer.close() }
+                    acceptThread.join(1_000L)
+                    fbRuntime.logout()
+                    fbRuntime.streamServer?.close()
+                    fbRuntime.networkMonitor.stop()
+                }
+            }
+        } finally {
+            prefs.edit().clear().apply()
+            tempRoot.deleteRecursively()
+        }
+    }
 }

@@ -163,7 +163,11 @@ package final class SingleFlightCoalescer<Key: Hashable & Sendable, Value: Senda
     private let lock = NSLock()
     private var flights: [Key: Flight] = [:]
 #if DEBUG
-    package var beforeRegisterHookForTest: (@Sendable () -> Void)?
+    private var _beforeRegisterHookForTest: (@Sendable () -> Void)?
+    package var beforeRegisterHookForTest: (@Sendable () -> Void)? {
+        get { lock.withLock { _beforeRegisterHookForTest } }
+        set { lock.withLock { _beforeRegisterHookForTest = newValue } }
+    }
 #endif
 
     package init() {}
@@ -178,7 +182,8 @@ package final class SingleFlightCoalescer<Key: Hashable & Sendable, Value: Senda
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Value, Error>) in
 #if DEBUG
-                beforeRegisterHookForTest?()
+                let hook = lock.withLock { _beforeRegisterHookForTest }
+                hook?()
 #endif
                 let outcome: RegistrationOutcome = lock.withLock {
                     if waiterState.cancelled || Task.isCancelled {

@@ -281,6 +281,88 @@ class VerifierSuiteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "failed to resolve"):
             verify_android_apk(apk_decoy_nsc, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=False)
 
+        # Multi-config resource table: benign default () plus permissive (v24) must be caught
+        apk_multiconfig = self._build_zip(".apk", {
+            "classes.dex": b"dex\n039\x00clean-bytecode",
+            "lib/arm64-v8a/libandroidx.graphics.path.so": make_elf64_so(0x4000),
+            "res/xml/network_security_config.xml": b"benign",
+            "res/xml-v24/network_security_config.xml": b"evil",
+        })
+        resources_by_apk[apk_multiconfig] = (
+            "  resource 0x7f0e0001 xml/network_security_config\n"
+            "    () (file) res/xml/network_security_config.xml type=XML\n"
+            "    (v24) (file) res/xml-v24/network_security_config.xml type=XML\n"
+        )
+        manifest_override[apk_multiconfig] = good_xmltree
+
+        # Resource aliases (hex @0x... and symbolic @xml/...), extensionless obfuscated paths, cycles, and unsupported entries
+        apk_alias_and_extless = self._build_zip(".apk", {
+            "classes.dex": b"dex\n039\x00clean-bytecode",
+            "lib/arm64-v8a/libandroidx.graphics.path.so": make_elf64_so(0x4000),
+            "res/xml/network_security_config.xml": b"benign",
+            "res/xml/real_evil_nsc.xml": b"evil",
+            "res/8G": b"extensionless-good",
+        })
+
+        def extended_runner(tool: Path, *args: object) -> str:
+            if Path(tool).name == "aapt2" and len(args) >= 3 and args[0] == "dump" and args[1] == "xmltree" and "--file" in args:
+                file_arg = str(args[args.index("--file") + 1])
+                if file_arg == "res/xml-v24/network_security_config.xml":
+                    return evil_nsc_xmltree
+                if file_arg == "res/8G":
+                    return good_nsc_xmltree
+            return fake_runner(tool, *args)
+
+        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
+            verify_android_apk(apk_multiconfig, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
+
+        # Hex alias under (v28) pointing to permissive XML must NOT be silently ignored
+        resources_by_apk[apk_alias_and_extless] = (
+            "  resource 0x7f0e0001 xml/network_security_config\n"
+            "    () (file) res/xml/network_security_config.xml type=XML\n"
+            "    (v28) @0x7f0e0002\n"
+            "  resource 0x7f0e0002 xml/real_evil_nsc\n"
+            "    () (file) res/xml/real_evil_nsc.xml type=XML\n"
+        )
+        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
+            verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
+
+        # Symbolic alias @xml/real_evil_nsc must be resolved and caught
+        resources_by_apk[apk_alias_and_extless] = (
+            "  resource 0x7f0e0001 xml/network_security_config\n"
+            "    () @xml/real_evil_nsc\n"
+            "  resource 0x7f0e0002 com.gosu.cloudtune:xml/real_evil_nsc\n"
+            "    () (file) res/xml/real_evil_nsc.xml type=XML\n"
+        )
+        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
+            verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
+
+        # Cyclic resource alias must fail closed
+        resources_by_apk[apk_alias_and_extless] = (
+            "  resource 0x7f0e0001 xml/a\n"
+            "    () @0x7f0e0002\n"
+            "  resource 0x7f0e0002 xml/b\n"
+            "    () @0x7f0e0001\n"
+        )
+        with self.assertRaisesRegex(ValueError, "cyclic"):
+            verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
+
+        # Unsupported non-file entry under matched resource must fail closed
+        resources_by_apk[apk_alias_and_extless] = (
+            "  resource 0x7f0e0001 xml/network_security_config\n"
+            "    () (file) res/xml/network_security_config.xml type=XML\n"
+            "    (v28) (null)\n"
+        )
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
+
+        # Extensionless obfuscated resource path res/8G resolves and validates
+        resources_by_apk[apk_alias_and_extless] = (
+            "  resource 0x7f0e0001 xml/network_security_config\n"
+            "    () (file) res/8G type=XML\n"
+        )
+        verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
+
     def _write_temp_file(self, suffix: str, content: bytes) -> Path:
         tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
         tmp.write(content)

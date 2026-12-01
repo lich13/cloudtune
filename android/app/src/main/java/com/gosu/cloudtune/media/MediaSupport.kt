@@ -1601,6 +1601,7 @@ class CloudTuneLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
     private var exoPlayer: ExoPlayer? = null
+    internal val activePlayerForTest: ExoPlayer? get() = exoPlayer
     private var boundRuntime: CloudTuneAppRuntime? = null
     private var mediaSession: MediaSession? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -1748,6 +1749,7 @@ class PlaybackService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        boundRuntime?.persistActiveResumptionFromPlayer(exoPlayer, force = true)
         val player = mediaSession?.player
         val runtimeActive = boundRuntime?.hasActiveOrRecoveringPlayback() == true
         val playerActive = player != null &&
@@ -1761,8 +1763,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         val rawPlayer = exoPlayer
-        val finalPosMs = rawPlayer?.let { runCatching { it.currentPosition }.getOrNull() }
-        boundRuntime?.persistActiveResumptionPosition(positionMs = finalPosMs, force = true)
+        boundRuntime?.persistActiveResumptionFromPlayer(rawPlayer, force = true)
         boundRuntime?.unbindRawServicePlayer(rawPlayer)
         boundRuntime = null
         PlaybackSessionBridge.onQueueAvailabilityChanged = null

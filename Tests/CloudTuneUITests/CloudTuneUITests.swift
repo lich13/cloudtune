@@ -3100,22 +3100,24 @@ struct CloudTuneUITests {
             // Login authStage real NSThemeFrame — top bar must blend seamlessly with canvas (no opaque gray titlebar)
             let authVM = CloudTuneViewModel.fixture(scene: .authIdle, fixture: fixture)
             authVM.appearancePreference = isDark ? .dark : .light
-            let authWin = MacWindowChrome.makeMainWindow(viewModel: authVM, size: NSSize(width: 1200, height: 760))
+            let authWin = MacWindowChrome.makeMainWindow(viewModel: authVM, size: NSSize(width: 960, height: 640))
             authWin.makeKeyAndOrderFront(nil)
             defer { authWin.orderOut(nil) }
             #expect(
                 waitUntil(timeout: 2.0, layout: authWin) {
-                    (authWin.contentView?.bounds.width ?? 0) >= 1199 && hasMountedAuthStage(in: authWin, for: authVM)
+                    (authWin.contentView?.bounds.width ?? 0) >= MacWindowChrome.mainWindowMinSize.width - 1
+                        && hasMountedAuthStage(in: authWin, for: authVM)
                 },
-                "\(folder) standalone authWin must mount authStage at 1200pt width"
+                "\(folder) standalone authWin must mount authStage within visible display bounds (width=\(authWin.contentView?.bounds.width ?? 0))"
             )
             RunLoop.main.run(until: Date().addingTimeInterval(0.06))
             let authCap = try SnapshotRenderer.captureWindowFramePNG(authWin)
             if shouldWriteDisk {
                 try authCap.pngData.write(to: outRoot.appendingPathComponent("\(folder)/15-auth-window-frame.png"), options: .atomic)
             }
-            let authTop = try SnapshotRenderer.analyzePNGRegion(authCap.pngData, pointRect: CGRect(x: 160, y: 6, width: 600, height: 18), scaleFactor: authCap.backingScaleFactor)
-            let authBelow = try SnapshotRenderer.analyzePNGRegion(authCap.pngData, pointRect: CGRect(x: 160, y: 44, width: 600, height: 18), scaleFactor: authCap.backingScaleFactor)
+            let authSampleWidth = max(200, authCap.frameSizePoints.width - 240)
+            let authTop = try SnapshotRenderer.analyzePNGRegion(authCap.pngData, pointRect: CGRect(x: 160, y: 6, width: authSampleWidth, height: 18), scaleFactor: authCap.backingScaleFactor)
+            let authBelow = try SnapshotRenderer.analyzePNGRegion(authCap.pngData, pointRect: CGRect(x: 160, y: 44, width: authSampleWidth, height: 18), scaleFactor: authCap.backingScaleFactor)
             #expect(abs(authTop.meanLuminance - authBelow.meanLuminance) < 0.04, "\(folder) authStage top titlebar must match canvas seamlessly")
         }
 

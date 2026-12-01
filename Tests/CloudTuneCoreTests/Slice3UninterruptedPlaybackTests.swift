@@ -345,18 +345,21 @@ struct Slice3UninterruptedPlaybackTests {
         }
         defer { hangingUpstream.close() }
 
+        let isolatedPool = UpstreamSessionPool(shardCount: 1)
+        defer { isolatedPool.invalidateAndCancel() }
+
         let monitor = NetworkPathMonitor()
         let epochEvents = LockedBox<[(Bool, UInt64, Bool)]>([])
         _ = monitor.addListener { snap, advanced in
             epochEvents.withValue { $0.append((snap.isOnline, snap.networkEpoch, advanced)) }
             if advanced {
-                _ = URLSessionUpstreamStreamFetcher.onNetworkEpochAdvanced(snap.networkEpoch)
+                _ = isolatedPool.onNetworkEpochAdvanced(snap.networkEpoch)
             }
         }
         monitor.simulatePathChangeForTest(isOnline: true, interfaceKey: "wifi")
         let initialEpoch = monitor.networkEpoch
 
-        let fetcher = URLSessionUpstreamStreamFetcher()
+        let fetcher = URLSessionUpstreamStreamFetcher(pool: isolatedPool)
         let targetURL = URL(string: "http://127.0.0.1:\(hangingUpstream.port)/slow.flac")!
         let start = ContinuousClock.now
         let fetchTask = Task {

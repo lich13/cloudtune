@@ -392,7 +392,7 @@ private final class UpstreamStreamLifetimeBox: @unchecked Sendable {
 
 private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let shardIndex: Int
-    private unowned let pool: UpstreamSessionPool
+    private weak var pool: UpstreamSessionPool?
     private let lock = NSLock()
     private var contextsByTaskID: [Int: UpstreamTaskContext] = [:]
     private var _session: URLSession?
@@ -447,7 +447,7 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
             let ctx = UpstreamTaskContext(
                 task: dataTask,
                 originalURL: normalizedInitial,
-                networkEpoch: pool.currentNetworkEpoch(),
+                networkEpoch: pool?.currentNetworkEpoch() ?? 1,
                 highWaterMarkBytes: highWaterMarkBytes,
                 lowWaterMarkBytes: lowWaterMarkBytes
             )
@@ -511,6 +511,20 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         return staleContexts.count
     }
 
+    func invalidateAndCancel() {
+        let (activeContexts, activeSession) = lock.withLock { () -> ([UpstreamTaskContext], URLSession?) in
+            let all = Array(contextsByTaskID.values)
+            contextsByTaskID.removeAll()
+            let s = _session
+            _session = nil
+            return (all, s)
+        }
+        for ctx in activeContexts {
+            ctx.cancel()
+        }
+        activeSession?.invalidateAndCancel()
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -566,7 +580,7 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         task: URLSessionTask,
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
-        pool.recordMetrics(metrics)
+        pool?.recordMetrics(metrics)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -575,8 +589,8 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
     }
 }
 
-private final class UpstreamSessionPool: @unchecked Sendable {
-    static let shared = UpstreamSessionPool(shardCount: 4)
+package final class UpstreamSessionPool: @unchecked Sendable {
+    package static let shared = UpstreamSessionPool(shardCount: 4)
 
     private let lock = NSLock()
     private var nextShardCursor: UInt64 = 0
@@ -585,7 +599,7 @@ private final class UpstreamSessionPool: @unchecked Sendable {
     private var freshConnections: Int = 0
     private var shards: [UpstreamSessionShard] = []
 
-    init(shardCount: Int) {
+    package init(shardCount: Int) {
         let count = max(1, shardCount)
         self.shards = (0..<count).map { idx in
             UpstreamSessionShard(shardIndex: idx, pool: self)
@@ -597,7 +611,7 @@ private final class UpstreamSessionPool: @unchecked Sendable {
     }
 
     @discardableResult
-    func onNetworkEpochAdvanced(_ newEpoch: UInt64) -> Int {
+    package func onNetworkEpochAdvanced(_ newEpoch: UInt64) -> Int {
         let effectiveEpoch: UInt64 = lock.withLock {
             if newEpoch > activeNetworkEpoch {
                 activeNetworkEpoch = newEpoch
@@ -611,7 +625,13 @@ private final class UpstreamSessionPool: @unchecked Sendable {
         return cancelled
     }
 
-    func selectShard(for url: URL? = nil) -> UpstreamSessionShard {
+    package func invalidateAndCancel() {
+        for shard in shards {
+            shard.invalidateAndCancel()
+        }
+    }
+
+    fileprivate func selectShard(for url: URL? = nil) -> UpstreamSessionShard {
         if let host = url?.host?.lowercased(), !host.isEmpty {
             let port = url?.port ?? (url?.scheme?.lowercased() == "http" ? 80 : 443)
             // Deterministic FNV-1a host-affinity hash so requests to the same CDN edge share HTTP/2 & TLS sessions
@@ -661,13 +681,16 @@ private final class UpstreamSessionPool: @unchecked Sendable {
 package struct URLSessionUpstreamStreamFetcher: UpstreamStreamFetcher {
     package let highWaterMarkBytes: Int
     package let lowWaterMarkBytes: Int
+    private let pool: UpstreamSessionPool
 
     package init(
         highWaterMarkBytes: Int = 512 * 1024,
-        lowWaterMarkBytes: Int = 128 * 1024
+        lowWaterMarkBytes: Int = 128 * 1024,
+        pool: UpstreamSessionPool = .shared
     ) {
         self.highWaterMarkBytes = highWaterMarkBytes
         self.lowWaterMarkBytes = lowWaterMarkBytes
+        self.pool = pool
     }
 
     package static func connectionMetricsSnapshot() -> UpstreamConnectionMetricsSnapshot {
@@ -680,7 +703,7 @@ package struct URLSessionUpstreamStreamFetcher: UpstreamStreamFetcher {
     }
 
     package func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
-        try await UpstreamSessionPool.shared.selectShard(for: url).openUpstream(
+        try await pool.selectShard(for: url).openUpstream(
             url: url,
             rangeHeader: rangeHeader,
             highWaterMarkBytes: highWaterMarkBytes,

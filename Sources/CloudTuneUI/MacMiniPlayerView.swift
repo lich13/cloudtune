@@ -565,6 +565,7 @@ package struct MacMiniPlayerView: View {
 
 package struct MacMenuBarPopoverView: View {
     @Bindable package var viewModel: CloudTuneViewModel
+    package let usesOpaqueBackground: Bool
     package let onToggleMiniPlayer: () -> Void
     package let onOpenFullScreenPlayer: () -> Void
     package let onShowMainWindow: () -> Void
@@ -575,6 +576,7 @@ package struct MacMenuBarPopoverView: View {
 
     package init(
         viewModel: CloudTuneViewModel,
+        usesOpaqueBackground: Bool = false,
         onToggleMiniPlayer: @escaping () -> Void = {},
         onOpenFullScreenPlayer: @escaping () -> Void = {},
         onShowMainWindow: @escaping () -> Void = {},
@@ -582,6 +584,7 @@ package struct MacMenuBarPopoverView: View {
         onQuitApp: @escaping () -> Void = {}
     ) {
         self.viewModel = viewModel
+        self.usesOpaqueBackground = usesOpaqueBackground
         self.onToggleMiniPlayer = onToggleMiniPlayer
         self.onOpenFullScreenPlayer = onOpenFullScreenPlayer
         self.onShowMainWindow = onShowMainWindow
@@ -766,8 +769,12 @@ package struct MacMenuBarPopoverView: View {
             }
         }
         .padding(12)
-        .frame(width: 316)
-        .background(palette.surfacePrimary)
+        .frame(width: MacWindowChrome.menuBarPopoverWidth)
+        .background {
+            if usesOpaqueBackground {
+                palette.surfacePrimary
+            }
+        }
         .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
     }
 

@@ -189,6 +189,7 @@ package struct MacWorkspaceView: View {
     @Bindable package var viewModel: CloudTuneViewModel
     @Environment(\.colorScheme) private var colorScheme
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var rememberedSidebarWidth: CGFloat = 224
     @State private var selectedTrackIDs: Set<TrackSummary.ID> = []
     @State private var expandedAlbumID: String?
     @State private var sortOrder: [KeyPathComparator<TrackSummary>] = [
@@ -197,6 +198,8 @@ package struct MacWorkspaceView: View {
     @State private var sortCache = MacLibrarySortCache()
     @State private var scrollToTrackTrigger: Int = 0
     @State private var pendingScrollTrackId: TrackSummary.ID?
+    @State private var musicTableScrollStore = MacTableScrollPositionStore()
+    @State private var pendingSearchFocus: Bool = false
     @FocusState private var isSearchFocused: Bool
 
     package init(viewModel: CloudTuneViewModel) {
@@ -226,11 +229,16 @@ package struct MacWorkspaceView: View {
     package var body: some View {
         let palette = CloudTunePalette(isDark: isDark)
         ZStack {
-            palette.canvasBackground
+            (viewModel.isAuthenticated && viewModel.isShowingFullScreenPlayer
+                ? Color.black
+                : palette.canvasBackground)
                 .ignoresSafeArea()
 
             if !viewModel.isAuthenticated {
                 authStage(palette: palette)
+            } else if viewModel.isShowingFullScreenPlayer {
+                MacFullScreenPlayerView(viewModel: viewModel)
+                    .transition(.opacity)
             } else {
                 authenticatedWorkbench(palette: palette)
             }
@@ -264,13 +272,47 @@ package struct MacWorkspaceView: View {
                     .shadow(color: Color.black.opacity(isDark ? 0.45 : 0.16), radius: 28, x: 0, y: 12)
                 }
             }
-
-            if viewModel.isAuthenticated && viewModel.isShowingFullScreenPlayer {
-                MacFullScreenPlayerView(viewModel: viewModel)
-                    .transition(.opacity)
+        }
+        .preferredColorScheme(
+            MacWindowChrome.effectiveMainWindowColorScheme(
+                isAuthenticated: viewModel.isAuthenticated,
+                isShowingFullScreenPlayer: viewModel.isShowingFullScreenPlayer,
+                preference: viewModel.appearancePreference
+            )
+        )
+        .onChange(of: viewModel.isAuthenticated) { _, isAuthenticated in
+            if !isAuthenticated {
+                musicTableScrollStore.reset()
+                pendingScrollTrackId = nil
+                selectedTrackIDs.removeAll()
             }
         }
-        .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
+        .onChange(of: viewModel.isShowingFullScreenPlayer) { wasFullScreen, isFullScreen in
+            if !wasFullScreen && isFullScreen {
+                if viewModel.activeModule == .music
+                    && viewModel.libraryViewMode == .list
+                    && !viewModel.isShowingAlbumStage {
+                    musicTableScrollStore.prepareForUnmountAndRestore()
+                } else {
+                    musicTableScrollStore.cancelPendingRestore()
+                }
+            }
+        }
+        .onChange(of: viewModel.activeModule) { _, nextModule in
+            if !viewModel.isShowingFullScreenPlayer && nextModule != .music {
+                musicTableScrollStore.cancelPendingRestore()
+            }
+        }
+        .onChange(of: viewModel.libraryViewMode) { _, nextMode in
+            if !viewModel.isShowingFullScreenPlayer && nextMode != .list {
+                musicTableScrollStore.cancelPendingRestore()
+            }
+        }
+        .onChange(of: viewModel.isShowingAlbumStage) { _, showingStage in
+            if !viewModel.isShowingFullScreenPlayer && showingStage {
+                musicTableScrollStore.cancelPendingRestore()
+            }
+        }
         .onExitCommand {
             if viewModel.isShowingFullScreenPlayer {
                 viewModel.isShowingFullScreenPlayer = false
@@ -278,12 +320,13 @@ package struct MacWorkspaceView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .cloudTuneFocusSearch)) { _ in
             if viewModel.isAuthenticated {
-                let needsModuleSwitch = viewModel.activeModule != .music
+                let needsWorkbenchMount = (viewModel.activeModule != .music) || viewModel.isShowingFullScreenPlayer
                 viewModel.isShowingFullScreenPlayer = false
                 viewModel.isShowingAlbumStage = false
                 viewModel.activeModule = .music
                 isSearchFocused = true
-                if needsModuleSwitch {
+                if needsWorkbenchMount {
+                    pendingSearchFocus = true
                     Task { @MainActor in
                         isSearchFocused = true
                     }
@@ -292,6 +335,7 @@ package struct MacWorkspaceView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .cloudTuneLocateCurrentTrack)) { _ in
             guard viewModel.isAuthenticated, let curId = viewModel.currentTrackId else { return }
+            let wasFullScreen = viewModel.isShowingFullScreenPlayer
             viewModel.isShowingFullScreenPlayer = false
             viewModel.isShowingAlbumStage = false
             viewModel.activeModule = .music
@@ -300,11 +344,18 @@ package struct MacWorkspaceView: View {
                 viewModel.searchQuery = ""
             }
             selectedTrackIDs = [curId]
+            musicTableScrollStore.cancelPendingRestore()
             pendingScrollTrackId = curId
             scrollToTrackTrigger &+= 1
+            if wasFullScreen {
+                Task { @MainActor in
+                    scrollToTrackTrigger &+= 1
+                }
+            }
         }
         .sheet(isPresented: $viewModel.isShowingWebLoginSheet) {
             TianyiWebLoginSheet(viewModel: viewModel)
+                .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
         }
         .sheet(isPresented: Binding(
             get: { viewModel.activeVideoURL != nil },
@@ -333,6 +384,7 @@ package struct MacWorkspaceView: View {
                     }
                 )
                 .id(videoURL)
+                .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
             }
         }
         .sheet(item: $viewModel.pendingExternalVideoChoice) { choice in
@@ -357,6 +409,7 @@ package struct MacWorkspaceView: View {
                     viewModel.pendingExternalVideoChoice = nil
                 }
             )
+            .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
         }
     }
 
@@ -464,7 +517,7 @@ package struct MacWorkspaceView: View {
         VStack(spacing: 0) {
             NavigationSplitView(columnVisibility: $columnVisibility) {
                 sidebarPane(palette: palette)
-                    .navigationSplitViewColumnWidth(min: 205, ideal: 224, max: 256)
+                    .navigationSplitViewColumnWidth(min: 205, ideal: rememberedSidebarWidth, max: 256)
             } detail: {
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
@@ -622,131 +675,241 @@ package struct MacWorkspaceView: View {
         .frame(maxHeight: .infinity)
         .background(.ultraThinMaterial)
         .background(palette.sidebarBackground.opacity(0.86))
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if newWidth >= 205 && newWidth <= 256 {
+                rememberedSidebarWidth = newWidth
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func detailHeaderTitleBlock(palette: CloudTunePalette) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            let effectiveTitle = viewModel.activeModule == .settings ? ModuleTab.music.title : viewModel.activeModule.title
+            Text(effectiveTitle)
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(palette.inkPrimary)
+                .lineLimit(1)
+            switch viewModel.activeModule {
+            case .music, .settings:
+                Text("\(viewModel.committedSettings.musicFolder?.name ?? "尚未设置音乐目录") · 共 \(viewModel.visibleTracks.count) 首 · 缓存 \(CloudTuneFormatters.formatBytes(viewModel.cacheUsageBytes))")
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(palette.inkTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            case .video:
+                Text("\(viewModel.videoBrowser.payload?.currentFolderName ?? Cloud189Constants.rootFolderName) · \(viewModel.videoBrowser.payload?.videoFiles.count ?? 0) 个视频")
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(palette.inkTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            case .cloud:
+                Text("\(viewModel.cloudBrowser.payload?.currentFolderName ?? Cloud189Constants.rootFolderName) · \(viewModel.cloudBrowser.payload?.folders.count ?? 0) 个文件夹 · \(viewModel.downloadableBrowserFiles.count) 个文件")
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(palette.inkTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            case .transfers:
+                TransfersHeaderSubtitleView(
+                    progress: viewModel.transferProgress,
+                    exportFolderName: viewModel.committedSettings.exportFolderDisplayName,
+                    palette: palette
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func detailHeaderModePicker(palette: CloudTunePalette) -> some View {
+        HStack(spacing: 2) {
+            ForEach(LibraryViewMode.allCases) { mode in
+                let isSelected = viewModel.libraryViewMode == mode
+                Button {
+                    viewModel.libraryViewMode = mode
+                    viewModel.isShowingAlbumStage = false
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: mode == .list ? "list.bullet" : "square.grid.2x2")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(mode.title)
+                            .font(.system(size: 12, weight: isSelected ? .bold : .medium))
+                    }
+                    .foregroundStyle(isSelected ? palette.accent : palette.inkSecondary)
+                    .padding(.horizontal, 9)
+                    .frame(height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(isSelected ? palette.accentSoft : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 6))
+            }
+        }
+        .padding(3)
+        .frame(height: 32)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(palette.inputSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(palette.accentBorder, lineWidth: 1)
+        )
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    @ViewBuilder
+    private func detailHeaderSearchField(
+        palette: CloudTunePalette,
+        fullWidth: Bool
+    ) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12))
+                .foregroundStyle(palette.inkTertiary)
+            TextField("过滤曲目或目录 (⌘F)", text: $viewModel.searchQuery)
+                .textFieldStyle(.plain)
+                .focused($isSearchFocused)
+                .font(.system(size: 12.5))
+                .foregroundStyle(palette.inkPrimary)
+                .frame(
+                    minWidth: fullWidth ? 0 : 120,
+                    idealWidth: fullWidth ? nil : 168,
+                    maxWidth: fullWidth ? .infinity : 190
+                )
+            ZStack {
+                if !viewModel.searchQuery.isEmpty {
+                    Button {
+                        viewModel.searchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.inkTertiary)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 6))
+                    .accessibilityLabel("清除搜索过滤")
+                }
+            }
+            .frame(width: 20, height: 20)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .frame(maxWidth: fullWidth ? .infinity : nil)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(palette.inputSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(palette.accentBorder, lineWidth: 1)
+        )
+        .onAppear {
+            if pendingSearchFocus {
+                pendingSearchFocus = false
+                Task { @MainActor in
+                    isSearchFocused = true
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func detailHeaderMusicActionButtons(palette: CloudTunePalette) -> some View {
+        HStack(spacing: 8) {
+            SecondaryActionButton("扫描曲库", systemImage: "arrow.clockwise", palette: palette) {
+                Task { await viewModel.scanMusicLibrary() }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            SecondaryActionButton("切换曲库目录", systemImage: "folder", palette: palette) {
+                viewModel.activeModule = .cloud
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     @ViewBuilder
     private func detailHeaderBar(palette: CloudTunePalette) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                let effectiveTitle = viewModel.activeModule == .settings ? ModuleTab.music.title : viewModel.activeModule.title
-                Text(effectiveTitle)
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(palette.inkPrimary)
-                switch viewModel.activeModule {
-                case .music, .settings:
-                    Text("\(viewModel.committedSettings.musicFolder?.name ?? "尚未设置音乐目录") · 共 \(viewModel.visibleTracks.count) 首 · 缓存 \(CloudTuneFormatters.formatBytes(viewModel.cacheUsageBytes))")
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(palette.inkTertiary)
-                        .lineLimit(1)
-                case .video:
-                    Text("\(viewModel.videoBrowser.payload?.currentFolderName ?? Cloud189Constants.rootFolderName) · \(viewModel.videoBrowser.payload?.videoFiles.count ?? 0) 个视频")
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(palette.inkTertiary)
-                        .lineLimit(1)
-                case .cloud:
-                    Text("\(viewModel.cloudBrowser.payload?.currentFolderName ?? Cloud189Constants.rootFolderName) · \(viewModel.cloudBrowser.payload?.folders.count ?? 0) 个文件夹 · \(viewModel.downloadableBrowserFiles.count) 个文件")
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(palette.inkTertiary)
-                        .lineLimit(1)
-                case .transfers:
-                    TransfersHeaderSubtitleView(
-                        progress: viewModel.transferProgress,
-                        exportFolderName: viewModel.committedSettings.exportFolderDisplayName,
-                        palette: palette
-                    )
-                }
-            }
-
-            Spacer(minLength: 12)
-
+        Group {
             if viewModel.activeModule == .music || viewModel.activeModule == .settings {
-                HStack(spacing: 2) {
-                    ForEach(LibraryViewMode.allCases) { mode in
-                        let isSelected = viewModel.libraryViewMode == mode
-                        Button {
-                            viewModel.libraryViewMode = mode
-                            viewModel.isShowingAlbumStage = false
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: mode == .list ? "list.bullet" : "square.grid.2x2")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                Text(mode.title)
-                                    .font(.system(size: 12, weight: isSelected ? .bold : .medium))
-                            }
-                            .foregroundStyle(isSelected ? palette.accent : palette.inkSecondary)
-                            .padding(.horizontal, 9)
-                            .frame(height: 26)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(isSelected ? palette.accentSoft : Color.clear)
-                            )
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 6))
+                ViewThatFits(in: .horizontal) {
+                    // Wide desktop: single crisp row
+                    HStack(spacing: 12) {
+                        detailHeaderTitleBlock(palette: palette)
+                            .frame(minWidth: 160, alignment: .leading)
+                        Spacer(minLength: 12)
+                        detailHeaderModePicker(palette: palette)
+                        detailHeaderSearchField(palette: palette, fullWidth: false)
+                            .fixedSize(horizontal: true, vertical: false)
+                        detailHeaderMusicActionButtons(palette: palette)
                     }
-                }
-                .padding(3)
-                .frame(height: 32)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(palette.inputSurface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(palette.accentBorder, lineWidth: 1)
-                )
 
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.inkTertiary)
-                    TextField("过滤曲目或目录 (⌘F)", text: $viewModel.searchQuery)
-                        .textFieldStyle(.plain)
-                        .focused($isSearchFocused)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(palette.inkPrimary)
-                        .frame(minWidth: 120, idealWidth: 168, maxWidth: 190)
-                    ZStack {
-                        if !viewModel.searchQuery.isEmpty {
-                            Button {
-                                viewModel.searchQuery = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(palette.inkTertiary)
-                                    .frame(width: 20, height: 20)
-                                    .contentShape(Rectangle())
+                    // Medium width: title + mode/actions on top, full-width search below
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            detailHeaderTitleBlock(palette: palette)
+                                .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
+                            detailHeaderModePicker(palette: palette)
+                            detailHeaderMusicActionButtons(palette: palette)
+                        }
+                        detailHeaderSearchField(palette: palette, fullWidth: true)
+                    }
+
+                    // Narrow 900pt with sidebar + inspector open (~340pt detail width)
+                    VStack(alignment: .leading, spacing: 8) {
+                        detailHeaderTitleBlock(palette: palette)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        detailHeaderSearchField(palette: palette, fullWidth: true)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) {
+                                detailHeaderModePicker(palette: palette)
+                                Spacer(minLength: 4)
+                                detailHeaderMusicActionButtons(palette: palette)
                             }
-                            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 6))
-                            .accessibilityLabel("清除搜索过滤")
+                            VStack(alignment: .leading, spacing: 8) {
+                                detailHeaderModePicker(palette: palette)
+                                detailHeaderMusicActionButtons(palette: palette)
+                            }
                         }
                     }
-                    .frame(width: 20, height: 20)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 32)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(palette.inputSurface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(palette.accentBorder, lineWidth: 1)
-                )
-
-                SecondaryActionButton("扫描曲库", systemImage: "arrow.clockwise", palette: palette) {
-                    Task { await viewModel.scanMusicLibrary() }
-                }
-                SecondaryActionButton("切换曲库目录", systemImage: "folder", palette: palette) {
-                    viewModel.activeModule = .cloud
                 }
             } else if viewModel.activeModule == .transfers {
-                SecondaryActionButton("选择导出目录", systemImage: "folder.badge.gearshape", palette: palette) {
-                    Task {
-                        if let url = await pickDirectoryViaOpenPanel() {
-                            await viewModel.saveExportDirectoryBookmark(url)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        detailHeaderTitleBlock(palette: palette)
+                            .frame(minWidth: 160, alignment: .leading)
+                        Spacer(minLength: 12)
+                        SecondaryActionButton("选择导出目录", systemImage: "folder.badge.gearshape", palette: palette) {
+                            Task {
+                                if let url = await pickDirectoryViaOpenPanel() {
+                                    await viewModel.saveExportDirectoryBookmark(url)
+                                }
+                            }
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                     }
+                    VStack(alignment: .leading, spacing: 8) {
+                        detailHeaderTitleBlock(palette: palette)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        SecondaryActionButton("选择导出目录", systemImage: "folder.badge.gearshape", palette: palette) {
+                            Task {
+                                if let url = await pickDirectoryViaOpenPanel() {
+                                    await viewModel.saveExportDirectoryBookmark(url)
+                                }
+                            }
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+            } else {
+                HStack(spacing: 12) {
+                    detailHeaderTitleBlock(palette: palette)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
@@ -894,6 +1057,7 @@ package struct MacWorkspaceView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             QualitySpecBadge(qualityBadge: track.qualityBadge, track: track, palette: palette)
+                                .fixedSize(horizontal: true, vertical: false)
                             Spacer(minLength: 4)
                         }
                         .padding(.vertical, 2)
@@ -1006,18 +1170,34 @@ package struct MacWorkspaceView: View {
                     Task { await viewModel.playTrack(found) }
                 }
             }
+                .background(
+                    MacTableScrollPositionBridge(
+                        store: musicTableScrollStore,
+                        shouldRecordScroll: {
+                            viewModel.isAuthenticated
+                                && !viewModel.isShowingFullScreenPlayer
+                                && viewModel.activeModule == .music
+                                && viewModel.libraryViewMode == .list
+                        }
+                    )
+                    .allowsHitTesting(false)
+                )
                 .onAppear {
                     if let target = pendingScrollTrackId {
+                        musicTableScrollStore.cancelPendingRestore()
                         pendingScrollTrackId = nil
-                        tableProxy.scrollTo(target, anchor: .center)
+                        tableProxy.scrollTo(target, anchor: UnitPoint(x: 0, y: 0.5))
+                        musicTableScrollStore.scheduleFlushLeftHorizontalOrigin(delayedFollowUp: true)
                     }
                 }
                 .onChange(of: scrollToTrackTrigger) { _, _ in
                     if let target = pendingScrollTrackId {
+                        musicTableScrollStore.cancelPendingRestore()
                         pendingScrollTrackId = nil
                         withAnimation(.easeInOut(duration: 0.22)) {
-                            tableProxy.scrollTo(target, anchor: .center)
+                            tableProxy.scrollTo(target, anchor: UnitPoint(x: 0, y: 0.5))
                         }
+                        musicTableScrollStore.scheduleFlushLeftHorizontalOrigin(delayedFollowUp: true)
                     }
                 }
             }
@@ -1132,6 +1312,7 @@ package struct MacWorkspaceView: View {
                                 .lineLimit(1)
 
                             QualitySpecBadge(qualityBadge: track.qualityBadge, track: track, palette: palette)
+                                .fixedSize(horizontal: true, vertical: false)
 
                             Spacer(minLength: 6)
 
@@ -1991,9 +2172,11 @@ package struct MacPreferencesView: View {
                     SecondaryActionButton("还原修改", palette: palette) {
                         viewModel.syncDraftsFromCommitted()
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 if let onClose {
                     SecondaryActionButton("完成", palette: palette, action: onClose)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
 
@@ -2071,6 +2254,7 @@ package struct MacPreferencesView: View {
                     SecondaryActionButton("应用上限", palette: palette) {
                         Task { await viewModel.commitCacheLimitDraft() }
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
 
                 HStack(spacing: 8) {
@@ -2091,6 +2275,7 @@ package struct MacPreferencesView: View {
                     SecondaryActionButton("应用线程", palette: palette) {
                         Task { await viewModel.commitTransferThreadsDraft() }
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
 
                 HStack(spacing: 8) {
@@ -2117,6 +2302,7 @@ package struct MacPreferencesView: View {
                             }
                         }
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .padding(14)
@@ -2128,11 +2314,15 @@ package struct MacPreferencesView: View {
                     Text("当前账号：\(viewModel.accountName ?? "未登录")")
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(palette.inkPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     Text("音乐库：\(viewModel.committedSettings.musicFolder?.name ?? "未设置") · 导出目录：\(viewModel.committedSettings.exportFolderDisplayName ?? "未设置")")
                         .font(.system(size: 11.5))
                         .foregroundStyle(palette.inkTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
-                Spacer()
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 if viewModel.isAuthenticated {
                     SecondaryActionButton("退出登录", systemImage: "rectangle.portrait.and.arrow.right", palette: palette) {
                         Task {
@@ -2140,11 +2330,13 @@ package struct MacPreferencesView: View {
                             onClose?()
                         }
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
         }
         .padding(22)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .fixedSize(horizontal: false, vertical: true)
         .background(palette.surfacePrimary)
         .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
     }
@@ -2206,10 +2398,12 @@ struct MacVideoPlayerSheet: View {
                     .lineLimit(1)
                 Spacer()
                 SecondaryActionButton("外部播放器打开", systemImage: "arrow.up.right.square", palette: palette, action: onOpenExternal)
+                    .fixedSize(horizontal: true, vertical: false)
                 SecondaryActionButton("关闭", systemImage: "xmark", palette: palette) {
                     videoPlayer.pause()
                     onClose()
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
             .padding(12)
             .background(palette.surfacePrimary)
@@ -2276,7 +2470,11 @@ struct MacExternalVideoChoiceSheet: View {
                 Text("直接用已安装播放器串流：")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(palette.inkTertiary)
-                HStack(spacing: 8) {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 170), spacing: 8)],
+                    alignment: .leading,
+                    spacing: 8
+                ) {
                     ForEach(installedVideoPlayers, id: \.url) { player in
                         SecondaryActionButton(player.name, systemImage: "play.tv", palette: palette) {
                             onOpenStreamInInstalledPlayer(player.url)
@@ -2304,6 +2502,360 @@ struct MacExternalVideoChoiceSheet: View {
         .padding(22)
         .frame(width: 500)
         .background(palette.surfacePrimary)
+    }
+}
+
+@MainActor
+private final class MacTableScrollPositionStore {
+    var savedVerticalOffset: CGFloat = 0
+    var needsRestoreOnNextMount: Bool = false
+    var shouldRecordScroll: () -> Bool = { true }
+    private weak var attachedScrollView: NSScrollView?
+    nonisolated(unsafe) private var boundsObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var liveScrollObserver: NSObjectProtocol?
+    private var restoreGeneration: UInt64 = 0
+    private var pendingFlushLeftHorizontalOrigin: Bool = false
+
+    deinit {
+        if let observer = boundsObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = liveScrollObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    var isAttached: Bool {
+        attachedScrollView != nil
+    }
+
+    func reset() {
+        detach(preservingOffset: false)
+        savedVerticalOffset = 0
+        needsRestoreOnNextMount = false
+        pendingFlushLeftHorizontalOrigin = false
+        restoreGeneration &+= 1
+    }
+
+    func attach(to scrollView: NSScrollView) {
+        if attachedScrollView === scrollView {
+            return
+        }
+        detach()
+        attachedScrollView = scrollView
+        let clipView = scrollView.contentView
+        clipView.postsBoundsChangedNotifications = true
+        boundsObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: clipView,
+            queue: nil
+        ) { [weak self, weak scrollView] _ in
+            guard Thread.isMainThread else { return }
+            MainActor.assumeIsolated {
+                guard let self, let scrollView, self.attachedScrollView === scrollView else { return }
+                guard !self.needsRestoreOnNextMount, self.shouldRecordScroll() else { return }
+                self.captureOffsetIfReady(from: scrollView)
+            }
+        }
+        liveScrollObserver = NotificationCenter.default.addObserver(
+            forName: NSScrollView.willStartLiveScrollNotification,
+            object: scrollView,
+            queue: nil
+        ) { [weak self] _ in
+            guard Thread.isMainThread else { return }
+            MainActor.assumeIsolated {
+                // Never fight manual user scrolling with pending restore timers.
+                self?.cancelPendingRestore()
+            }
+        }
+        if needsRestoreOnNextMount {
+            pendingFlushLeftHorizontalOrigin = false
+            if savedVerticalOffset <= 0.5 {
+                ensureFlushLeftHorizontalOrigin()
+                needsRestoreOnNextMount = false
+            } else {
+                scheduleRestore(on: scrollView)
+            }
+        } else {
+            if pendingFlushLeftHorizontalOrigin {
+                pendingFlushLeftHorizontalOrigin = false
+                scheduleFlushLeftHorizontalOrigin(delayedFollowUp: true)
+            }
+            if shouldRecordScroll() {
+                captureOffsetIfReady(from: scrollView)
+            }
+        }
+    }
+
+    func detach(preservingOffset: Bool = false) {
+        if preservingOffset, let scrollView = attachedScrollView, !needsRestoreOnNextMount, shouldRecordScroll() {
+            captureOffsetIfReady(from: scrollView)
+        }
+        if let observer = boundsObserver {
+            NotificationCenter.default.removeObserver(observer)
+            boundsObserver = nil
+        }
+        if let observer = liveScrollObserver {
+            NotificationCenter.default.removeObserver(observer)
+            liveScrollObserver = nil
+        }
+        attachedScrollView = nil
+        restoreGeneration &+= 1
+    }
+
+    func prepareForUnmountAndRestore() {
+        if let scrollView = attachedScrollView, !needsRestoreOnNextMount, shouldRecordScroll() {
+            captureOffsetIfReady(from: scrollView)
+        }
+        pendingFlushLeftHorizontalOrigin = false
+        needsRestoreOnNextMount = true
+        restoreGeneration &+= 1
+    }
+
+    func cancelPendingRestore() {
+        needsRestoreOnNextMount = false
+        restoreGeneration &+= 1
+    }
+
+    func scheduleFlushLeftHorizontalOrigin(delayedFollowUp: Bool = false) {
+        guard attachedScrollView != nil else {
+            pendingFlushLeftHorizontalOrigin = true
+            return
+        }
+        pendingFlushLeftHorizontalOrigin = false
+        let gen = restoreGeneration
+        ensureFlushLeftHorizontalOrigin()
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.restoreGeneration == gen else { return }
+                self.ensureFlushLeftHorizontalOrigin()
+            }
+        }
+        if delayedFollowUp {
+            for delay in [0.06, 0.26] {
+                let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.restoreGeneration == gen else { return }
+                        self.ensureFlushLeftHorizontalOrigin()
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+            }
+        }
+    }
+
+    func ensureFlushLeftHorizontalOrigin() {
+        guard let scrollView = attachedScrollView else { return }
+        let clipView = scrollView.contentView
+        let targetX = -clipView.contentInsets.left
+        if abs(clipView.bounds.origin.x - targetX) > 0.5 {
+            clipView.scroll(to: NSPoint(x: targetX, y: clipView.bounds.origin.y))
+            scrollView.reflectScrolledClipView(clipView)
+        }
+    }
+
+    private func captureOffsetIfReady(from scrollView: NSScrollView) {
+        guard scrollView.window != nil else { return }
+        let clipView = scrollView.contentView
+        guard clipView.bounds.height > 1 else { return }
+        guard let docView = scrollView.documentView, docView.bounds.height > 1 else { return }
+        if let table = docView as? NSTableView, table.numberOfRows == 0 {
+            return
+        }
+        savedVerticalOffset = max(0, clipView.bounds.origin.y + clipView.contentInsets.top)
+    }
+
+    private func scheduleRestore(on scrollView: NSScrollView) {
+        restoreGeneration &+= 1
+        let gen = restoreGeneration
+        attemptRestore(on: scrollView, generation: gen, remainingAttempts: 12, lastDocHeight: -1, stableDocTicks: 0)
+    }
+
+    private func attemptRestore(
+        on scrollView: NSScrollView,
+        generation: UInt64,
+        remainingAttempts: Int,
+        lastDocHeight: CGFloat,
+        stableDocTicks: Int
+    ) {
+        guard restoreGeneration == generation, needsRestoreOnNextMount, attachedScrollView === scrollView else {
+            return
+        }
+        scrollView.layoutSubtreeIfNeeded()
+        let clipView = scrollView.contentView
+        let docHeight = scrollView.documentView?.bounds.height ?? 0
+        let visibleHeight = clipView.bounds.height
+        let insets = clipView.contentInsets
+        let minY = -insets.top
+        let maxY = max(minY, docHeight - visibleHeight + insets.bottom)
+        let targetX = -insets.left
+
+        let rowCount = (scrollView.documentView as? NSTableView)?.numberOfRows ?? 1
+        let nextStableTicks = (rowCount > 0 && docHeight > 1 && abs(docHeight - lastDocHeight) <= 1.0)
+            ? (stableDocTicks + 1)
+            : 0
+        let canReachSavedOffset = (savedVerticalOffset <= 0.5)
+            || (maxY > minY + 1.0 && (maxY - minY) + 1.0 >= savedVerticalOffset)
+
+        if docHeight > 1, visibleHeight > 1 {
+            let targetY = min(max(minY, minY + savedVerticalOffset), maxY)
+            clipView.scroll(to: NSPoint(x: targetX, y: targetY))
+            scrollView.reflectScrolledClipView(clipView)
+            if canReachSavedOffset || nextStableTicks >= 2 {
+                // Re-verify on the next runloop turn in case SwiftUI Table resets origin during initial layout.
+                RunLoop.main.perform(inModes: [.common]) { [weak self, weak scrollView] in
+                    MainActor.assumeIsolated {
+                        guard let self, let scrollView,
+                              self.restoreGeneration == generation,
+                              self.needsRestoreOnNextMount,
+                              self.attachedScrollView === scrollView else { return }
+                        let clip = scrollView.contentView
+                        let curInsets = clip.contentInsets
+                        let curMinY = -curInsets.top
+                        let curDocH = scrollView.documentView?.bounds.height ?? 0
+                        let curMaxY = max(curMinY, curDocH - clip.bounds.height + curInsets.bottom)
+                        let curTargetY = min(max(curMinY, curMinY + self.savedVerticalOffset), curMaxY)
+                        let curTargetX = -curInsets.left
+                        if abs(clip.bounds.origin.y - curTargetY) > 1.0 || abs(clip.bounds.origin.x - curTargetX) > 1.0 {
+                            clip.scroll(to: NSPoint(x: curTargetX, y: curTargetY))
+                            scrollView.reflectScrolledClipView(clip)
+                        }
+                        self.needsRestoreOnNextMount = false
+                    }
+                }
+                return
+            }
+        }
+
+        guard remainingAttempts > 1 else {
+            if docHeight > 1, visibleHeight > 1 {
+                let targetY = min(max(minY, minY + savedVerticalOffset), maxY)
+                clipView.scroll(to: NSPoint(x: targetX, y: targetY))
+                scrollView.reflectScrolledClipView(clipView)
+            }
+            needsRestoreOnNextMount = false
+            return
+        }
+
+        let timer = Timer(timeInterval: 0.015, repeats: false) { [weak self, weak scrollView] _ in
+            MainActor.assumeIsolated {
+                guard let self, let scrollView else { return }
+                self.attemptRestore(
+                    on: scrollView,
+                    generation: generation,
+                    remainingAttempts: remainingAttempts - 1,
+                    lastDocHeight: docHeight,
+                    stableDocTicks: nextStableTicks
+                )
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+    }
+}
+
+private final class MacTableScrollAnchorNSView: NSView {
+    weak var store: MacTableScrollPositionStore?
+    private var attachAttemptToken: UInt64 = 0
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            attachAttemptToken &+= 1
+            store?.detach(preservingOffset: true)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        if window != nil {
+            scheduleResolveScrollView(remainingAttempts: 20)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            scheduleResolveScrollView(remainingAttempts: 20)
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        guard window != nil, let store, !store.isAttached else { return }
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.window != nil, let store = self.store, !store.isAttached else { return }
+                self.scheduleResolveScrollView(remainingAttempts: 12)
+            }
+        }
+    }
+
+    func scheduleResolveScrollView(remainingAttempts: Int) {
+        attachAttemptToken &+= 1
+        let token = attachAttemptToken
+        resolveAndAttach(token: token, remainingAttempts: remainingAttempts)
+    }
+
+    private func resolveAndAttach(token: UInt64, remainingAttempts: Int) {
+        guard attachAttemptToken == token, let store, window != nil else { return }
+        if let scrollView = findEnclosingTableScrollView() {
+            store.attach(to: scrollView)
+            return
+        }
+        guard remainingAttempts > 1 else { return }
+        let timer = Timer(timeInterval: 0.015, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.resolveAndAttach(token: token, remainingAttempts: remainingAttempts - 1)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func findEnclosingTableScrollView() -> NSScrollView? {
+        let anchorInWindow = convert(bounds, to: nil)
+        guard !anchorInWindow.isEmpty else { return nil }
+        var ancestor = superview
+        while let current = ancestor {
+            var stack: [NSView] = [current]
+            while let v = stack.popLast() {
+                if let sv = v as? NSScrollView,
+                   let table = sv.documentView as? NSTableView,
+                   table.numberOfColumns >= 4 {
+                    let svInWindow = sv.convert(sv.bounds, to: nil)
+                    if svInWindow.intersects(anchorInWindow) {
+                        return sv
+                    }
+                    continue
+                }
+                stack.append(contentsOf: v.subviews)
+            }
+            ancestor = current.superview
+        }
+        return nil
+    }
+}
+
+private struct MacTableScrollPositionBridge: NSViewRepresentable {
+    let store: MacTableScrollPositionStore
+    let shouldRecordScroll: () -> Bool
+
+    func makeNSView(context: Context) -> MacTableScrollAnchorNSView {
+        store.shouldRecordScroll = shouldRecordScroll
+        let view = MacTableScrollAnchorNSView(frame: .zero)
+        view.store = store
+        return view
+    }
+
+    func updateNSView(_ nsView: MacTableScrollAnchorNSView, context: Context) {
+        store.shouldRecordScroll = shouldRecordScroll
+        nsView.store = store
+        if nsView.window != nil {
+            nsView.scheduleResolveScrollView(remainingAttempts: 4)
+        }
+    }
+
+    static func dismantleNSView(_ nsView: MacTableScrollAnchorNSView, coordinator: ()) {
+        nsView.store?.detach(preservingOffset: true)
     }
 }
 #endif

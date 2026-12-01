@@ -1573,17 +1573,11 @@ struct CloudTuneUITests {
         let fixture = try RepresentativeFixture.load(from: root.appendingPathComponent("contracts/representative-state.json"))
         let vm = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
 
-        let mainHosting = NSHostingController(rootView: MacWorkspaceView(viewModel: vm))
-        let mainWindow = NSWindow(contentViewController: mainHosting)
-        mainWindow.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
-        mainWindow.setContentSize(NSSize(width: 1280, height: 820))
-        mainWindow.isReleasedWhenClosed = false
-
-        let prefsHosting = NSHostingController(rootView: MacPreferencesView(viewModel: vm).frame(width: 520))
-        let prefsWindow = NSWindow(contentViewController: prefsHosting)
-        prefsWindow.styleMask = [.titled, .closable]
-        prefsWindow.setContentSize(NSSize(width: 520, height: 500))
-        prefsWindow.isReleasedWhenClosed = false
+        let mainWindow = MacWindowChrome.makeMainWindow(
+            viewModel: vm,
+            size: NSSize(width: 1280, height: 820)
+        )
+        let prefsWindow = MacWindowChrome.makePreferencesWindow(viewModel: vm)
 
         defer {
             prefsWindow.orderOut(nil)
@@ -1602,8 +1596,8 @@ struct CloudTuneUITests {
 
         // 1) Switch both windows to explicit Light (.aqua)
         vm.appearancePreference = .light
-        let aqua = try #require(NSAppearance(named: .aqua))
-        mainWindow.appearance = aqua
+        let aqua = try #require(MacWindowChrome.resolvedAppearance(for: .light))
+        MacWindowChrome.applyMainWindowAppearance(to: mainWindow, viewModel: vm)
         prefsWindow.appearance = aqua
         RunLoop.main.run(until: Date().addingTimeInterval(0.04))
         #expect(mainWindow.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua)
@@ -1615,8 +1609,8 @@ struct CloudTuneUITests {
 
         // 2) Switch both windows live to Dark (.darkAqua)
         vm.appearancePreference = .dark
-        let darkAqua = try #require(NSAppearance(named: .darkAqua))
-        mainWindow.appearance = darkAqua
+        let darkAqua = try #require(MacWindowChrome.resolvedAppearance(for: .dark))
+        MacWindowChrome.applyMainWindowAppearance(to: mainWindow, viewModel: vm)
         prefsWindow.appearance = darkAqua
         RunLoop.main.run(until: Date().addingTimeInterval(0.04))
         #expect(mainWindow.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
@@ -2233,6 +2227,706 @@ struct CloudTuneUITests {
         #expect(vm.player.currentItem === heldAudioItem)
         #expect(vm.currentTime >= 1.20, "Resuming music after closing video must preserve position")
     }
+
+    @Test("v1.4.2 macOS real-window & popover chrome: NSPopover sizing/appearance, fullscreen titlebar seam, borderless mini player, and dynamic preferences height")
+    @MainActor
+    func verifyMacOSRealWindowAndPopoverChrome() throws {
+        let root = repoRootURL()
+        let fixture = try RepresentativeFixture.load(from: root.appendingPathComponent("contracts/representative-state.json"))
+        let shouldWriteDisk = ProcessInfo.processInfo.environment["CLOUDTUNE_RENDER_SNAPSHOTS"] == "1"
+        let outRoot = URL(
+            fileURLWithPath: ProcessInfo.processInfo.environment["CLOUDTUNE_SNAPSHOT_DIR"]
+                ?? root.appendingPathComponent("artifacts/snapshots/macos").path
+        )
+        if shouldWriteDisk {
+            try FileManager.default.createDirectory(at: outRoot.appendingPathComponent("light"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: outRoot.appendingPathComponent("dark"), withIntermediateDirectories: true)
+        }
+
+        // 0) Single source of truth for mainWindow appearance & AirPlayRoutePicker proposal compliance & compact badge
+        #expect(MacWindowChrome.effectiveMainWindowColorScheme(isAuthenticated: false, isShowingFullScreenPlayer: true, preference: .light) == .light)
+        #expect(MacWindowChrome.effectiveMainWindowColorScheme(isAuthenticated: true, isShowingFullScreenPlayer: true, preference: .light) == .dark)
+        #expect(MacWindowChrome.effectiveMainWindowColorScheme(isAuthenticated: true, isShowingFullScreenPlayer: true, preference: .system) == .dark)
+        #expect(MacWindowChrome.effectiveMainWindowColorScheme(isAuthenticated: true, isShowingFullScreenPlayer: false, preference: .light) == .light)
+        #expect(MacWindowChrome.resolvedMainWindowAppearance(isAuthenticated: true, isShowingFullScreenPlayer: true, preference: .light)?.name == .darkAqua)
+        #expect(MacWindowChrome.resolvedMainWindowAppearance(isAuthenticated: true, isShowingFullScreenPlayer: false, preference: .light)?.name == .aqua)
+        #expect(MacWindowChrome.resolvedMainWindowAppearance(isAuthenticated: false, isShowingFullScreenPlayer: true, preference: .light)?.name == .aqua)
+
+        let compactBadge = QualitySpecBadge(
+            qualityBadge: "24-bit / 96 kHz · FLAC",
+            track: fixture.libraryTracks.first,
+            compact: true,
+            palette: CloudTunePalette(isDark: false)
+        )
+        #expect(compactBadge.resolvedLabel == "FLAC")
+        let fullBadge = QualitySpecBadge(
+            qualityBadge: "24-bit / 96 kHz · FLAC",
+            track: fixture.libraryTracks.first,
+            compact: false,
+            palette: CloudTunePalette(isDark: false)
+        )
+        #expect(fullBadge.resolvedLabel == "24-bit / 96 kHz · FLAC")
+
+        let pickerHost = NSHostingView(rootView: AirPlayRoutePicker().frame(width: 24, height: 24))
+        pickerHost.layoutSubtreeIfNeeded()
+        #expect(pickerHost.fittingSize == CGSize(width: 24, height: 24))
+        let defaultPickerHost = NSHostingView(rootView: AirPlayRoutePicker())
+        defaultPickerHost.layoutSubtreeIfNeeded()
+        #expect(defaultPickerHost.fittingSize == CGSize(width: 28, height: 28))
+
+        // AirPlayRoutePicker inside a compact 26x26 slot must horizontally center its picker container (and icon view when present)
+        let centeredPickerHost = NSHostingController(rootView: AirPlayRoutePicker().frame(width: 26, height: 26))
+        let pickerWin = NSWindow(contentViewController: centeredPickerHost)
+        pickerWin.setContentSize(NSSize(width: 26, height: 26))
+        pickerWin.orderFront(nil)
+        defer { pickerWin.orderOut(nil) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+        let pickerRoot = try #require(pickerWin.contentView)
+        pickerRoot.layoutSubtreeIfNeeded()
+        var containerFound: CenteredAirPlayRoutePickerContainer?
+        var viewStack: [NSView] = [pickerRoot]
+        while let v = viewStack.popLast() {
+            if let container = v as? CenteredAirPlayRoutePickerContainer {
+                containerFound = container
+                break
+            }
+            viewStack.append(contentsOf: v.subviews)
+        }
+        let pickerContainer = try #require(containerFound, "AirPlayRoutePicker must mount CenteredAirPlayRoutePickerContainer")
+        let pickerMidX = pickerContainer.picker.convert(pickerContainer.picker.bounds, to: pickerRoot).midX
+        #expect(abs(pickerMidX - 13.0) <= 1.5, "AirPlayRoutePicker AVRoutePickerView must be centered in 26pt slot (got midX=\(pickerMidX))")
+        var innerIconMidX: CGFloat?
+        var innerStack: [NSView] = [pickerContainer.picker]
+        while let v = innerStack.popLast() {
+            if (v is NSImageView || v is NSButton), v.bounds.width >= 10 {
+                innerIconMidX = v.convert(v.bounds, to: pickerRoot).midX
+                break
+            }
+            innerStack.append(contentsOf: v.subviews)
+        }
+        if let innerIconMidX {
+            #expect(abs(innerIconMidX - 13.0) <= 1.5, "AirPlayRoutePicker icon view must be centered in 26pt slot (got midX=\(innerIconMidX))")
+        }
+
+        // 1) Real NSPopover: production MacWindowChrome sizing/appearance across Light/Dark & empty->playing->badge->empty transitions
+        let anchorWindow = NSWindow(
+            contentRect: NSRect(x: 400, y: 500, width: 80, height: 32),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let anchorView = NSView(frame: NSRect(x: 0, y: 0, width: 80, height: 32))
+        anchorWindow.contentView = anchorView
+        anchorWindow.orderFront(nil)
+        defer { anchorWindow.orderOut(nil) }
+
+        for (isDark, folder, expectedName) in [(false, "light", NSAppearance.Name.aqua), (true, "dark", NSAppearance.Name.darkAqua)] {
+            let popVM = CloudTuneViewModel.fixture(scene: .authIdle, fixture: fixture)
+            popVM.appearancePreference = isDark ? .dark : .light
+            let (popover, hosting) = MacWindowChrome.makeMenuBarPopover(viewModel: popVM, animates: false)
+            #expect(hosting.rootView.usesOpaqueBackground == false)
+            #expect(popover.appearance?.name == expectedName)
+            #expect(hosting.view.appearance?.name == expectedName)
+
+            // First open (unauthenticated / empty state)
+            popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
+            MacWindowChrome.syncPopoverContentSize(popover: popover, hostingController: hosting)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            let emptyFit = hosting.view.fittingSize
+            #expect(abs(popover.contentSize.width - MacWindowChrome.menuBarPopoverWidth) <= 1.5)
+            #expect(abs(popover.contentSize.height - ceil(emptyFit.height)) <= 2.0)
+            #expect(popover.contentSize.height < 280, "\(folder) empty popover must not fall back to 320pt height")
+
+            // Transition to playing state with quality badge while popover stays shown
+            let playingFixtureVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
+            popVM.isAuthenticated = true
+            popVM.tracks = playingFixtureVM.tracks
+            popVM.activeTrack = playingFixtureVM.activeTrack
+            popVM.currentTrackId = playingFixtureVM.currentTrackId
+            popVM.nowPlayingMetadata = playingFixtureVM.nowPlayingMetadata
+            popVM.isPlaying = true
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            MacWindowChrome.syncPopoverContentSize(popover: popover, hostingController: hosting)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            let playFit = hosting.view.fittingSize
+            #expect(abs(popover.contentSize.width - MacWindowChrome.menuBarPopoverWidth) <= 1.5)
+            #expect(abs(popover.contentSize.height - ceil(playFit.height)) <= 2.0)
+            #expect(popover.contentSize.height < 285, "\(folder) playing popover must fit tightly without thick top/bottom bands")
+
+            let popWin = try #require(hosting.view.window)
+            #expect(popWin.frame.height < popover.contentSize.height + 40)
+            let popCap = try SnapshotRenderer.captureWindowFramePNG(popWin)
+            if shouldWriteDisk {
+                try popCap.pngData.write(to: outRoot.appendingPathComponent("\(folder)/14-menubar-popover.png"), options: .atomic)
+            }
+            let popMetrics = try SnapshotRenderer.analyzePNGData(popCap.pngData)
+            #expect(popMetrics.isCompactSurfaceLegible, "\(folder) real NSPopoverFrame failed legibility")
+            // Sample inner body band (avoiding arrow & rounded outer edge) to verify theme matches appearancePreference
+            let bodyBand = try SnapshotRenderer.analyzePNGRegion(
+                popCap.pngData,
+                pointRect: CGRect(x: 32, y: 40, width: popCap.frameSizePoints.width - 64, height: popCap.frameSizePoints.height - 80),
+                scaleFactor: popCap.backingScaleFactor
+            )
+            if isDark {
+                #expect(bodyBand.meanLuminance < 0.38, "\(folder) dark popover body should stay dark (got \(bodyBand.meanLuminance))")
+            } else {
+                #expect(bodyBand.meanLuminance > 0.62, "\(folder) light popover body should stay light (got \(bodyBand.meanLuminance))")
+            }
+
+            // Live appearance toggle while popover remains open must update popover window effectiveAppearance immediately
+            let oppositeMode: AppearanceMode = isDark ? .light : .dark
+            let oppositeExpected: NSAppearance.Name = isDark ? .aqua : .darkAqua
+            popVM.appearancePreference = oppositeMode
+            MacWindowChrome.applyPopoverAppearance(
+                MacWindowChrome.resolvedAppearance(for: oppositeMode),
+                popover: popover,
+                hostingController: hosting
+            )
+            RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+            #expect(popWin.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == oppositeExpected)
+
+            // Transition back to unauthenticated/empty state while shown must shrink popover height cleanly
+            popVM.isAuthenticated = false
+            popVM.currentTrackId = nil
+            popVM.activeTrack = nil
+            popVM.nowPlayingMetadata = nil
+            popVM.isPlaying = false
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            MacWindowChrome.syncPopoverContentSize(popover: popover, hostingController: hosting)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let shrunkFit = hosting.view.fittingSize
+            #expect(abs(popover.contentSize.height - ceil(shrunkFit.height)) <= 2.0)
+            #expect(popover.contentSize.height <= ceil(playFit.height) + 1.0)
+            popover.close()
+        }
+
+        // 2) Real mainWindow (NSThemeFrame): workbench -> fullscreen transition, titlebar seam & appearance restoration, narrow 900pt, scroll preservation, and authStage
+        func hasMountedSplitView(in rootView: NSView) -> Bool {
+            var stack = [rootView]
+            while let v = stack.popLast() {
+                if v is NSSplitView {
+                    return true
+                }
+                stack.append(contentsOf: v.subviews)
+            }
+            return false
+        }
+
+        func findMusicTableScrollView(in window: NSWindow) -> (NSScrollView, NSClipView, NSTableView)? {
+            guard let contentRoot = window.contentView else { return nil }
+            var stack: [NSView] = [contentRoot]
+            while let v = stack.popLast() {
+                if let table = v as? NSTableView,
+                   table.numberOfColumns >= 4,
+                   let clip = table.superview as? NSClipView,
+                   let scrollView = clip.superview as? NSScrollView {
+                    return (scrollView, clip, table)
+                }
+                stack.append(contentsOf: v.subviews)
+            }
+            return nil
+        }
+
+        for (isDark, folder) in [(false, "light"), (true, "dark")] {
+            let vm = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
+            vm.appearancePreference = isDark ? .dark : .light
+            vm.isShowingFullScreenPlayer = false
+
+            let mainWin = MacWindowChrome.makeMainWindow(viewModel: vm)
+            mainWin.makeKeyAndOrderFront(nil)
+            defer { mainWin.orderOut(nil) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+            #expect(mainWin.titlebarAppearsTransparent == true)
+
+            // Enter immersive full-screen player from live workbench
+            vm.isShowingFullScreenPlayer = true
+            MacWindowChrome.applyMainWindowAppearance(to: mainWin, viewModel: vm)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+
+            let themeFrame = try #require(mainWin.contentView?.superview)
+            #expect(!hasMountedSplitView(in: themeFrame), "Conditional fullscreen switch must unmount NavigationSplitView")
+            #expect(mainWin.titlebarAppearsTransparent == true)
+            #expect(mainWin.appearance?.name == .darkAqua)
+            #expect(mainWin.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+
+            // Check top titlebar bands (left of old x=224 split, across x=224 seam, right of split) avoiding traffic lights (0..84pt)
+            let fullCap = try SnapshotRenderer.captureWindowFramePNG(mainWin)
+            if shouldWriteDisk {
+                try fullCap.pngData.write(to: outRoot.appendingPathComponent("\(folder)/13b-fullscreen-window-frame.png"), options: .atomic)
+            }
+            let leftBand = try SnapshotRenderer.analyzePNGRegion(fullCap.pngData, pointRect: CGRect(x: 96, y: 6, width: 112, height: 18), scaleFactor: fullCap.backingScaleFactor)
+            let seamBand = try SnapshotRenderer.analyzePNGRegion(fullCap.pngData, pointRect: CGRect(x: 214, y: 6, width: 28, height: 18), scaleFactor: fullCap.backingScaleFactor)
+            let rightBand = try SnapshotRenderer.analyzePNGRegion(fullCap.pngData, pointRect: CGRect(x: 260, y: 6, width: fullCap.frameSizePoints.width - 380, height: 18), scaleFactor: fullCap.backingScaleFactor)
+            #expect(leftBand.meanLuminance < 0.25, "\(folder) fullscreen left top band must be dark (got \(leftBand.meanLuminance))")
+            #expect(seamBand.meanLuminance < 0.25, "\(folder) fullscreen seam top band must be dark (got \(seamBand.meanLuminance))")
+            #expect(rightBand.meanLuminance < 0.25, "\(folder) fullscreen right top band must be dark (got \(rightBand.meanLuminance))")
+            #expect(abs(leftBand.meanLuminance - rightBand.meanLuminance) < 0.08, "\(folder) fullscreen top bar must have no light/dark split step")
+            #expect(abs(seamBand.meanLuminance - rightBand.meanLuminance) < 0.08, "\(folder) fullscreen top bar seam must match right band")
+
+            // Fullscreen at 900x620 minimum width with long ALAC badge — verify uncropped brand + badge & dark top band
+            let alacLabel = "24-bit / 192 kHz · ALAC"
+            let originalBadge = vm.nowPlayingMetadata?.qualityBadge
+            MacFullScreenLayoutProbe.reset()
+            if let meta = vm.nowPlayingMetadata {
+                vm.nowPlayingMetadata = NowPlayingMetadata(
+                    title: meta.title,
+                    artist: meta.artist,
+                    album: meta.album,
+                    artworkData: meta.artworkData,
+                    qualityBadge: alacLabel
+                )
+            }
+            mainWin.setContentSize(MacWindowChrome.mainWindowMinSize)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+            let narrowFullCap = try SnapshotRenderer.captureWindowFramePNG(mainWin)
+            if shouldWriteDisk {
+                try narrowFullCap.pngData.write(to: outRoot.appendingPathComponent("\(folder)/13c-fullscreen-window-900.png"), options: .atomic)
+            }
+            let narrowRightBand = try SnapshotRenderer.analyzePNGRegion(narrowFullCap.pngData, pointRect: CGRect(x: 260, y: 6, width: narrowFullCap.frameSizePoints.width - 380, height: 18), scaleFactor: narrowFullCap.backingScaleFactor)
+            #expect(narrowRightBand.meanLuminance < 0.25)
+
+            // Verify the full "24-bit / 192 kHz · ALAC" badge is actually visible and unclipped inside the 900pt top bar
+            let expectedAlacBadgeHost = NSHostingView(
+                rootView: QualitySpecBadge(
+                    qualityBadge: alacLabel,
+                    track: vm.currentTrack,
+                    compact: false,
+                    palette: CloudTunePalette(isDark: true)
+                )
+            )
+            expectedAlacBadgeHost.layoutSubtreeIfNeeded()
+            let naturalAlacBadgeWidth = expectedAlacBadgeHost.fittingSize.width
+            #expect(MacFullScreenLayoutProbe.badgeLabel == alacLabel, "\(folder) 900pt fullscreen badge must keep full '\(alacLabel)' label (got \(String(describing: MacFullScreenLayoutProbe.badgeLabel)))")
+            let badgeFrame = MacFullScreenLayoutProbe.badgeFrame
+            let modeBarFrame = MacFullScreenLayoutProbe.modeBarFrame
+            let exitButtonFrame = MacFullScreenLayoutProbe.exitButtonFrame
+            #expect(badgeFrame.width >= naturalAlacBadgeWidth - 1.5, "\(folder) 900pt ALAC badge must not be horizontally clipped (width=\(badgeFrame.width), natural=\(naturalAlacBadgeWidth))")
+            #expect(badgeFrame.minX >= 36.0 && badgeFrame.maxX <= narrowFullCap.frameSizePoints.width - 36.0, "\(folder) 900pt ALAC badge must lie inside 900pt window bounds (rect=\(badgeFrame))")
+            #expect(modeBarFrame.width > 120.0 && badgeFrame.maxX < modeBarFrame.minX, "\(folder) 900pt ALAC badge must not overlap layout mode pills (badgeMaxX=\(badgeFrame.maxX), modeMinX=\(modeBarFrame.minX))")
+            #expect(exitButtonFrame.width > 60.0 && modeBarFrame.maxX < exitButtonFrame.minX && exitButtonFrame.maxX <= narrowFullCap.frameSizePoints.width - 20.0, "\(folder) 900pt top bar controls must stay unclipped inside 900pt window (modeMaxX=\(modeBarFrame.maxX), exit=\(exitButtonFrame))")
+
+            // Verify rendered interior glyph pixels (inset inside capsule border) across BOTH the left half ("24-bit")
+            // and right half ("ALAC") of the badge in the captured PNG
+            let badgeInsetX: CGFloat = 6.0
+            let badgeInsetY: CGFloat = 3.0
+            let badgeLeftHalf = CGRect(
+                x: badgeFrame.minX + badgeInsetX,
+                y: badgeFrame.minY + badgeInsetY,
+                width: max(8, badgeFrame.width * 0.5 - badgeInsetX),
+                height: max(4, badgeFrame.height - badgeInsetY * 2)
+            )
+            let badgeRightHalf = CGRect(
+                x: badgeFrame.midX,
+                y: badgeFrame.minY + badgeInsetY,
+                width: max(8, badgeFrame.width * 0.5 - badgeInsetX),
+                height: max(4, badgeFrame.height - badgeInsetY * 2)
+            )
+            let badgeLeftPixels = try SnapshotRenderer.analyzePNGRegion(narrowFullCap.pngData, pointRect: badgeLeftHalf, scaleFactor: narrowFullCap.backingScaleFactor)
+            let badgeRightPixels = try SnapshotRenderer.analyzePNGRegion(narrowFullCap.pngData, pointRect: badgeRightHalf, scaleFactor: narrowFullCap.backingScaleFactor)
+            #expect(badgeLeftPixels.maxLuminance > 0.40 && (badgeLeftPixels.maxLuminance - badgeLeftPixels.minLuminance) > 0.20, "\(folder) 900pt ALAC badge left half ('24-bit') must paint high-contrast glyphs (min=\(badgeLeftPixels.minLuminance), max=\(badgeLeftPixels.maxLuminance))")
+            #expect(badgeRightPixels.maxLuminance > 0.40 && (badgeRightPixels.maxLuminance - badgeRightPixels.minLuminance) > 0.20, "\(folder) 900pt ALAC badge right half ('ALAC') must paint high-contrast unclipped glyphs (min=\(badgeRightPixels.minLuminance), max=\(badgeRightPixels.maxLuminance))")
+
+            if let meta = vm.nowPlayingMetadata {
+                vm.nowPlayingMetadata = NowPlayingMetadata(
+                    title: meta.title,
+                    artist: meta.artist,
+                    album: meta.album,
+                    artworkData: meta.artworkData,
+                    qualityBadge: originalBadge
+                )
+            }
+
+            // Theme toggle while in fullscreen stays dark, then restores new preference on exit; Cmd+F exits fullscreen cleanly
+            vm.appearancePreference = isDark ? .light : .dark
+            MacWindowChrome.applyMainWindowAppearance(to: mainWin, viewModel: vm)
+            #expect(mainWin.appearance?.name == .darkAqua)
+            vm.appearancePreference = isDark ? .dark : .light
+
+            NotificationCenter.default.post(name: .cloudTuneFocusSearch, object: nil)
+            let focusDeadline = Date().addingTimeInterval(0.50)
+            while Date() < focusDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                if mainWin.firstResponder is NSText {
+                    break
+                }
+            }
+            #expect(vm.isShowingFullScreenPlayer == false)
+            #expect(vm.activeModule == .music)
+            #expect(mainWin.firstResponder is NSText, "\(folder) Cmd+F from fullscreen must focus search NSText field editor")
+            MacWindowChrome.applyMainWindowAppearance(to: mainWin, viewModel: vm)
+            #expect(mainWin.appearance?.name == (isDark ? .darkAqua : .aqua))
+
+            // Capture narrow 900x620 workbench with sidebar + inspector open (detailHeaderBar narrow wrapping)
+            vm.isShowingNowPlaying = true
+            RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+            func assertMusicTableNotHorizontallyClipped(in window: NSWindow, context: String) {
+                let resolved = findMusicTableScrollView(in: window)
+                #expect(resolved != nil, "\(context) expected mounted NSTableView")
+                if let (scrollView, clip, _) = resolved {
+                    let expectedOriginX = -scrollView.contentInsets.left
+                    #expect(
+                        abs(clip.bounds.origin.x - expectedOriginX) <= 2.0,
+                        "\(context) music Table must stay flush-left without horizontal left-clipping (clip.bounds.minX=\(clip.bounds.origin.x), expected=\(expectedOriginX))"
+                    )
+                }
+            }
+            assertMusicTableNotHorizontallyClipped(in: mainWin, context: "\(folder) narrow workbench after fullscreen exit")
+
+            let narrowWorkbenchCap = try SnapshotRenderer.captureWindowFramePNG(mainWin)
+            if shouldWriteDisk {
+                try narrowWorkbenchCap.pngData.write(to: outRoot.appendingPathComponent("\(folder)/16-workbench-narrow-900.png"), options: .atomic)
+            }
+            let narrowWbMetrics = try SnapshotRenderer.analyzePNGData(narrowWorkbenchCap.pngData)
+            #expect(narrowWbMetrics.isNonBlankAndLegible)
+
+            // Populate a tall track list, scroll away from row 0 (currentTrackId), roundtrip fullscreen normally,
+            // and verify actual vertical scroll position is preserved (not jumping to currentTrackId) while staying flush-left.
+            let originalTracks = vm.tracks
+            let originalCurrentId = vm.currentTrackId
+            let originalActiveTrack = vm.activeTrack
+            let topSortedTrack = TrackSummary(
+                id: "scroll-track-top-00",
+                name: "00. Aaa Prelude Top Track.flac",
+                folderPath: "无损古典与爵士精选/ScrollFixture",
+                sizeBytes: 31_000_000,
+                modifiedAt: "2026-10-25 12:00:00"
+            )
+            var tallTracks = [topSortedTrack] + originalTracks
+            for idx in 1...60 {
+                let padded = String(format: "%02d", idx + 10)
+                tallTracks.append(
+                    TrackSummary(
+                        id: "scroll-track-\(idx)",
+                        name: "\(padded). Scroll Preservation Etude No.\(idx).flac",
+                        folderPath: "无损古典与爵士精选/ScrollFixture",
+                        sizeBytes: 32_000_000 + UInt64(idx) * 1024,
+                        modifiedAt: "2026-10-25 12:00:00"
+                    )
+                )
+            }
+            vm.tracks = tallTracks
+            vm.currentTrackId = topSortedTrack.id
+            vm.activeTrack = topSortedTrack
+            RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+
+            let (initialScrollView, initialClip, _) = try #require(findMusicTableScrollView(in: mainWin))
+            initialScrollView.layoutSubtreeIfNeeded()
+            let initialMinY = -initialClip.contentInsets.top
+            let desiredOffsetY: CGFloat = 360.0
+            initialClip.scroll(to: NSPoint(x: -initialClip.contentInsets.left + 64.0, y: initialMinY + desiredOffsetY))
+            initialScrollView.reflectScrolledClipView(initialClip)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            let beforeFullscreenOffsetY = initialClip.bounds.origin.y + initialClip.contentInsets.top
+            #expect(abs(beforeFullscreenOffsetY - desiredOffsetY) <= 4.0, "\(folder) precondition: table should scroll to ~360pt before entering fullscreen (got \(beforeFullscreenOffsetY))")
+
+            // Normal fullscreen roundtrip (unmounts authenticatedWorkbench, then remounts on exit)
+            vm.isShowingFullScreenPlayer = true
+            RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+            #expect(findMusicTableScrollView(in: mainWin) == nil, "\(folder) entering fullscreen must unmount music NSTableView")
+
+            vm.isShowingFullScreenPlayer = false
+            RunLoop.main.run(until: Date().addingTimeInterval(0.22))
+            let (restoredScrollView, restoredClip, _) = try #require(findMusicTableScrollView(in: mainWin))
+            let restoredOffsetY = restoredClip.bounds.origin.y + restoredClip.contentInsets.top
+            #expect(
+                abs(restoredOffsetY - beforeFullscreenOffsetY) <= 8.0,
+                "\(folder) normal fullscreen exit must preserve scrolled vertical offset (expected ~\(beforeFullscreenOffsetY), got \(restoredOffsetY))"
+            )
+            assertMusicTableNotHorizontallyClipped(in: mainWin, context: "\(folder) normal fullscreen exit scroll restore")
+
+            // Re-enter fullscreen with currentTrackId near the bottom (row ~50, NOT row 0!) and verify Cmd+L
+            // actually scrolls down to that track while keeping Table flush-left (non-vacuous proof!).
+            let deepTrack = try #require(tallTracks.first(where: { $0.id == "scroll-track-50" }))
+            vm.currentTrackId = deepTrack.id
+            vm.activeTrack = deepTrack
+            vm.isShowingFullScreenPlayer = true
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            NotificationCenter.default.post(name: .cloudTuneLocateCurrentTrack, object: nil)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.26))
+            #expect(vm.isShowingFullScreenPlayer == false)
+            #expect(vm.activeModule == .music)
+            #expect(vm.libraryViewMode == .list)
+            let (locatedScrollView, locatedClip, _) = try #require(findMusicTableScrollView(in: mainWin))
+            let locatedOffsetY = locatedClip.bounds.origin.y + locatedClip.contentInsets.top
+            #expect(
+                locatedOffsetY > 700.0,
+                "\(folder) Cmd+L from fullscreen must actively scroll to deep currentTrackId (got offsetY=\(locatedOffsetY))"
+            )
+            _ = (restoredScrollView, locatedScrollView)
+            assertMusicTableNotHorizontallyClipped(in: mainWin, context: "\(folder) narrow workbench after Cmd+L to deep track")
+
+            // Entering fullscreen from a non-music module (.video) must NOT arm a stale music-table scroll restore
+            vm.activeModule = .video
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            vm.isShowingFullScreenPlayer = true
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            vm.isShowingFullScreenPlayer = false
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            vm.activeModule = .music
+            RunLoop.main.run(until: Date().addingTimeInterval(0.20))
+            let (_, afterVideoClip, _) = try #require(findMusicTableScrollView(in: mainWin))
+            let afterVideoOffsetY = afterVideoClip.bounds.origin.y + afterVideoClip.contentInsets.top
+            #expect(
+                afterVideoOffsetY < 40.0,
+                "\(folder) fullscreen roundtrip from .video must not jump music Table to old offset (got offsetY=\(afterVideoOffsetY))"
+            )
+
+            // Logout while in fullscreen must NOT leak previous session's saved scroll offset into the next login
+            let (preLogoutScrollView, preLogoutClip, _) = try #require(findMusicTableScrollView(in: mainWin))
+            preLogoutClip.scroll(to: NSPoint(x: -preLogoutClip.contentInsets.left, y: -preLogoutClip.contentInsets.top + 360.0))
+            preLogoutScrollView.reflectScrolledClipView(preLogoutClip)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            vm.isShowingFullScreenPlayer = true
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            vm.isAuthenticated = false
+            vm.isShowingFullScreenPlayer = false
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            vm.isAuthenticated = true
+            RunLoop.main.run(until: Date().addingTimeInterval(0.22))
+            let (_, reloginClip, _) = try #require(findMusicTableScrollView(in: mainWin))
+            let reloginOffsetY = reloginClip.bounds.origin.y + reloginClip.contentInsets.top
+            #expect(
+                reloginOffsetY < 40.0,
+                "\(folder) fresh login after fullscreen logout must start at top, not jump to stale offset (got offsetY=\(reloginOffsetY))"
+            )
+
+            vm.tracks = originalTracks
+            vm.currentTrackId = originalCurrentId
+            vm.activeTrack = originalActiveTrack
+
+            // Login authStage real NSThemeFrame — top bar must blend seamlessly with canvas (no opaque gray titlebar)
+            let authVM = CloudTuneViewModel.fixture(scene: .authIdle, fixture: fixture)
+            authVM.appearancePreference = isDark ? .dark : .light
+            let authWin = MacWindowChrome.makeMainWindow(viewModel: authVM, size: NSSize(width: 1200, height: 760))
+            authWin.makeKeyAndOrderFront(nil)
+            defer { authWin.orderOut(nil) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            let authCap = try SnapshotRenderer.captureWindowFramePNG(authWin)
+            if shouldWriteDisk {
+                try authCap.pngData.write(to: outRoot.appendingPathComponent("\(folder)/15-auth-window-frame.png"), options: .atomic)
+            }
+            let authTop = try SnapshotRenderer.analyzePNGRegion(authCap.pngData, pointRect: CGRect(x: 160, y: 6, width: 600, height: 18), scaleFactor: authCap.backingScaleFactor)
+            let authBelow = try SnapshotRenderer.analyzePNGRegion(authCap.pngData, pointRect: CGRect(x: 160, y: 44, width: 600, height: 18), scaleFactor: authCap.backingScaleFactor)
+            #expect(abs(authTop.meanLuminance - authBelow.meanLuminance) < 0.04, "\(folder) authStage top titlebar must match canvas seamlessly")
+        }
+
+        // 3) Real KeyableBorderlessWindow mini player across all 3 sizes: zero +32pt dead zone, zero vertical jump, keyable for shortcuts
+        for (isDark, folder) in [(false, "light"), (true, "dark")] {
+            let miniVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
+            miniVM.appearancePreference = isDark ? .dark : .light
+            let miniWin = MacWindowChrome.makeMiniPlayerWindow(
+                viewModel: miniVM,
+                initialStyle: .artworkSquare,
+                alwaysShowOverlayControls: true
+            )
+            miniWin.setFrameOrigin(NSPoint(x: 200, y: 300))
+            miniWin.makeKeyAndOrderFront(nil)
+            defer { miniWin.orderOut(nil) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+
+            #expect(miniWin.styleMask == [.borderless])
+            #expect(miniWin.canBecomeKey == true)
+            #expect(miniWin.canBecomeMain == true)
+            #expect(miniWin.isMovableByWindowBackground == true)
+            #expect(miniWin.isOpaque == false)
+            #expect(miniWin.backgroundColor == .clear)
+            #expect(miniWin.hasShadow == true)
+            #expect(miniWin.frame.size == MacMiniPlayerView.artworkSquareSize)
+            #expect(MacShortcutFocusGuard.shouldAllowSingleKeyPlaybackShortcut(in: miniWin) == true)
+
+            let squareCap = try SnapshotRenderer.captureWindowFramePNG(miniWin)
+            if shouldWriteDisk {
+                try squareCap.pngData.write(to: outRoot.appendingPathComponent("\(folder)/17-mini-window-square.png"), options: .atomic)
+            }
+            #expect(squareCap.frameSizePoints == MacMiniPlayerView.artworkSquareSize)
+
+            // Resize square -> compact collapsed -> compact expanded: exact sizes and top-anchored (no 32pt jump)
+            let initialMaxY = miniWin.frame.maxY
+            MacWindowChrome.resizeMiniPlayerWindow(miniWin, to: MacMiniPlayerView.compactCollapsedSize, animated: false)
+            #expect(miniWin.frame.size == MacMiniPlayerView.compactCollapsedSize)
+            if let visible = (miniWin.screen ?? NSScreen.main)?.visibleFrame, initialMaxY <= visible.maxY - 8 {
+                #expect(abs(miniWin.frame.maxY - initialMaxY) <= 1.0)
+            }
+
+            let collapsedWin = MacWindowChrome.makeMiniPlayerWindow(
+                viewModel: miniVM,
+                initialStyle: .compactStrip,
+                initialDrawerExpanded: false
+            )
+            collapsedWin.orderFront(nil)
+            defer { collapsedWin.orderOut(nil) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            #expect(collapsedWin.frame.size == MacMiniPlayerView.compactCollapsedSize)
+            let collapsedCap = try SnapshotRenderer.captureWindowFramePNG(collapsedWin)
+            if shouldWriteDisk {
+                try collapsedCap.pngData.write(to: outRoot.appendingPathComponent("\(folder)/18-mini-window-strip-collapsed.png"), options: .atomic)
+            }
+
+            let expandedWin = MacWindowChrome.makeMiniPlayerWindow(
+                viewModel: miniVM,
+                initialStyle: .compactStrip,
+                initialDrawerExpanded: true,
+                initialDrawerTab: .lyrics
+            )
+            expandedWin.orderFront(nil)
+            defer { expandedWin.orderOut(nil) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            #expect(expandedWin.frame.size == MacMiniPlayerView.compactExpandedSize)
+            let expandedCap = try SnapshotRenderer.captureWindowFramePNG(expandedWin)
+            if shouldWriteDisk {
+                try expandedCap.pngData.write(to: outRoot.appendingPathComponent("\(folder)/19-mini-window-strip-expanded.png"), options: .atomic)
+            }
+        }
+
+        // 4) Real preferencesWindow: dynamic height on validation error appear/clear (top-left anchored, bottom row unclipped)
+        for (isDark, folder) in [(false, "light"), (true, "dark")] {
+            let prefsVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
+            prefsVM.appearancePreference = isDark ? .dark : .light
+            let prefsWin = MacWindowChrome.makePreferencesWindow(viewModel: prefsVM)
+            if let visible = (prefsWin.screen ?? NSScreen.main)?.visibleFrame {
+                let topY = min(visible.maxY - 24, visible.minY + 680)
+                let originY = max(visible.minY + 80, topY - prefsWin.frame.height)
+                prefsWin.setFrameOrigin(NSPoint(x: min(240, max(visible.minX + 20, visible.maxX - prefsWin.frame.width - 20)), y: originY))
+            } else {
+                prefsWin.setFrameOrigin(NSPoint(x: 240, y: 200))
+            }
+            prefsWin.orderFront(nil)
+            defer { prefsWin.orderOut(nil) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+
+            let baseFrame = prefsWin.frame
+            let contentView = try #require(prefsWin.contentView)
+            contentView.layoutSubtreeIfNeeded()
+            let baseFit = contentView.fittingSize
+            #expect(contentView.bounds.height + 1.0 >= baseFit.height)
+
+            // Trigger validation error while preferencesWindow is open — must resize AUTOMATICALLY via observation loop
+            prefsVM.settingsValidationError = "缓存上限必须为 256 至 65536 MB 之间的整数，请修正后再保存。"
+            RunLoop.main.run(until: Date().addingTimeInterval(0.14))
+
+            let errFrame = prefsWin.frame
+            contentView.layoutSubtreeIfNeeded()
+            let errFit = contentView.fittingSize
+            #expect(errFrame.height > baseFrame.height + 20, "\(folder) preferencesWindow must auto-expand when error banner appears")
+            #expect(contentView.bounds.height + 1.0 >= errFit.height, "\(folder) preferencesWindow bottom row must not be clipped")
+            #expect(abs(errFrame.minX - baseFrame.minX) <= 1.0)
+            let visibleForAnchor = (prefsWin.screen ?? NSScreen.main)?.visibleFrame
+            let hasDownwardRoom = visibleForAnchor.map { baseFrame.maxY - errFrame.height >= $0.minY + 8 } ?? true
+            if hasDownwardRoom {
+                #expect(abs(errFrame.maxY - baseFrame.maxY) <= 1.0, "\(folder) preferencesWindow must anchor top-left when expanding")
+            }
+
+            let prefsCap = try SnapshotRenderer.captureWindowFramePNG(prefsWin)
+            if shouldWriteDisk {
+                try prefsCap.pngData.write(to: outRoot.appendingPathComponent("\(folder)/20-preferences-window-error.png"), options: .atomic)
+            }
+
+            // Clearing error automatically restores original height while keeping top-left anchor
+            prefsVM.settingsValidationError = nil
+            RunLoop.main.run(until: Date().addingTimeInterval(0.14))
+            #expect(abs(prefsWin.frame.height - baseFrame.height) <= 2.0)
+            if hasDownwardRoom {
+                #expect(abs(prefsWin.frame.maxY - baseFrame.maxY) <= 1.0)
+            }
+
+            // Fallback in-window modal card (`isShowingSettingsSheet = true`) stays compact (< full window height)
+            let fallbackHosting = NSHostingController(rootView: MacPreferencesView(viewModel: prefsVM).frame(width: 520))
+            fallbackHosting.view.layoutSubtreeIfNeeded()
+            let fallbackHeight = fallbackHosting.view.fittingSize.height
+            #expect(fallbackHeight > 300 && fallbackHeight < 640, "\(folder) fallback MacPreferencesView card must not stretch to full window height (got \(fallbackHeight))")
+        }
+    }
     #endif
+
+    @Test("v1.4.2 iOS settings presentation synchronization survives compact <-> regular breakpoint roundtrips with unsaved drafts")
+    @MainActor
+    func verifyIOSSettingsPresentationSynchronizationAcrossBreakpoints() throws {
+        let root = repoRootURL()
+        let fixture = try RepresentativeFixture.load(from: root.appendingPathComponent("contracts/representative-state.json"))
+        let vm = CloudTuneViewModel.fixture(scene: .video, fixture: fixture)
+
+        // 1) Compact -> Regular -> Compact while settings is open with unsaved drafts
+        vm.openIOSSettings(usesRegularSplitLayout: false)
+        #expect(vm.isIOSSettingsPresented == true)
+        #expect(vm.activeModule == .settings)
+        #expect(vm.isShowingSettingsSheet == true)
+        #expect(vm.lastNonSettingsModule == .video)
+
+        vm.cacheLimitDraft = "4096"
+        vm.noteDraftEdited()
+        #expect(vm.hasUnsavedSettingsDrafts == true)
+
+        vm.synchronizeIOSSettingsPresentation(usesRegularSplitLayout: true)
+        #expect(vm.isIOSSettingsPresented == true)
+        #expect(vm.isShowingSettingsSheet == true)
+        #expect(vm.activeModule == .video)
+        #expect(vm.effectiveRegularDetailModule == .video)
+        #expect(vm.cacheLimitDraft == "4096")
+        #expect(vm.hasUnsavedSettingsDrafts == true)
+
+        vm.synchronizeIOSSettingsPresentation(usesRegularSplitLayout: false)
+        #expect(vm.isIOSSettingsPresented == true)
+        #expect(vm.isShowingSettingsSheet == true)
+        #expect(vm.activeModule == .settings)
+        #expect(vm.cacheLimitDraft == "4096")
+        #expect(vm.closeIOSSettings() == false)
+        #expect(vm.settingsValidationError != nil)
+
+        vm.syncDraftsFromCommitted()
+        #expect(vm.closeIOSSettings() == true)
+        #expect(vm.isIOSSettingsPresented == false)
+        #expect(vm.isShowingSettingsSheet == false)
+        #expect(vm.activeModule == .video)
+
+        // 2) Regular -> Compact -> Regular from .cloud with unsaved drafts
+        vm.activeModule = .cloud
+        vm.openIOSSettings(usesRegularSplitLayout: true)
+        #expect(vm.isIOSSettingsPresented == true)
+        #expect(vm.isShowingSettingsSheet == true)
+        #expect(vm.activeModule == .cloud)
+
+        vm.downloadThreadsDraft = "12"
+        vm.noteDraftEdited()
+
+        vm.synchronizeIOSSettingsPresentation(usesRegularSplitLayout: false)
+        #expect(vm.isIOSSettingsPresented == true)
+        #expect(vm.isShowingSettingsSheet == true)
+        #expect(vm.activeModule == .settings)
+        #expect(vm.downloadThreadsDraft == "12")
+        // Teardown sheet dismissal callbacks (both fresh usesRegularSplitLayout=false and stale captured true)
+        // must be ignored once narrowed to compact layout — keeping settings open with zero spurious error.
+        #expect(vm.handleRegularSettingsSheetDismissal(usesRegularSplitLayout: false) == false)
+        #expect(vm.handleRegularSettingsSheetDismissal(usesRegularSplitLayout: true) == false)
+        #expect(vm.isIOSSettingsPresented == true)
+        #expect(vm.isShowingSettingsSheet == true)
+        #expect(vm.settingsValidationError == nil)
+        #expect(vm.downloadThreadsDraft == "12")
+
+        vm.synchronizeIOSSettingsPresentation(usesRegularSplitLayout: true)
+        #expect(vm.isIOSSettingsPresented == true)
+        #expect(vm.isShowingSettingsSheet == true)
+        #expect(vm.activeModule == .cloud)
+        #expect(vm.downloadThreadsDraft == "12")
+        // Genuine user dismissal in regular layout with unsaved drafts is blocked and surfaces validation error.
+        #expect(vm.handleRegularSettingsSheetDismissal(usesRegularSplitLayout: true) == false)
+        #expect(vm.settingsValidationError != nil)
+        #expect(vm.isIOSSettingsPresented == true)
+
+        // 3) Direct compact `activeModule = .settings` (with isShowingSettingsSheet == false) upgrades cleanly to regular sheet
+        vm.syncDraftsFromCommitted()
+        #expect(vm.closeIOSSettings() == true)
+        vm.activeModule = .transfers
+        vm.activeModule = .settings
+        #expect(vm.isShowingSettingsSheet == false)
+        #expect(vm.isIOSSettingsPresented == true)
+        vm.synchronizeIOSSettingsPresentation(usesRegularSplitLayout: true)
+        #expect(vm.isShowingSettingsSheet == true)
+        #expect(vm.activeModule == .transfers)
+
+        // 4) Closing via force restores prior non-settings module cleanly
+        #expect(vm.closeIOSSettings(force: true) == true)
+        #expect(vm.isIOSSettingsPresented == false)
+        #expect(vm.activeModule == .transfers)
+    }
 }
 #endif

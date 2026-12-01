@@ -99,29 +99,20 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
     }
 
-    private func resolvedWindowAppearance() -> NSAppearance? {
-        switch viewModel.appearancePreference {
-        case .system:
-            return nil
-        case .light:
-            return NSAppearance(named: .aqua)
-        case .dark:
-            return NSAppearance(named: .darkAqua)
-        }
-    }
-
     private func applyAppearancePreference() {
-        let resolvedAppearance = resolvedWindowAppearance()
-        mainWindow?.appearance = resolvedAppearance
-        preferencesWindow?.appearance = resolvedAppearance
-        miniPlayerWindow?.appearance = resolvedAppearance
-        menuBarController?.applyPopoverAppearance(resolvedAppearance)
+        let userAppearance = MacWindowChrome.resolvedAppearance(for: viewModel.appearancePreference)
+        MacWindowChrome.applyMainWindowAppearance(to: mainWindow, viewModel: viewModel)
+        preferencesWindow?.appearance = userAppearance
+        miniPlayerWindow?.appearance = userAppearance
+        menuBarController?.applyPopoverAppearance(userAppearance)
     }
 
     private func observeAppearanceState() {
         withObservationTracking {
             _ = viewModel.appearancePreference
             _ = viewModel.committedSettings.appearanceMode
+            _ = viewModel.isShowingFullScreenPlayer
+            _ = viewModel.isAuthenticated
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -295,17 +286,7 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             return
         }
 
-        let hosting = NSHostingController(rootView: MacWorkspaceView(viewModel: viewModel))
-        let window = NSWindow(contentViewController: hosting)
-        window.identifier = NSUserInterfaceItemIdentifier("cloudtune.main")
-        window.title = "CloudTune"
-        window.titleVisibility = .hidden
-        window.toolbarStyle = .unified
-        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
-        window.setContentSize(NSSize(width: 1460, height: 930))
-        window.minSize = NSSize(width: 900, height: 620)
-        window.isReleasedWhenClosed = false
-        window.delegate = self
+        let window = MacWindowChrome.makeMainWindow(viewModel: viewModel, delegate: self)
         window.center()
         self.mainWindow = window
         applyAppearancePreference()
@@ -323,34 +304,16 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             return
         }
 
-        let miniView = MacMiniPlayerView(
+        let window = MacWindowChrome.makeMiniPlayerWindow(
             viewModel: viewModel,
             onExpandMainWindow: { [weak self] in
                 self?.exitMiniPlayerAndShowMainWindow()
             },
             onPreferredSizeChange: { [weak self] newSize in
                 self?.resizeMiniPlayerWindow(to: newSize, animated: true)
-            }
+            },
+            delegate: self
         )
-        let hosting = NSHostingController(rootView: miniView)
-        let window = NSWindow(contentViewController: hosting)
-        window.identifier = NSUserInterfaceItemIdentifier("cloudtune.miniplayer")
-        window.title = "CloudTune 迷你播放器"
-        window.styleMask = [.titled, .closable, .fullSizeContentView]
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.isMovableByWindowBackground = true
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = true
-        window.level = viewModel.isMiniPlayerPinnedOnTop ? .floating : .normal
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.standardWindowButton(.closeButton)?.isHidden = true
-        window.standardWindowButton(.miniaturizeButton)?.isHidden = true
-        window.standardWindowButton(.zoomButton)?.isHidden = true
-        window.setContentSize(MacMiniPlayerView.artworkSquareSize)
-        window.isReleasedWhenClosed = false
-        window.delegate = self
         if let screenFrame = (mainWindow?.screen ?? NSScreen.main)?.visibleFrame {
             let winSize = window.frame.size
             let origin = NSPoint(
@@ -369,34 +332,19 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     private func resizeMiniPlayerWindow(to contentSize: CGSize, animated: Bool) {
         guard let window = miniPlayerWindow else { return }
-        let currentFrame = window.frame
-        let targetFrameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize)).size
-        guard abs(currentFrame.width - targetFrameSize.width) > 0.5
-            || abs(currentFrame.height - targetFrameSize.height) > 0.5 else {
-            return
-        }
-        var nextFrame = NSRect(
-            x: currentFrame.midX - targetFrameSize.width * 0.5,
-            y: currentFrame.maxY - targetFrameSize.height,
-            width: targetFrameSize.width,
-            height: targetFrameSize.height
-        )
-        if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
-            nextFrame.origin.x = min(max(visible.minX + 8, nextFrame.origin.x), visible.maxX - nextFrame.width - 8)
-            nextFrame.origin.y = min(max(visible.minY + 8, nextFrame.origin.y), visible.maxY - nextFrame.height - 8)
-        }
-        window.setFrame(nextFrame, display: true, animate: animated)
+        MacWindowChrome.resizeMiniPlayerWindow(window, to: contentSize, animated: animated)
     }
 
     func showOrCreatePreferencesWindow() {
         viewModel.isShowingSettingsSheet = false
         if let existing = preferencesWindow {
             applyAppearancePreference()
+            MacWindowChrome.syncPreferencesWindowHeight(existing)
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let prefsView = MacPreferencesView(
+        let window = MacWindowChrome.makePreferencesWindow(
             viewModel: viewModel,
             onClose: { [weak self] in
                 guard let self else { return }
@@ -405,19 +353,9 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                         self.preferencesWindow?.close()
                     }
                 }
-            }
+            },
+            delegate: self
         )
-        let hosting = NSHostingController(rootView: prefsView.frame(width: 520))
-        hosting.sizingOptions = [.intrinsicContentSize]
-        let window = NSWindow(contentViewController: hosting)
-        window.identifier = NSUserInterfaceItemIdentifier("cloudtune.preferences")
-        window.title = "偏好设置"
-        window.styleMask = [.titled, .closable]
-        hosting.view.layoutSubtreeIfNeeded()
-        let fitted = hosting.view.fittingSize
-        window.setContentSize(NSSize(width: 520, height: max(480, fitted.height)))
-        window.isReleasedWhenClosed = false
-        window.delegate = self
         window.center()
         self.preferencesWindow = window
         applyAppearancePreference()
@@ -787,7 +725,7 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
 /// Native template `NSStatusItem` + left-click `NSPopover` + right-click `NSMenu` status bar controller.
 @MainActor
-final class MenuBarController: NSObject {
+final class MenuBarController: NSObject, NSPopoverDelegate {
     private let viewModel: CloudTuneViewModel
     private let statusItem: NSStatusItem
     private let popover: NSPopover
@@ -813,17 +751,15 @@ final class MenuBarController: NSObject {
         self.onShowPreferences = onShowPreferences
         self.onQuitApp = onQuitApp
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        let pop = NSPopover()
-        pop.behavior = .transient
-        pop.animates = true
-        self.popover = pop
-
-        let placeholderView = MacMenuBarPopoverView(viewModel: viewModel)
-        self.popoverHostingController = NSHostingController(rootView: placeholderView)
+        let bundle = MacWindowChrome.makeMenuBarPopover(viewModel: viewModel)
+        self.popover = bundle.popover
+        self.popoverHostingController = bundle.hostingController
         super.init()
 
-        let configuredView = MacMenuBarPopoverView(
+        popover.delegate = self
+        popoverHostingController.rootView = MacMenuBarPopoverView(
             viewModel: viewModel,
+            usesOpaqueBackground: false,
             onToggleMiniPlayer: { [weak self] in
                 self?.popover.performClose(nil)
                 self?.onToggleMiniPlayer()
@@ -845,9 +781,7 @@ final class MenuBarController: NSObject {
                 self?.onQuitApp()
             }
         )
-        popoverHostingController.rootView = configuredView
-        popoverHostingController.sizingOptions = [.intrinsicContentSize]
-        popover.contentViewController = popoverHostingController
+        MacWindowChrome.syncPopoverContentSize(popover: popover, hostingController: popoverHostingController)
 
         if let button = statusItem.button {
             button.imagePosition = .imageOnly
@@ -863,20 +797,44 @@ final class MenuBarController: NSObject {
     }
 
     func applyPopoverAppearance(_ appearance: NSAppearance?) {
-        popoverHostingController.view.appearance = appearance
+        MacWindowChrome.applyPopoverAppearance(
+            appearance,
+            popover: popover,
+            hostingController: popoverHostingController
+        )
+    }
+
+    func popoverWillShow(_ notification: Notification) {
+        applyPopoverAppearance(MacWindowChrome.resolvedAppearance(for: viewModel.appearancePreference))
+        MacWindowChrome.syncPopoverContentSize(popover: popover, hostingController: popoverHostingController)
     }
 
     private func observePlaybackIcon() {
         withObservationTracking {
             _ = viewModel.isPlaying
             _ = viewModel.currentTrackId
+            _ = viewModel.activeTrack?.id
+            _ = viewModel.isAuthenticated
+            _ = viewModel.nowPlayingMetadata?.qualityBadge
+            _ = viewModel.currentTrack?.qualityBadge
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.observePlaybackIcon()
                 self.statusItem.button?.image = MacMenuBarIconFactory.makeStatusBarTemplateImage(
                     isPlaying: self.viewModel.isPlaying
                 )
-                self.observePlaybackIcon()
+                if self.popover.isShown {
+                    MacWindowChrome.syncPopoverContentSize(
+                        popover: self.popover,
+                        hostingController: self.popoverHostingController
+                    )
+                    await Task.yield()
+                    MacWindowChrome.syncPopoverContentSize(
+                        popover: self.popover,
+                        hostingController: self.popoverHostingController
+                    )
+                }
             }
         }
     }
@@ -898,7 +856,10 @@ final class MenuBarController: NSObject {
             if popover.isShown {
                 popover.performClose(sender)
             } else {
+                applyPopoverAppearance(MacWindowChrome.resolvedAppearance(for: viewModel.appearancePreference))
+                MacWindowChrome.syncPopoverContentSize(popover: popover, hostingController: popoverHostingController)
                 popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+                MacWindowChrome.syncPopoverContentSize(popover: popover, hostingController: popoverHostingController)
                 NSApp.activate(ignoringOtherApps: true)
             }
         }

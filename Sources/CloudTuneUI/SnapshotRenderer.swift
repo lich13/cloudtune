@@ -8,6 +8,7 @@ import SwiftUI
 import AppKit
 #elseif os(iOS)
 import UIKit
+import WebKit
 #endif
 
 public struct SnapshotPixelMetrics: Equatable, Sendable {
@@ -24,6 +25,14 @@ public struct SnapshotPixelMetrics: Equatable, Sendable {
     public var isCompactSurfaceLegible: Bool {
         width >= 240 && height >= 80 && luminanceStdDev > 0.03 && highContrastPixelCount > 120
     }
+}
+
+public struct SnapshotRegionMetrics: Equatable, Sendable {
+    public let meanLuminance: Double
+    public let minLuminance: Double
+    public let maxLuminance: Double
+    public let meanAlpha: Double
+    public let sampleCount: Int
 }
 
 public enum SnapshotRenderer {
@@ -93,7 +102,105 @@ public enum SnapshotRenderer {
         )
     }
 
+    /// Samples a top-left-origin point rect (`x, y, width, height` in points, scaled by `scaleFactor`) from PNG data.
+    public static func analyzePNGRegion(
+        _ pngData: Data,
+        pointRect: CGRect,
+        scaleFactor: CGFloat
+    ) throws -> SnapshotRegionMetrics {
+        guard let source = CGImageSourceCreateWithData(pngData as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw CloudTuneError.storageError("无法解码快照 PNG")
+        }
+        let width = cgImage.width
+        let height = cgImage.height
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw CloudTuneError.storageError("无法创建区域像素分析上下文")
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        let scale = max(1.0, scaleFactor)
+        let minX = max(0, min(width - 1, Int((pointRect.minX * scale).rounded(.down))))
+        let maxX = max(minX + 1, min(width, Int((pointRect.maxX * scale).rounded(.up))))
+        let minY = max(0, min(height - 1, Int((pointRect.minY * scale).rounded(.down))))
+        let maxY = max(minY + 1, min(height, Int((pointRect.maxY * scale).rounded(.up))))
+
+        var count = 0
+        var sumLum = 0.0
+        var minLum = 1.0
+        var maxLum = 0.0
+        var sumAlpha = 0.0
+
+        pixels.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for y in minY..<maxY {
+                let rowOffset = y * bytesPerRow
+                for x in minX..<maxX {
+                    let idx = rowOffset + (x << 2)
+                    let a = Double(base[idx + 3]) * (1.0 / 255.0)
+                    let invA = a > 0.001 ? (1.0 / a) : 0.0
+                    let r = min(1.0, Double(base[idx]) * (1.0 / 255.0) * invA)
+                    let g = min(1.0, Double(base[idx + 1]) * (1.0 / 255.0) * invA)
+                    let b = min(1.0, Double(base[idx + 2]) * (1.0 / 255.0) * invA)
+                    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    sumLum += lum
+                    minLum = min(minLum, lum)
+                    maxLum = max(maxLum, lum)
+                    sumAlpha += a
+                    count += 1
+                }
+            }
+        }
+        let denom = Double(max(1, count))
+        return SnapshotRegionMetrics(
+            meanLuminance: sumLum / denom,
+            minLuminance: count > 0 ? minLum : 0.0,
+            maxLuminance: count > 0 ? maxLum : 0.0,
+            meanAlpha: sumAlpha / denom,
+            sampleCount: count
+        )
+    }
+
     #if os(macOS)
+    public struct CapturedWindowFrame: Sendable {
+        public let pngData: Data
+        public let backingScaleFactor: CGFloat
+        public let frameSizePoints: CGSize
+    }
+
+    @MainActor
+    public static func captureWindowFramePNG(_ window: NSWindow) throws -> CapturedWindowFrame {
+        guard let frameView = window.contentView?.superview ?? window.contentView else {
+            throw CloudTuneError.storageError("窗口缺少外框视图")
+        }
+        frameView.layoutSubtreeIfNeeded()
+        let bounds = frameView.bounds
+        guard bounds.width > 0, bounds.height > 0,
+              let rep = frameView.bitmapImageRepForCachingDisplay(in: bounds) else {
+            throw CloudTuneError.storageError("无法创建 macOS 窗口外框位图")
+        }
+        frameView.cacheDisplay(in: bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            throw CloudTuneError.storageError("无法编码 macOS 窗口外框 PNG")
+        }
+        let scale = max(1.0, CGFloat(rep.pixelsWide) / max(1.0, bounds.width))
+        return CapturedWindowFrame(
+            pngData: png,
+            backingScaleFactor: scale,
+            frameSizePoints: bounds.size
+        )
+    }
     private final class MenuBarSampleBackdropNSView: NSView {
         let fillColor: NSColor
 
@@ -220,18 +327,85 @@ public enum SnapshotRenderer {
         return png
     }
     #elseif os(iOS)
+    public struct IOSPresentedSheetMetrics: Equatable, Sendable {
+        public let frameInWindow: CGRect
+        public let safeAreaInsets: UIEdgeInsets
+        public let userInterfaceStyle: UIUserInterfaceStyle
+        public let webViewFrameInWindow: CGRect?
+    }
+
+    public struct IOSSceneSnapshot: Sendable {
+        public let pngData: Data
+        public let scaleFactor: CGFloat
+        public let windowSizePoints: CGSize
+        public let presentedSheet: IOSPresentedSheetMetrics?
+    }
+
+    @MainActor
+    private final class WebReadinessProbe {
+        var domReady = false
+        var isEvaluating = false
+        var snapshotCommitted = false
+        var isTakingSnapshot = false
+    }
+
+    @MainActor
+    private static func topmostPresentedController(from root: UIViewController) -> UIViewController? {
+        guard var current = root.presentedViewController else { return nil }
+        while let next = current.presentedViewController {
+            current = next
+        }
+        return current
+    }
+
+    @MainActor
+    private static func findWebView(in root: UIView) -> WKWebView? {
+        var stack: [UIView] = [root]
+        while let view = stack.popLast() {
+            if let webView = view as? WKWebView {
+                return webView
+            }
+            stack.append(contentsOf: view.subviews)
+        }
+        return nil
+    }
+
     @MainActor
     public static func renderIOSScenePNG(
         scene: SnapshotScene,
         fixture: RepresentativeFixture,
         isDark: Bool,
         isIPad: Bool,
+        systemIsDark: Bool? = nil,
         expectsPresentedModalOverride: Bool? = nil,
         configure: ((CloudTuneViewModel) -> Void)? = nil
     ) throws -> Data {
+        try renderIOSScene(
+            scene: scene,
+            fixture: fixture,
+            isDark: isDark,
+            isIPad: isIPad,
+            systemIsDark: systemIsDark,
+            expectsPresentedModalOverride: expectsPresentedModalOverride,
+            configure: configure
+        ).pngData
+    }
+
+    @MainActor
+    public static func renderIOSScene(
+        scene: SnapshotScene,
+        fixture: RepresentativeFixture,
+        isDark: Bool,
+        isIPad: Bool,
+        systemIsDark: Bool? = nil,
+        expectsPresentedModalOverride: Bool? = nil,
+        configure: ((CloudTuneViewModel) -> Void)? = nil
+    ) throws -> IOSSceneSnapshot {
         let size = isIPad ? CGSize(width: 1194, height: 834) : CGSize(width: 393, height: 852)
-        let style: UIUserInterfaceStyle = isDark ? .dark : .light
+        let hostIsDark = systemIsDark ?? isDark
+        let hostStyle: UIUserInterfaceStyle = hostIsDark ? .dark : .light
         let sizeClass: UIUserInterfaceSizeClass = isIPad ? .regular : .compact
+        let verticalSizeClass: UIUserInterfaceSizeClass = .regular
         IOSTabBarAppearance.applyIfNeeded()
 
         let previousAnimationsEnabled = UIView.areAnimationsEnabled
@@ -244,12 +418,14 @@ public enum SnapshotRenderer {
         vm.appearancePreference = isDark ? .dark : .light
         configure?(vm)
         let rootView = IOSRootView(viewModel: vm)
-            .environment(\.colorScheme, isDark ? .dark : .light)
+            .environment(\.colorScheme, hostIsDark ? .dark : .light)
             .environment(\.horizontalSizeClass, isIPad ? .regular : .compact)
+            .environment(\.verticalSizeClass, .regular)
 
         let controller = UIHostingController(rootView: rootView)
-        controller.overrideUserInterfaceStyle = style
+        controller.overrideUserInterfaceStyle = hostStyle
         controller.traitOverrides.horizontalSizeClass = sizeClass
+        controller.traitOverrides.verticalSizeClass = verticalSizeClass
 
         let activeScene = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
@@ -263,8 +439,9 @@ public enum SnapshotRenderer {
         }
         window.frame = CGRect(origin: .zero, size: size)
         window.bounds = CGRect(origin: .zero, size: size)
-        window.overrideUserInterfaceStyle = style
+        window.overrideUserInterfaceStyle = hostStyle
         window.traitOverrides.horizontalSizeClass = sizeClass
+        window.traitOverrides.verticalSizeClass = verticalSizeClass
         window.rootViewController = controller
         window.makeKeyAndVisible()
 
@@ -289,26 +466,129 @@ public enum SnapshotRenderer {
 
         let expectsPresentedSheet = expectsPresentedModalOverride
             ?? ((scene == .nowPlaying) || (isIPad && scene == .settings))
-        let pumpDeadline = Date().addingTimeInterval(expectsPresentedSheet ? 0.50 : 0.10)
-        while Date() < pumpDeadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-            if expectsPresentedSheet, controller.presentedViewController != nil {
-                RunLoop.main.run(until: Date().addingTimeInterval(0.04))
-                break
+
+        let presented: UIViewController?
+        if expectsPresentedSheet {
+            let mountDeadline = Date().addingTimeInterval(5.0)
+            var mountedVC: UIViewController?
+            while Date() < mountDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                if let candidate = topmostPresentedController(from: controller),
+                   candidate.viewIfLoaded?.window != nil,
+                   !candidate.isBeingPresented {
+                    mountedVC = candidate
+                    break
+                }
+            }
+            guard let mountedVC else {
+                throw CloudTuneError.storageError(
+                    "等待 iOS 模态页挂载到窗口超时 (scene=\(scene.rawValue), isIPad=\(isIPad))"
+                )
+            }
+            // Do NOT force `presented.overrideUserInterfaceStyle`: production `.preferredColorScheme` must drive modal theme.
+            mountedVC.traitOverrides.horizontalSizeClass = sizeClass
+            mountedVC.traitOverrides.verticalSizeClass = verticalSizeClass
+            mountedVC.view.setNeedsLayout()
+            mountedVC.view.layoutIfNeeded()
+            window.setNeedsLayout()
+            window.layoutIfNeeded()
+            mountedVC.updateTraitsIfNeeded()
+
+            if let webView = findWebView(in: mountedVC.view) {
+                let webDeadline = Date().addingTimeInterval(10.0)
+                let probe = WebReadinessProbe()
+                let readinessJS = """
+                (() => {
+                    if (document.readyState !== 'complete') return false;
+                    const marker = document.getElementById('cloudtune-offline-marker');
+                    if (marker) {
+                        const rect = marker.getBoundingClientRect();
+                        return rect.width > 0 && rect.height > 0;
+                    }
+                    return (document.body && document.body.children.length > 0) || location.href !== 'about:blank';
+                })()
+                """
+                while Date() < webDeadline {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+                    if webView.bounds.width <= 1 || webView.bounds.height <= 1 {
+                        mountedVC.view.setNeedsLayout()
+                        mountedVC.view.layoutIfNeeded()
+                        window.layoutIfNeeded()
+                        continue
+                    }
+                    if !webView.isLoading && !probe.domReady && !probe.isEvaluating {
+                        probe.isEvaluating = true
+                        webView.evaluateJavaScript(readinessJS) { result, _ in
+                            probe.isEvaluating = false
+                            if let boolResult = result as? Bool, boolResult {
+                                probe.domReady = true
+                            } else if let numberResult = result as? NSNumber, numberResult.boolValue {
+                                probe.domReady = true
+                            }
+                        }
+                    }
+                    if probe.domReady && !webView.isLoading && !probe.snapshotCommitted && !probe.isTakingSnapshot {
+                        // Force WebKit WebContent/GPU process to commit rendered tiles before drawHierarchy capture.
+                        probe.isTakingSnapshot = true
+                        let snapConfig = WKSnapshotConfiguration()
+                        snapConfig.afterScreenUpdates = true
+                        webView.takeSnapshot(with: snapConfig) { image, _ in
+                            probe.isTakingSnapshot = false
+                            if image != nil {
+                                probe.snapshotCommitted = true
+                            }
+                        }
+                    }
+                    if probe.domReady && probe.snapshotCommitted && !webView.isLoading {
+                        RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+                        break
+                    }
+                }
+                guard probe.domReady && probe.snapshotCommitted && !webView.isLoading else {
+                    throw CloudTuneError.storageError(
+                        "等待 iOS 模态页内 WKWebView 加载与渲染就绪超时 (scene=\(scene.rawValue), isIPad=\(isIPad), domReady=\(probe.domReady), snapshotCommitted=\(probe.snapshotCommitted))"
+                    )
+                }
+            } else {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            }
+            presented = mountedVC
+        } else {
+            let pumpDeadline = Date().addingTimeInterval(0.10)
+            while Date() < pumpDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            presented = topmostPresentedController(from: controller)
+            if let presented {
+                presented.traitOverrides.horizontalSizeClass = sizeClass
+                presented.traitOverrides.verticalSizeClass = verticalSizeClass
             }
         }
 
-        if let presented = controller.presentedViewController {
-            presented.overrideUserInterfaceStyle = style
-            presented.traitOverrides.horizontalSizeClass = sizeClass
+        let presentedMetrics: IOSPresentedSheetMetrics?
+        if let presented {
             presented.view.setNeedsLayout()
             presented.view.layoutIfNeeded()
+            window.setNeedsLayout()
+            window.layoutIfNeeded()
+            presented.updateTraitsIfNeeded()
+            let frameInWindow = presented.view.convert(presented.view.bounds, to: window)
+            let webViewFrame = findWebView(in: presented.view).map { $0.convert($0.bounds, to: window) }
+            presentedMetrics = IOSPresentedSheetMetrics(
+                frameInWindow: frameInWindow,
+                safeAreaInsets: presented.view.safeAreaInsets,
+                userInterfaceStyle: presented.traitCollection.userInterfaceStyle,
+                webViewFrameInWindow: webViewFrame
+            )
+        } else {
+            window.setNeedsLayout()
+            window.layoutIfNeeded()
+            presentedMetrics = nil
         }
-        window.setNeedsLayout()
-        window.layoutIfNeeded()
 
+        let renderScale: CGFloat = 2.0
         let format = UIGraphicsImageRendererFormat()
-        format.scale = 2.0
+        format.scale = renderScale
         format.opaque = true
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         let image = renderer.image { ctx in
@@ -323,7 +603,12 @@ public enum SnapshotRenderer {
         guard let png = image.pngData() else {
             throw CloudTuneError.storageError("无法编码 iOS PNG")
         }
-        return png
+        return IOSSceneSnapshot(
+            pngData: png,
+            scaleFactor: renderScale,
+            windowSizePoints: size,
+            presentedSheet: presentedMetrics
+        )
     }
     #endif
 }

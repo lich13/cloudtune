@@ -4,6 +4,28 @@ import AVKit
 import CloudTuneCore
 import SwiftUI
 
+#if DEBUG
+package struct MacFullScreenBadgeProbePayload: Equatable, Sendable {
+    package let label: String?
+    package let frame: CGRect
+}
+
+@MainActor
+package enum MacFullScreenLayoutProbe {
+    package static var badgeLabel: String?
+    package static var badgeFrame: CGRect = .zero
+    package static var modeBarFrame: CGRect = .zero
+    package static var exitButtonFrame: CGRect = .zero
+
+    package static func reset() {
+        badgeLabel = nil
+        badgeFrame = .zero
+        modeBarFrame = .zero
+        exitButtonFrame = .zero
+    }
+}
+#endif
+
 package enum MacFullScreenLayoutMode: String, CaseIterable, Sendable {
     case splitLyrics
     case centeredArtwork
@@ -167,15 +189,33 @@ package struct MacFullScreenPlayerView: View {
 
     @ViewBuilder
     private func theaterTopBar(track: TrackSummary?, palette: CloudTunePalette) -> some View {
+        let qualityBadgeView = QualitySpecBadge(
+            qualityBadge: viewModel.nowPlayingMetadata?.qualityBadge,
+            track: track,
+            palette: palette
+        )
+        #if DEBUG
+        let resolvedBadgeLabel = qualityBadgeView.resolvedLabel
+        #endif
         HStack(spacing: 12) {
             HStack(spacing: 10) {
                 CloudTuneBrandMarkView(size: 28, cornerRadius: 7)
-                QualitySpecBadge(
-                    qualityBadge: viewModel.nowPlayingMetadata?.qualityBadge,
-                    track: track,
-                    palette: palette
-                )
+                qualityBadgeView
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityIdentifier("fullscreen.qualityBadge")
+                    #if DEBUG
+                    .onGeometryChange(for: MacFullScreenBadgeProbePayload.self) { proxy in
+                        MacFullScreenBadgeProbePayload(
+                            label: resolvedBadgeLabel,
+                            frame: proxy.frame(in: .global)
+                        )
+                    } action: { payload in
+                        MacFullScreenLayoutProbe.badgeLabel = payload.label
+                        MacFullScreenLayoutProbe.badgeFrame = payload.frame
+                    }
+                    #endif
             }
+            .fixedSize(horizontal: true, vertical: false)
 
             HStack(spacing: 6) {
                 ForEach(MacFullScreenLayoutMode.allCases, id: \.rawValue) { mode in
@@ -220,21 +260,30 @@ package struct MacFullScreenPlayerView: View {
                 Capsule()
                     .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
             )
+            .fixedSize(horizontal: true, vertical: false)
+            #if DEBUG
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .global)
+            } action: { frame in
+                MacFullScreenLayoutProbe.modeBarFrame = frame
+            }
+            #endif
 
             Spacer(minLength: 16)
 
             HStack(spacing: 10) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    Circle()
                         .fill(Color.white.opacity(0.08))
-                        .frame(width: 34, height: 32)
+                        .frame(width: 32, height: 32)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            Circle()
                                 .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
                         )
                     AirPlayRoutePicker()
                         .frame(width: 26, height: 26)
                 }
+                .frame(width: 32, height: 32)
 
                 Button {
                     viewModel.isShowingFullScreenPlayer = false
@@ -259,9 +308,18 @@ package struct MacFullScreenPlayerView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.12), cornerRadius: 16))
+                .fixedSize(horizontal: true, vertical: false)
                 .keyboardShortcut(.escape, modifiers: [])
                 .help("退出沉浸式全屏播放器 (Esc / ⇧⌘F)")
+                #if DEBUG
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { frame in
+                    MacFullScreenLayoutProbe.exitButtonFrame = frame
+                }
+                #endif
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
 

@@ -15,10 +15,28 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsProvider
 import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.BroadcastFrameClock
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Recomposer
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.compositionContext
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import com.gosu.cloudtune.MainActivity
 import com.gosu.cloudtune.core.AppearanceMode
 import com.gosu.cloudtune.core.CloudTuneException
@@ -33,6 +51,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.nio.file.Files
+import java.time.Duration
 import kotlin.math.abs
 import kotlin.math.sqrt
 import org.junit.Assert.assertArrayEquals
@@ -50,6 +69,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -121,7 +141,6 @@ class CloudTuneSnapshotTest {
             for (scene in SnapshotScene.entries) {
                 val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
                 val activity = controller.get()
-                activity.enableEdgeToEdge()
                 val vm = CloudTuneViewModel(
                     runtime = CloudTuneAppRuntime.fixture(scene, fixture, appearanceMode = themeMode)
                 )
@@ -187,7 +206,6 @@ class CloudTuneSnapshotTest {
                 val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
                 try {
                     val activity = controller.get()
-                    activity.enableEdgeToEdge()
                     val rt = CloudTuneAppRuntime.fixture(scene, fixture, appearanceMode = themeMode)
                     if (scene == SnapshotScene.SETTINGS) {
                         rt.cacheLimitDraft = "4096"
@@ -999,7 +1017,6 @@ class CloudTuneSnapshotTest {
                 val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
                 try {
                     val activity = controller.get()
-                    activity.enableEdgeToEdge()
                     val rt = CloudTuneAppRuntime.fixture(variant.scene, fixture, appearanceMode = themeMode)
                     variant.configure(rt)
                     val vm = CloudTuneViewModel(runtime = rt)
@@ -1207,7 +1224,6 @@ class CloudTuneSnapshotTest {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         try {
             val activity = controller.get()
-            activity.enableEdgeToEdge()
             val rt = CloudTuneAppRuntime.fixture(SnapshotScene.NOW_PLAYING, fixture, appearanceMode = AppearanceMode.DARK)
             rt.nowPlayingPaneTab = NowPlayingPaneTab.LYRICS
             rt.currentTime = 10.0
@@ -1268,6 +1284,875 @@ class CloudTuneSnapshotTest {
             assertEquals(android.util.Rational(1920, 1080), rt.resolvedPipAspectRatio())
         } finally {
             controller.pause().stop().destroy()
+        }
+    }
+
+    private fun meanRegionLuminance(bitmap: Bitmap, left: Int, top: Int, right: Int, bottom: Int): Double {
+        val x0 = left.coerceIn(0, bitmap.width - 1)
+        val x1 = right.coerceIn(x0 + 1, bitmap.width)
+        val y0 = top.coerceIn(0, bitmap.height - 1)
+        val y1 = bottom.coerceIn(y0 + 1, bitmap.height)
+        val w = x1 - x0
+        val h = y1 - y0
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, x0, y0, w, h)
+        var sum = 0.0
+        for (c in pixels) {
+            val r = ((c shr 16) and 0xFF) / 255.0
+            val g = ((c shr 8) and 0xFF) / 255.0
+            val b = (c and 0xFF) / 255.0
+            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        return sum / pixels.size.coerceAtLeast(1)
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-xxhdpi")
+    fun verifyDialogWindowsSystemBarsNeutralContainersAndInAppVideoOverlay() {
+        // 1) All 5 surfaceContainer* tokens on Light & Dark schemes must be neutral (no M3 purple bleed)
+        fun assertNeutral(name: String, color: androidx.compose.ui.graphics.Color) {
+            val maxC = maxOf(color.red, color.green, color.blue)
+            val minC = minOf(color.red, color.green, color.blue)
+            assertTrue("$name has non-neutral chroma ${maxC - minC}", (maxC - minC) <= 0.08f)
+        }
+        for ((prefix, scheme) in listOf("light" to LightNeutralPineScheme, "dark" to DarkNeutralPineScheme)) {
+            assertNeutral("$prefix.surfaceContainerLowest", scheme.surfaceContainerLowest)
+            assertNeutral("$prefix.surfaceContainerLow", scheme.surfaceContainerLow)
+            assertNeutral("$prefix.surfaceContainer", scheme.surfaceContainer)
+            assertNeutral("$prefix.surfaceContainerHigh", scheme.surfaceContainerHigh)
+            assertNeutral("$prefix.surfaceContainerHighest", scheme.surfaceContainerHighest)
+            assertEquals("$prefix.surfaceTint must be Transparent", androidx.compose.ui.graphics.Color.Transparent, scheme.surfaceTint)
+        }
+
+        // 2) Three-pane tablet threshold: requires width >= 840 && height >= 500
+        assertFalse(shouldUseTabletThreePaneLayout(780, 360))
+        assertFalse(shouldUseTabletThreePaneLayout(892, 412))
+        assertFalse(shouldUseTabletThreePaneLayout(600, 960))
+        assertFalse(shouldUseTabletThreePaneLayout(839, 600))
+        assertFalse(shouldUseTabletThreePaneLayout(900, 499))
+        assertTrue(shouldUseTabletThreePaneLayout(840, 500))
+        assertTrue(shouldUseTabletThreePaneLayout(1024, 768))
+
+        val fixture = locateFixture()
+        val writeSnapshots = System.getenv("CLOUDTUNE_RENDER_SNAPSHOTS") == "1"
+        val outBase = File("build/outputs/snapshots/phone")
+        val widthPx = 1080
+        val heightPx = 2400
+
+        // 3) Capture actual Dialog windows for ModalBottomSheet (Now Playing) & TianyiOfficialWebLoginDialog
+        for ((themeFolder, themeMode, expectDark) in listOf(
+            Triple("light", AppearanceMode.LIGHT, false),
+            Triple("dark", AppearanceMode.DARK, true)
+        )) {
+            val targetDir = if (writeSnapshots) File(outBase, themeFolder).apply { mkdirs() } else null
+
+            // 3a) Real ModalBottomSheet Dialog window (enableLiveLoops = true)
+            run {
+                ShadowDialog.reset()
+                val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+                val tempRoot = Files.createTempDirectory("cloudtune-dialog-sheet").toFile()
+                val rt = CloudTuneAppRuntime(
+                    accountStore = com.gosu.cloudtune.data.AccountStore(tempRoot),
+                    enableLiveLoops = true
+                )
+                val frameClock = BroadcastFrameClock()
+                val recomposerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + frameClock)
+                val recomposer = Recomposer(recomposerScope.coroutineContext)
+                recomposerScope.launch { recomposer.runRecomposeAndApplyChanges() }
+                try {
+                    val activity = controller.get()
+                    val decor = activity.window.decorView
+                    decor.compositionContext = recomposer
+                    val base = CloudTuneAppRuntime.fixture(SnapshotScene.NOW_PLAYING, fixture, appearanceMode = themeMode)
+                    rt.committedSettings = base.committedSettings
+                    rt.syncDraftsFromCommitted()
+                    rt.isAuthenticated = true
+                    rt.accountName = base.accountName
+                    rt.tracks = base.tracks
+                    rt.activeTrack = base.activeTrack
+                    rt.currentTrackId = base.currentTrackId
+                    rt.nowPlayingTitle = base.nowPlayingTitle
+                    rt.nowPlayingArtist = base.nowPlayingArtist
+                    rt.nowPlayingAlbum = base.nowPlayingAlbum
+                    rt.nowPlayingQualityBadge = base.nowPlayingQualityBadge
+                    rt.lyricsDocument = base.lyricsDocument
+                    rt.currentTime = base.currentTime
+                    rt.duration = base.duration
+                    rt.upNextQueue = base.upNextQueue
+                    rt.isShowingNowPlayingSheet = true
+
+                    val vm = CloudTuneViewModel(runtime = rt)
+                    val modalPipToggle = mutableStateOf(false)
+                    activity.setContent { CloudTuneRootApp(viewModel = vm, isInPipMode = modalPipToggle.value) }
+
+                    var frameTimeNanos = 1_000_000_000L
+                    repeat(4) {
+                        frameClock.sendFrame(frameTimeNanos)
+                        frameTimeNanos += 16_000_000L
+                        Shadows.shadowOf(Looper.getMainLooper()).idle()
+                        decor.measure(
+                            View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                        )
+                        decor.layout(0, 0, widthPx, heightPx)
+                    }
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+                    val sheetDialog = ShadowDialog.getLatestDialog()
+                    assertNotNull("$themeFolder ModalBottomSheet must present a real Dialog window", sheetDialog)
+                    assertTrue("$themeFolder ModalBottomSheet Dialog must be showing", sheetDialog!!.isShowing)
+                    val dialogWindow = requireNotNull(sheetDialog.window)
+                    val dialogDecor = dialogWindow.decorView
+                    // Measure/layout dialog and step BroadcastFrameClock deterministically so ModalBottomSheet finishes its enter transition.
+                    repeat(45) {
+                        dialogDecor.measure(
+                            View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                        )
+                        dialogDecor.layout(0, 0, widthPx, heightPx)
+                        frameClock.sendFrame(frameTimeNanos)
+                        frameTimeNanos += 16_000_000L
+                        Shadows.shadowOf(Looper.getMainLooper()).idle()
+                    }
+                    dialogDecor.measure(
+                        View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                    )
+                    dialogDecor.layout(0, 0, widthPx, heightPx)
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+                    val insetsCtrl = WindowCompat.getInsetsController(dialogWindow, dialogDecor)
+                    assertEquals(
+                        "$themeFolder ModalBottomSheet status bar icon polarity mismatch",
+                        !expectDark,
+                        insetsCtrl.isAppearanceLightStatusBars
+                    )
+                    assertEquals(
+                        "$themeFolder ModalBottomSheet nav bar icon polarity mismatch",
+                        !expectDark,
+                        insetsCtrl.isAppearanceLightNavigationBars
+                    )
+
+                    val bmp = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+                    dialogDecor.draw(Canvas(bmp))
+                    if (targetDir != null) {
+                        FileOutputStream(File(targetDir, "10-now-playing-dialog.png")).use { out ->
+                            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        }
+                    }
+                    assertBitmapContrastAndLuminance(
+                        bitmap = bmp,
+                        label = "dialog-sheet-$themeFolder",
+                        expectDark = expectDark,
+                        minEdges = 150
+                    )
+                    bmp.recycle()
+
+                    // Trigger parent recomposition of CloudTuneRootApp + ModalBottomSheet WITHOUT configuration change
+                    // (e.g., toggling isInPipMode while activeVideoUrl == null) under opposite system theme (notnight + Dark app):
+                    // ModalBottomSheet's internal SideEffect must NOT overwrite app-driven dark bar polarity with system theme!
+                    modalPipToggle.value = true
+                    rt.isPlaying = !rt.isPlaying
+                    Snapshot.sendApplyNotifications()
+                    repeat(4) {
+                        frameClock.sendFrame(frameTimeNanos)
+                        frameTimeNanos += 16_000_000L
+                        Shadows.shadowOf(Looper.getMainLooper()).idle()
+                    }
+                    assertEquals(
+                        "$themeFolder ModalBottomSheet status bar polarity reverted after parent recomposition",
+                        !expectDark,
+                        insetsCtrl.isAppearanceLightStatusBars
+                    )
+                    assertEquals(
+                        "$themeFolder ModalBottomSheet nav bar polarity reverted after parent recomposition",
+                        !expectDark,
+                        insetsCtrl.isAppearanceLightNavigationBars
+                    )
+
+                    val rotatedModalConfig = Configuration(activity.resources.configuration).apply {
+                        orientation = Configuration.ORIENTATION_LANDSCAPE
+                        screenWidthDp = 915
+                        screenHeightDp = 412
+                        uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or Configuration.UI_MODE_NIGHT_NO
+                    }
+                    activity.onConfigurationChanged(rotatedModalConfig)
+                    dialogDecor.dispatchConfigurationChanged(rotatedModalConfig)
+                    frameClock.sendFrame(frameTimeNanos)
+                    frameTimeNanos += 16_000_000L
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+                    assertEquals(
+                        "$themeFolder ModalBottomSheet status bar polarity reverted after rotation",
+                        !expectDark,
+                        insetsCtrl.isAppearanceLightStatusBars
+                    )
+                    assertEquals(
+                        "$themeFolder ModalBottomSheet nav bar polarity reverted after rotation",
+                        !expectDark,
+                        insetsCtrl.isAppearanceLightNavigationBars
+                    )
+                } finally {
+                    recomposer.cancel()
+                    recomposerScope.cancel()
+                    rt.streamServer?.close()
+                    controller.pause().stop().destroy()
+                    tempRoot.deleteRecursively()
+                }
+            }
+
+            // 3b) Real TianyiOfficialWebLoginDialog Dialog window
+            run {
+                ShadowDialog.reset()
+                val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+                try {
+                    val activity = controller.get()
+                    val rt = CloudTuneAppRuntime.fixture(SnapshotScene.AUTH_IDLE, fixture, appearanceMode = themeMode)
+                    rt.isShowingWebLoginDialog = true
+                    val vm = CloudTuneViewModel(runtime = rt)
+                    activity.setContent { CloudTuneRootApp(viewModel = vm) }
+
+                    val decor = activity.window.decorView
+                    repeat(4) {
+                        Shadows.shadowOf(Looper.getMainLooper()).idle()
+                        decor.measure(
+                            View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                        )
+                        decor.layout(0, 0, widthPx, heightPx)
+                    }
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+                    val loginDialog = ShadowDialog.getLatestDialog()
+                    assertNotNull("$themeFolder TianyiOfficialWebLoginDialog must present a real Dialog window", loginDialog)
+                    assertTrue(loginDialog!!.isShowing)
+                    val dialogWindow = requireNotNull(loginDialog.window)
+                    val dialogDecor = dialogWindow.decorView
+                    repeat(3) {
+                        Shadows.shadowOf(Looper.getMainLooper()).idle()
+                        dialogDecor.measure(
+                            View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                        )
+                        dialogDecor.layout(0, 0, widthPx, heightPx)
+                    }
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+                    val insetsCtrl = WindowCompat.getInsetsController(dialogWindow, dialogDecor)
+                    assertEquals(!expectDark, insetsCtrl.isAppearanceLightStatusBars)
+                    assertEquals(!expectDark, insetsCtrl.isAppearanceLightNavigationBars)
+                    assertFalse("$themeFolder web login dialog must disable nav bar contrast scrim", dialogWindow.isNavigationBarContrastEnforced)
+
+                    val bmp = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+                    dialogDecor.draw(Canvas(bmp))
+                    if (targetDir != null) {
+                        FileOutputStream(File(targetDir, "11-web-login-dialog.png")).use { out ->
+                            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        }
+                    }
+                    val topEdgeLum = meanRegionLuminance(bmp, 24, 4, widthPx - 24, 36)
+                    val bottomEdgeLum = meanRegionLuminance(bmp, 24, heightPx - 36, widthPx - 24, heightPx - 4)
+                    if (expectDark) {
+                        assertTrue("$themeFolder web login top edge should stay dark ($topEdgeLum)", topEdgeLum < 0.30)
+                        assertTrue("$themeFolder web login bottom edge should stay dark ($bottomEdgeLum)", bottomEdgeLum < 0.30)
+                    } else {
+                        assertTrue("$themeFolder web login top edge must fill light surface without dark scrim bleed ($topEdgeLum)", topEdgeLum > 0.70)
+                        assertTrue("$themeFolder web login bottom edge must fill light surface without dark scrim bleed ($bottomEdgeLum)", bottomEdgeLum > 0.70)
+                    }
+                    bmp.recycle()
+                } finally {
+                    controller.pause().stop().destroy()
+                }
+            }
+        }
+
+        // 4) InAppVideoOverlay in Light mode: dark top gradient overlay (NO white bar!) + dark system bars, restored when closed
+        run {
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            val frameClock = BroadcastFrameClock()
+            val recomposerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + frameClock)
+            val recomposer = Recomposer(recomposerScope.coroutineContext)
+            recomposerScope.launch { recomposer.runRecomposeAndApplyChanges() }
+            try {
+                val activity = controller.get()
+                val decor = activity.window.decorView
+                decor.compositionContext = recomposer
+                val rt = CloudTuneAppRuntime.fixture(SnapshotScene.VIDEO, fixture, appearanceMode = AppearanceMode.LIGHT)
+                rt.activeVideoUrl = "http://127.0.0.1:18080/live-concert.mp4"
+                rt.activeVideoTitle = "Village Vanguard Live (4K)"
+                val vm = CloudTuneViewModel(runtime = rt)
+                val pipState = mutableStateOf(false)
+                activity.setContent { CloudTuneRootApp(viewModel = vm, isInPipMode = pipState.value) }
+
+                var frameTimeNanos = 2_000_000_000L
+                repeat(4) {
+                    frameClock.sendFrame(frameTimeNanos)
+                    frameTimeNanos += 16_000_000L
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+                    decor.measure(
+                        View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                    )
+                    decor.layout(0, 0, widthPx, heightPx)
+                }
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+                val ctrl = WindowCompat.getInsetsController(activity.window, decor)
+                assertFalse("Light-mode InAppVideoOverlay must switch status bar icons to light-on-dark", ctrl.isAppearanceLightStatusBars)
+                assertFalse("Light-mode InAppVideoOverlay must switch nav bar icons to light-on-dark", ctrl.isAppearanceLightNavigationBars)
+
+                // Simulating rotation while system remains in Light mode must keep InAppVideoOverlay system bars dark
+                val rotatedLightConfig = Configuration(activity.resources.configuration).apply {
+                    orientation = Configuration.ORIENTATION_LANDSCAPE
+                    screenWidthDp = 915
+                    screenHeightDp = 412
+                    uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or Configuration.UI_MODE_NIGHT_NO
+                }
+                activity.onConfigurationChanged(rotatedLightConfig)
+                decor.dispatchConfigurationChanged(rotatedLightConfig)
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                assertFalse("Rotation during InAppVideoOverlay under Light system must keep status bar dark", ctrl.isAppearanceLightStatusBars)
+                assertFalse("Rotation during InAppVideoOverlay under Light system must keep nav bar dark", ctrl.isAppearanceLightNavigationBars)
+
+                val bmp = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+                decor.draw(Canvas(bmp))
+                if (writeSnapshots) {
+                    val lightDir = File(outBase, "light").apply { mkdirs() }
+                    FileOutputStream(File(lightDir, "12-in-app-video-light-mode.png")).use { out ->
+                        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    }
+                }
+                val topBarLum = meanRegionLuminance(bmp, 40, 12, widthPx - 40, 140)
+                assertTrue("Light-mode InAppVideoOverlay top bar must stay dark gradient, not white bar (lum=$topBarLum)", topBarLum < 0.25)
+                // Verify bottom disabled slider track stays clearly visible against black video backdrop in Light mode
+                val sliderBandLum = meanRegionLuminance(bmp, 120, heightPx - 460, widthPx - 120, heightPx - 360)
+                assertTrue("Light-mode InAppVideoOverlay bottom slider track must remain legible on black (lum=$sliderBandLum)", sliderBandLum > 0.015)
+                bmp.recycle()
+
+                // Entering PiP while video stays active in Light mode must restore Light-mode system bar icons
+                pipState.value = true
+                Snapshot.sendApplyNotifications()
+                repeat(4) {
+                    frameClock.sendFrame(frameTimeNanos)
+                    frameTimeNanos += 16_000_000L
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+                    decor.measure(
+                        View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                    )
+                    decor.layout(0, 0, widthPx, heightPx)
+                }
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                assertTrue("PiP mode in Light theme must restore light status bars", ctrl.isAppearanceLightStatusBars)
+                assertTrue("PiP mode in Light theme must restore light nav bars", ctrl.isAppearanceLightNavigationBars)
+
+                // Exiting PiP back to full-screen video overlay switches system bars back to dark
+                pipState.value = false
+                Snapshot.sendApplyNotifications()
+                repeat(4) {
+                    frameClock.sendFrame(frameTimeNanos)
+                    frameTimeNanos += 16_000_000L
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+                    decor.measure(
+                        View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                    )
+                    decor.layout(0, 0, widthPx, heightPx)
+                }
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                assertFalse("Exiting PiP back to full-screen video must restore dark status bars", ctrl.isAppearanceLightStatusBars)
+                assertFalse("Exiting PiP back to full-screen video must restore dark nav bars", ctrl.isAppearanceLightNavigationBars)
+
+                // Dismiss video overlay -> light mode system bar polarity restores cleanly
+                rt.activeVideoUrl = null
+                Snapshot.sendApplyNotifications()
+                repeat(4) {
+                    frameClock.sendFrame(frameTimeNanos)
+                    frameTimeNanos += 16_000_000L
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+                    decor.measure(
+                        View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                    )
+                    decor.layout(0, 0, widthPx, heightPx)
+                }
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                assertTrue("Closing video overlay in Light mode must restore dark status bar icons", ctrl.isAppearanceLightStatusBars)
+                assertTrue("Closing video overlay in Light mode must restore dark nav bar icons", ctrl.isAppearanceLightNavigationBars)
+            } finally {
+                recomposer.cancel()
+                recomposerScope.cancel()
+                controller.pause().stop().destroy()
+            }
+        }
+    }
+
+    private fun findSemanticsNodes(root: View): List<SemanticsNode> {
+        val result = mutableListOf<SemanticsNode>()
+        fun walkViews(view: View) {
+            if (view is RootForTest) {
+                fun walkSemantics(node: SemanticsNode) {
+                    result += node
+                    node.children.forEach { walkSemantics(it) }
+                }
+                walkSemantics(view.semanticsOwner.unmergedRootSemanticsNode)
+            }
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) {
+                    walkViews(view.getChildAt(i))
+                }
+            }
+        }
+        walkViews(root)
+        return result
+    }
+
+    private fun SemanticsNode.allTexts(): List<String> {
+        return config.getOrNull(SemanticsProperties.Text)?.map { it.text }.orEmpty()
+    }
+
+    private fun SemanticsNode.allContentDescriptions(): List<String> {
+        return config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+    }
+
+    private fun findNodeByExactText(nodes: List<SemanticsNode>, text: String): SemanticsNode? {
+        return nodes.firstOrNull { node -> node.allTexts().any { it == text } }
+    }
+
+    private fun findNodeByContentDescription(nodes: List<SemanticsNode>, desc: String): SemanticsNode? {
+        return nodes.firstOrNull { node -> node.allContentDescriptions().any { it == desc } }
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-notnight-xxhdpi")
+    fun verifyMainActivitySystemBarsSurviveRotationUnderOppositeSystemTheme() {
+        val fixture = locateFixture()
+        val tempRoot = Files.createTempDirectory("cloudtune-rotation-bars").toFile()
+        val bootProbe = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val appCtx = bootProbe.get().applicationContext
+        bootProbe.pause().stop().destroy()
+
+        fun measureAndIdle(decor: View, w: Int, h: Int) {
+            repeat(4) {
+                Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(32))
+                decor.measure(
+                    View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY)
+                )
+                decor.layout(0, 0, w, h)
+            }
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(32))
+        }
+
+        fun simulateRotation(activity: MainActivity, nightModeMask: Int) {
+            val rotated = Configuration(activity.resources.configuration).apply {
+                orientation = if (orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                    Configuration.ORIENTATION_PORTRAIT
+                } else {
+                    Configuration.ORIENTATION_LANDSCAPE
+                }
+                val oldW = screenWidthDp
+                screenWidthDp = screenHeightDp
+                screenHeightDp = oldW
+                uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or nightModeMask
+            }
+            activity.onConfigurationChanged(rotated)
+            activity.window.decorView.dispatchConfigurationChanged(rotated)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+        }
+
+        fun runMainActivityRotationScenario(
+            appearanceMode: AppearanceMode,
+            videoUrl: String?,
+            rotatedNightMask: Int,
+            expectLightBars: Boolean,
+            label: String
+        ) {
+            val scenarioRoot = Files.createTempDirectory("cloudtune-rot-$label").toFile()
+            val runtime = CloudTuneAppRuntime(
+                appContext = appCtx,
+                accountStore = com.gosu.cloudtune.data.AccountStore(scenarioRoot),
+                credentialStore = null,
+                enableLiveLoops = false
+            ).apply {
+                val seed = CloudTuneAppRuntime.fixture(SnapshotScene.MUSIC, fixture, appearanceMode = appearanceMode)
+                isAuthenticated = true
+                accountName = seed.accountName
+                tracks = seed.tracks
+                activeTrack = seed.activeTrack
+                currentTrackId = seed.currentTrackId
+                committedSettings = committedSettings.copy(appearanceMode = appearanceMode)
+                if (videoUrl != null) {
+                    activeVideoUrl = videoUrl
+                    activeVideoTitle = "Rotation Live Test"
+                }
+            }
+            CloudTuneAppRuntime.setSharedInstanceForTest(runtime)
+            val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+            try {
+                val activity = controller.get()
+                val decor = activity.window.decorView
+                measureAndIdle(decor, 1080, 2400)
+
+                assertFalse("$label must keep nav bar contrast enforcement off", activity.window.isNavigationBarContrastEnforced)
+                assertEquals(
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS,
+                    activity.window.attributes.layoutInDisplayCutoutMode
+                )
+                val ctrl = WindowCompat.getInsetsController(activity.window, decor)
+                assertEquals("$label initial status bar polarity mismatch", expectLightBars, ctrl.isAppearanceLightStatusBars)
+                assertEquals("$label initial nav bar polarity mismatch", expectLightBars, ctrl.isAppearanceLightNavigationBars)
+
+                // Simulate device rotation under opposite system uiMode
+                simulateRotation(activity, rotatedNightMask)
+                assertEquals("$label post-rotation status bar polarity mismatch", expectLightBars, ctrl.isAppearanceLightStatusBars)
+                assertEquals("$label post-rotation nav bar polarity mismatch", expectLightBars, ctrl.isAppearanceLightNavigationBars)
+                assertFalse("$label post-rotation must keep nav bar contrast enforcement off", activity.window.isNavigationBarContrastEnforced)
+            } finally {
+                runCatching { controller.pause().stop().destroy() }
+                CloudTuneAppRuntime.setSharedInstanceForTest(null)
+                scenarioRoot.deleteRecursively()
+            }
+        }
+
+        try {
+            // 1) Light system + Dark app -> rotation keeps light-on-dark system bar icons intact
+            runMainActivityRotationScenario(
+                appearanceMode = AppearanceMode.DARK,
+                videoUrl = null,
+                rotatedNightMask = Configuration.UI_MODE_NIGHT_NO,
+                expectLightBars = false,
+                label = "light-system-dark-app"
+            )
+            // 2) Light system + Light app with InAppVideoOverlay -> rotation keeps light-on-dark system bar icons intact
+            runMainActivityRotationScenario(
+                appearanceMode = AppearanceMode.LIGHT,
+                videoUrl = "http://127.0.0.1:18080/live-rotation.mp4",
+                rotatedNightMask = Configuration.UI_MODE_NIGHT_NO,
+                expectLightBars = false,
+                label = "light-system-video-overlay"
+            )
+            // 3) Dark system + Light app -> rotation keeps dark-on-light system bar icons intact
+            runMainActivityRotationScenario(
+                appearanceMode = AppearanceMode.LIGHT,
+                videoUrl = null,
+                rotatedNightMask = Configuration.UI_MODE_NIGHT_YES,
+                expectLightBars = true,
+                label = "dark-system-light-app"
+            )
+            // 4) AppearanceMode.SYSTEM follows OS uiMode switches across onConfigurationChanged,
+            //    and onPictureInPictureModeChanged immediately syncs bar polarity for active video.
+            run {
+                val scenarioRoot = Files.createTempDirectory("cloudtune-rot-system-pip").toFile()
+                val runtime = CloudTuneAppRuntime(
+                    appContext = appCtx,
+                    accountStore = com.gosu.cloudtune.data.AccountStore(scenarioRoot),
+                    credentialStore = null,
+                    enableLiveLoops = false
+                ).apply {
+                    val seed = CloudTuneAppRuntime.fixture(SnapshotScene.MUSIC, fixture, appearanceMode = AppearanceMode.SYSTEM)
+                    isAuthenticated = true
+                    accountName = seed.accountName
+                    tracks = seed.tracks
+                    activeTrack = seed.activeTrack
+                    currentTrackId = seed.currentTrackId
+                    committedSettings = committedSettings.copy(appearanceMode = AppearanceMode.SYSTEM)
+                }
+                CloudTuneAppRuntime.setSharedInstanceForTest(runtime)
+                val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+                try {
+                    val activity = controller.get()
+                    val decor = activity.window.decorView
+                    measureAndIdle(decor, 1080, 2400)
+                    val ctrl = WindowCompat.getInsetsController(activity.window, decor)
+                    assertTrue("SYSTEM mode starts light under notnight", ctrl.isAppearanceLightStatusBars)
+                    assertTrue("SYSTEM mode nav starts light under notnight", ctrl.isAppearanceLightNavigationBars)
+
+                    simulateRotation(activity, Configuration.UI_MODE_NIGHT_YES)
+                    assertFalse("SYSTEM mode switches to dark status bars on OS night change", ctrl.isAppearanceLightStatusBars)
+                    assertFalse("SYSTEM mode switches to dark nav bars on OS night change", ctrl.isAppearanceLightNavigationBars)
+
+                    simulateRotation(activity, Configuration.UI_MODE_NIGHT_NO)
+                    assertTrue("SYSTEM mode returns to light status bars on OS day change", ctrl.isAppearanceLightStatusBars)
+                    assertTrue("SYSTEM mode returns to light nav bars on OS day change", ctrl.isAppearanceLightNavigationBars)
+
+                    // Open video under light system -> dark bars; enter PiP -> immediately restores light bars
+                    runtime.activeVideoUrl = "http://127.0.0.1:18080/live-pip.mp4"
+                    val lightCfg = Configuration(activity.resources.configuration).apply {
+                        uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or Configuration.UI_MODE_NIGHT_NO
+                    }
+                    activity.onPictureInPictureModeChanged(false, lightCfg)
+                    assertFalse("Full-screen video under light system must keep dark status bars", ctrl.isAppearanceLightStatusBars)
+                    activity.onPictureInPictureModeChanged(true, lightCfg)
+                    assertTrue("Entering PiP under light system must immediately restore light status bars", ctrl.isAppearanceLightStatusBars)
+                    assertTrue("Entering PiP under light system must immediately restore light nav bars", ctrl.isAppearanceLightNavigationBars)
+                } finally {
+                    runCatching { controller.pause().stop().destroy() }
+                    CloudTuneAppRuntime.setSharedInstanceForTest(null)
+                    scenarioRoot.deleteRecursively()
+                }
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w850dp-h390dp-mdpi")
+    fun verifyShortLandscapePhoneTwoColumnNowPlayingAndNonTabletScaffold() {
+        val fixture = locateFixture()
+        val widthPx = 850
+        val heightPx = 390
+        val writeSnapshots = System.getenv("CLOUDTUNE_RENDER_SNAPSHOTS") == "1"
+        val outBase = File("build/outputs/snapshots/landscape")
+
+        for ((themeName, themeMode, expectDark) in listOf(
+            Triple("light", AppearanceMode.LIGHT, false),
+            Triple("dark", AppearanceMode.DARK, true)
+        )) {
+            for (paneTab in listOf(NowPlayingPaneTab.QUEUE, NowPlayingPaneTab.LYRICS)) {
+                val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+                try {
+                    val activity = controller.get()
+                    val rt = CloudTuneAppRuntime.fixture(SnapshotScene.NOW_PLAYING, fixture, appearanceMode = themeMode)
+                    rt.nowPlayingPaneTab = paneTab
+                    val vm = CloudTuneViewModel(runtime = rt)
+                    activity.setContent { CloudTuneRootApp(viewModel = vm) }
+
+                    val decor = activity.window.decorView
+                    repeat(3) {
+                        Shadows.shadowOf(Looper.getMainLooper()).idle()
+                        decor.measure(
+                            View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                        )
+                        decor.layout(0, 0, widthPx, heightPx)
+                    }
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+                    // Verify actual two-column horizontal layout: playback controls in left half,
+                    // queue/lyrics switcher & active pane side-by-side in right half.
+                    // Note: PhoneWorkspaceScaffold's MiniPlayerBar sits underneath the full-screen Surface overlay
+                    // and also contains "暂停"/"下一首" buttons on the right; select the topmost sheet controls
+                    // (matching the sheet's "上一首" row, which MiniPlayerBar does not have).
+                    val nodes = findSemanticsNodes(decor)
+                    val prevNode = findNodeByContentDescription(nodes, "上一首")
+                    assertNotNull("landscape-$themeName-${paneTab.name} missing previous control", prevNode)
+                    val prevBounds = prevNode!!.boundsInRoot
+                    val playPauseNode = nodes.lastOrNull { node ->
+                        node.allContentDescriptions().any { it == "暂停" || it == "播放" } &&
+                            abs(node.boundsInRoot.center.y - prevBounds.center.y) <= 24f
+                    }
+                    val nextNode = nodes.lastOrNull { node ->
+                        node.allContentDescriptions().any { it == "下一首" } &&
+                            abs(node.boundsInRoot.center.y - prevBounds.center.y) <= 24f
+                    }
+                    val queueTabNode = findNodeByExactText(nodes, "待播队列")
+                    val lyricsTabNode = findNodeByExactText(nodes, "同步歌词")
+
+                    assertNotNull("landscape-$themeName-${paneTab.name} missing sheet play/pause control aligned with previous", playPauseNode)
+                    assertNotNull("landscape-$themeName-${paneTab.name} missing sheet next control aligned with previous", nextNode)
+                    assertNotNull("landscape-$themeName-${paneTab.name} missing queue tab", queueTabNode)
+                    assertNotNull("landscape-$themeName-${paneTab.name} missing lyrics tab", lyricsTabNode)
+
+                    val playBounds = playPauseNode!!.boundsInRoot
+                    val nextBounds = nextNode!!.boundsInRoot
+                    val queueTabBounds = queueTabNode!!.boundsInRoot
+                    val lyricsTabBounds = lyricsTabNode!!.boundsInRoot
+
+                    assertTrue(
+                        "Playback controls must sit in left half (prev=${prevBounds.left}..${prevBounds.right}, play=${playBounds.left}..${playBounds.right}, next=${nextBounds.left}..${nextBounds.right}, width=$widthPx)",
+                        prevBounds.left >= 0f && nextBounds.right <= widthPx * 0.50f && playBounds.right <= widthPx * 0.50f
+                    )
+                    assertTrue(
+                        "Pane switcher must sit in right half to the right of transport controls (queueTab=${queueTabBounds.left}..${queueTabBounds.right}, lyricsTab=${lyricsTabBounds.left}..${lyricsTabBounds.right}, nextRight=${nextBounds.right})",
+                        queueTabBounds.left >= widthPx * 0.44f &&
+                            queueTabBounds.left > nextBounds.right &&
+                            lyricsTabBounds.right <= widthPx.toFloat()
+                    )
+                    assertTrue(
+                        "Two-column layout must place switcher alongside top of right column above transport controls (switcherTop=${queueTabBounds.top}, playTop=${playBounds.top})",
+                        queueTabBounds.top < playBounds.top
+                    )
+
+                    // Select from the topmost overlay (lastOrNull below the switcher) so underlying PhoneWorkspaceScaffold rows don't match
+                    val paneContentNode = if (paneTab == NowPlayingPaneTab.LYRICS) {
+                        nodes.lastOrNull { node ->
+                            node.boundsInRoot.top >= queueTabBounds.bottom - 2f &&
+                                node.allTexts().any {
+                                    it.contains("纽约先锋村") || it.contains("柔和的琴键") || it.contains("低音提琴") || it.contains("Bass counterpoint")
+                                }
+                        }
+                    } else {
+                        nodes.lastOrNull { node ->
+                            node.boundsInRoot.top >= queueTabBounds.bottom - 2f &&
+                                node.allTexts().any {
+                                    it.contains("Summer") || it.contains("Clair de Lune") || it.contains("Goldberg") || it.contains("Waltz")
+                                }
+                        }
+                    }
+                    assertNotNull("landscape-$themeName-${paneTab.name} must render active right-column pane content", paneContentNode)
+                    assertTrue(
+                        "Active right-column pane content must lie in right half (bounds=${paneContentNode!!.boundsInRoot})",
+                        paneContentNode.boundsInRoot.left >= widthPx * 0.44f
+                    )
+
+                    val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+                    decor.draw(Canvas(bitmap))
+                    if (writeSnapshots) {
+                        val dir = File(outBase, themeName).apply { mkdirs() }
+                        val stem = if (paneTab == NowPlayingPaneTab.LYRICS) "landscape-now-playing-lyrics.png" else "landscape-now-playing-queue.png"
+                        FileOutputStream(File(dir, stem)).use { out ->
+                            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        }
+                    }
+                    assertBitmapContrastAndLuminance(
+                        bitmap = bitmap,
+                        label = "landscape-$themeName-${paneTab.name}",
+                        expectDark = expectDark,
+                        minEdges = 80
+                    )
+                    bitmap.recycle()
+                } finally {
+                    controller.pause().stop().destroy()
+                }
+            }
+        }
+
+        // Verify 850x390dp short landscape phone uses PhoneWorkspaceScaffold (bottom NavigationBar, NOT 3-pane TabletWorkspaceScaffold)
+        val scaffoldController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = scaffoldController.get()
+            val rt = CloudTuneAppRuntime.fixture(SnapshotScene.MUSIC, fixture, appearanceMode = AppearanceMode.LIGHT)
+            val vm = CloudTuneViewModel(runtime = rt)
+            activity.setContent { CloudTuneRootApp(viewModel = vm) }
+            val decor = activity.window.decorView
+            repeat(3) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                decor.measure(
+                    View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                )
+                decor.layout(0, 0, widthPx, heightPx)
+            }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            val nodes = findSemanticsNodes(decor)
+            val videoTab = nodes.lastOrNull { node -> node.allTexts().any { it == "视频" } }
+            val cloudTab = nodes.lastOrNull { node -> node.allTexts().any { it == "云盘" } }
+            assertNotNull("Short landscape phone must mount PhoneWorkspaceScaffold navigation tabs", videoTab)
+            assertNotNull("Short landscape phone must mount PhoneWorkspaceScaffold cloud tab", cloudTab)
+            assertTrue(
+                "Short landscape phone tabs must live in bottom NavigationBar rather than left NavigationRail (videoTop=${videoTab!!.boundsInRoot.top}, cloudLeft=${cloudTab!!.boundsInRoot.left})",
+                videoTab.boundsInRoot.top >= heightPx * 0.65f && cloudTab.boundsInRoot.left > videoTab.boundsInRoot.right
+            )
+            assertNull(
+                "Short landscape phone (850x390dp) must NOT mount TabletWorkspaceScaffold right inspector pane",
+                findNodeByExactText(nodes, "同步歌词")
+            )
+        } finally {
+            scaffoldController.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h780dp-xhdpi")
+    fun verifyNarrow360dpCloudBrowserOmitsRedundantAuditionLabel() {
+        val fixture = locateFixture()
+        val widthPx = 720
+        val heightPx = 1560
+        val writeSnapshots = System.getenv("CLOUDTUNE_RENDER_SNAPSHOTS") == "1"
+        val outBase = File("build/outputs/snapshots/phone-360")
+
+        // 1) At narrow 360dp phone width: audio rows are mounted, redundant "试听" label is omitted
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val rt = CloudTuneAppRuntime.fixture(SnapshotScene.CLOUD, fixture, appearanceMode = AppearanceMode.LIGHT)
+            val vm = CloudTuneViewModel(runtime = rt)
+            activity.setContent { CloudTuneRootApp(viewModel = vm) }
+
+            val decor = activity.window.decorView
+            repeat(3) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                decor.measure(
+                    View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                )
+                decor.layout(0, 0, widthPx, heightPx)
+            }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            val narrowNodes = findSemanticsNodes(decor)
+            assertNotNull(
+                "360dp cloud browser must mount audio section header so '试听' absence is non-vacuous",
+                findNodeByExactText(narrowNodes, "目录音频 (4)")
+            )
+            assertTrue(
+                "360dp cloud browser must mount at least one audio row in viewport",
+                narrowNodes.any { node -> node.allTexts().any { it.contains("Goldberg Variations") } }
+            )
+            assertNull(
+                "360dp cloud browser must omit redundant '试听' label on audio rows",
+                findNodeByExactText(narrowNodes, "试听")
+            )
+
+            val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+            decor.draw(Canvas(bitmap))
+            if (writeSnapshots) {
+                val dir = File(outBase, "light").apply { mkdirs() }
+                FileOutputStream(File(dir, "07-cloud-360dp.png")).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+            }
+            assertBitmapContrastAndLuminance(
+                bitmap = bitmap,
+                label = "narrow360-cloud-light",
+                expectDark = false,
+                minEdges = 120
+            )
+            bitmap.recycle()
+        } finally {
+            controller.pause().stop().destroy()
+        }
+
+        // 2) At wider 412dp phone width: the same cloud browser audio rows DO show the "试听" label
+        val wideController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = wideController.get()
+            val wideConfig = Configuration(activity.resources.configuration).apply {
+                screenWidthDp = 412
+                screenHeightDp = 915
+            }
+            val rt = CloudTuneAppRuntime.fixture(SnapshotScene.CLOUD, fixture, appearanceMode = AppearanceMode.LIGHT)
+            val vm = CloudTuneViewModel(runtime = rt)
+            activity.setContent {
+                CompositionLocalProvider(LocalConfiguration provides wideConfig) {
+                    CloudTuneRootApp(viewModel = vm)
+                }
+            }
+
+            val decor = activity.window.decorView
+            repeat(3) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                decor.measure(
+                    View.MeasureSpec.makeMeasureSpec(824, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(1830, View.MeasureSpec.EXACTLY)
+                )
+                decor.layout(0, 0, 824, 1830)
+            }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            val wideNodes = findSemanticsNodes(decor)
+            assertNotNull(
+                "412dp cloud browser must mount audio section header",
+                findNodeByExactText(wideNodes, "目录音频 (4)")
+            )
+            assertNotNull(
+                "412dp wider phone cloud browser must display '试听' label on audio rows",
+                findNodeByExactText(wideNodes, "试听")
+            )
+        } finally {
+            wideController.pause().stop().destroy()
         }
     }
 }

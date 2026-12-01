@@ -680,7 +680,7 @@ package struct QualitySpecBadge: View {
         self.palette = palette
     }
 
-    private var resolvedLabel: String? {
+    package var resolvedLabel: String? {
         if compact {
             if let track, track.isLosslessAudio {
                 let ext = track.fileExtensionUpper
@@ -1333,8 +1333,13 @@ package struct UpcomingQueueListView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     if isTheater || style == .iosFullPlayer {
-                        QualitySpecBadge(qualityBadge: item.qualityBadge, track: item, palette: palette)
-                            .fixedSize(horizontal: true, vertical: false)
+                        QualitySpecBadge(
+                            qualityBadge: item.qualityBadge,
+                            track: item,
+                            compact: style == .iosFullPlayer,
+                            palette: palette
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 .contentShape(Rectangle())
@@ -1927,19 +1932,61 @@ package struct QrCodeArtworkView: View {
 }
 
 #if os(macOS)
+/// Hosts `AVRoutePickerView` centered inside compact square slots without horizontal clipping.
+/// On macOS, `AVRoutePickerView` enforces an internal ~39.5pt button width anchored at `x = 0`,
+/// which otherwise shifts the AirPlay icon ~7pt to the right inside 24–28pt SwiftUI frames.
+package final class CenteredAirPlayRoutePickerContainer: NSView {
+    package let picker: AVRoutePickerView = {
+        let picker = AVRoutePickerView(frame: .zero)
+        picker.isRoutePickerButtonBordered = false
+        return picker
+    }()
+
+    override package init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        clipsToBounds = true
+        addSubview(picker)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override package func layout() {
+        super.layout()
+        let natural = picker.fittingSize
+        let targetWidth = max(bounds.width, natural.width)
+        let targetHeight = max(bounds.height, natural.height)
+        picker.frame = NSRect(
+            x: (bounds.width - targetWidth) * 0.5,
+            y: (bounds.height - targetHeight) * 0.5,
+            width: targetWidth,
+            height: targetHeight
+        )
+        picker.layoutSubtreeIfNeeded()
+    }
+
+    override package func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        return super.hitTest(point)
+    }
+}
+
 package struct AirPlayRoutePicker: NSViewRepresentable {
     package init() {}
 
-    package func makeNSView(context: Context) -> AVRoutePickerView {
-        let picker = AVRoutePickerView(frame: NSRect(x: 0, y: 0, width: 28, height: 28))
-        picker.isRoutePickerButtonBordered = false
-        return picker
+    package func makeNSView(context: Context) -> CenteredAirPlayRoutePickerContainer {
+        CenteredAirPlayRoutePickerContainer(frame: NSRect(x: 0, y: 0, width: 28, height: 28))
     }
 
-    package func updateNSView(_ nsView: AVRoutePickerView, context: Context) {}
+    package func updateNSView(_ nsView: CenteredAirPlayRoutePickerContainer, context: Context) {}
 
-    package func sizeThatFits(_ proposal: ProposedViewSize, nsView: AVRoutePickerView, context: Context) -> CGSize? {
-        CGSize(width: 28, height: 28)
+    package func sizeThatFits(_ proposal: ProposedViewSize, nsView: CenteredAirPlayRoutePickerContainer, context: Context) -> CGSize? {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 28
+        let height = proposal.height.flatMap { $0.isFinite ? $0 : nil } ?? 28
+        return CGSize(width: width, height: height)
     }
 }
 

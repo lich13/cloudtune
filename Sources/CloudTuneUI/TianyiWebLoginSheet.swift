@@ -8,8 +8,15 @@ import UIKit
 #endif
 
 package struct TianyiWebLoginSheet: View {
+    /// Deterministic top-left marker rect (in WebView points) rendered in offline fixture mode (`about:blank`)
+    /// so snapshot tests can verify WebKit painted into the sheet while keeping the rest of the canvas transparent.
+    package static let offlineFixtureMarkerRectInWebView = CGRect(x: 20, y: 16, width: 44, height: 14)
+
     @Bindable package var viewModel: CloudTuneViewModel
     @Environment(\.colorScheme) private var colorScheme
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @State private var currentPageTitle: String = "正在加载天翼云盘官方登录页…"
     @State private var loadErrorMessage: String?
     @State private var reloadToken: Int = 0
@@ -19,44 +26,85 @@ package struct TianyiWebLoginSheet: View {
         self.viewModel = viewModel
     }
 
+    private var isDark: Bool {
+        switch viewModel.appearancePreference {
+        case .light: return false
+        case .dark: return true
+        case .system: return colorScheme == .dark
+        }
+    }
+
+    private var isCompactHeader: Bool {
+        #if os(iOS)
+        return horizontalSizeClass == .compact
+        #else
+        return false
+        #endif
+    }
+
     package var body: some View {
-        let palette = CloudTunePalette(isDark: colorScheme == .dark)
+        let palette = CloudTunePalette(isDark: isDark)
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
+            HStack(spacing: isCompactHeader ? 8 : 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("天翼云盘官方网页登录")
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(palette.inkPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     Text(isSubmittingCallback ? "正在安全验证登录凭据…" : (loadErrorMessage ?? currentPageTitle))
                         .font(.system(size: 12))
                         .foregroundStyle(loadErrorMessage != nil ? palette.destructive : palette.inkTertiary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-                Spacer(minLength: 8)
-                if loadErrorMessage != nil {
-                    SecondaryActionButton("重新加载", systemImage: "arrow.clockwise", palette: palette, isDisabled: isSubmittingCallback) {
-                        loadErrorMessage = nil
-                        currentPageTitle = "正在重新加载官方登录页…"
-                        reloadToken &+= 1
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: isCompactHeader ? 6 : 8) {
+                    if loadErrorMessage != nil {
+                        SecondaryActionButton(
+                            isCompactHeader ? "重试" : "重新加载",
+                            systemImage: "arrow.clockwise",
+                            palette: palette,
+                            isDisabled: isSubmittingCallback
+                        ) {
+                            loadErrorMessage = nil
+                            currentPageTitle = "正在重新加载官方登录页…"
+                            reloadToken &+= 1
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
                     }
+                    SecondaryActionButton(
+                        isCompactHeader ? "二维码" : "切换二维码",
+                        systemImage: "qrcode",
+                        palette: palette,
+                        isDisabled: isSubmittingCallback
+                    ) {
+                        viewModel.isShowingWebLoginSheet = false
+                        Task { await viewModel.beginQrLogin() }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    SecondaryActionButton("关闭", systemImage: "xmark", palette: palette, isDisabled: isSubmittingCallback) {
+                        viewModel.isShowingWebLoginSheet = false
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
-                SecondaryActionButton("切换二维码", systemImage: "qrcode", palette: palette, isDisabled: isSubmittingCallback) {
-                    viewModel.isShowingWebLoginSheet = false
-                    Task { await viewModel.beginQrLogin() }
-                }
-                SecondaryActionButton("关闭", systemImage: "xmark", palette: palette, isDisabled: isSubmittingCallback) {
-                    viewModel.isShowingWebLoginSheet = false
-                }
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, isCompactHeader ? 12 : 16)
             .padding(.vertical, 11)
             .background(palette.surfacePrimary)
 
             Divider().overlay(palette.separator)
 
             ZStack {
+                palette.canvasBackground
+                    .ignoresSafeArea(edges: .bottom)
+
                 IsolatedTianyiWebView(
-                    entryURL: Cloud189Protocol.webLoginEntryURL(),
+                    entryURL: viewModel.allowsLiveNetworkRequests
+                        ? Cloud189Protocol.webLoginEntryURL()
+                        : URL(string: "about:blank")!,
                     reloadToken: reloadToken,
                     onTitleChange: { title in
                         loadErrorMessage = nil
@@ -105,6 +153,8 @@ package struct TianyiWebLoginSheet: View {
                 }
             }
         }
+        .background(palette.canvasBackground.ignoresSafeArea())
+        .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
         #if os(macOS)
         .frame(minWidth: 760, minHeight: 620)
         #endif
@@ -132,17 +182,60 @@ final class TianyiWebCoordinator: NSObject, WKNavigationDelegate {
         self.onCallbackIntercepted = onCallbackIntercepted
     }
 
+    private static let offlineFixtureHTML: String = {
+        let r = TianyiWebLoginSheet.offlineFixtureMarkerRectInWebView
+        return """
+        <!doctype html>
+        <html>
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>天翼账号安全登录</title>
+        <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            background: transparent !important;
+            overflow: hidden;
+        }
+        #cloudtune-offline-marker {
+            position: fixed;
+            left: \(Int(r.minX))px;
+            top: \(Int(r.minY))px;
+            width: \(Int(r.width))px;
+            height: \(Int(r.height))px;
+            border-radius: \(Int(r.height / 2))px;
+            background: #429A7D;
+        }
+        </style>
+        </head>
+        <body><div id="cloudtune-offline-marker"></div></body>
+        </html>
+        """
+    }()
+
     static func loadEntryRequest(on webView: WKWebView, entryURL: URL) {
+        if entryURL.scheme == "about" {
+            webView.loadHTMLString(offlineFixtureHTML, baseURL: nil)
+            return
+        }
         var req = URLRequest(url: entryURL)
         req.setValue(Cloud189Constants.referer, forHTTPHeaderField: "Referer")
         webView.load(req)
     }
 
-    static func makeWebView(entryURL: URL, delegate: TianyiWebCoordinator) -> WKWebView {
+    static func makeWebView(
+        entryURL: URL,
+        delegate: TianyiWebCoordinator,
+        configureBeforeLoad: ((WKWebView) -> Void)? = nil
+    ) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = delegate
+        configureBeforeLoad?(webView)
         loadEntryRequest(on: webView, entryURL: entryURL)
         return webView
     }
@@ -253,7 +346,12 @@ struct IsolatedTianyiWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         context.coordinator.appliedReloadToken = reloadToken
-        return TianyiWebCoordinator.makeWebView(entryURL: entryURL, delegate: context.coordinator)
+        return TianyiWebCoordinator.makeWebView(entryURL: entryURL, delegate: context.coordinator) { webView in
+            webView.isOpaque = false
+            webView.backgroundColor = .clear
+            webView.scrollView.backgroundColor = .clear
+            webView.underPageBackgroundColor = .clear
+        }
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {

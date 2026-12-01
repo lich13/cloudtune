@@ -193,7 +193,15 @@ public final class CloudTuneViewModel {
             }
         }
     }
-    package var activeModule: ModuleTab = .music
+    package var activeModule: ModuleTab = .music {
+        didSet {
+            if activeModule != .settings {
+                lastNonSettingsModule = activeModule
+            }
+        }
+    }
+    package private(set) var lastNonSettingsModule: ModuleTab = .music
+    package private(set) var isRegularSplitLayoutActive: Bool = false
 
     package var isBootstrapping: Bool = false
     package var busyLabel: String?
@@ -437,6 +445,7 @@ public final class CloudTuneViewModel {
     private let userDefaults: UserDefaults
     private let persistPreferencesToDefaults: Bool
     private let enableLiveObservers: Bool
+    package var allowsLiveNetworkRequests: Bool { enableLiveObservers }
     private var credentialMachine = CredentialStateMachine()
     private var cacheStore: CacheStore?
     private let nowPlayingCoordinator = NowPlayingCoordinator()
@@ -934,6 +943,70 @@ public final class CloudTuneViewModel {
         settingsValidationError = nil
     }
 
+    package var isIOSSettingsPresented: Bool {
+        isShowingSettingsSheet || activeModule == .settings
+    }
+
+    package var effectiveRegularDetailModule: ModuleTab {
+        activeModule == .settings ? lastNonSettingsModule : activeModule
+    }
+
+    package func openIOSSettings(usesRegularSplitLayout: Bool) {
+        isRegularSplitLayoutActive = usesRegularSplitLayout
+        isShowingSettingsSheet = true
+        if usesRegularSplitLayout {
+            if activeModule == .settings {
+                activeModule = lastNonSettingsModule
+            }
+        } else {
+            if activeModule != .settings {
+                activeModule = .settings
+            }
+        }
+    }
+
+    @discardableResult
+    package func closeIOSSettings(force: Bool = false) -> Bool {
+        if !force {
+            guard canCloseSettingsSurface() else { return false }
+        } else {
+            isShowingSettingsSheet = false
+            settingsValidationError = nil
+        }
+        if activeModule == .settings {
+            activeModule = lastNonSettingsModule
+        }
+        return true
+    }
+
+    @discardableResult
+    package func handleRegularSettingsSheetDismissal(usesRegularSplitLayout: Bool) -> Bool {
+        guard usesRegularSplitLayout && isRegularSplitLayoutActive else {
+            return false
+        }
+        return closeIOSSettings()
+    }
+
+    package func synchronizeIOSSettingsPresentation(usesRegularSplitLayout: Bool) {
+        isRegularSplitLayoutActive = usesRegularSplitLayout
+        guard isIOSSettingsPresented else { return }
+        if usesRegularSplitLayout {
+            if !isShowingSettingsSheet {
+                isShowingSettingsSheet = true
+            }
+            if activeModule == .settings {
+                activeModule = lastNonSettingsModule
+            }
+        } else {
+            if !isShowingSettingsSheet {
+                isShowingSettingsSheet = true
+            }
+            if activeModule != .settings {
+                activeModule = .settings
+            }
+        }
+    }
+
     @discardableResult
     package func canCloseSettingsSurface() -> Bool {
         guard !hasUnsavedSettingsDrafts else {
@@ -945,6 +1018,9 @@ public final class CloudTuneViewModel {
             return false
         }
         isShowingSettingsSheet = false
+        if activeModule == .settings {
+            activeModule = lastNonSettingsModule
+        }
         return true
     }
 
@@ -1668,6 +1744,7 @@ public final class CloudTuneViewModel {
         isShowingFullScreenPlayer = false
         canRetryStoredSessionRestore = false
         activeModule = .music
+        lastNonSettingsModule = .music
         transferSnapshot = TransferSnapshotPayload()
         committedSettings = AccountSettings(appearanceMode: appearancePreference)
         syncDraftsFromCommitted()

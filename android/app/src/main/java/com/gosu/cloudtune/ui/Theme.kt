@@ -1,6 +1,13 @@
 package com.gosu.cloudtune.ui
 
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.graphics.Color as AndroidColor
+import android.os.Build
+import android.view.View
+import android.view.Window
+import android.view.WindowManager
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -9,14 +16,17 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
+import com.gosu.cloudtune.core.AppearanceMode
 
 /** Preserves Material 3 typography metrics (including `lineHeight`) while enabling tabular numerals. */
 fun TextStyle.tabularNums(): TextStyle = copy(fontFeatureSettings = "tnum")
@@ -83,7 +93,7 @@ val DarkCloudTuneColors = CloudTuneColors(
 
 val LocalCloudTuneColors = staticCompositionLocalOf { LightCloudTuneColors }
 
-private val LightNeutralPineScheme = lightColorScheme(
+internal val LightNeutralPineScheme = lightColorScheme(
     primary = Color(0xFF2A6F5B),
     onPrimary = Color(0xFFFFFFFF),
     primaryContainer = Color(0xFFD9EDE6),
@@ -98,12 +108,18 @@ private val LightNeutralPineScheme = lightColorScheme(
     onSurface = Color(0xFF16191D),
     surfaceVariant = Color(0xFFF0F2F5),
     onSurfaceVariant = Color(0xFF4E5661),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFF7F8FA),
+    surfaceContainer = Color(0xFFF3F5F8),
+    surfaceContainerHigh = Color(0xFFEDF0F4),
+    surfaceContainerHighest = Color(0xFFE6EAF0),
+    surfaceTint = Color.Transparent,
     outline = Color(0xFFD5DCE4),
     outlineVariant = Color(0xFFE3E7ED),
     error = Color(0xFFC93B3B)
 )
 
-private val DarkNeutralPineScheme = darkColorScheme(
+internal val DarkNeutralPineScheme = darkColorScheme(
     primary = Color(0xFF58A88F),
     onPrimary = Color(0xFF0A241C),
     primaryContainer = Color(0xFF1E4D3E),
@@ -118,6 +134,12 @@ private val DarkNeutralPineScheme = darkColorScheme(
     onSurface = Color(0xFFF1F3F5),
     surfaceVariant = Color(0xFF20242A),
     onSurfaceVariant = Color(0xFFAAB2BD),
+    surfaceContainerLowest = Color(0xFF0E1012),
+    surfaceContainerLow = Color(0xFF15181C),
+    surfaceContainer = Color(0xFF181B1F),
+    surfaceContainerHigh = Color(0xFF20242A),
+    surfaceContainerHighest = Color(0xFF272C34),
+    surfaceTint = Color.Transparent,
     outline = Color(0xFF343B45),
     outlineVariant = Color(0xFF262B33),
     error = Color(0xFFE56B6F)
@@ -143,10 +165,86 @@ private fun deriveDynamicCloudTuneColors(scheme: ColorScheme, isDark: Boolean): 
     )
 }
 
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+internal fun resolveEffectiveSystemBarsDark(
+    themeMode: AppearanceMode,
+    systemDark: Boolean,
+    isInAppVideoVisible: Boolean,
+    isInPipMode: Boolean
+): Boolean {
+    val useDark = when (themeMode) {
+        AppearanceMode.LIGHT -> false
+        AppearanceMode.DARK -> true
+        AppearanceMode.SYSTEM -> systemDark
+    }
+    return useDark || (isInAppVideoVisible && !isInPipMode)
+}
+
+/**
+ * Single edge-to-edge configuration source for both Activity and Dialog windows.
+ * Configures transparent system bars, display cutout extension, and icon polarity directly via
+ * `WindowCompat` without registering `androidx.activity.enableEdgeToEdge`'s immutable
+ * `onConfigurationChanged` sentinel view, so configuration changes (such as rotation under a
+ * mismatched system `uiMode`) never revert app- or video-driven system bar polarity.
+ */
+internal fun applyEdgeToEdgeSystemBars(
+    window: Window,
+    view: View,
+    darkBackground: Boolean
+) {
+    WindowCompat.setDecorFitsSystemWindows(window, false)
+    window.isNavigationBarContrastEnforced = false
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+        @Suppress("DEPRECATION")
+        window.isStatusBarContrastEnforced = false
+        @Suppress("DEPRECATION")
+        window.statusBarColor = AndroidColor.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = AndroidColor.TRANSPARENT
+    }
+    if (window.attributes.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS) {
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
+    }
+    val controller = WindowCompat.getInsetsController(window, view)
+    controller.isAppearanceLightStatusBars = !darkBackground
+    controller.isAppearanceLightNavigationBars = !darkBackground
+}
+
+/**
+ * Synchronizes status bar and navigation bar transparency and icon appearance on an independent
+ * Dialog window (e.g. `ModalBottomSheet`, full-screen `Dialog`) without mutating the Activity window.
+ */
+@Composable
+fun SyncDialogSystemBars(darkBackground: Boolean) {
+    val view = LocalView.current
+    val configuration = LocalConfiguration.current
+    if (!view.isInEditMode) {
+        DisposableEffect(view, darkBackground, configuration) {
+            val window = (view.parent as? DialogWindowProvider)?.window
+            if (window != null) {
+                applyEdgeToEdgeSystemBars(
+                    window = window,
+                    view = view,
+                    darkBackground = darkBackground
+                )
+            }
+            onDispose {}
+        }
+    }
+}
+
 @Composable
 fun CloudTuneTheme(
     darkTheme: Boolean,
     dynamicColor: Boolean = false,
+    systemBarsDark: Boolean = darkTheme,
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
@@ -162,13 +260,19 @@ fun CloudTuneTheme(
     }
 
     val view = LocalView.current
+    val configuration = LocalConfiguration.current
     if (!view.isInEditMode) {
-        SideEffect {
-            (view.context as? Activity)?.window?.let { window ->
-                val controller = WindowCompat.getInsetsController(window, view)
-                controller.isAppearanceLightStatusBars = !darkTheme
-                controller.isAppearanceLightNavigationBars = !darkTheme
+        DisposableEffect(view, systemBarsDark, configuration) {
+            val window = (view.parent as? DialogWindowProvider)?.window
+                ?: view.context.findActivity()?.window
+            if (window != null) {
+                applyEdgeToEdgeSystemBars(
+                    window = window,
+                    view = view,
+                    darkBackground = systemBarsDark
+                )
             }
+            onDispose {}
         }
     }
 

@@ -1494,4 +1494,319 @@ class SafExportAndMediaRuntimeTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun verifyMismatchedColdResumeStopUiClockNonClobberAndPreStartFallbackCancelRelease() = kotlinx.coroutines.runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-review-hardening-test").toFile()
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val prefsName = "test_review_hardening_prefs_${System.nanoTime()}"
+        val prefs = ctx.getSharedPreferences(prefsName, android.content.Context.MODE_PRIVATE)
+        try {
+            val accountA = "account-a@example.invalid"
+            val accountB = "account-b@example.invalid"
+            val hashA = Cloud189Protocol.accountBucketHash(accountA)
+            val accountStore = com.gosu.cloudtune.data.AccountStore(tempRoot)
+            val trackA = TrackSummary("t-a", "TrackA.flac", "Music", 4096L, title = "Song A", artist = "Artist A", album = "Album A")
+            val trackB = TrackSummary("t-b", "TrackB.flac", "Music", 8192L, title = "Song B", artist = "Artist B", album = "Album B")
+            accountStore.saveLibrary(accountA, listOf(trackA))
+            accountStore.saveLibrary(accountB, listOf(trackB))
+
+            val pathsA = accountStore.paths(accountA)
+            val cmA = CacheManager(pathsA.cacheDir)
+            val cachedA = cmA.cacheFile(trackA.id, trackA.name)
+            cachedA.parentFile?.mkdirs()
+            cachedA.writeBytes(ByteArray(4096) { 0x42 })
+            cmA.recordCompletedFile(trackA.id, cachedA, 4096L, 64L * 1024L * 1024L)
+
+            prefs.edit()
+                .putString(CloudTuneAppRuntime.KEY_RESUME_ACCOUNT_HASH, hashA)
+                .putString(CloudTuneAppRuntime.KEY_RESUME_TRACK_ID, trackA.id)
+                .putLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, 54_000L)
+                .apply()
+
+            // 1) Mismatched cold resume (Account A resumed, then Account B activates) MUST stop & clear active player,
+            //    reset playback UI state, and remove Account A's persisted resumption keys.
+            val mismatchRt = CloudTuneAppRuntime(
+                appContext = null,
+                accountStore = accountStore,
+                credentialStore = null,
+                limiter = GlobalTransferLimiter(4),
+                enableLiveLoops = true,
+                dispatcher = Dispatchers.Default,
+                ioDispatcher = Dispatchers.IO
+            )
+            mismatchRt.uiPrefs = prefs
+            try {
+                val snapA = mismatchRt.preparePlaybackResumptionSnapshot(isForPlayback = true)
+                assertNotNull(snapA)
+                val stopCalls = java.util.concurrent.atomic.AtomicInteger(0)
+                val clearCalls = java.util.concurrent.atomic.AtomicInteger(0)
+                val playingA = java.util.concurrent.atomic.AtomicBoolean(true)
+                val rawPlayerA = java.lang.reflect.Proxy.newProxyInstance(
+                    androidx.media3.common.Player::class.java.classLoader,
+                    arrayOf(androidx.media3.common.Player::class.java)
+                ) { _, method, _ ->
+                    when (method.name) {
+                        "stop" -> {
+                            stopCalls.incrementAndGet()
+                            playingA.set(false)
+                            null
+                        }
+                        "clearMediaItems" -> {
+                            clearCalls.incrementAndGet()
+                            null
+                        }
+                        "isPlaying", "getPlayWhenReady" -> playingA.get()
+                        "getPlaybackState" -> if (playingA.get()) androidx.media3.common.Player.STATE_READY else androidx.media3.common.Player.STATE_IDLE
+                        "getCurrentPosition" -> 54_000L
+                        "getCurrentMediaItem" -> snapA!!.mediaItems[0]
+                        "getMediaItemCount" -> if (clearCalls.get() == 0) 1 else 0
+                        "getApplicationLooper" -> null
+                        "hashCode" -> 101
+                        "equals" -> false
+                        "toString" -> "FakeAccountAPlayer"
+                        else -> when (method.returnType) {
+                            Boolean::class.javaPrimitiveType -> false
+                            Int::class.javaPrimitiveType -> 0
+                            Long::class.javaPrimitiveType -> 0L
+                            Float::class.javaPrimitiveType -> 0f
+                            Double::class.javaPrimitiveType -> 0.0
+                            else -> null
+                        }
+                    }
+                } as androidx.media3.common.Player
+                mismatchRt.bindRawServicePlayer(rawPlayerA)
+                mismatchRt.isPlaying = true
+
+                mismatchRt.activateAccount(accountB, "User B")
+                assertTrue("Mismatched cold resume must stop bound service player", stopCalls.get() >= 1)
+                assertTrue("Mismatched cold resume must clear bound service player media items", clearCalls.get() >= 1)
+                assertNull(mismatchRt.activeTrack)
+                assertNull(mismatchRt.currentTrackId)
+                assertNull(mismatchRt.nowPlayingTitle)
+                assertFalse(mismatchRt.isPlaying)
+                assertEquals(PlaybackRecoveryState.IDLE, mismatchRt.recoveryState)
+                assertFalse(prefs.contains(CloudTuneAppRuntime.KEY_RESUME_ACCOUNT_HASH))
+                assertFalse(prefs.contains(CloudTuneAppRuntime.KEY_RESUME_TRACK_ID))
+                assertFalse(prefs.contains(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS))
+            } finally {
+                mismatchRt.logout()
+                mismatchRt.streamServer?.close()
+                mismatchRt.networkMonitor.stop()
+            }
+
+            // 2) Dual-state handoff: while UI progress clock runs for playing Track A (185_000ms),
+            //    starting playTrack(trackB) switches currentTrackId to trackB while controller still holds trackA.
+            //    updateUiProgressClock MUST NOT overwrite trackB's resumption point with trackA's 185_000ms!
+            val blockTrackBUrl = java.util.concurrent.CountDownLatch(1)
+            val handoffTransport = ScriptedHttpTransport { url, _, _, _, _ ->
+                when {
+                    url.contains("getSessionForPC.action") ->
+                        CloudHttpResponse(200, emptyMap(), """{"res_code":0,"loginName":"$accountA","sessionKey":"sk","sessionSecret":"ss"}""".toByteArray())
+                    url.contains("getFileDownloadUrl.action") -> {
+                        blockTrackBUrl.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        CloudHttpResponse(500, emptyMap(), """{"res_code":-1,"res_message":"cancelled"}""".toByteArray())
+                    }
+                    else -> CloudHttpResponse(200, emptyMap(), "{}".toByteArray())
+                }
+            }
+            val handoffClient = Cloud189Client(handoffTransport)
+            handoffClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=ho")
+            val handoffRt = CloudTuneAppRuntime(
+                appContext = null,
+                cloudClient = handoffClient,
+                accountStore = accountStore,
+                credentialStore = null,
+                limiter = GlobalTransferLimiter(4),
+                enableLiveLoops = true,
+                dispatcher = Dispatchers.Default,
+                ioDispatcher = Dispatchers.IO
+            )
+            handoffRt.uiPrefs = prefs
+            handoffRt.resumePersistIntervalMs = 20L
+            try {
+                handoffRt.activateAccount(accountA, "User A")
+                handoffRt.activeTrack = trackA
+                handoffRt.currentTrackId = trackA.id
+                val genA = handoffRt.currentPlaybackGenerationForTest
+                val itemA = androidx.media3.common.MediaItem.Builder()
+                    .setMediaId(trackA.id)
+                    .setUri("file:///tmp/trackA.flac")
+                    .setMediaMetadata(
+                        androidx.media3.common.MediaMetadata.Builder()
+                            .setExtras(android.os.Bundle().apply {
+                                putInt(CloudTuneAppRuntime.EXTRA_PLAYBACK_GENERATION, genA)
+                            })
+                            .build()
+                    )
+                    .build()
+                val ctrlA = java.lang.reflect.Proxy.newProxyInstance(
+                    androidx.media3.common.Player::class.java.classLoader,
+                    arrayOf(androidx.media3.common.Player::class.java)
+                ) { _, method, _ ->
+                    when (method.name) {
+                        "isPlaying", "getPlayWhenReady" -> true
+                        "getPlaybackState" -> androidx.media3.common.Player.STATE_READY
+                        "getCurrentPosition" -> 185_000L
+                        "getDuration" -> 240_000L
+                        "getCurrentMediaItem" -> itemA
+                        "getMediaItemCount" -> 1
+                        "getApplicationLooper" -> null
+                        "hashCode" -> 202
+                        "equals" -> false
+                        "toString" -> "FakeControllerHandoff"
+                        else -> when (method.returnType) {
+                            Boolean::class.javaPrimitiveType -> false
+                            Int::class.javaPrimitiveType -> 0
+                            Long::class.javaPrimitiveType -> 0L
+                            Float::class.javaPrimitiveType -> 0f
+                            Double::class.javaPrimitiveType -> 0.0
+                            else -> null
+                        }
+                    }
+                } as androidx.media3.common.Player
+                handoffRt.attachAudioPlayer(ctrlA)
+                handoffRt.isPlaying = true
+                handoffRt.persistActiveResumptionPosition(positionMs = 185_000L, force = true)
+                handoffRt.onUiAttached()
+                handoffRt.setUiForegroundVisible(true)
+
+                // Trigger dual-state switch to Track B while controller still plays Track A (genA) at 185_000ms
+                handoffRt.playTrack(trackB)
+                kotlinx.coroutines.delay(450L)
+                assertEquals(
+                    "UI progress clock during dual-state handoff must not overwrite saved track id with pending trackB",
+                    trackA.id,
+                    prefs.getString(CloudTuneAppRuntime.KEY_RESUME_TRACK_ID, null)
+                )
+                assertEquals(185_000L, prefs.getLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, -1L))
+            } finally {
+                blockTrackBUrl.countDown()
+                handoffRt.onUiDetached()
+                handoffRt.logout()
+                handoffRt.streamServer?.close()
+                handoffRt.networkMonitor.stop()
+            }
+
+            // 3) FallbackToStreamProxyOnce cancelled BEFORE follow-up coroutine ever starts executing (NEW state)
+            //    MUST still release the preserved shared MediaCacheSession via invokeOnCompletion!
+            val fallbackTrack = TrackSummary("t-fb-prestart", "PreStartCancel.flac", "Music", 512_000L)
+            val dlUrlCalls = java.util.concurrent.atomic.AtomicInteger(0)
+            java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1")).use { failServer ->
+                val failPort = failServer.localPort
+                val stopFailServer = java.util.concurrent.atomic.AtomicBoolean(false)
+                val acceptThread = Thread {
+                    while (!stopFailServer.get() && !failServer.isClosed) {
+                        val sock = runCatching { failServer.accept() }.getOrNull() ?: break
+                        try {
+                            val reader = sock.getInputStream().bufferedReader(Charsets.US_ASCII)
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                            }
+                            val hdr = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            sock.getOutputStream().write(hdr.toByteArray(Charsets.US_ASCII))
+                            sock.getOutputStream().flush()
+                        } catch (_: Throwable) {
+                        } finally {
+                            runCatching { sock.close() }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+
+                val preStartTransport = ScriptedHttpTransport { url, _, _, _, _ ->
+                    when {
+                        url.contains("getSessionForPC.action") ->
+                            CloudHttpResponse(200, emptyMap(), """{"res_code":0,"loginName":"$accountA","sessionKey":"sk","sessionSecret":"ss"}""".toByteArray())
+                        url.contains("getFileDownloadUrl.action") -> {
+                            dlUrlCalls.incrementAndGet()
+                            CloudHttpResponse(200, emptyMap(), """{"res_code":0,"fileDownloadUrl":"http://127.0.0.1:$failPort/prestart.flac"}""".toByteArray())
+                        }
+                        else -> CloudHttpResponse(200, emptyMap(), "{}".toByteArray())
+                    }
+                }
+                val preStartClient = Cloud189Client(preStartTransport)
+                preStartClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=ps")
+                val singleExec = java.util.concurrent.Executors.newSingleThreadExecutor()
+                val runtimeRef = java.util.concurrent.atomic.AtomicReference<CloudTuneAppRuntime?>(null)
+                val heldFallbackBlocks = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+                val gatedDispatcher = object : kotlinx.coroutines.CoroutineDispatcher() {
+                    override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                        if (runtimeRef.get()?.recoveryState == PlaybackRecoveryState.RECOVERING_POSITION) {
+                            heldFallbackBlocks.add(block)
+                        } else {
+                            singleExec.execute(block)
+                        }
+                    }
+                }
+                val preStartRt = CloudTuneAppRuntime(
+                    appContext = null,
+                    cloudClient = preStartClient,
+                    accountStore = accountStore,
+                    credentialStore = null,
+                    limiter = GlobalTransferLimiter(4),
+                    enableLiveLoops = true,
+                    dispatcher = gatedDispatcher,
+                    ioDispatcher = Dispatchers.IO
+                )
+                runtimeRef.set(preStartRt)
+                try {
+                    preStartRt.activateAccount(accountA, "PreStart User")
+                    preStartRt.playTrack(fallbackTrack, modeOverride = PlaybackMode.DOWNLOAD_FIRST)
+
+                    // Wait until DOWNLOAD_FIRST fails and queues the FallbackToStreamProxyOnce coroutine without running it
+                    val queueDeadline = System.nanoTime() + 10_000_000_000L
+                    while (heldFallbackBlocks.isEmpty() && System.nanoTime() < queueDeadline) {
+                        kotlinx.coroutines.delay(20L)
+                    }
+                    assertTrue("FallbackToStreamProxyOnce coroutine should be queued in unstarted state", heldFallbackBlocks.isNotEmpty())
+                    // Ensure Job 1 has completely exited playTrackInternal + its finally block on singleExec
+                    singleExec.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                    val srv = preStartRt.streamServer
+                    assertNotNull(srv)
+                    assertTrue(
+                        "Shared MediaCacheSession should still be preserved while FallbackToStreamProxyOnce coroutine awaits dispatch",
+                        srv!!.hasActiveOrWarmSession(hashA, fallbackTrack.id)
+                    )
+                    val callsBeforeCancel = dlUrlCalls.get()
+                    assertTrue("Initial DOWNLOAD_FIRST attempt must have resolved download URL", callsBeforeCancel >= 1)
+
+                    // Cancel the follow-up job BEFORE it ever starts its try/finally block, then let the dispatcher
+                    // process the already-cancelled DispatchedContinuation (which skips try/finally completely).
+                    preStartRt.togglePlayback()
+                    while (true) {
+                        val queued = heldFallbackBlocks.poll() ?: break
+                        singleExec.execute(queued)
+                    }
+                    singleExec.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
+
+                    val releaseDeadline = System.nanoTime() + 5_000_000_000L
+                    while (srv.hasActiveOrWarmSession(hashA, fallbackTrack.id) && System.nanoTime() < releaseDeadline) {
+                        kotlinx.coroutines.delay(20L)
+                    }
+                    srv.awaitPendingSessionFinalizerForTest(hashA, fallbackTrack.id)
+                    assertEquals(
+                        "Cancelled pre-start follow-up coroutine must never invoke resolveDownloadUrl",
+                        callsBeforeCancel,
+                        dlUrlCalls.get()
+                    )
+                    assertFalse(
+                        "Preserved shared MediaCacheSession must be released via invokeOnCompletion when FallbackToStreamProxyOnce is cancelled before starting",
+                        srv.hasActiveOrWarmSession(hashA, fallbackTrack.id)
+                    )
+                } finally {
+                    stopFailServer.set(true)
+                    runCatching { failServer.close() }
+                    acceptThread.join(1_000L)
+                    preStartRt.logout()
+                    preStartRt.streamServer?.close()
+                    preStartRt.networkMonitor.stop()
+                    singleExec.shutdownNow()
+                }
+            }
+        } finally {
+            prefs.edit().clear().apply()
+            tempRoot.deleteRecursively()
+        }
+    }
 }

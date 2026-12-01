@@ -181,6 +181,12 @@ class Slice3UninterruptedPlaybackTest {
                 assertArrayEquals(ByteArray(4096) { 0x33 }, weakFarBuf)
                 assertTrue(weakSession.currentStorageEpoch > epochStrong)
                 assertArrayEquals(ByteArray(4096) { 0x33 }, readExact(weakSession, 0L, 4096))
+                val epochAfterWeakFallback = weakSession.currentStorageEpoch
+                // Subsequent reads across multi-megabyte offsets under a weak ETag must stream smoothly
+                // via single sequential fallback without cross-slice epoch-reset livelock!
+                assertArrayEquals(ByteArray(4096) { 0x33 }, readExact(weakSession, 1_048_576L, 4096))
+                assertArrayEquals(ByteArray(4096) { 0x33 }, readExact(weakSession, 6_000_000L, 4096))
+                assertEquals(epochAfterWeakFallback, weakSession.currentStorageEpoch)
                 weakSession.detachReader()
             }
         } finally {

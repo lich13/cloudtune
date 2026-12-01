@@ -104,8 +104,12 @@ def resolve_network_security_config_paths(
 
     lines = resources_text.splitlines()
     blocks_by_id: dict[str, list[str]] = {}
-    id_by_symbolic_name: dict[str, str] = {}
+    package_by_id: dict[str, str] = {}
+    id_by_qualified_name: dict[str, str] = {}
+    ids_by_short_name: dict[str, list[str]] = {}
     current_id: str | None = None
+    current_package: str | None = None
+    package_header_re = re.compile(r"^package\s+name=([^\s]+)", re.IGNORECASE)
     resource_header_re = re.compile(r"^resource\s+(0x[0-9a-fA-F]+)(?:\s+([^\s]+))?")
 
     for line in lines:
@@ -113,6 +117,11 @@ def resolve_network_security_config_paths(
         if not stripped:
             continue
         lowered = stripped.lower()
+        pkg_match = package_header_re.match(stripped)
+        if pkg_match:
+            current_package = pkg_match.group(1).lower()
+            current_id = None
+            continue
         if lowered.startswith(("type ", "package ", "binary apk")):
             current_id = None
             continue
@@ -120,12 +129,25 @@ def resolve_network_security_config_paths(
         if header_match:
             current_id = header_match.group(1).lower()
             blocks_by_id.setdefault(current_id, [])
+            if current_package:
+                package_by_id[current_id] = current_package
             sym_name = header_match.group(2)
             if sym_name:
                 sym_lower = sym_name.lower()
-                id_by_symbolic_name[sym_lower] = current_id
                 if ":" in sym_lower:
-                    id_by_symbolic_name[sym_lower.split(":", 1)[1]] = current_id
+                    pkg_part, short_part = sym_lower.split(":", 1)
+                    id_by_qualified_name[sym_lower] = current_id
+                    if current_id not in package_by_id:
+                        package_by_id[current_id] = pkg_part
+                    ids_by_short_name.setdefault(short_part, [])
+                    if current_id not in ids_by_short_name[short_part]:
+                        ids_by_short_name[short_part].append(current_id)
+                else:
+                    if current_package:
+                        id_by_qualified_name[f"{current_package}:{sym_lower}"] = current_id
+                    ids_by_short_name.setdefault(sym_lower, [])
+                    if current_id not in ids_by_short_name[sym_lower]:
+                        ids_by_short_name[sym_lower].append(current_id)
             continue
         if current_id is not None:
             blocks_by_id[current_id].append(stripped)
@@ -133,6 +155,19 @@ def resolve_network_security_config_paths(
     resolved: list[str] = []
     visiting: set[str] = set()
     visited: set[str] = set()
+
+    def resolve_symbolic_target(sym_target: str, owner_id: str) -> str | None:
+        if ":" in sym_target:
+            return id_by_qualified_name.get(sym_target)
+        owner_pkg = package_by_id.get(owner_id)
+        if owner_pkg:
+            scoped = id_by_qualified_name.get(f"{owner_pkg}:{sym_target}")
+            if scoped:
+                return scoped
+        candidates = ids_by_short_name.get(sym_target, [])
+        if len(candidates) == 1:
+            return candidates[0]
+        return None
 
     def resolve_id(res_id: str) -> None:
         normalized = res_id.lower()
@@ -166,7 +201,7 @@ def resolve_network_security_config_paths(
             sym_alias_match = re.search(r"@((?:[a-zA-Z0-9_.-]+:)?[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.$]+)", entry)
             if sym_alias_match:
                 sym_target = sym_alias_match.group(1).lower()
-                target_id = id_by_symbolic_name.get(sym_target)
+                target_id = resolve_symbolic_target(sym_target, normalized)
                 if not target_id:
                     raise ValueError(
                         f"failed to resolve android:networkSecurityConfig alias @{sym_target} from {normalized}"
@@ -199,23 +234,27 @@ def verify_network_security_config_xmltree(nsc_xmltree: str) -> None:
     """Verify packaged network_security_config.xml denies cleartext globally and only exempts 127.0.0.1."""
     stack: list[tuple[int, str, dict[str, str]]] = []
     saw_root = False
+    base_config_count = 0
     base_config_cleartext: bool | None = None
     cleartext_domains: list[tuple[str, bool | None]] = []
-    in_cleartext_domain_config = False
+    domain_config_cleartext_stack: list[bool] = []
     current_domain_include_subdomains: bool | None = None
     in_domain_element = False
     saw_domain_text_in_current = False
 
+    def current_domain_allows_cleartext() -> bool:
+        return bool(domain_config_cleartext_stack and domain_config_cleartext_stack[-1])
+
     def close_element(tag: str) -> None:
-        nonlocal in_cleartext_domain_config, in_domain_element, current_domain_include_subdomains, saw_domain_text_in_current
+        nonlocal in_domain_element, current_domain_include_subdomains, saw_domain_text_in_current
         if tag == "domain" and in_domain_element:
-            if in_cleartext_domain_config and not saw_domain_text_in_current:
+            if current_domain_allows_cleartext() and not saw_domain_text_in_current:
                 raise ValueError("network_security_config cleartext <domain> element is empty")
             in_domain_element = False
             current_domain_include_subdomains = None
             saw_domain_text_in_current = False
-        elif tag == "domain-config":
-            in_cleartext_domain_config = False
+        elif tag == "domain-config" and domain_config_cleartext_stack:
+            domain_config_cleartext_stack.pop()
 
     for raw_line in nsc_xmltree.splitlines():
         if not raw_line.strip():
@@ -234,8 +273,15 @@ def verify_network_security_config_xmltree(nsc_xmltree: str) -> None:
             stack.append((indent, tag, {}))
             if tag == "network-security-config":
                 saw_root = True
+            elif tag == "base-config":
+                base_config_count += 1
+                if base_config_count > 1:
+                    raise ValueError("network_security_config must not contain multiple <base-config> elements")
             elif tag == "debug-overrides":
                 raise ValueError("network_security_config must not contain <debug-overrides>")
+            elif tag == "domain-config":
+                inherited = domain_config_cleartext_stack[-1] if domain_config_cleartext_stack else False
+                domain_config_cleartext_stack.append(inherited)
             elif tag == "domain":
                 in_domain_element = True
                 current_domain_include_subdomains = None
@@ -252,13 +298,15 @@ def verify_network_security_config_xmltree(nsc_xmltree: str) -> None:
                 parsed_bool = _parse_xmltree_bool(attr_val)
                 if parsed_bool is None:
                     raise ValueError(f"unparseable base-config cleartextTrafficPermitted={attr_val!r}")
+                if parsed_bool:
+                    raise ValueError("network_security_config must explicitly set <base-config cleartextTrafficPermitted=\"false\">")
                 base_config_cleartext = parsed_bool
             elif cur_tag == "domain-config" and attr_name == "cleartextTrafficPermitted":
                 parsed_bool = _parse_xmltree_bool(attr_val)
                 if parsed_bool is None:
                     raise ValueError(f"unparseable domain-config cleartextTrafficPermitted={attr_val!r}")
-                if parsed_bool:
-                    in_cleartext_domain_config = True
+                if domain_config_cleartext_stack:
+                    domain_config_cleartext_stack[-1] = parsed_bool
             elif cur_tag == "domain" and attr_name == "includeSubdomains":
                 parsed_bool = _parse_xmltree_bool(attr_val)
                 if parsed_bool is None:
@@ -271,7 +319,7 @@ def verify_network_security_config_xmltree(nsc_xmltree: str) -> None:
             if text_match:
                 domain_text = text_match.group(1).strip()
                 saw_domain_text_in_current = True
-                if in_cleartext_domain_config:
+                if current_domain_allows_cleartext():
                     cleartext_domains.append((domain_text, current_domain_include_subdomains))
 
     while stack:

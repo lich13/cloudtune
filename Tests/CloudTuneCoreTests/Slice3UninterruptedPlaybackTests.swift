@@ -175,6 +175,12 @@ struct Slice3UninterruptedPlaybackTests {
         #expect(weakSession.currentStorageEpoch > epochStrong)
         let rereadWeakHead = try await readExact(weakSession, at: 0, length: 4096)
         #expect(rereadWeakHead == Data(repeating: 0x33, count: 4096))
+        let epochAfterWeakFallback = weakSession.currentStorageEpoch
+        // Subsequent reads across multi-megabyte offsets under a weak ETag must stream smoothly
+        // via single sequential fallback without cross-slice epoch-reset livelock!
+        #expect(try await readExact(weakSession, at: 1_048_576, length: 4096) == Data(repeating: 0x33, count: 4096))
+        #expect(try await readExact(weakSession, at: 6_000_000, length: 4096) == Data(repeating: 0x33, count: 4096))
+        #expect(weakSession.currentStorageEpoch == epochAfterWeakFallback)
         weakSession.detachReader()
     }
 

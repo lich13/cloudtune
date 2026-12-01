@@ -8,6 +8,8 @@ import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.util.LruCache
 import android.webkit.CookieManager
@@ -98,6 +100,7 @@ import java.io.File
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -1750,8 +1753,32 @@ class CloudTuneAppRuntime(
         if (!preserveColdResumedPlayback) {
             playbackGeneration += 1
             if (hadMismatchedColdResume) {
+                resumePersistTickerJob?.cancel()
+                resumePersistTickerJob = null
                 activeTrack = null
                 currentTrackId = null
+                nowPlayingTitle = null
+                nowPlayingArtist = null
+                nowPlayingAlbum = null
+                nowPlayingArtwork = null
+                nowPlayingQualityBadge = null
+                artworkPalette = ArtworkPalette.emeraldStudioDefault
+                isPlaying = false
+                isBuffering = false
+                recoveryState = PlaybackRecoveryState.IDLE
+                currentTime = 0.0
+                duration = 0.0
+                lastPersistedResumeMs = 0L
+                lastPersistedResumeTrackId = null
+                lastPersistedResumePositionMs = -1L
+                uiPrefs?.edit()
+                    ?.remove(KEY_RESUME_ACCOUNT_HASH)
+                    ?.remove(KEY_RESUME_TRACK_ID)
+                    ?.remove(KEY_RESUME_POSITION_MS)
+                    ?.remove(KEY_LEGACY_RESUME_ACCOUNT)
+                    ?.remove(KEY_LEGACY_RESUME_TRACK_NAME)
+                    ?.apply()
+                stopAndClearAttachedPlayers()
             }
         }
         inAppVideoGeneration += 1
@@ -1775,10 +1802,34 @@ class CloudTuneAppRuntime(
         shuffleOrderIds = PlaybackQueueResolver.buildShuffleOrder(loaded.tracks, currentTrackId)
         transferSnapshot = loaded.snapshot
         syncQueueAvailabilityToBridge()
-        if (preserveColdResumedPlayback) {
+        if (preserveColdResumedPlayback || hadMismatchedColdResume) {
+            updateUiProgressClock()
             updateResumePersistenceTicker()
         }
         handleTransferActivityChange(loaded.snapshot, loaded.snapshot.hasActiveItems)
+    }
+
+    private fun stopAndClearPlayerSafely(player: Player?) {
+        val target = player ?: return
+        val looper = runCatching { target.applicationLooper }.getOrNull()
+        val stopAction = {
+            runCatching { target.stop() }
+            runCatching { target.clearMediaItems() }
+        }
+        if (looper != null && Looper.myLooper() != looper) {
+            runCatching { Handler(looper).post { stopAction() } }
+        } else {
+            stopAction()
+        }
+    }
+
+    private fun stopAndClearAttachedPlayers() {
+        val controller = mediaController
+        val rawPlayer = boundRawServicePlayer
+        stopAndClearPlayerSafely(controller)
+        if (rawPlayer != null && rawPlayer !== controller) {
+            stopAndClearPlayerSafely(rawPlayer)
+        }
     }
 
     private data class LoadedAccountState(
@@ -1889,8 +1940,9 @@ class CloudTuneAppRuntime(
             streamServer?.revokeSource(token)
         }
         closeVideoPlayer()
-        mediaController?.stop()
-        mediaController?.clearMediaItems()
+        activeTrack = null
+        currentTrackId = null
+        stopAndClearAttachedPlayers()
         previousAccountKey?.let { key ->
             streamServer?.revokeAllSources(Cloud189Protocol.accountBucketHash(key))
             transferEngine.cancelAll(key)
@@ -2256,6 +2308,24 @@ class CloudTuneAppRuntime(
         isRecoveryRetry: Boolean = false,
         resumePositionMs: Long = 0L
     ) {
+        playTrackInternal(
+            track = track,
+            modeOverride = modeOverride,
+            forceStreamProxy = forceStreamProxy,
+            isRecoveryRetry = isRecoveryRetry,
+            resumePositionMs = resumePositionMs,
+            inheritedSharedSession = null
+        )
+    }
+
+    private fun playTrackInternal(
+        track: TrackSummary,
+        modeOverride: PlaybackMode? = null,
+        forceStreamProxy: Boolean = false,
+        isRecoveryRetry: Boolean = false,
+        resumePositionMs: Long = 0L,
+        inheritedSharedSession: MediaCacheSession? = null
+    ) {
         val acctKey = activeAccountKey ?: return
         val cm = cacheManager ?: return
         val priorPlaybackJob = activePlaybackJob
@@ -2334,10 +2404,10 @@ class CloudTuneAppRuntime(
 
         loadingTrackId = track.id
         var selfPlaybackJob: Job? = null
+        val didRegisterProxySource = AtomicBoolean(false)
+        val keepSharedForStreamFallback = AtomicBoolean(false)
         val launchedJob = scope.launch {
             var acquiredSharedSession: Pair<LocalStreamServer, com.gosu.cloudtune.core.MediaCacheSession>? = null
-            var didRegisterProxySource = false
-            var keepSharedForStreamFallback = false
             try {
                 val protectedIds = buildSet {
                     add(track.id)
@@ -2499,7 +2569,7 @@ class CloudTuneAppRuntime(
                         return@launch
                     }
                     if (registeredToken != null) {
-                        didRegisterProxySource = true
+                        didRegisterProxySource.set(true)
                     }
                     if (selfPlaybackJob != null && activePlaybackJob === selfPlaybackJob) activePlaybackJob = null
                     loadingTrackId = null
@@ -2532,17 +2602,18 @@ class CloudTuneAppRuntime(
                         wasLoopback = effectiveMode != PlaybackMode.DOWNLOAD_FIRST || forceStreamProxy,
                         explicitIsDecode = false,
                         isAuthError = isAuthErr,
-                        resumePositionMs = effectiveResumeMs
+                        resumePositionMs = effectiveResumeMs,
+                        inheritedSharedSession = acquiredSharedSession?.second
                     )
-                    keepSharedForStreamFallback = (action == PlaybackFailureAction.FallbackToStreamProxyOnce)
+                    keepSharedForStreamFallback.set(action == PlaybackFailureAction.FallbackToStreamProxyOnce)
                 }
             } finally {
                 val acquired = acquiredSharedSession
-                if (acquired != null && !keepSharedForStreamFallback) {
+                if (acquired != null && !keepSharedForStreamFallback.get()) {
                     acquired.first.releaseSharedSessionIfUnreferenced(accountHash, track.id, acquired.second)
                     acquiredSharedSession = null
-                } else if (forceStreamProxy && !didRegisterProxySource && !keepSharedForStreamFallback) {
-                    streamServer?.releaseSharedSessionIfUnreferenced(accountHash, track.id)
+                } else if (forceStreamProxy && !didRegisterProxySource.get() && !keepSharedForStreamFallback.get()) {
+                    streamServer?.releaseSharedSessionIfUnreferenced(accountHash, track.id, inheritedSharedSession)
                 }
                 if (selfPlaybackJob != null && activePlaybackJob === selfPlaybackJob) {
                     activePlaybackJob = null
@@ -2550,6 +2621,15 @@ class CloudTuneAppRuntime(
                 if (gen == playbackGeneration) {
                     loadingTrackId = null
                     pendingPlaybackTrackId = null
+                }
+            }
+        }
+        if (forceStreamProxy) {
+            // Runs even if launchedJob is cancelled before entering its try/finally block (CoroutineStart.DEFAULT),
+            // closing any shared MediaCacheSession preserved by DOWNLOAD_FIRST -> FallbackToStreamProxyOnce.
+            launchedJob.invokeOnCompletion {
+                if (!didRegisterProxySource.get() && !keepSharedForStreamFallback.get()) {
+                    streamServer?.releaseSharedSessionIfUnreferenced(accountHash, track.id, inheritedSharedSession)
                 }
             }
         }
@@ -3250,7 +3330,8 @@ class CloudTuneAppRuntime(
         currentTracks: Tracks? = null,
         diagnosticDetail: String? = null,
         isAuthError: Boolean = false,
-        resumePositionMs: Long? = null
+        resumePositionMs: Long? = null,
+        inheritedSharedSession: MediaCacheSession? = null
     ): PlaybackFailureAction? {
         val failedGeneration = playbackGeneration
         retryRecoveryJob?.cancel()
@@ -3339,12 +3420,13 @@ class CloudTuneAppRuntime(
             PlaybackFailureAction.FallbackToStreamProxyOnce -> {
                 if (!isAuthenticated || playbackGeneration != failedGeneration || userPausedOrInterrupted || activeAccountKey == null || cacheManager == null) return null
                 recoveryState = PlaybackRecoveryState.RECOVERING_POSITION
-                playTrack(
+                playTrackInternal(
                     track = track,
                     modeOverride = PlaybackMode.STREAM_CACHE,
                     forceStreamProxy = true,
                     isRecoveryRetry = true,
-                    resumePositionMs = savedResumeMs
+                    resumePositionMs = savedResumeMs,
+                    inheritedSharedSession = inheritedSharedSession
                 )
             }
             PlaybackFailureAction.FallbackToFullDownloadOnce -> {
@@ -4400,7 +4482,7 @@ class CloudTuneAppRuntime(
                     if (!isUserScrubbing) {
                         val posMs = mc.currentPosition.coerceAtLeast(0L)
                         updateCurrentTimeAndSyncThreshold(posMs / 1000.0)
-                        currentTrack?.let { persistResumptionPoint(it, posMs) }
+                        persistActiveResumptionFromPlayer(mc, force = false)
                     }
                 }
                 delay(150L)
@@ -4808,16 +4890,16 @@ class CloudTuneAppRuntime(
                 isPlaying = playing
                 if (playing) {
                     recoveryState = PlaybackRecoveryState.PLAYING
-                    currentTrack?.let { persistResumptionPoint(it, controller.currentPosition) }
+                    persistActiveResumptionFromPlayer(controller, force = false)
                 } else if (!controller.playWhenReady && controller.playbackState == Player.STATE_READY) {
                     // External pause (notification / Bluetooth / audio focus loss / headphone unplug)
                     userPausedOrInterrupted = true
                     retryRecoveryJob?.cancel()
                     retryRecoveryJob = null
                     recoveryState = PlaybackRecoveryState.IDLE
-                    currentTrack?.let { persistResumptionPoint(it, controller.currentPosition, force = true) }
+                    persistActiveResumptionFromPlayer(controller, force = true)
                 } else if (controller.playbackState == Player.STATE_READY || controller.playbackState == Player.STATE_BUFFERING) {
-                    currentTrack?.let { persistResumptionPoint(it, controller.currentPosition, force = true) }
+                    persistActiveResumptionFromPlayer(controller, force = true)
                 }
                 updateUiProgressClock()
                 updateResumePersistenceTicker()
@@ -4843,7 +4925,7 @@ class CloudTuneAppRuntime(
                         if (controller.duration > 0L) {
                             duration = controller.duration / 1000.0
                         }
-                        currentTrack?.let { persistResumptionPoint(it, controller.currentPosition) }
+                        persistActiveResumptionFromPlayer(controller, force = false)
                         scheduleUpcomingPrefetch()
                     }
                     Player.STATE_ENDED -> {

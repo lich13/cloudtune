@@ -1499,33 +1499,49 @@ class MediaCacheSession(
 
     private var didAttemptInitialHeaderPass: Boolean = false
 
-    private fun readBytesFromStorage(fileOffset: Long, dest: ByteArray, destOffset: Int, maxLength: Int): Int {
+    private fun readBytesFromStorage(
+        fileOffset: Long,
+        dest: ByteArray,
+        destOffset: Int,
+        maxLength: Int,
+        expectedEpoch: Long? = null
+    ): Int {
         if (maxLength <= 0) return 0
         val memRead = synchronized(lock) {
-            if (memoryPassthroughMode) {
+            if (expectedEpoch != null && storageEpoch != expectedEpoch) {
+                OVERSIZED_BLOCK_EVICTED_RETRY
+            } else if (memoryPassthroughMode) {
                 readBytesFromMemoryPassthroughLocked(fileOffset, dest, destOffset, maxLength)
             } else {
                 0
             }
         }
+        if (memRead == OVERSIZED_BLOCK_EVICTED_RETRY) return OVERSIZED_BLOCK_EVICTED_RETRY
         if (memRead > 0) return memRead
         val rl = storageRwLock.readLock()
         rl.lock()
         try {
-            val useBlockPool = synchronized(lock) { isOversizedBlockPool }
+            val (useBlockPool, epochMismatch) = synchronized(lock) {
+                isOversizedBlockPool to (expectedEpoch != null && storageEpoch != expectedEpoch)
+            }
+            if (epochMismatch) return OVERSIZED_BLOCK_EVICTED_RETRY
             if (useBlockPool) {
                 return synchronized(blockPoolFileLock) {
                     val blockIdx = fileOffset / OVERSIZED_BLOCK_BYTES
                     val offsetInBlock = fileOffset % OVERSIZED_BLOCK_BYTES
                     val maxInBlock = minOf(maxLength.toLong(), OVERSIZED_BLOCK_BYTES - offsetInBlock).toInt()
                     val allowedToRead: Int = synchronized(lock) {
-                        val avail = intervals.contiguousAvailableFrom(fileOffset)
-                        if (avail <= 0L || !residentBlockAccessSeq.containsKey(blockIdx)) {
+                        if (expectedEpoch != null && storageEpoch != expectedEpoch) {
                             0
                         } else {
-                            blockAccessClock += 1L
-                            residentBlockAccessSeq[blockIdx] = blockAccessClock
-                            minOf(maxInBlock.toLong(), avail).toInt()
+                            val avail = intervals.contiguousAvailableFrom(fileOffset)
+                            if (avail <= 0L || !residentBlockAccessSeq.containsKey(blockIdx)) {
+                                0
+                            } else {
+                                blockAccessClock += 1L
+                                residentBlockAccessSeq[blockIdx] = blockAccessClock
+                                minOf(maxInBlock.toLong(), avail).toInt()
+                            }
                         }
                     }
                     if (allowedToRead <= 0) {
@@ -1570,10 +1586,20 @@ class MediaCacheSession(
             }
             var activeCh: FileChannel?
             val promotedPath: File?
+            var retryNeeded = false
             synchronized(lock) {
-                activeCh = promotedChannel ?: payloadChannel
-                promotedPath = promotedFile
+                if ((expectedEpoch != null && storageEpoch != expectedEpoch) ||
+                    (!isPromoted && availableBytesLocked(fileOffset) <= 0L)
+                ) {
+                    retryNeeded = true
+                    activeCh = null
+                    promotedPath = null
+                } else {
+                    activeCh = promotedChannel ?: payloadChannel
+                    promotedPath = promotedFile
+                }
             }
+            if (retryNeeded) return OVERSIZED_BLOCK_EVICTED_RETRY
             if (activeCh == null && promotedPath != null && promotedPath.isFile) {
                 val reopened = runCatching { RandomAccessFile(promotedPath, "r") }.getOrNull()
                 if (reopened != null) {
@@ -1994,10 +2020,10 @@ class MediaCacheSession(
     }
 
     fun readCachedImmediate(fileOffset: Long, dest: ByteArray, destOffset: Int, maxLength: Int): Int {
-        val avail = synchronized(lock) { availableBytesLocked(fileOffset) }
+        val (avail, epoch) = synchronized(lock) { availableBytesLocked(fileOffset) to storageEpoch }
         if (avail <= 0L) return 0
         val take = minOf(maxLength.toLong(), avail).toInt()
-        val n = readBytesFromStorage(fileOffset, dest, destOffset, take)
+        val n = readBytesFromStorage(fileOffset, dest, destOffset, take, expectedEpoch = epoch)
         return if (n == OVERSIZED_BLOCK_EVICTED_RETRY) 0 else n
     }
 
@@ -2006,6 +2032,7 @@ class MediaCacheSession(
         newSupportsRange: Boolean,
         incomingValidator: AssetVersionValidator?
     ): Long {
+        val incomingHasWeakEtag = AssetVersionValidator.isWeakEtag(incomingValidator?.etag)
         val fastWaitersToWake = ArrayList<CoroutineWaiter>()
         val fastEpoch: Long? = synchronized(lock) {
             var needsReset = false
@@ -2039,7 +2066,15 @@ class MediaCacheSession(
                         }
                     }
                 }
-                if (newSupportsRange) {
+                if (incomingHasWeakEtag) {
+                    // RFC 9110 §15.3.7.3: Weak ETags cannot be combined across partial 206 byte ranges.
+                    // Disable multi-range splicing so subsequent reads stream continuously via sequential fallback
+                    // instead of livelocking on repeated cross-slice epoch resets.
+                    supportsRange = false
+                    pendingWindowSlices.clear()
+                    lastScheduledWindowCursor = -1L
+                    lastScheduledWindowEnd = 0L
+                } else if (newSupportsRange) {
                     supportsRange = true
                 } else if (supportsRange == null) {
                     supportsRange = false
@@ -2090,7 +2125,12 @@ class MediaCacheSession(
                 if (newTotal != null && newTotal > 0L) {
                     totalSize = newTotal
                 }
-                if (newSupportsRange) {
+                if (incomingHasWeakEtag) {
+                    supportsRange = false
+                    pendingWindowSlices.clear()
+                    lastScheduledWindowCursor = -1L
+                    lastScheduledWindowEnd = 0L
+                } else if (newSupportsRange) {
                     supportsRange = true
                 } else if (supportsRange == null) {
                     supportsRange = false
@@ -2462,12 +2502,14 @@ class MediaCacheSession(
         while (true) {
             var shouldReturnZero = false
             var immediateAvail = 0L
+            var readEpoch = 0L
             var supports: Boolean? = null
             var fatalErr: Throwable? = null
 
             synchronized(lock) {
                 if (isRevoked) throw CancellationException("流缓存已撤销")
                 playheadOffset = offset
+                readEpoch = storageEpoch
                 val t = totalSize
                 val curAvail = availableBytesLocked(offset)
                 if ((t != null && t > 0L && offset >= t) || (t == null && eofReachedForUnknownTotal && curAvail <= 0L)) {
@@ -2489,7 +2531,7 @@ class MediaCacheSession(
                 val capRem = windowCapEnd?.let { (it - offset).coerceAtLeast(0L) } ?: Long.MAX_VALUE
                 val toRead = minOf(maxLength.toLong(), minOf(immediateAvail, capRem)).toInt()
                 if (toRead <= 0) return -1
-                val actual = readBytesFromStorage(offset, dest, destOffset, toRead)
+                val actual = readBytesFromStorage(offset, dest, destOffset, toRead, expectedEpoch = readEpoch)
                 if (actual == OVERSIZED_BLOCK_EVICTED_RETRY) continue
                 if (actual > 0 && supports == true) {
                     scheduleSlidingWindowIfNeeded(offset + actual.toLong(), null)
@@ -2553,12 +2595,14 @@ class MediaCacheSession(
             }
             var eof = false
             var avail = 0L
+            var readEpoch = 0L
             var supports: Boolean? = null
             var fatalErr: Throwable? = null
 
             synchronized(lock) {
                 if (isRevoked) throw IOException("流缓存会话已取消")
                 playheadOffset = offset
+                readEpoch = storageEpoch
                 val t = totalSize
                 val curAvail = availableBytesLocked(offset)
                 if ((t != null && t > 0L && offset >= t) || (t == null && eofReachedForUnknownTotal && curAvail <= 0L)) {
@@ -2580,7 +2624,7 @@ class MediaCacheSession(
                 val capRem = windowCapEnd?.let { (it - offset).coerceAtLeast(0L) } ?: Long.MAX_VALUE
                 val toRead = minOf(maxLength.toLong(), minOf(avail, capRem)).toInt()
                 if (toRead <= 0) return -1
-                val n = readBytesFromStorage(offset, dest, destOffset, toRead)
+                val n = readBytesFromStorage(offset, dest, destOffset, toRead, expectedEpoch = readEpoch)
                 if (n == OVERSIZED_BLOCK_EVICTED_RETRY) continue
                 if (n > 0 && supports == true) {
                     scheduleSlidingWindowIfNeeded(offset + n.toLong(), null)
@@ -3096,8 +3140,17 @@ class MediaCacheSession(
     }
 
     private fun ensureSequentialFallbackRunning() {
+        val staleRangeJobs = ArrayList<Job>()
         val jobToStart: Job? = synchronized(lock) {
             if (isRevoked || isPromoted || sequentialFallbackJob != null) return@synchronized null
+            pendingWindowSlices.clear()
+            lastScheduledWindowCursor = -1L
+            lastScheduledWindowEnd = 0L
+            staleRangeJobs.addAll(inFlightSlices.values)
+            inFlightSlices.clear()
+            inFlightSliceTokens.clear()
+            staleRangeJobs.addAll(activeWindowWorkers.values)
+            activeWindowWorkers.clear()
             nextWorkerToken += 1L
             val token = nextWorkerToken
             val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -3107,6 +3160,7 @@ class MediaCacheSession(
             sequentialFallbackJob = job
             job
         }
+        for (j in staleRangeJobs) j.cancel()
         jobToStart?.start()
     }
 

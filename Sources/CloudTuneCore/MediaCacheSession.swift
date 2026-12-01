@@ -1599,22 +1599,49 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
     }
 
-    private func readBytesFromStorage(at offset: UInt64, maxLength: Int) throws -> Data? {
+    private func readBytesFromStorage(
+        at offset: UInt64,
+        maxLength: Int,
+        expectedEpoch: UInt64? = nil
+    ) throws -> Data? {
         guard maxLength > 0 else { return Data() }
-        if let memChunk = lock.withLock({ () -> Data? in
-            guard memoryPassthroughMode else { return nil }
-            return readBytesFromMemoryPassthroughLocked(at: offset, maxLength: maxLength)
-        }) {
-            return memChunk
+        enum MemReadOutcome {
+            case retry
+            case chunk(Data)
+            case useDisk
+        }
+        let memOutcome: MemReadOutcome = lock.withLock {
+            if let expectedEpoch, storageEpoch != expectedEpoch {
+                return .retry
+            }
+            guard memoryPassthroughMode else { return .useDisk }
+            if let chunk = readBytesFromMemoryPassthroughLocked(at: offset, maxLength: maxLength) {
+                return .chunk(chunk)
+            }
+            return .useDisk
+        }
+        switch memOutcome {
+        case .retry:
+            return nil
+        case .chunk(let data):
+            return data
+        case .useDisk:
+            break
         }
         return try withStorageReadLock {
-            let useBlockPool = lock.withLock { isOversizedBlockPool }
+            let (useBlockPool, epochMismatch) = lock.withLock {
+                (isOversizedBlockPool, expectedEpoch != nil && storageEpoch != expectedEpoch)
+            }
+            if epochMismatch {
+                return nil
+            }
             if useBlockPool {
                 return try blockPoolFileLock.withLock {
                     let blockIdx = offset / Self.oversizedBlockBytes
                     let offsetInBlock = offset % Self.oversizedBlockBytes
                     let maxInBlock = min(maxLength, Int(Self.oversizedBlockBytes - offsetInBlock))
                     let allowedToRead: Int = lock.withLock {
+                        if let expectedEpoch, storageEpoch != expectedEpoch { return 0 }
                         let avail = intervals.contiguousAvailable(from: offset)
                         guard avail > 0, residentBlockAccessSeq[blockIdx] != nil else { return 0 }
                         blockAccessClock &+= 1
@@ -1639,8 +1666,15 @@ package final class MediaCacheSession: @unchecked Sendable {
                 }
             }
 
-            let (pfd, cfd, promotedPath) = lock.withLock {
-                (payloadFD, promotedFD, promotedURL)
+            let (retryNeeded, pfd, cfd, promotedPath) = lock.withLock { () -> (Bool, Int32, Int32, URL?) in
+                if (expectedEpoch != nil && storageEpoch != expectedEpoch) ||
+                   (!isPromoted && availableBytesLocked(from: offset) == 0) {
+                    return (true, -1, -1, nil)
+                }
+                return (false, payloadFD, promotedFD, promotedURL)
+            }
+            if retryNeeded {
+                return nil
             }
             var activeFD = cfd >= 0 ? cfd : pfd
             if activeFD < 0, let promotedPath {
@@ -1955,12 +1989,12 @@ package final class MediaCacheSession: @unchecked Sendable {
     }
 
     package func readCachedImmediate(at offset: UInt64, maxLength: Int) throws -> Data? {
-        let avail: UInt64 = lock.withLock {
-            availableBytesLocked(from: offset)
+        let (avail, epoch): (UInt64, UInt64) = lock.withLock {
+            (availableBytesLocked(from: offset), storageEpoch)
         }
         guard avail > 0 else { return nil }
         let take = Int(min(UInt64(maxLength), avail))
-        return try readBytesFromStorage(at: offset, maxLength: take)
+        return try readBytesFromStorage(at: offset, maxLength: take, expectedEpoch: epoch)
     }
 
     @discardableResult
@@ -1969,6 +2003,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         supportsRange newSupportsRange: Bool,
         validator incomingValidator: AssetVersionValidator?
     ) throws -> UInt64 {
+        let incomingHasWeakEtag = AssetVersionValidator.isWeakEtag(incomingValidator?.etag)
         var fastWaitersToWake: [ReaderWaiter] = []
         let fastEpoch: UInt64? = lock.withLock {
             var needsReset = false
@@ -1999,7 +2034,13 @@ package final class MediaCacheSession: @unchecked Sendable {
                         fastWaitersToWake.append(waiter)
                     }
                 }
-                if newSupportsRange {
+                if incomingHasWeakEtag {
+                    // RFC 9110 §15.3.7.3: Weak ETags cannot be combined across partial 206 byte ranges.
+                    // Disable multi-range splicing so subsequent reads stream continuously via sequential fallback
+                    // instead of livelocking on repeated cross-slice epoch resets.
+                    self.supportsRange = false
+                    self.pendingWindowSlices.removeAll()
+                } else if newSupportsRange {
                     self.supportsRange = true
                 } else if self.supportsRange == nil {
                     self.supportsRange = false
@@ -2041,7 +2082,10 @@ package final class MediaCacheSession: @unchecked Sendable {
                 if let nt = newTotal, nt > 0 {
                     self.totalSize = nt
                 }
-                if newSupportsRange {
+                if incomingHasWeakEtag {
+                    self.supportsRange = false
+                    self.pendingWindowSlices.removeAll()
+                } else if newSupportsRange {
                     self.supportsRange = true
                 } else if self.supportsRange == nil {
                     self.supportsRange = false
@@ -2394,11 +2438,11 @@ package final class MediaCacheSession: @unchecked Sendable {
         guard maxLength > 0 else { return Data() }
         while true {
             try Task.checkCancellation()
-            let checkState = lock.withLock { () -> (revoked: Bool, total: UInt64?, avail: UInt64, err: Error?, supports: Bool?, eofUnknown: Bool) in
+            let checkState = lock.withLock { () -> (revoked: Bool, total: UInt64?, avail: UInt64, epoch: UInt64, err: Error?, supports: Bool?, eofUnknown: Bool) in
                 playheadOffset = offset
                 let avail = availableBytesLocked(from: offset)
                 let matchingErr = avail == 0 ? matchingScopedErrorLocked(forOffset: offset) : nil
-                return (isRevoked, totalSize, avail, matchingErr, supportsRange, eofReachedForUnknownTotal)
+                return (isRevoked, totalSize, avail, storageEpoch, matchingErr, supportsRange, eofReachedForUnknownTotal)
             }
             if checkState.revoked {
                 throw CancellationError()
@@ -2410,7 +2454,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                 let capRemaining = windowCapEnd.map { $0 > offset ? ($0 - offset) : 0 } ?? UInt64.max
                 let toRead = Int(min(UInt64(maxLength), min(checkState.avail, capRemaining)))
                 guard toRead > 0 else { return Data() }
-                guard let chunk = try readBytesFromStorage(at: offset, maxLength: toRead) else {
+                guard let chunk = try readBytesFromStorage(at: offset, maxLength: toRead, expectedEpoch: checkState.epoch), !chunk.isEmpty else {
                     continue
                 }
                 if checkState.supports == true {
@@ -2934,14 +2978,24 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     private func ensureSequentialFallbackRunning(from targetOffset: UInt64) {
         let ownerKey = "session:\(accountHash):\(trackId)"
+        var staleRangeTasks: [Task<Void, Never>] = []
         lock.withLock {
             guard !isRevoked, !isPromoted, sequentialFallbackTask == nil else { return }
+            pendingWindowSlices.removeAll()
+            staleRangeTasks.append(contentsOf: inFlightSlices.values)
+            inFlightSlices.removeAll()
+            inFlightSliceTokens.removeAll()
+            staleRangeTasks.append(contentsOf: activeWindowWorkers.values)
+            activeWindowWorkers.removeAll()
             nextWorkerToken &+= 1
             let token = nextWorkerToken
             sequentialFallbackToken = token
             sequentialFallbackTask = Task<Void, Never> { [weak self] in
                 await self?.runSequentialFallback(targetOffset: targetOffset, ownerKey: ownerKey, fallbackToken: token)
             }
+        }
+        for task in staleRangeTasks {
+            task.cancel()
         }
     }
 

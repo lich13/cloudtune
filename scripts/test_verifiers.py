@@ -363,6 +363,96 @@ class VerifierSuiteTests(unittest.TestCase):
         )
         verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
 
+        # Real aapt2 Package header + package-qualified alias @com.gosu.cloudtune:xml/real_evil_nsc
+        resources_by_apk[apk_alias_and_extless] = (
+            "Binary APK\n"
+            "Package name=android id=01\n"
+            "  type xml id=0e entryCount=1\n"
+            "    resource 0x010e0002 xml/real_evil_nsc\n"
+            "      () (file) res/8G type=XML\n"
+            "Package name=com.gosu.cloudtune id=7f\n"
+            "  type xml id=0e entryCount=2\n"
+            "    resource 0x7f0e0001 xml/network_security_config\n"
+            "      () @com.gosu.cloudtune:xml/real_evil_nsc\n"
+            "    resource 0x7f0e0002 xml/real_evil_nsc\n"
+            "      () (file) res/xml/real_evil_nsc.xml type=XML\n"
+        )
+        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
+            verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
+
+        # Unqualified @xml/real_evil_nsc inside com.gosu.cloudtune must resolve to its own package, not android's benign resource
+        resources_by_apk[apk_alias_and_extless] = (
+            "Binary APK\n"
+            "Package name=android id=01\n"
+            "  type xml id=0e entryCount=1\n"
+            "    resource 0x010e0002 xml/real_evil_nsc\n"
+            "      () (file) res/8G type=XML\n"
+            "Package name=com.gosu.cloudtune id=7f\n"
+            "  type xml id=0e entryCount=2\n"
+            "    resource 0x7f0e0001 xml/network_security_config\n"
+            "      () @xml/real_evil_nsc\n"
+            "    resource 0x7f0e0002 xml/real_evil_nsc\n"
+            "      () (file) res/xml/real_evil_nsc.xml type=XML\n"
+        )
+        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
+            verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
+
+        # Nested <domain-config cleartextTrafficPermitted="false"> must not clear outer cleartext=true scope
+        nested_trailing_evil_xmltree = (
+            "E: network-security-config (line=2)\n"
+            "  E: base-config (line=3)\n"
+            "    A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0x0\n"
+            "  E: domain-config (line=4)\n"
+            "    A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0xffffffff\n"
+            "    E: domain (line=5)\n"
+            "      A: includeSubdomains(0x010104ed)=(type 0x12)0x0\n"
+            "      T: '127.0.0.1'\n"
+            "    E: domain-config (line=6)\n"
+            "      A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0x0\n"
+            "      E: domain (line=7)\n"
+            "        A: includeSubdomains(0x010104ed)=(type 0x12)0x0\n"
+            "        T: 'safe.example.invalid'\n"
+            "    E: domain (line=9)\n"
+            "      A: includeSubdomains(0x010104ed)=(type 0x12)0x0\n"
+            "      T: 'evil.example.invalid'\n"
+        )
+        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
+            verify_network_security_config_xmltree(nested_trailing_evil_xmltree)
+
+        # Nested <domain-config> omitting cleartextTrafficPermitted inherits parent's true
+        nested_inherited_evil_xmltree = (
+            "E: network-security-config (line=2)\n"
+            "  E: base-config (line=3)\n"
+            "    A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0x0\n"
+            "  E: domain-config (line=4)\n"
+            "    A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0xffffffff\n"
+            "    E: domain (line=5)\n"
+            "      A: includeSubdomains(0x010104ed)=(type 0x12)0x0\n"
+            "      T: '127.0.0.1'\n"
+            "    E: domain-config (line=6)\n"
+            "      E: domain (line=7)\n"
+            "        A: includeSubdomains(0x010104ed)=(type 0x12)0x0\n"
+            "        T: 'inherited.example.invalid'\n"
+        )
+        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
+            verify_network_security_config_xmltree(nested_inherited_evil_xmltree)
+
+        # Duplicate <base-config> must fail closed even if a later <base-config> sets false
+        duplicate_base_xmltree = (
+            "E: network-security-config (line=2)\n"
+            "  E: base-config (line=3)\n"
+            "    A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0xffffffff\n"
+            "  E: base-config (line=4)\n"
+            "    A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0x0\n"
+            "  E: domain-config (line=5)\n"
+            "    A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0xffffffff\n"
+            "    E: domain (line=6)\n"
+            "      A: includeSubdomains(0x010104ed)=(type 0x12)0x0\n"
+            "      T: '127.0.0.1'\n"
+        )
+        with self.assertRaisesRegex(ValueError, "base-config"):
+            verify_network_security_config_xmltree(duplicate_base_xmltree)
+
     def _write_temp_file(self, suffix: str, content: bytes) -> Path:
         tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
         tmp.write(content)

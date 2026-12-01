@@ -447,17 +447,6 @@ object RangeHeaderValidator {
         return ParsedByteRange(start = start, end = end, suffixLength = null)
     }
 
-    /**
-     * Write-through cache is ONLY permitted when `Range` is absent OR `Range: bytes=0-` (no upper bound).
-     * Probes (`bytes=0-1`), suffix ranges (`bytes=-512`), or mid-stream seeks (`bytes=65536-`) NEVER write through to cache.
-     */
-    fun canWriteThroughToCache(rangeHeader: String?): Boolean {
-        val raw = rangeHeader?.trim().orEmpty()
-        if (raw.isEmpty()) return true
-        val parsed = parseRequestRange(raw) ?: return false
-        return !parsed.isSuffix && parsed.start == 0L && parsed.end == null
-    }
-
     fun parseContentRange(rawHeader: String?): ParsedContentRange? {
         val raw = rawHeader?.trim() ?: return null
         if (!raw.lowercase(Locale.US).startsWith("bytes ")) return null

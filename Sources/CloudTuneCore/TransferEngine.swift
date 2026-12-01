@@ -588,7 +588,6 @@ package actor TransferEngine {
             let safeKey = Cloud189Protocol.sanitizeFileName(manifest.taskId)
             referencedStagingNames.insert("\(safeKey).part")
             referencedStagingNames.insert("\(safeKey).part.intervals.json")
-            referencedStagingNames.insert("\(safeKey).parts")
         }
         if let children = try? fm.contentsOfDirectory(at: paths.stagingDir, includingPropertiesForKeys: nil) {
             for child in children where !referencedStagingNames.contains(child.lastPathComponent) {
@@ -1340,7 +1339,6 @@ package actor TransferEngine {
             let safeKey = Cloud189Protocol.sanitizeFileName(id)
             try? fm.removeItem(at: paths.stagingDir.appendingPathComponent("\(safeKey).part"))
             try? fm.removeItem(at: paths.stagingDir.appendingPathComponent("\(safeKey).part.intervals.json"))
-            try? fm.removeItem(at: paths.stagingDir.appendingPathComponent("\(safeKey).parts"))
             try? fm.removeItem(at: paths.stagingDir.appendingPathComponent("\(safeKey).merged"))
             if cancelEpochs[manifest.accountHash, default: 0] == startEpoch {
                 try? writePersistedManifests(accountHash: manifest.accountHash, to: paths.transfersURL)
@@ -1421,7 +1419,6 @@ package actor TransferEngine {
             let safeKey = Cloud189Protocol.sanitizeFileName(id)
             let stagedFileURL = paths.stagingDir.appendingPathComponent("\(safeKey).part", isDirectory: false)
             let sidecarURL = paths.stagingDir.appendingPathComponent("\(safeKey).part.intervals.json", isDirectory: false)
-            let legacyPartsDir = paths.stagingDir.appendingPathComponent("\(safeKey).parts", isDirectory: true)
 
             // Fast-path: if the track is already present in local media cache, export directly with 0 network bytes!
             if let cachedURL = await cachedFileResolver?(accountKey, manifest.trackId),
@@ -1444,7 +1441,6 @@ package actor TransferEngine {
                 }
                 try? fm.removeItem(at: stagedFileURL)
                 try? fm.removeItem(at: sidecarURL)
-                try? fm.removeItem(at: legacyPartsDir)
                 clearSpeedTracking(for: id)
                 manifests.removeValue(forKey: id)
                 manifestAccountKeys.removeValue(forKey: id)
@@ -1488,12 +1484,6 @@ package actor TransferEngine {
             updatedManifest.schemaVersion = StagedDownloadManifest.currentSchemaVersion
             updatedManifest.totalSize = totalSize
             updatedManifest.partCount = effectiveParts
-            try migrateLegacyPartsIfNeeded(
-                manifest: &updatedManifest,
-                legacyPartsDir: legacyPartsDir,
-                stagedFileURL: stagedFileURL,
-                sidecarURL: sidecarURL
-            )
             if !probe.supportsRange, !updatedManifest.completedIntervals.isComplete(totalSize: totalSize) {
                 updatedManifest.completedIntervals = DisjointByteIntervals()
                 try? fm.removeItem(at: stagedFileURL)
@@ -1562,7 +1552,6 @@ package actor TransferEngine {
             }
             try? fm.removeItem(at: stagedFileURL)
             try? fm.removeItem(at: sidecarURL)
-            try? fm.removeItem(at: legacyPartsDir)
 
             clearSpeedTracking(for: id)
             manifests.removeValue(forKey: id)
@@ -2104,49 +2093,6 @@ package actor TransferEngine {
         notifyActivityChanged(force: false)
     }
 
-    private func migrateLegacyPartsIfNeeded(
-        manifest: inout StagedDownloadManifest,
-        legacyPartsDir: URL,
-        stagedFileURL: URL,
-        sidecarURL: URL
-    ) throws {
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: legacyPartsDir.path, isDirectory: &isDir), isDir.boolValue else {
-            return
-        }
-        let ranges = (manifest.partCount > 1 && manifest.totalSize > 0)
-            ? RangeHeaderValidator.splitByteRanges(totalSize: manifest.totalSize, partCount: manifest.partCount)
-            : []
-        let writer = try PositionedStagingFile(
-            fileURL: stagedFileURL,
-            intervalsSidecarURL: sidecarURL,
-            initialIntervals: manifest.completedIntervals
-        )
-        defer { writer.closeAndFlushSidecar(syncData: true) }
-
-        for idx in 0..<max(1, manifest.partCount) {
-            let partURL = legacyPartsDir.appendingPathComponent(String(format: "%02d.part", idx))
-            guard fm.fileExists(atPath: partURL.path),
-                  let inHandle = try? FileHandle(forReadingFrom: partURL) else {
-                continue
-            }
-            defer { try? inHandle.close() }
-            let startOffset = ranges.indices.contains(idx) ? ranges[idx].start : 0
-            let maxSpanLen = ranges.indices.contains(idx)
-                ? (ranges[idx].end - ranges[idx].start + 1)
-                : UInt64.max
-            var copied: UInt64 = 0
-            while copied < maxSpanLen,
-                  let chunk = try inHandle.read(upToCount: Int(min(262_144, maxSpanLen - copied))),
-                  !chunk.isEmpty {
-                try writer.writePositioned(chunk, at: startOffset + copied)
-                copied += UInt64(chunk.count)
-            }
-        }
-        manifest.completedIntervals = writer.currentIntervals
-        try? fm.removeItem(at: legacyPartsDir)
-    }
-
     private func loadEffectiveIntervalsForManifest(_ manifest: StagedDownloadManifest, stagingDir: URL) -> DisjointByteIntervals {
         let safeKey = Cloud189Protocol.sanitizeFileName(manifest.taskId)
         let stagedFileURL = stagingDir.appendingPathComponent("\(safeKey).part", isDirectory: false)
@@ -2165,28 +2111,6 @@ package actor TransferEngine {
             resolved.clamp(to: clampLimit)
         } else if !resolved.isEmpty {
             resolved = DisjointByteIntervals()
-        }
-
-        let legacyPartsDir = stagingDir.appendingPathComponent("\(safeKey).parts", isDirectory: true)
-        var isDir: ObjCBool = false
-        if fm.fileExists(atPath: legacyPartsDir.path, isDirectory: &isDir), isDir.boolValue {
-            let ranges = (manifest.partCount > 1 && manifest.totalSize > 0)
-                ? RangeHeaderValidator.splitByteRanges(totalSize: manifest.totalSize, partCount: manifest.partCount)
-                : []
-            for idx in 0..<max(1, manifest.partCount) {
-                let p = legacyPartsDir.appendingPathComponent(String(format: "%02d.part", idx))
-                if let attrs = try? fm.attributesOfItem(atPath: p.path),
-                   let size = attrs[.size] as? NSNumber {
-                    let raw = size.uint64Value
-                    guard raw > 0 else { continue }
-                    if ranges.indices.contains(idx) {
-                        let spanLen = ranges[idx].end - ranges[idx].start + 1
-                        resolved.insert(start: ranges[idx].start, length: min(raw, spanLen))
-                    } else {
-                        resolved.insert(start: 0, length: raw)
-                    }
-                }
-            }
         }
         if manifest.totalSize > 0 {
             resolved.clamp(to: manifest.totalSize)

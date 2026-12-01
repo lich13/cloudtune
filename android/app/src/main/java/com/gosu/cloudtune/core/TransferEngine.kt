@@ -328,7 +328,7 @@ private class DynamicLeaseCoordinator(
 
 class TransferEngine(
     private val limiter: GlobalTransferLimiter,
-    private val opener: UpstreamStreamOpener = HttpUrlConnectionStreamOpener(),
+    private val opener: UpstreamStreamOpener = OkHttpUpstreamStreamOpener(),
     private val onActivityChangeInitial: ((TransferSnapshotPayload, Boolean) -> Unit)? = null,
     private val nanoClock: () -> Long = { System.nanoTime() },
     private val urlRefresher: (suspend (String, String?) -> String)? = null,
@@ -593,7 +593,6 @@ class TransferEngine(
                     val safe = Cloud189Protocol.sanitizeFileName(m.taskId)
                     referencedNames.add("$safe.part")
                     referencedNames.add("$safe.part.intervals.json")
-                    referencedNames.add("$safe.parts")
                 }
             }
             val children = stagingRootDir.listFiles()
@@ -1112,7 +1111,6 @@ class TransferEngine(
         val safe = Cloud189Protocol.sanitizeFileName(id)
         File(stagingRootDir, "$safe.part").delete()
         File(stagingRootDir, "$safe.part.intervals.json").delete()
-        File(stagingRootDir, "$safe.parts").deleteRecursively()
         File(stagingRootDir, "$safe.merged").delete()
         if (removedManifest != null) {
             persistManifests(removedManifest.accountHash, manifestsFile)
@@ -1191,7 +1189,6 @@ class TransferEngine(
         val safe = Cloud189Protocol.sanitizeFileName(id)
         val stagedFile = File(stagingRootDir, "$safe.part")
         val sidecarFile = File(stagingRootDir, "$safe.part.intervals.json")
-        val legacyPartsDir = File(stagingRootDir, "$safe.parts")
         stagingRootDir.mkdirs()
         try {
             // Fast-path: if the track is already present in local media cache, export directly with 0 network bytes!
@@ -1210,7 +1207,6 @@ class TransferEngine(
                 )
                 stagedFile.delete()
                 sidecarFile.delete()
-                legacyPartsDir.deleteRecursively()
                 if (!manifests.containsKey(id)) return
                 manifests.remove(id)
                 manifestAccountKeys.remove(id)
@@ -1255,9 +1251,6 @@ class TransferEngine(
                 totalSize = totalSize,
                 partCount = effectiveParts
             )
-            migrateLegacyPartsIfNeeded(updatedManifest, legacyPartsDir, stagedFile, sidecarFile)?.let { migratedIntervals ->
-                updatedManifest = updatedManifest.copy(completedIntervals = migratedIntervals)
-            }
             if (!supportsRange && !DisjointByteIntervals(updatedManifest.completedIntervals).isComplete(totalSize)) {
                 updatedManifest = updatedManifest.copy(completedIntervals = emptyList())
                 stagedFile.delete()
@@ -1314,7 +1307,6 @@ class TransferEngine(
             )
             stagedFile.delete()
             sidecarFile.delete()
-            legacyPartsDir.deleteRecursively()
 
             if (!manifests.containsKey(id)) return
             manifests.remove(id)
@@ -1838,49 +1830,6 @@ class TransferEngine(
         }
     }
 
-    private fun partFileForIndex(partsDir: File, idx: Int): File {
-        val legacy = File(partsDir, String.format(Locale.US, "%02d.part", idx))
-        if (legacy.isFile) return legacy
-        return File(partsDir, String.format(Locale.US, "%04d.part", idx))
-    }
-
-    private fun migrateLegacyPartsIfNeeded(
-        manifest: StagedDownloadManifest,
-        legacyPartsDir: File,
-        stagedFile: File,
-        sidecarFile: File
-    ): List<ByteInterval>? {
-        if (!legacyPartsDir.isDirectory) return null
-        val ranges = if (manifest.partCount > 1 && manifest.totalSize > 0L) {
-            RangeHeaderValidator.splitByteRanges(manifest.totalSize, manifest.partCount)
-        } else {
-            emptyList()
-        }
-        val migrated = PositionedStagingFile(stagedFile, sidecarFile, manifest.completedIntervals).use { writer ->
-            val buf = ByteArray(262_144)
-            for (idx in 0 until manifest.partCount.coerceAtLeast(1)) {
-                val part = partFileForIndex(legacyPartsDir, idx)
-                if (!part.isFile) continue
-                val startOffset = ranges.getOrNull(idx)?.first ?: 0L
-                val maxSpanLen = ranges.getOrNull(idx)?.let { it.second - it.first + 1L } ?: Long.MAX_VALUE
-                var copied = 0L
-                FileInputStream(part).use { input ->
-                    while (copied < maxSpanLen) {
-                        val toRead = minOf(buf.size.toLong(), maxSpanLen - copied).toInt()
-                        val n = input.read(buf, 0, toRead)
-                        if (n <= 0) break
-                        writer.writePositioned(buf, 0, n, startOffset + copied)
-                        copied += n.toLong()
-                    }
-                }
-            }
-            writer.flushSidecarNow()
-            writer.currentIntervalsSnapshot().intervals
-        }
-        legacyPartsDir.deleteRecursively()
-        return migrated
-    }
-
     private fun loadEffectiveIntervalsForManifest(
         manifest: StagedDownloadManifest,
         stagingRootDir: File
@@ -1901,28 +1850,6 @@ class TransferEngine(
             resolved.clamp(clampLimit)
         } else if (!resolved.isEmpty) {
             resolved.clamp(0L)
-        }
-
-        val partsDir = File(stagingRootDir, "$safe.parts")
-        if (partsDir.isDirectory) {
-            val ranges = if (manifest.partCount > 1 && manifest.totalSize > 0L) {
-                RangeHeaderValidator.splitByteRanges(manifest.totalSize, manifest.partCount)
-            } else {
-                emptyList()
-            }
-            for (idx in 0 until manifest.partCount.coerceAtLeast(1)) {
-                val part = partFileForIndex(partsDir, idx)
-                if (part.isFile) {
-                    val raw = part.length().coerceAtLeast(0L)
-                    if (raw <= 0L) continue
-                    val span = ranges.getOrNull(idx)
-                    if (span != null) {
-                        resolved.insertLength(span.first, minOf(raw, span.second - span.first + 1L))
-                    } else {
-                        resolved.insertLength(0L, raw)
-                    }
-                }
-            }
         }
         if (manifest.totalSize > 0L) {
             resolved.clamp(manifest.totalSize)

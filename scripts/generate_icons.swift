@@ -1,5 +1,6 @@
 #!/usr/bin/env swift
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -464,15 +465,231 @@ func renderIconImage(pixelSize: Int, variant: IconVariant) -> CGImage {
     return image
 }
 
-func writePNG(_ image: CGImage, to url: URL) throws {
+// MARK: - Lossless Optimal-Filter Level-9 PNG & ICNS Compression
+
+private enum ZlibBridge {
+    private typealias Compress2Fn = @convention(c) (
+        UnsafeMutablePointer<UInt8>?,
+        UnsafeMutablePointer<UInt>?,
+        UnsafePointer<UInt8>?,
+        UInt,
+        Int32
+    ) -> Int32
+    private typealias CompressBoundFn = @convention(c) (UInt) -> UInt
+    private typealias Crc32Fn = @convention(c) (UInt, UnsafePointer<UInt8>?, UInt32) -> UInt
+
+    private static let handle: UnsafeMutableRawPointer? = dlopen("/usr/lib/libz.1.dylib", RTLD_LAZY)
+    private static let compress2Fn: Compress2Fn = {
+        let sym = dlsym(handle, "compress2")!
+        return unsafeBitCast(sym, to: Compress2Fn.self)
+    }()
+    private static let compressBoundFn: CompressBoundFn = {
+        let sym = dlsym(handle, "compressBound")!
+        return unsafeBitCast(sym, to: CompressBoundFn.self)
+    }()
+    private static let crc32Fn: Crc32Fn = {
+        let sym = dlsym(handle, "crc32")!
+        return unsafeBitCast(sym, to: Crc32Fn.self)
+    }()
+
+    static func crc32(_ data: [UInt8]) -> UInt32 {
+        data.withUnsafeBufferPointer { buf in
+            let res = crc32Fn(0, buf.baseAddress, UInt32(buf.count))
+            return UInt32(truncatingIfNeeded: res)
+        }
+    }
+
+    static func compressBest(_ src: [UInt8]) throws -> [UInt8] {
+        var destLen = compressBoundFn(UInt(src.count))
+        var dest = [UInt8](repeating: 0, count: Int(destLen))
+        let status = src.withUnsafeBufferPointer { srcBuf in
+            dest.withUnsafeMutableBufferPointer { dstBuf in
+                compress2Fn(dstBuf.baseAddress, &destLen, srcBuf.baseAddress, UInt(src.count), 9)
+            }
+        }
+        guard status == 0 else {
+            throw NSError(domain: "GenerateIcons", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "zlib compress2 failed (\(status))"])
+        }
+        dest.removeSubrange(Int(destLen)..<dest.count)
+        return dest
+    }
+}
+
+private func paethPredictor(_ a: Int, _ b: Int, _ c: Int) -> Int {
+    let p = a + b - c
+    let pa = abs(p - a)
+    let pb = abs(p - b)
+    let pc = abs(p - c)
+    if pa <= pb && pa <= pc { return a }
+    return pb <= pc ? b : c
+}
+
+private func appendPNGChunk(to out: inout [UInt8], type: [UInt8], payload: [UInt8]) {
+    var len = UInt32(payload.count).bigEndian
+    withUnsafeBytes(of: &len) { out.append(contentsOf: $0) }
+    var crcBuf = [UInt8]()
+    crcBuf.reserveCapacity(4 + payload.count)
+    crcBuf.append(contentsOf: type)
+    crcBuf.append(contentsOf: payload)
+    out.append(contentsOf: crcBuf)
+    var crc = ZlibBridge.crc32(crcBuf).bigEndian
+    withUnsafeBytes(of: &crc) { out.append(contentsOf: $0) }
+}
+
+private func encodeOptimalLosslessPNG(width: Int, height: Int, bytesPerPixel: Int, straightPixels: [UInt8]) throws -> Data {
+    let stride = width * bytesPerPixel
+    var filtered = [UInt8]()
+    filtered.reserveCapacity(height * (1 + stride))
+    var candidates = Array(repeating: [UInt8](repeating: 0, count: stride), count: 5)
+    let zeroRow = [UInt8](repeating: 0, count: stride)
+
+    for y in 0..<height {
+        let rowStart = y * stride
+        let prevStart = (y - 1) * stride
+        var bestFilter = 0
+        var bestScore = Int.max
+
+        for f in 0..<5 {
+            var score = 0
+            for i in 0..<stride {
+                let x = Int(straightPixels[rowStart + i])
+                let a = i >= bytesPerPixel ? Int(straightPixels[rowStart + i - bytesPerPixel]) : 0
+                let b = y > 0 ? Int(straightPixels[prevStart + i]) : Int(zeroRow[i])
+                let c = (y > 0 && i >= bytesPerPixel) ? Int(straightPixels[prevStart + i - bytesPerPixel]) : 0
+                let pred: Int
+                switch f {
+                case 0: pred = 0
+                case 1: pred = a
+                case 2: pred = b
+                case 3: pred = (a + b) >> 1
+                default: pred = paethPredictor(a, b, c)
+                }
+                let diff = (x - pred) & 0xFF
+                candidates[f][i] = UInt8(diff)
+                score += diff <= 127 ? diff : (256 - diff)
+            }
+            if score < bestScore {
+                bestScore = score
+                bestFilter = f
+            }
+        }
+        filtered.append(UInt8(bestFilter))
+        filtered.append(contentsOf: candidates[bestFilter])
+    }
+
+    let compressed = try ZlibBridge.compressBest(filtered)
+    var png: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    var ihdr = [UInt8]()
+    ihdr.reserveCapacity(13)
+    var wBE = UInt32(width).bigEndian
+    var hBE = UInt32(height).bigEndian
+    withUnsafeBytes(of: &wBE) { ihdr.append(contentsOf: $0) }
+    withUnsafeBytes(of: &hBE) { ihdr.append(contentsOf: $0) }
+    ihdr.append(8) // bit depth
+    ihdr.append(bytesPerPixel == 3 ? 2 : 6) // RGB or RGBA
+    ihdr.append(0) // deflate
+    ihdr.append(0) // adaptive filter
+    ihdr.append(0) // no interlace
+    appendPNGChunk(to: &png, type: Array("IHDR".utf8), payload: ihdr)
+    appendPNGChunk(to: &png, type: Array("sRGB".utf8), payload: [0])
+    appendPNGChunk(to: &png, type: Array("IDAT".utf8), payload: compressed)
+    appendPNGChunk(to: &png, type: Array("IEND".utf8), payload: [])
+    return Data(png)
+}
+
+func encodeOptimalPNGData(from image: CGImage, opaqueRGB: Bool) throws -> Data {
+    let width = image.width
+    let height = image.height
+    var rgba = [UInt8](repeating: 0, count: width * height * 4)
+    let alphaInfo: CGImageAlphaInfo = opaqueRGB ? .noneSkipLast : .premultipliedLast
+    guard let ctx = CGContext(
+        data: &rgba,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: srgbSpace,
+        bitmapInfo: alphaInfo.rawValue
+    ) else {
+        throw NSError(domain: "GenerateIcons", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to read CGImage pixels"])
+    }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+    if opaqueRGB {
+        var rgb = [UInt8](repeating: 0, count: width * height * 3)
+        for i in 0..<(width * height) {
+            rgb[i * 3] = rgba[i * 4]
+            rgb[i * 3 + 1] = rgba[i * 4 + 1]
+            rgb[i * 3 + 2] = rgba[i * 4 + 2]
+        }
+        return try encodeOptimalLosslessPNG(width: width, height: height, bytesPerPixel: 3, straightPixels: rgb)
+    } else {
+        // Un-premultiply straight alpha for lossless RGBA PNG
+        for i in stride(from: 0, to: rgba.count, by: 4) {
+            let a = Int(rgba[i + 3])
+            if a == 0 {
+                rgba[i] = 0; rgba[i + 1] = 0; rgba[i + 2] = 0
+            } else if a < 255 {
+                rgba[i] = UInt8(min(255, (Int(rgba[i]) * 255 + a / 2) / a))
+                rgba[i + 1] = UInt8(min(255, (Int(rgba[i + 1]) * 255 + a / 2) / a))
+                rgba[i + 2] = UInt8(min(255, (Int(rgba[i + 2]) * 255 + a / 2) / a))
+            }
+        }
+        return try encodeOptimalLosslessPNG(width: width, height: height, bytesPerPixel: 4, straightPixels: rgba)
+    }
+}
+
+func writePNG(_ image: CGImage, to url: URL, opaqueRGB: Bool = false) throws {
     try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
-        throw NSError(domain: "GenerateIcons", code: 1, userInfo: [NSLocalizedDescriptionKey: "Cannot create PNG destination at \(url.path)"])
+    let optimized = try encodeOptimalPNGData(from: image, opaqueRGB: opaqueRGB)
+    try optimized.write(to: url, options: .atomic)
+}
+
+func optimizeICNSInPlace(at icnsURL: URL, optimizedPNGBySize: [Int: Data]) throws {
+    let raw = try Data(contentsOf: icnsURL)
+    guard raw.count >= 16, raw[0..<4] == Data("icns".utf8) else { return }
+    let pngChunkDimensions: [String: Int] = [
+        "icp4": 16, "icp5": 32, "icp6": 64, "ic07": 128, "ic08": 256,
+        "ic09": 512, "ic10": 1024, "ic11": 32, "ic12": 64, "ic13": 256, "ic14": 512,
+    ]
+    let pngSig = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    var pos = 8
+    var chunks: [(Data, Data)] = []
+    while pos + 8 <= raw.count {
+        let tagData = raw.subdata(in: pos..<(pos + 4))
+        let len = Int(raw.subdata(in: (pos + 4)..<(pos + 8)).withUnsafeBytes { $0.load(as: UInt32.self).bigEndian })
+        guard len >= 8, pos + len <= raw.count else { return }
+        var payload = raw.subdata(in: (pos + 8)..<(pos + len))
+        pos += len
+        if let tag = String(data: tagData, encoding: .ascii),
+           let dim = pngChunkDimensions[tag],
+           payload.starts(with: pngSig),
+           let candidate = optimizedPNGBySize[dim],
+           candidate.count < payload.count {
+            payload = candidate
+        }
+        chunks.append((tagData, payload))
     }
-    CGImageDestinationAddImage(dest, image, nil)
-    if !CGImageDestinationFinalize(dest) {
-        throw NSError(domain: "GenerateIcons", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to finalize PNG at \(url.path)"])
+    // Rebuild TOC chunk if present so offsets/sizes stay valid for macOS IconServices
+    var tocBody = Data()
+    for (tag, payload) in chunks where tag != Data("TOC ".utf8) && tag != Data("icnV".utf8) {
+        tocBody.append(tag)
+        var chunkLenBE = UInt32(8 + payload.count).bigEndian
+        withUnsafeBytes(of: &chunkLenBE) { tocBody.append(contentsOf: $0) }
     }
+    var body = Data()
+    for (tag, payload) in chunks {
+        let finalPayload = (tag == Data("TOC ".utf8)) ? tocBody : payload
+        body.append(tag)
+        var chunkLenBE = UInt32(8 + finalPayload.count).bigEndian
+        withUnsafeBytes(of: &chunkLenBE) { body.append(contentsOf: $0) }
+        body.append(finalPayload)
+    }
+    var out = Data("icns".utf8)
+    var totalLenBE = UInt32(8 + body.count).bigEndian
+    withUnsafeBytes(of: &totalLenBE) { out.append(contentsOf: $0) }
+    out.append(body)
+    try out.write(to: icnsURL, options: .atomic)
 }
 
 // MARK: - Filter-Free Pure SVG Generator (1024x1024 viewBox)
@@ -596,7 +813,7 @@ try FileManager.default.createDirectory(at: svgURL.deletingLastPathComponent(), 
 try buildPureSVG().write(to: svgURL, atomically: true, encoding: .utf8)
 
 let iosImage = renderIconImage(pixelSize: 1024, variant: .iOS)
-try writePNG(iosImage, to: iosPNGURL)
+try writePNG(iosImage, to: iosPNGURL, opaqueRGB: true)
 
 let tempRoot = FileManager.default.temporaryDirectory
     .appendingPathComponent("cloudtune-iconset-\(ProcessInfo.processInfo.globallyUniqueString)")
@@ -619,13 +836,21 @@ let iconSpecs: [(String, Int)] = [
     ("icon_512x512@2x.png", 1024),
 ]
 
-var cachedBySize: [Int: CGImage] = [:]
+var cachedPNGBySize: [Int: Data] = [:]
 for (filename, px) in iconSpecs {
-    let img = cachedBySize[px] ?? renderIconImage(pixelSize: px, variant: .macOS)
-    cachedBySize[px] = img
-    try writePNG(img, to: iconsetURL.appendingPathComponent(filename))
+    let pngData: Data
+    if let existing = cachedPNGBySize[px] {
+        pngData = existing
+    } else {
+        let img = renderIconImage(pixelSize: px, variant: .macOS)
+        let encoded = try encodeOptimalPNGData(from: img, opaqueRGB: false)
+        cachedPNGBySize[px] = encoded
+        pngData = encoded
+    }
+    try pngData.write(to: iconsetURL.appendingPathComponent(filename), options: .atomic)
     if let dumpDir = dumpIconsetDir {
-        try writePNG(img, to: dumpDir.appendingPathComponent(filename))
+        try FileManager.default.createDirectory(at: dumpDir, withIntermediateDirectories: true)
+        try pngData.write(to: dumpDir.appendingPathComponent(filename), options: .atomic)
     }
 }
 
@@ -638,6 +863,7 @@ proc.waitUntilExit()
 guard proc.terminationStatus == 0 else {
     fatalError("iconutil failed with exit status \(proc.terminationStatus)")
 }
+try optimizeICNSInPlace(at: icnsURL, optimizedPNGBySize: cachedPNGBySize)
 
 print("Generated CloudTune Emerald Studio icons:")
 print("  SVG : \(svgURL.path)")

@@ -13,12 +13,15 @@ import MediaPlayer
 private struct MockUpstreamFetcher: UpstreamStreamFetcher {
     let handler: @Sendable (URL, String?) async throws -> (Int, [String: String], AsyncThrowingStream<Data, Error>)
 
-    func openStream(url: URL, rangeHeader: String?) async throws -> (
-        statusCode: Int,
-        headers: [String: String],
-        chunks: AsyncThrowingStream<Data, Error>
-    ) {
-        try await handler(url, rangeHeader)
+    func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
+        let opened = try await handler(url, rangeHeader)
+        return OpenedUpstreamStream(
+            statusCode: opened.0,
+            headers: opened.1,
+            finalURL: url,
+            requestHadRange: rangeHeader != nil,
+            chunks: opened.2
+        )
     }
 }
 
@@ -165,11 +168,8 @@ struct CloudTuneCoreTests {
         let mismatchedSuffixCR = try #require(rangeBlock["mismatchedSuffixContentRange"] as? String)
 
         #expect(RangeHeaderValidator.parseRequestRange(probeHeader) == ParsedByteRange(start: 0, end: 1))
-        #expect(RangeHeaderValidator.canWriteThroughToCache(rangeHeader: probeHeader) == false)
         #expect(RangeHeaderValidator.parseRequestRange(midSeekHeader) == ParsedByteRange(start: initialNonZeroOffset, end: nil))
-        #expect(RangeHeaderValidator.canWriteThroughToCache(rangeHeader: midSeekHeader) == false)
         #expect(RangeHeaderValidator.parseRequestRange(fullOpenHeader) == ParsedByteRange(start: 0, end: nil))
-        #expect(RangeHeaderValidator.canWriteThroughToCache(rangeHeader: fullOpenHeader) == true)
         #expect(RangeHeaderValidator.extractFullAssetLength(
             statusCode: 206,
             requestHadRange: true,
@@ -212,7 +212,6 @@ struct CloudTuneCoreTests {
         let parsedSuffix = try #require(RangeHeaderValidator.parseRequestRange(suffixRangeHeader))
         #expect(parsedSuffix.isSuffix == true)
         #expect(parsedSuffix.headerValue == suffixRangeHeader)
-        #expect(RangeHeaderValidator.canWriteThroughToCache(rangeHeader: suffixRangeHeader) == false)
         #expect(RangeHeaderValidator.parseRequestRange("bytes=-0") == nil)
         let resolvedSuffix = try #require(parsedSuffix.resolve(totalLength: suffixTotalLength))
         #expect(resolvedSuffix.start == expectedSuffixStart)
@@ -632,15 +631,17 @@ struct CloudTuneCoreTests {
         let payloadSize = 600_000
         let payload = Data((0..<payloadSize).map { UInt8(($0 * 7) & 0xFF) })
 
-        // Pre-stage a 2-part paused manifest where part 00 is 100% done and part 01 is 50% done
+        // Pre-stage a 2-part paused manifest where bytes 0..<450_000 are already persisted in .part + sidecar
         let taskId = "download:resume-test-01"
         let safeKey = Cloud189Protocol.sanitizeFileName(taskId)
-        let partsDir = paths.stagingDir.appendingPathComponent("\(safeKey).parts", isDirectory: true)
-        try FileManager.default.createDirectory(at: partsDir, withIntermediateDirectories: true)
-        try payload.subdata(in: 0..<300_000).write(to: partsDir.appendingPathComponent("00.part"))
-        try payload.subdata(in: 300_000..<450_000).write(to: partsDir.appendingPathComponent("01.part"))
+        let stagedFileURL = paths.stagingDir.appendingPathComponent("\(safeKey).part", isDirectory: false)
+        let sidecarURL = paths.stagingDir.appendingPathComponent("\(safeKey).part.intervals.json", isDirectory: false)
+        let initialIntervals = DisjointByteIntervals(intervals: [ByteInterval(start: 0, endExclusive: 450_000)])
+        try payload.subdata(in: 0..<450_000).write(to: stagedFileURL)
+        try JSONEncoder().encode(initialIntervals).write(to: sidecarURL)
 
         let savedManifest = StagedDownloadManifest(
+            schemaVersion: StagedDownloadManifest.currentSchemaVersion,
             taskId: taskId,
             accountHash: Cloud189Protocol.accountBucketHash(for: accountId),
             trackId: "track-resumable",
@@ -648,7 +649,8 @@ struct CloudTuneCoreTests {
             relativeExportSubpath: "ResumableConcert.flac",
             totalSize: UInt64(payloadSize),
             partCount: 2,
-            state: "running"
+            state: "running",
+            completedIntervals: initialIntervals
         )
         try JSONEncoder().encode([savedManifest]).write(to: paths.transfersURL)
 
@@ -1032,7 +1034,7 @@ struct CloudTuneCoreTests {
         }
         defer { upstreamHTTP.close() }
         let pullFetcher = URLSessionUpstreamStreamFetcher()
-        let opened = try await pullFetcher.openStream(
+        let opened = try await pullFetcher.openUpstream(
             url: URL(string: "http://127.0.0.1:\(upstreamHTTP.port)/track.flac")!,
             rangeHeader: nil
         )
@@ -1111,76 +1113,6 @@ struct CloudTuneCoreTests {
         try await Task.sleep(for: .milliseconds(50))
         #expect(await cacheStore.existingCachedFile(trackId: "live-1") == nil)
         #expect(!FileManager.default.fileExists(atPath: destURL.path))
-    }
-
-    @Test("Legacy Tauri macOS migration supports flat com.gosu.cloudtune root, threads, and never overwrites existing account data")
-    func verifyLegacyTauriFlatRootMigration() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-mig-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: root) }
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-
-        let legacySettings = """
-        {
-          "refreshToken": "rt_legacy_gosu",
-          "accountName": "legacy_user@example.invalid",
-          "musicFolderId": "f-legacy-99",
-          "musicFolderName": "经典无损收藏",
-          "cacheLimitMb": 4096,
-          "downloadThreads": 12,
-          "cacheThreads": 6,
-          "playbackMode": "stream_cache"
-        }
-        """
-        let legacyLibrary = """
-        [{"id":"t-leg-1","name":"LegacySong.flac","folderPath":"经典无损收藏","sizeBytes":12345}]
-        """
-        try Data(legacySettings.utf8).write(to: root.appendingPathComponent("settings.json"))
-        try Data(legacyLibrary.utf8).write(to: root.appendingPathComponent("library.json"))
-
-        let store = try AccountScopedStore(rootDirectory: root)
-        let migratedCred = try #require(await store.migrateLegacyTauriDataIfPresent())
-        #expect(migratedCred.refreshToken == "rt_legacy_gosu")
-        #expect(migratedCred.accountName == "legacy_user@example.invalid")
-
-        let migratedSettings = try #require(try await store.loadSettingsIfPresent(for: "legacy_user@example.invalid"))
-        #expect(migratedSettings.musicFolder == FolderSelection(id: "f-legacy-99", name: "经典无损收藏"))
-        #expect(migratedSettings.cacheLimitMb == 4096)
-        #expect(migratedSettings.downloadThreads == 12)
-        #expect(migratedSettings.cacheThreads == 6)
-        #expect(migratedSettings.playbackMode == .streamCache)
-
-        let migratedTracks = try await store.loadLibrary(for: "legacy_user@example.invalid")
-        #expect(migratedTracks.count == 1)
-        #expect(migratedTracks.first?.name == "LegacySong.flac")
-
-        // Existing account data MUST NOT be overwritten by migration
-        let root2 = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-mig2-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: root2) }
-        let store2 = try AccountScopedStore(rootDirectory: root2)
-        let preExistingSettings = AccountSettings(cacheLimitMb: 8192, downloadThreads: 4, cacheThreads: 2, playbackMode: .downloadFirst)
-        try await store2.saveSettings(preExistingSettings, for: "legacy_user@example.invalid")
-        try await store2.saveLibrary([TrackSummary(id: "new-1", name: "NewTrack.flac", folderPath: "New", sizeBytes: 99)], for: "legacy_user@example.invalid")
-        try Data(legacySettings.utf8).write(to: root2.appendingPathComponent("settings.json"))
-        try Data(legacyLibrary.utf8).write(to: root2.appendingPathComponent("library.json"))
-
-        _ = await store2.migrateLegacyTauriDataIfPresent()
-        #expect(try #require(try await store2.loadSettingsIfPresent(for: "legacy_user@example.invalid")).cacheLimitMb == 8192)
-        #expect(try await store2.loadLibrary(for: "legacy_user@example.invalid").first?.id == "new-1")
-
-        // Logged-out flat root settings.json MUST NOT shadow portable candidate that holds live refreshToken
-        let root3 = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-mig3-\(UUID().uuidString)")
-        let portable3 = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-port3-\(UUID().uuidString)")
-        defer {
-            try? FileManager.default.removeItem(at: root3)
-            try? FileManager.default.removeItem(at: portable3)
-        }
-        try FileManager.default.createDirectory(at: root3, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: portable3, withIntermediateDirectories: true)
-        try Data(#"{"refreshToken":null,"cacheLimitMb":1024}"#.utf8).write(to: root3.appendingPathComponent("settings.json"))
-        try Data(legacySettings.utf8).write(to: portable3.appendingPathComponent("settings.json"))
-        let store3 = try AccountScopedStore(rootDirectory: root3)
-        let picked = try #require(await store3.migrateLegacyTauriDataIfPresent(candidateRoots: [root3, portable3]))
-        #expect(picked.refreshToken == "rt_legacy_gosu")
     }
 
     @Test("Slice 0: AccountSettings appearance backward compatibility, PlaybackQueueResolver, write-through callback, and on-demand TransferEngine notifications")
@@ -1892,13 +1824,6 @@ struct CloudTuneCoreTests {
         try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
         let store = try AccountScopedStore(rootDirectory: root)
 
-        // (e1) .migrated-v2 negative marker written even when no legacy Tauri files exist
-        let emptyCandidate = root.appendingPathComponent("no-legacy-here", isDirectory: true)
-        try FileManager.default.createDirectory(at: emptyCandidate, withIntermediateDirectories: true)
-        let migratedNil = await store.migrateLegacyTauriDataIfPresent(candidateRoots: [emptyCandidate])
-        #expect(migratedNil == nil)
-        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(".migrated-v2").path))
-
         // (e2) Resilient per-item loadLibrary skips malformed elements and keeps valid tracks
         let accountId = "s2_user@example.invalid"
         let paths = try await store.paths(for: accountId)
@@ -2047,15 +1972,18 @@ struct CloudTuneCoreTests {
         #expect(try Data(contentsOf: exportDir.appendingPathComponent("Album/Multi.flac")) == multiPayload)
         #expect((try FileManager.default.contentsOfDirectory(atPath: paths.stagingDir.path)).isEmpty)
 
-        // Orphan staging directory cleaned AFTER manifest restore while preserving active manifest partsDir
+        // Orphan staging directory cleaned AFTER manifest restore while preserving active manifest .part + sidecar
         let keptTaskId = "download:keep-me"
-        let keptPartsDir = paths.stagingDir.appendingPathComponent("\(Cloud189Protocol.sanitizeFileName(keptTaskId)).parts", isDirectory: true)
+        let keptSafe = Cloud189Protocol.sanitizeFileName(keptTaskId)
+        let keptPartURL = paths.stagingDir.appendingPathComponent("\(keptSafe).part", isDirectory: false)
+        let keptSidecarURL = paths.stagingDir.appendingPathComponent("\(keptSafe).part.intervals.json", isDirectory: false)
         let orphanPartsDir = paths.stagingDir.appendingPathComponent("download_orphan_stale.parts", isDirectory: true)
-        try FileManager.default.createDirectory(at: keptPartsDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: orphanPartsDir, withIntermediateDirectories: true)
-        try Data("partial".utf8).write(to: keptPartsDir.appendingPathComponent("00.part"))
+        try Data("partial".utf8).write(to: keptPartURL)
+        try JSONEncoder().encode(DisjointByteIntervals(intervals: [ByteInterval(start: 0, endExclusive: 7)])).write(to: keptSidecarURL)
         try Data("orphan".utf8).write(to: orphanPartsDir.appendingPathComponent("00.part"))
         let keptManifest = StagedDownloadManifest(
+            schemaVersion: StagedDownloadManifest.currentSchemaVersion,
             taskId: keptTaskId,
             accountHash: paths.bucketHash,
             trackId: "t-keep",
@@ -2063,11 +1991,13 @@ struct CloudTuneCoreTests {
             relativeExportSubpath: "Keep.flac",
             totalSize: 1000,
             partCount: 1,
-            state: "paused"
+            state: "paused",
+            completedIntervals: DisjointByteIntervals(intervals: [ByteInterval(start: 0, endExclusive: 7)])
         )
         try JSONEncoder().encode([keptManifest]).write(to: paths.transfersURL, options: .atomic)
         await exportEngine.restorePersistedDownloads(for: accountId, accountStore: store)
-        #expect(FileManager.default.fileExists(atPath: keptPartsDir.appendingPathComponent("00.part").path))
+        #expect(FileManager.default.fileExists(atPath: keptPartURL.path))
+        #expect(FileManager.default.fileExists(atPath: keptSidecarURL.path))
         #expect(!FileManager.default.fileExists(atPath: orphanPartsDir.path))
 
         // Bounded 4-way concurrent scanAllFiles with deterministic sorted output
@@ -2375,13 +2305,13 @@ struct CloudTuneCoreTests {
         let urlB = URL(string: "http://127.0.0.1:\(serverB.port)/b.bin")!
         let fetcher = URLSessionUpstreamStreamFetcher(highWaterMarkBytes: 16 * 1024, lowWaterMarkBytes: 4 * 1024)
         async let readA: Data = {
-            let opened = try await fetcher.openStream(url: urlA, rangeHeader: nil)
+            let opened = try await fetcher.openUpstream(url: urlA, rangeHeader: nil)
             var out = Data()
             for try await chunk in opened.chunks { out.append(chunk) }
             return out
         }()
         async let readB: Data = {
-            let opened = try await fetcher.openStream(url: urlB, rangeHeader: nil)
+            let opened = try await fetcher.openUpstream(url: urlB, rangeHeader: nil)
             var out = Data()
             for try await chunk in opened.chunks { out.append(chunk) }
             return out
@@ -2639,7 +2569,7 @@ struct CloudTuneCoreTests {
         let proxy403 = try StreamProxyServer(
             semaphore: tightSem,
             fetcher: fetcher,
-            urlRefresherWithFailedURL: { _, _ in
+            urlRefresher: { _, _ in
                 refreshCounter.increment()
                 try await Task.sleep(for: .milliseconds(50))
                 return URL(string: "https://cdn.example.invalid/refreshed.flac")!
@@ -3866,7 +3796,7 @@ struct CloudTuneCoreTests {
             onWriteThroughCompleted: nil,
             onEarlyMetadata: nil
         )
-        await pfSession.startNextTrackPrefetch()
+        _ = await pfSession.runNextTrackPrefetch()
         // Prefetch cached 16 MiB window (< 24 MiB total) and exited with activeReaderCount == 0 -> must be INACTIVE!
         #expect(await pfStore.isSessionActive(trackId: "pf-skipped") == false)
         pfSession.attachReader(initialOffset: 0)
@@ -3909,7 +3839,7 @@ struct CloudTuneCoreTests {
             onWriteThroughCompleted: nil,
             onEarlyMetadata: nil
         )
-        await pfSessionGen1.startNextTrackPrefetch()
+        _ = await pfSessionGen1.runNextTrackPrefetch()
         pfSessionGen1.attachReader(initialOffset: 0)
         pfSessionGen1.detachReader()
         pfSessionGen1.attachReader(initialOffset: 0)
@@ -3933,7 +3863,7 @@ struct CloudTuneCoreTests {
             onWriteThroughCompleted: nil,
             onEarlyMetadata: nil
         )
-        await pfSessionGen2.startNextTrackPrefetch()
+        _ = await pfSessionGen2.runNextTrackPrefetch()
         #expect(await pfStore.isSessionActive(trackId: "pf-recreated") == false)
         pfSessionGen2.revokeAndCancelAll()
 
@@ -4564,7 +4494,7 @@ struct CloudTuneCoreTests {
             onWriteThroughCompleted: nil,
             onEarlyMetadata: nil
         )
-        let pfTask = Task { await tailSess.startNextTrackPrefetch() }
+        let pfTask = Task { _ = await tailSess.runNextTrackPrefetch() }
         try await Task.sleep(for: .milliseconds(80))
         #expect(urgentStolen.withValue { $0 } == false, "Prefetch tail warmup must not steal urgentPlayback slot")
         // Dynamic promotion on playback start: while shared slot is STILL occupied by heldShared,
@@ -5131,10 +5061,17 @@ struct CloudTuneCoreTests {
             #expect(persistedBeforeWrite.isEmpty, "round \(round): transfers.json must be empty as soon as hasActiveItems becomes false")
 
             let keptTaskId = "download:keep-\(round)"
-            let keptPartsDir = paths.stagingDir.appendingPathComponent("\(Cloud189Protocol.sanitizeFileName(keptTaskId)).parts", isDirectory: true)
-            try FileManager.default.createDirectory(at: keptPartsDir, withIntermediateDirectories: true)
-            try Data("partial-\(round)".utf8).write(to: keptPartsDir.appendingPathComponent("00.part"))
+            let keptSafe = Cloud189Protocol.sanitizeFileName(keptTaskId)
+            let keptPartFile = paths.stagingDir.appendingPathComponent("\(keptSafe).part", isDirectory: false)
+            let keptSidecarFile = paths.stagingDir.appendingPathComponent("\(keptSafe).part.intervals.json", isDirectory: false)
+            try FileManager.default.createDirectory(at: paths.stagingDir, withIntermediateDirectories: true)
+            let partialData = Data("partial-\(round)".utf8)
+            try partialData.write(to: keptPartFile)
+            try JSONEncoder().encode(
+                DisjointByteIntervals(intervals: [ByteInterval(start: 0, endExclusive: UInt64(partialData.count))])
+            ).write(to: keptSidecarFile)
             let keptManifest = StagedDownloadManifest(
+                schemaVersion: StagedDownloadManifest.currentSchemaVersion,
                 taskId: keptTaskId,
                 accountHash: paths.bucketHash,
                 trackId: "t-keep-\(round)",
@@ -5142,13 +5079,14 @@ struct CloudTuneCoreTests {
                 relativeExportSubpath: "Keep.flac",
                 totalSize: 1000,
                 partCount: 1,
-                state: "paused"
+                state: "paused",
+                completedIntervals: DisjointByteIntervals(intervals: [ByteInterval(start: 0, endExclusive: UInt64(partialData.count))])
             )
             try JSONEncoder().encode([keptManifest]).write(to: paths.transfersURL, options: .atomic)
             await engine.restorePersistedDownloads(for: accountId, accountStore: store)
             #expect(
-                FileManager.default.fileExists(atPath: keptPartsDir.appendingPathComponent("00.part").path),
-                "round \(round): late persistManifests must not overwrite transfers.json and orphan keptPartsDir"
+                FileManager.default.fileExists(atPath: keptPartFile.path),
+                "round \(round): late persistManifests must not overwrite transfers.json and orphan keptPartFile"
             )
             await engine.deleteTransfer(id: keptTaskId, accountStore: store)
         }

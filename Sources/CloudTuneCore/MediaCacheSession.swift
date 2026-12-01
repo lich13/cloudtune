@@ -38,11 +38,6 @@ package struct MediaCacheSessionMetadata: Codable, Sendable {
     }
 }
 
-package enum MediaCacheReadHeadOutcome: Sendable {
-    case ready(totalSize: UInt64?, supportsRange: Bool, statusCode: Int, contentRange: String?)
-    case rangeNotSatisfiable(totalSize: UInt64?)
-}
-
 package final class MediaCacheSession: @unchecked Sendable {
     package static let multiConnectionThresholdBytes: UInt64 = 1_048_576
     package static let urgentSliceBytes: UInt64 = 524_288
@@ -844,10 +839,6 @@ package final class MediaCacheSession: @unchecked Sendable {
         if shouldClearStatus, let onStatusUpdate {
             await onStatusUpdate("stream:\(trackId)", accountHash, nil)
         }
-    }
-
-    package func startNextTrackPrefetch() async {
-        _ = await runNextTrackPrefetch()
     }
 
     package func runNextTrackPrefetch() async -> Bool {

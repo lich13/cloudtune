@@ -575,7 +575,7 @@ public final class CloudTuneViewModel {
                     onWriteThroughCompleted: { accountHash, trackId, localURL in
                         await writeThroughRelay.forward(accountHash: accountHash, trackId: trackId, localURL: localURL)
                     },
-                    urlRefresherWithFailedURL: { [cloudClient] trackId, failedURL in
+                    urlRefresher: { [cloudClient] trackId, failedURL in
                         try await cloudClient.refreshDownloadURL(fileId: trackId, failedURL: failedURL)
                     },
                     onEdgeURLResolved: { [cloudClient] trackId, finalURL in
@@ -1309,18 +1309,11 @@ public final class CloudTuneViewModel {
             }
         }
 
-        let migrated = await accountStore.migrateLegacyTauriDataIfPresent()
-        guard authGeneration == expectedAuthGen, !isAuthenticated else { return }
-
-        var (storedCred, issue) = credentialMachine.load(
+        let (storedCred, issue) = credentialMachine.load(
             isInteractiveGUI: true,
             userInitiatedRetry: userInitiatedKeychainRetry,
             backend: keychainBackend
         )
-        if storedCred == nil, issue == nil, let migrated {
-            saveCredentialReportingIssue(migrated)
-            storedCred = migrated
-        }
         credentialIssue = issue
         if let issue {
             canRetryStoredSessionRestore = true
@@ -3037,7 +3030,7 @@ public final class CloudTuneViewModel {
 
     private nonisolated func fetchBoundedSidecarData(url: URL, maxBytes: Int) async throws -> Data {
         try await semaphore.withPermit(priority: .nextTrackPrefetch) { [upstreamFetcher] in
-            let response = try await upstreamFetcher.openStream(url: url, rangeHeader: nil)
+            let response = try await upstreamFetcher.openUpstream(url: url, rangeHeader: nil)
             guard (200..<300).contains(response.statusCode) else {
                 throw CloudTuneError.httpStatus(response.statusCode, "读取旁路媒体资源失败")
             }

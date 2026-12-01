@@ -491,18 +491,6 @@ package enum RangeHeaderValidator {
         return ParsedByteRange(start: start, end: end)
     }
 
-    /// Write-through cache is ONLY permitted when `Range` is absent OR `Range: bytes=0-` (no upper bound).
-    /// Probes like `bytes=0-1`, suffix ranges `bytes=-N`, or mid-stream seeks like `bytes=65536-` NEVER write through to cache.
-    package static func canWriteThroughToCache(rangeHeader: String?) -> Bool {
-        guard let raw = rangeHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return true
-        }
-        guard let parsed = parseRequestRange(raw) else {
-            return false
-        }
-        return !parsed.isSuffix && parsed.start == 0 && parsed.end == nil
-    }
-
     package static func parseContentRange(_ rawHeader: String?) -> ParsedContentRange? {
         guard let raw = rawHeader?.trimmingCharacters(in: .whitespacesAndNewlines) else {
             return nil

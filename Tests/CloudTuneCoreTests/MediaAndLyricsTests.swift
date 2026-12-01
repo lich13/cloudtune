@@ -25,12 +25,15 @@ private final class LockedCollector<T>: @unchecked Sendable {
 private struct SyntheticUpstreamFetcher: UpstreamStreamFetcher {
     let handler: @Sendable (URL, String?) async throws -> (Int, [String: String], AsyncThrowingStream<Data, Error>)
 
-    func openStream(url: URL, rangeHeader: String?) async throws -> (
-        statusCode: Int,
-        headers: [String: String],
-        chunks: AsyncThrowingStream<Data, Error>
-    ) {
-        try await handler(url, rangeHeader)
+    func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
+        let opened = try await handler(url, rangeHeader)
+        return OpenedUpstreamStream(
+            statusCode: opened.0,
+            headers: opened.1,
+            finalURL: url,
+            requestHadRange: rangeHeader != nil,
+            chunks: opened.2
+        )
     }
 }
 

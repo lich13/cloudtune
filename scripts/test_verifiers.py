@@ -14,6 +14,7 @@ from verify_android import (
     PT_LOAD,
     verify as verify_android_apk,
     verify_apk_archive_and_manifest,
+    verify_network_security_config_xmltree,
 )
 from verify_icons import (
     PNG_SIGNATURE,
@@ -147,14 +148,35 @@ class VerifierSuiteTests(unittest.TestCase):
 
     def test_verify_android_checks_16k_elf_manifest_security_and_abi(self):
         good_xmltree = "E: application\n  A: android:networkSecurityConfig(0x01010527)=@0x7f0e0001\n"
+        good_nsc_xmltree = (
+            "E: network-security-config (line=2)\n"
+            "  E: base-config (line=3)\n"
+            "    A: cleartextTrafficPermitted=false\n"
+            "  E: domain-config (line=4)\n"
+            "    A: cleartextTrafficPermitted=true\n"
+            "    E: domain (line=5)\n"
+            "      A: includeSubdomains=false\n"
+            "      T: '127.0.0.1'\n"
+        )
         badging = "sdkVersion:'31'\ntargetSdkVersion:'36'\nnative-code: 'arm64-v8a'\n"
 
         apk_ok = self._build_zip(".apk", {
             "classes.dex": b"dex\n039\x00clean-bytecode",
             "lib/arm64-v8a/libandroidx.graphics.path.so": make_elf64_so(0x4000),
             "res/mipmap-hdpi-v4/ic_launcher.png": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 72, 72) + b"\x08\x06\x00\x00\x00",
+            "res/xml/network_security_config.xml": b"binary-xml-placeholder",
         })
-        self.assertEqual(verify_apk_archive_and_manifest(apk_ok, badging, good_xmltree), 1)
+        self.assertEqual(verify_apk_archive_and_manifest(apk_ok, badging, good_xmltree, nsc_xmltree_text=good_nsc_xmltree), 1)
+
+        # Reject non-127.0.0.1 cleartext domains, cleartext base-config, includeSubdomains=true, or debug-overrides
+        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
+            verify_network_security_config_xmltree(good_nsc_xmltree.replace("127.0.0.1", "cloud.189.cn"))
+        with self.assertRaisesRegex(ValueError, "base-config"):
+            verify_network_security_config_xmltree(good_nsc_xmltree.replace("cleartextTrafficPermitted=false", "cleartextTrafficPermitted=true"))
+        with self.assertRaisesRegex(ValueError, "includeSubdomains"):
+            verify_network_security_config_xmltree(good_nsc_xmltree.replace("includeSubdomains=false", "includeSubdomains=true"))
+        with self.assertRaisesRegex(ValueError, "debug-overrides"):
+            verify_network_security_config_xmltree(good_nsc_xmltree + "  E: debug-overrides (line=8)\n")
 
         apk_bad_hdpi = self._build_zip(".apk", {
             "classes.dex": b"dex\n039\x00clean-bytecode",
@@ -182,26 +204,47 @@ class VerifierSuiteTests(unittest.TestCase):
             "classes.dex": b"dex\n039\x00/home/fixture-secret/workspace/MainActivity.kt\x00",
             "lib/arm64-v8a/libandroidx.graphics.path.so": make_elf64_so(0x4000),
             "res/mipmap-hdpi-v4/ic_launcher.png": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 72, 72) + b"\x08\x06\x00\x00\x00",
+            "res/xml/network_security_config.xml": b"binary-xml-placeholder",
         })
         with self.assertRaisesRegex(ValueError, "home path"):
             verify_apk_archive_and_manifest(apk_debug_dex_path, badging, good_xmltree)
+
+        # Verify obfuscated release resource path lookup via `aapt2 dump resources`
+        apk_obfuscated_nsc = self._build_zip(".apk", {
+            "classes.dex": b"dex\n039\x00clean-bytecode",
+            "lib/arm64-v8a/libandroidx.graphics.path.so": make_elf64_so(0x4000),
+            "res/8G.xml": b"binary-xml-placeholder",
+        })
+        resources_dump = "  resource 0x7f0e0001 xml/network_security_config\n    () (file) res/8G.xml type=XML\n"
 
         invoked_tools: list[str] = []
 
         def fake_runner(tool: Path, *args: object) -> str:
             invoked_tools.append(Path(tool).name)
-            if Path(tool).name == "aapt2" and args and args[0] == "dump" and args[1] == "badging":
-                return badging
-            if Path(tool).name == "aapt2" and args and args[0] == "dump" and args[1] == "xmltree":
-                return good_xmltree
+            if Path(tool).name == "aapt2" and args and args[0] == "dump":
+                if args[1] == "badging":
+                    return badging
+                if args[1] == "resources":
+                    return resources_dump
+                if args[1] == "xmltree":
+                    if "--file" in args:
+                        file_arg = str(args[args.index("--file") + 1])
+                        if file_arg == "AndroidManifest.xml":
+                            return good_xmltree
+                        if file_arg in ("res/xml/network_security_config.xml", "res/8G.xml"):
+                            return good_nsc_xmltree
             return ""
 
         verify_android_apk(apk_ok, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=False)
-        self.assertEqual(invoked_tools, ["apksigner", "zipalign", "aapt2", "aapt2"])
+        self.assertEqual(invoked_tools, ["apksigner", "zipalign", "aapt2", "aapt2", "aapt2"])
+
+        invoked_tools.clear()
+        verify_android_apk(apk_obfuscated_nsc, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=False)
+        self.assertEqual(invoked_tools, ["apksigner", "zipalign", "aapt2", "aapt2", "aapt2", "aapt2"])
 
         invoked_tools.clear()
         verify_android_apk(apk_debug_dex_path, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=True)
-        self.assertEqual(invoked_tools, ["aapt2", "aapt2"])
+        self.assertEqual(invoked_tools, ["aapt2", "aapt2", "aapt2"])
 
     def _write_temp_file(self, suffix: str, content: bytes) -> Path:
         tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)

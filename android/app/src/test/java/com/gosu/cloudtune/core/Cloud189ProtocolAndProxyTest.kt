@@ -254,12 +254,8 @@ class Cloud189ProtocolAndProxyTest {
         val partialCrHeader = rv.getString("partialContentRangeHeader")
         val expectedTotalFromCr = rv.getLong("expectedTotalFromContentRange")
         assertEquals(ParsedByteRange(0L, 1L), RangeHeaderValidator.parseRequestRange(probeHeader))
-        assertFalse(RangeHeaderValidator.canWriteThroughToCache(probeHeader))
         assertEquals(ParsedByteRange(65536L, null), RangeHeaderValidator.parseRequestRange(midSeekHeader))
-        assertFalse(RangeHeaderValidator.canWriteThroughToCache(midSeekHeader))
         assertEquals(ParsedByteRange(0L, null), RangeHeaderValidator.parseRequestRange(fullOpenHeader))
-        assertTrue(RangeHeaderValidator.canWriteThroughToCache(fullOpenHeader))
-        assertTrue(RangeHeaderValidator.canWriteThroughToCache(null))
         assertEquals(
             expectedTotalFromCr,
             RangeHeaderValidator.extractFullAssetLength(206, true, partialCrHeader, "2")
@@ -297,7 +293,6 @@ class Cloud189ProtocolAndProxyTest {
         assertNotNull(parsedSuffix)
         assertTrue(parsedSuffix!!.isSuffix)
         assertEquals(suffixHeader, parsedSuffix.headerValue)
-        assertFalse(RangeHeaderValidator.canWriteThroughToCache(suffixHeader))
         assertEquals(expectedSuffixStart to expectedSuffixEnd, parsedSuffix.resolve(suffixTotal))
         val validatedSuffixCr = RangeHeaderValidator.validateSuffixResponse(
             parsedSuffix.suffixLength!!,
@@ -625,7 +620,7 @@ class Cloud189ProtocolAndProxyTest {
     fun verifyCrossRestartResumeAndMultiOriginWebCookieSync(): Unit = runBlocking {
         // 1) Multi-origin WebView cookies must reach api.cloud.189.cn during actual exchangeRedirectForSession
         var capturedApiCookieHeader: String? = null
-        val innerTransport = HttpUrlConnectionTransport()
+        val innerTransport = OkHttpCloudTransport()
         val client = Cloud189Client(
             transport = object : CloudHttpTransport {
                 override suspend fun send(
@@ -672,12 +667,15 @@ class Cloud189ProtocolAndProxyTest {
             val fullData = ByteArray(totalBytes) { ((it * 13) and 0xFF).toByte() }
             val taskId = "download:android-resume-01"
             val safeKey = Cloud189Protocol.sanitizeFileName(taskId)
-            val partsDir = File(paths.stagingDir, "$safeKey.parts").apply { mkdirs() }
-            File(partsDir, "00.part").writeBytes(fullData.copyOfRange(0, 300_000))
-            File(partsDir, "01.part").writeBytes(fullData.copyOfRange(300_000, 420_000))
+            val stagedPart = File(paths.stagingDir, "$safeKey.part")
+            stagedPart.writeBytes(fullData.copyOfRange(0, 420_000))
+            File(paths.stagingDir, "$safeKey.part.intervals.json").writeText(
+                """[{"start":0,"endExclusive":420000}]""",
+                Charsets.UTF_8
+            )
 
             paths.transfersFile.writeText(
-                """[{"taskId":"$taskId","accountId":"$accountId","trackId":"t1","fileName":"Concert.flac","relativeSubpath":"Concert.flac","totalSize":$totalBytes,"partCount":2,"state":"running"}]""",
+                """[{"schemaVersion":2,"taskId":"$taskId","accountId":"$accountId","trackId":"t1","fileName":"Concert.flac","relativeSubpath":"Concert.flac","totalSize":$totalBytes,"partCount":2,"state":"running","completedIntervals":[{"start":0,"endExclusive":420000}]}]""",
                 Charsets.UTF_8
             )
 
@@ -765,7 +763,7 @@ class Cloud189ProtocolAndProxyTest {
         }.apply { isDaemon = true; start() }
 
         try {
-            val transport = HttpUrlConnectionTransport()
+            val transport = OkHttpCloudTransport()
             transport.importCookieHeader("http://127.0.0.1:${originServer.localPort}", "SESSIONID=secret_sess")
             var threw = false
             try {
@@ -1883,7 +1881,7 @@ class Cloud189ProtocolAndProxyTest {
                     }
                 }.apply { isDaemon = true; start() }
 
-                val transport = HttpUrlConnectionTransport()
+                val transport = OkHttpCloudTransport()
                 var caughtIo = false
                 try {
                     transport.send("http://127.0.0.1:${truncServer.localPort}/listFiles.action")
@@ -2006,13 +2004,16 @@ class Cloud189ProtocolAndProxyTest {
 
             // 4) Orphaned staging/ cleanup AFTER loading manifests + batch enqueueExportDownloads without .merged
             val refTaskId = "download:keep-01"
-            val refPartsDir = File(acctPaths.stagingDir, "${Cloud189Protocol.sanitizeFileName(refTaskId)}.parts").apply { mkdirs() }
-            File(refPartsDir, "0000.part").writeBytes(byteArrayOf(1, 2, 3, 4))
+            val refSafe = Cloud189Protocol.sanitizeFileName(refTaskId)
+            val refPartFile = File(acctPaths.stagingDir, "$refSafe.part").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+            val refSidecarFile = File(acctPaths.stagingDir, "$refSafe.part.intervals.json").apply {
+                writeText("""[{"start":0,"endExclusive":4}]""", Charsets.UTF_8)
+            }
             val orphanPartsDir = File(acctPaths.stagingDir, "download_orphan-99.parts").apply { mkdirs() }
             File(orphanPartsDir, "0000.part").writeBytes(byteArrayOf(9, 9))
             val staleMerged = File(acctPaths.stagingDir, "download_old.merged").apply { writeBytes(byteArrayOf(7)) }
             acctPaths.transfersFile.writeText(
-                """[{"taskId":"$refTaskId","trackId":"t-keep","fileName":"Keep.flac","relativeSubpath":"Keep.flac","totalSize":16,"partCount":1,"state":"paused"}]""",
+                """[{"schemaVersion":2,"taskId":"$refTaskId","trackId":"t-keep","fileName":"Keep.flac","relativeSubpath":"Keep.flac","totalSize":16,"partCount":1,"state":"paused","completedIntervals":[{"start":0,"endExclusive":4}]}]""",
                 Charsets.UTF_8
             )
 
@@ -2037,7 +2038,8 @@ class Cloud189ProtocolAndProxyTest {
                 urlResolver = { "https://media.example.invalid/$it.flac" }
             )
             batchEngine.restorePersistedDownloads(acct, acctPaths.stagingDir, acctPaths.transfersFile)
-            assertTrue("Referenced .parts directory must survive staging cleanup", refPartsDir.isDirectory)
+            assertTrue("Referenced .part file must survive staging cleanup", refPartFile.isFile)
+            assertTrue("Referenced .part.intervals.json sidecar must survive staging cleanup", refSidecarFile.isFile)
             assertFalse("Unreferenced .parts directory must be cleaned up", orphanPartsDir.exists())
             assertFalse("Stale .merged file must be cleaned up", staleMerged.exists())
 
@@ -2595,7 +2597,7 @@ class Cloud189ProtocolAndProxyTest {
             LocalStreamServer(
                 limiter = limiter,
                 opener = openerRange,
-                urlRefresherWithFailedUrl = { _, failed ->
+                urlRefresher = { _, failed ->
                     if (failed?.contains("expired") == true) {
                         val c = refreshCount.incrementAndGet()
                         delay(40L) // Hold refresh so all concurrent slices pile onto single-flight without permit deadlock
@@ -2623,7 +2625,7 @@ class Cloud189ProtocolAndProxyTest {
                 LocalStreamServer(
                     limiter = saturatedLimiter,
                     opener = openerRange,
-                    urlRefresherWithFailedUrl = { _, _ ->
+                    urlRefresher = { _, _ ->
                         refreshCount.incrementAndGet()
                         delay(50L)
                         "https://cdn.example.invalid/refreshed-ok.flac"
@@ -3245,7 +3247,9 @@ class Cloud189ProtocolAndProxyTest {
                         }.apply { isDaemon = true; start() }
                     }
                 }.apply { isDaemon = true; start() }
-                val kaOpener = HttpUrlConnectionStreamOpener()
+                val kaPool = okhttp3.ConnectionPool(4, 30L, java.util.concurrent.TimeUnit.SECONDS)
+                val kaClient = CloudTuneHttp.mediaClient.newBuilder().connectionPool(kaPool).build()
+                val kaOpener = OkHttpUpstreamStreamOpener(client = kaClient, evictPoolOnClose = true)
                 try {
                     val targetUrl = "http://127.0.0.1:${kaServer.localPort}/keepalive.bin"
                     val firstOpen = kaOpener.open(targetUrl, null)
@@ -4222,12 +4226,14 @@ class Cloud189ProtocolAndProxyTest {
                     }
                 }.apply { isDaemon = true; start() }
 
-                val savedDefaultSsl = javax.net.ssl.HttpsURLConnection.getDefaultSSLSocketFactory()
-                val savedDefaultHv = javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier()
+                val x509TrustManager = tmf.trustManagers.filterIsInstance<javax.net.ssl.X509TrustManager>().first()
+                val tlsTestClient = CloudTuneHttp.mediaClient.newBuilder()
+                    .connectionPool(okhttp3.ConnectionPool(4, 30L, java.util.concurrent.TimeUnit.SECONDS))
+                    .sslSocketFactory(sslCtx.socketFactory, x509TrustManager)
+                    .hostnameVerifier { _, _ -> true }
+                    .build()
                 try {
-                    javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(sslCtx.socketFactory)
-                    javax.net.ssl.HttpsURLConnection.setDefaultHostnameVerifier { _, _ -> true }
-                    val httpsOpener = HttpUrlConnectionStreamOpener()
+                    val httpsOpener = OkHttpUpstreamStreamOpener(client = tlsTestClient, evictPoolOnClose = true)
                     val tlsJob = async(Dispatchers.IO) {
                         val opened = httpsOpener.openWithCancelAbort("https://127.0.0.1:${sslServer.localPort}/stall.m4a", null)
                         opened.useWithCancelAbort { flag ->
@@ -4247,9 +4253,8 @@ class Cloud189ProtocolAndProxyTest {
                     runCatching { tlsJob.await() }
                     val tlsAbortMs = (System.nanoTime() - tAbort0) / 1_000_000L
                     assertTrue("HTTPS mid-body cancel must abort in < 3000ms, got ${tlsAbortMs}ms", tlsAbortMs < 3000L)
+                    httpsOpener.close()
                 } finally {
-                    javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(savedDefaultSsl)
-                    javax.net.ssl.HttpsURLConnection.setDefaultHostnameVerifier(savedDefaultHv)
                     runCatching { sslServer.close() }
                     tlsSrvThread.interrupt()
                 }
@@ -4671,26 +4676,15 @@ class Cloud189ProtocolAndProxyTest {
                     }
                 }.apply { isDaemon = true; start() }
 
-                val prevFactory = javax.net.ssl.HttpsURLConnection.getDefaultSSLSocketFactory()
-                val prevHv = javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier()
-                val kaOpener = HttpUrlConnectionStreamOpener()
+                val kaTrustManager = tmf.trustManagers.filterIsInstance<javax.net.ssl.X509TrustManager>().first()
+                val kaTlsPool = okhttp3.ConnectionPool(4, 30L, java.util.concurrent.TimeUnit.SECONDS)
+                val kaTlsClient = CloudTuneHttp.mediaClient.newBuilder()
+                    .connectionPool(kaTlsPool)
+                    .sslSocketFactory(sslCtx.socketFactory, kaTrustManager)
+                    .hostnameVerifier { _, _ -> true }
+                    .build()
+                val kaOpener = OkHttpUpstreamStreamOpener(client = kaTlsClient, evictPoolOnClose = true)
                 try {
-                    val baseSslFactory = sslCtx.socketFactory
-                    javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(baseSslFactory)
-                    javax.net.ssl.HttpsURLConnection.setDefaultHostnameVerifier { _, _ -> true }
-                    val fWrap1 = SharedAbortableSslSocketFactory(baseSslFactory)
-                    val fWrap2 = SharedAbortableSslSocketFactory(baseSslFactory)
-                    assertEquals("SharedAbortableSslSocketFactory must delegate equals for OkHttp Address pooling", fWrap1, fWrap2)
-                    assertEquals(fWrap1.hashCode(), fWrap2.hashCode())
-                    val unconnWrapped = fWrap1.createSocket() as AbortTrackableSslSocket
-                    try {
-                        unconnWrapped.setUseSessionTickets(true)
-                        unconnWrapped.setHostname("media.example.invalid")
-                        unconnWrapped.setAlpnProtocols(byteArrayOf(8, 'h'.code.toByte(), 't'.code.toByte(), 't'.code.toByte(), 'p'.code.toByte(), '/'.code.toByte(), '1'.code.toByte(), '.'.code.toByte(), '1'.code.toByte()))
-                        assertEquals(listOf("http/1.1"), unconnWrapped.sslParameters.applicationProtocols.toList())
-                    } finally {
-                        runCatching { unconnWrapped.close() }
-                    }
                     val httpsUrl = "https://127.0.0.1:${sslSrv.localPort}/ka.m4a"
 
                     val o1 = kaOpener.openWithCancelAbort(httpsUrl, "bytes=0-1023")
@@ -4724,14 +4718,12 @@ class Cloud189ProtocolAndProxyTest {
                     assertTrue("Mid-body cancel on Keep-Alive reused HTTPS socket must abort in < 3000ms (got ${abortElapsedMs}ms)", abortElapsedMs < 3000L)
                 } finally {
                     kaOpener.close()
-                    javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(prevFactory)
-                    javax.net.ssl.HttpsURLConnection.setDefaultHostnameVerifier(prevHv)
                     runCatching { sslSrv.close() }
                     srvThread.interrupt()
                 }
             }
 
-            // Plain HTTP idle pool cleanup on close()
+            // OkHttp idle pool cleanup on close() + LocalStreamServer lazy ServerSocket verification
             val plainSrv = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
             val plainThread = Thread {
                 runCatching {
@@ -4747,18 +4739,53 @@ class Cloud189ProtocolAndProxyTest {
                     }
                 }
             }.apply { isDaemon = true; start() }
-            val plainOpener = HttpUrlConnectionStreamOpener()
+            val isolatedPool = okhttp3.ConnectionPool(4, 30L, java.util.concurrent.TimeUnit.SECONDS)
+            val plainClient = CloudTuneHttp.mediaClient.newBuilder().connectionPool(isolatedPool).build()
+            val plainOpener = OkHttpUpstreamStreamOpener(client = plainClient, evictPoolOnClose = true)
             try {
                 val po = plainOpener.openWithCancelAbort("http://127.0.0.1:${plainSrv.localPort}/p.bin", null)
                 val b = po.useWithCancelAbort { po.bodyStream.readBytes() }
                 assertEquals(4, b.size)
-                assertEquals(1, plainOpener.idlePlainPoolHostCountForTest())
+                assertTrue("OkHttp ConnectionPool should retain idle keep-alive socket", isolatedPool.idleConnectionCount() >= 1)
                 plainOpener.close()
-                assertEquals(0, plainOpener.idlePlainPoolHostCountForTest())
+                assertEquals("OkHttpUpstreamStreamOpener.close() must evict idle connections when configured", 0, isolatedPool.idleConnectionCount())
             } finally {
                 plainOpener.close()
                 runCatching { plainSrv.close() }
                 plainThread.interrupt()
+            }
+
+            // Lazy ServerSocket verification: registerInProcessSource never binds TCP port; registerSource starts it on demand
+            LocalStreamServer(limiter = limiter, opener = plainOpener).use { lazySrv ->
+                assertFalse("LocalStreamServer must not bind TCP port before registerSource()", lazySrv.isLoopbackServerRunning)
+                val inProcUrl = lazySrv.registerInProcessSource(
+                    StreamSourceRegistration(
+                        accountHash = "acctLazy",
+                        trackId = "trk-lazy-1",
+                        remoteUrl = "https://cdn.example.invalid/lazy.flac",
+                        cacheDestination = cm.cacheFile("trk-lazy-1", "lazy.flac"),
+                        expectedSize = 1024L,
+                        fileName = "lazy.flac",
+                        cacheLimitBytes = 64L * 1024 * 1024
+                    ),
+                    cm
+                )
+                assertTrue(inProcUrl.startsWith("cloudtune://stream/"))
+                assertFalse("registerInProcessSource() must keep loopback TCP ServerSocket stopped", lazySrv.isLoopbackServerRunning)
+                val extUrl = lazySrv.registerSource(
+                    StreamSourceRegistration(
+                        accountHash = "acctLazy",
+                        trackId = "trk-lazy-2",
+                        remoteUrl = "https://cdn.example.invalid/lazy.mp4",
+                        cacheDestination = cm.cacheFile("trk-lazy-2", "lazy.mp4"),
+                        expectedSize = 1024L,
+                        fileName = "lazy.mp4",
+                        cacheLimitBytes = 64L * 1024 * 1024
+                    ),
+                    cm
+                )
+                assertTrue(extUrl.startsWith("http://127.0.0.1:"))
+                assertTrue("registerSource() must lazily start loopback TCP ServerSocket", lazySrv.isLoopbackServerRunning)
             }
         } finally {
             tempDir.deleteRecursively()

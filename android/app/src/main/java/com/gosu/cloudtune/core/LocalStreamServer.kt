@@ -1,40 +1,30 @@
 package com.gosu.cloudtune.core
 
-import com.gosu.cloudtune.media.AudioMetadataHelper
 import com.gosu.cloudtune.media.ExtractedAudioMetadata
 import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
-import java.net.HttpURLConnection
 import java.net.InetAddress
-import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
-import java.util.Collections
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLSocketFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -44,6 +34,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 data class StreamSourceRegistration(
     val token: String = UUID.randomUUID().toString(),
@@ -105,59 +98,6 @@ data class OpenedUpstreamStream(
 fun interface UpstreamStreamOpener {
     suspend fun open(url: String, rangeHeader: String?): OpenedUpstreamStream
     fun close() {}
-}
-
-internal object NetworkAbortExecutor {
-    private val executor = Executors.newCachedThreadPool { r ->
-        Thread(r, "cloudtune-net-abort").apply { isDaemon = true }
-    }
-
-    fun execute(action: () -> Unit) {
-        runCatching {
-            executor.execute {
-                runCatching { action() }
-            }
-        }
-    }
-}
-
-@OptIn(InternalCoroutinesApi::class)
-internal suspend fun <T> runWithImmediateCancelAbort(
-    onCancelAbort: () -> Unit,
-    block: suspend (AtomicBoolean) -> T
-): T {
-    val ctx = currentCoroutineContext()
-    ctx.ensureActive()
-    val finishedNormally = AtomicBoolean(false)
-    val aborted = AtomicBoolean(false)
-    val handle = ctx[Job]?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
-        if (cause != null && !finishedNormally.get() && aborted.compareAndSet(false, true)) {
-            NetworkAbortExecutor.execute(onCancelAbort)
-        }
-    }
-    return try {
-        val result = block(aborted)
-        if (!ctx.isActive || aborted.get()) {
-            if (aborted.compareAndSet(false, true)) {
-                NetworkAbortExecutor.execute(onCancelAbort)
-            }
-            ctx.ensureActive()
-        }
-        finishedNormally.set(true)
-        result
-    } catch (t: Throwable) {
-        val cancelled = t is CancellationException || !ctx.isActive || aborted.get()
-        finishedNormally.set(true)
-        if (cancelled) {
-            if (aborted.compareAndSet(false, true)) {
-                NetworkAbortExecutor.execute(onCancelAbort)
-            }
-            ctx.ensureActive()
-        }
-        throw t
-    } finally {
-        handle?.dispose()
-    }
 }
 
 internal fun OpenedUpstreamStream.closeGracefully() {
@@ -230,757 +170,26 @@ internal suspend fun UpstreamStreamOpener.openWithCancelAbort(
     }
 }
 
-private val ACTIVE_SSL_SOCKET_TRACKER = ThreadLocal<MutableCollection<Socket>?>()
-
-private val SHARED_SSL_SOCKET_FACTORIES: MutableMap<SSLSocketFactory, SharedAbortableSslSocketFactory> =
-    Collections.synchronizedMap(java.util.WeakHashMap())
-
-internal inline fun <T> withActiveSocketTracker(
-    trackedSockets: MutableCollection<Socket>,
-    block: () -> T
-): T {
-    val prev = ACTIVE_SSL_SOCKET_TRACKER.get()
-    ACTIVE_SSL_SOCKET_TRACKER.set(trackedSockets)
-    return try {
-        block()
-    } finally {
-        if (prev != null) {
-            ACTIVE_SSL_SOCKET_TRACKER.set(prev)
-        } else {
-            ACTIVE_SSL_SOCKET_TRACKER.remove()
-        }
-    }
-}
-
-internal class AbortTrackableSslSocket(
-    internal val rawSsl: javax.net.ssl.SSLSocket,
-    internal val underlyingRawSocket: Socket? = null
-) : javax.net.ssl.SSLSocket() {
-    @Volatile private var wrappedInput: InputStream? = null
-    @Volatile private var wrappedOutput: OutputStream? = null
-
-    private fun registerActive() {
-        val tracker = ACTIVE_SSL_SOCKET_TRACKER.get() ?: return
-        underlyingRawSocket?.let { tracker.add(it) }
-        tracker.add(rawSsl)
-    }
-
-    @androidx.annotation.Keep
-    fun setUseSessionTickets(useSessionTickets: Boolean) {
-        val handledByPlatformApi = runCatching {
-            if (android.os.Build.VERSION.SDK_INT >= 29 && android.net.ssl.SSLSockets.isSupportedSocket(rawSsl)) {
-                android.net.ssl.SSLSockets.setUseSessionTickets(rawSsl, useSessionTickets)
-                true
-            } else {
-                false
-            }
-        }.getOrDefault(false)
-        if (!handledByPlatformApi) {
-            runCatching {
-                rawSsl.javaClass
-                    .getMethod("setUseSessionTickets", Boolean::class.javaPrimitiveType)
-                    .invoke(rawSsl, useSessionTickets)
-            }
-        }
-    }
-
-    @androidx.annotation.Keep
-    fun setHostname(hostname: String?) {
-        if (hostname.isNullOrBlank()) return
-        val invokedReflective = runCatching {
-            rawSsl.javaClass
-                .getMethod("setHostname", String::class.java)
-                .invoke(rawSsl, hostname)
-            true
-        }.getOrDefault(false)
-        if (!invokedReflective) {
-            runCatching {
-                val params = rawSsl.sslParameters
-                params.serverNames = listOf(javax.net.ssl.SNIHostName(hostname))
-                rawSsl.sslParameters = params
-            }
-        }
-    }
-
-    @androidx.annotation.Keep
-    fun setAlpnProtocols(alpnProtocols: ByteArray?) {
-        if (alpnProtocols == null || alpnProtocols.isEmpty()) return
-        val parsed = ArrayList<String>(2)
-        var idx = 0
-        while (idx < alpnProtocols.size) {
-            val len = alpnProtocols[idx].toInt() and 0xFF
-            idx += 1
-            if (len > 0 && idx + len <= alpnProtocols.size) {
-                parsed.add(String(alpnProtocols, idx, len, Charsets.UTF_8))
-            }
-            idx += len
-        }
-        val appliedViaParams = runCatching {
-            if (parsed.isNotEmpty()) {
-                val params = rawSsl.sslParameters
-                params.applicationProtocols = parsed.toTypedArray()
-                rawSsl.sslParameters = params
-                true
-            } else {
-                false
-            }
-        }.getOrDefault(false)
-        if (!appliedViaParams) {
-            runCatching {
-                rawSsl.javaClass
-                    .getMethod("setAlpnProtocols", ByteArray::class.java)
-                    .invoke(rawSsl, alpnProtocols)
-            }
-        }
-    }
-
-    @androidx.annotation.Keep
-    fun getAlpnSelectedProtocol(): ByteArray? {
-        val appProto = runCatching { rawSsl.applicationProtocol }.getOrNull()
-        if (!appProto.isNullOrEmpty()) {
-            return appProto.toByteArray(Charsets.UTF_8)
-        }
-        return runCatching {
-            rawSsl.javaClass
-                .getMethod("getAlpnSelectedProtocol")
-                .invoke(rawSsl) as? ByteArray
-        }.getOrNull()
-    }
-
-    override fun getInputStream(): InputStream {
-        wrappedInput?.let { return it }
-        val baseIn = rawSsl.inputStream
-        return object : FilterInputStream(baseIn) {
-            override fun read(): Int {
-                registerActive()
-                return super.read()
-            }
-
-            override fun read(b: ByteArray): Int {
-                registerActive()
-                return `in`.read(b)
-            }
-
-            override fun read(b: ByteArray, off: Int, len: Int): Int {
-                registerActive()
-                return `in`.read(b, off, len)
-            }
-        }.also { wrappedInput = it }
-    }
-
-    override fun getOutputStream(): OutputStream {
-        wrappedOutput?.let { return it }
-        val baseOut = rawSsl.outputStream
-        return object : java.io.FilterOutputStream(baseOut) {
-            override fun write(b: Int) {
-                registerActive()
-                out.write(b)
-            }
-
-            override fun write(b: ByteArray) {
-                registerActive()
-                out.write(b)
-            }
-
-            override fun write(b: ByteArray, off: Int, len: Int) {
-                registerActive()
-                out.write(b, off, len)
-            }
-
-            override fun flush() {
-                registerActive()
-                out.flush()
-            }
-        }.also { wrappedOutput = it }
-    }
-
-    override fun getSupportedCipherSuites(): Array<String> = rawSsl.supportedCipherSuites
-    override fun getEnabledCipherSuites(): Array<String> = rawSsl.enabledCipherSuites
-    override fun setEnabledCipherSuites(suites: Array<String>) { rawSsl.enabledCipherSuites = suites }
-    override fun getSupportedProtocols(): Array<String> = rawSsl.supportedProtocols
-    override fun getEnabledProtocols(): Array<String> = rawSsl.enabledProtocols
-    override fun setEnabledProtocols(protocols: Array<String>) { rawSsl.enabledProtocols = protocols }
-    override fun getSession(): javax.net.ssl.SSLSession = rawSsl.session
-    override fun getHandshakeSession(): javax.net.ssl.SSLSession? = rawSsl.handshakeSession
-    override fun addHandshakeCompletedListener(listener: javax.net.ssl.HandshakeCompletedListener) =
-        rawSsl.addHandshakeCompletedListener(listener)
-    override fun removeHandshakeCompletedListener(listener: javax.net.ssl.HandshakeCompletedListener) =
-        rawSsl.removeHandshakeCompletedListener(listener)
-    override fun startHandshake() {
-        registerActive()
-        rawSsl.startHandshake()
-    }
-    override fun setUseClientMode(mode: Boolean) { rawSsl.useClientMode = mode }
-    override fun getUseClientMode(): Boolean = rawSsl.useClientMode
-    override fun setNeedClientAuth(need: Boolean) { rawSsl.needClientAuth = need }
-    override fun getNeedClientAuth(): Boolean = rawSsl.needClientAuth
-    override fun setWantClientAuth(want: Boolean) { rawSsl.wantClientAuth = want }
-    override fun getWantClientAuth(): Boolean = rawSsl.wantClientAuth
-    override fun setEnableSessionCreation(flag: Boolean) { rawSsl.enableSessionCreation = flag }
-    override fun getEnableSessionCreation(): Boolean = rawSsl.enableSessionCreation
-    override fun getSSLParameters(): javax.net.ssl.SSLParameters = rawSsl.sslParameters
-    override fun setSSLParameters(params: javax.net.ssl.SSLParameters) { rawSsl.sslParameters = params }
-    override fun getApplicationProtocol(): String? = rawSsl.applicationProtocol
-    override fun getHandshakeApplicationProtocol(): String? = rawSsl.handshakeApplicationProtocol
-
-    override fun connect(endpoint: java.net.SocketAddress?) {
-        registerActive()
-        rawSsl.connect(endpoint)
-    }
-    override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
-        registerActive()
-        rawSsl.connect(endpoint, timeout)
-    }
-    override fun bind(bindpoint: java.net.SocketAddress?) = rawSsl.bind(bindpoint)
-    override fun getInetAddress(): InetAddress? = rawSsl.inetAddress
-    override fun getLocalAddress(): InetAddress = rawSsl.localAddress
-    override fun getPort(): Int = rawSsl.port
-    override fun getLocalPort(): Int = rawSsl.localPort
-    override fun getRemoteSocketAddress(): java.net.SocketAddress? = rawSsl.remoteSocketAddress
-    override fun getLocalSocketAddress(): java.net.SocketAddress? = rawSsl.localSocketAddress
-    override fun getChannel(): java.nio.channels.SocketChannel? = rawSsl.channel
-    override fun setTcpNoDelay(on: Boolean) { rawSsl.tcpNoDelay = on }
-    override fun getTcpNoDelay(): Boolean = rawSsl.tcpNoDelay
-    override fun setSoLinger(on: Boolean, linger: Int) = rawSsl.setSoLinger(on, linger)
-    override fun getSoLinger(): Int = rawSsl.soLinger
-    override fun sendUrgentData(data: Int) = rawSsl.sendUrgentData(data)
-    override fun setOOBInline(on: Boolean) { rawSsl.oobInline = on }
-    override fun getOOBInline(): Boolean = rawSsl.oobInline
-    override fun setSoTimeout(timeout: Int) { rawSsl.soTimeout = timeout }
-    override fun getSoTimeout(): Int = rawSsl.soTimeout
-    override fun setSendBufferSize(size: Int) { rawSsl.sendBufferSize = size }
-    override fun getSendBufferSize(): Int = rawSsl.sendBufferSize
-    override fun setReceiveBufferSize(size: Int) { rawSsl.receiveBufferSize = size }
-    override fun getReceiveBufferSize(): Int = rawSsl.receiveBufferSize
-    override fun setKeepAlive(on: Boolean) { rawSsl.keepAlive = on }
-    override fun getKeepAlive(): Boolean = rawSsl.keepAlive
-    override fun setTrafficClass(tc: Int) { rawSsl.trafficClass = tc }
-    override fun getTrafficClass(): Int = rawSsl.trafficClass
-    override fun setReuseAddress(on: Boolean) { rawSsl.reuseAddress = on }
-    override fun getReuseAddress(): Boolean = rawSsl.reuseAddress
-    override fun close() = rawSsl.close()
-    override fun shutdownInput() = rawSsl.shutdownInput()
-    override fun shutdownOutput() = rawSsl.shutdownOutput()
-    override fun isConnected(): Boolean = rawSsl.isConnected
-    override fun isBound(): Boolean = rawSsl.isBound
-    override fun isClosed(): Boolean = rawSsl.isClosed
-    override fun isInputShutdown(): Boolean = rawSsl.isInputShutdown
-    override fun isOutputShutdown(): Boolean = rawSsl.isOutputShutdown
-    override fun setPerformancePreferences(connectionTime: Int, latency: Int, bandwidth: Int) =
-        rawSsl.setPerformancePreferences(connectionTime, latency, bandwidth)
-}
-
-internal class SharedAbortableSslSocketFactory(
-    internal val delegate: SSLSocketFactory
-) : SSLSocketFactory() {
-    override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
-    override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
-
-    private fun wrapSsl(created: Socket, underlyingRawSocket: Socket?): Socket =
-        when (created) {
-            is AbortTrackableSslSocket -> created
-            is javax.net.ssl.SSLSocket -> AbortTrackableSslSocket(created, underlyingRawSocket)
-            else -> created
-        }
-
-    override fun createSocket(): Socket {
-        val created = delegate.createSocket()
-        ACTIVE_SSL_SOCKET_TRACKER.get()?.add(created)
-        return wrapSsl(created, underlyingRawSocket = null)
-    }
-
-    override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket {
-        val raw = if (s is AbortTrackableSslSocket) (s.underlyingRawSocket ?: s.rawSsl) else s
-        ACTIVE_SSL_SOCKET_TRACKER.get()?.add(raw)
-        val ssl = delegate.createSocket(raw, host, port, autoClose)
-        ACTIVE_SSL_SOCKET_TRACKER.get()?.add(ssl)
-        return wrapSsl(ssl, underlyingRawSocket = raw)
-    }
-
-    override fun createSocket(host: String, port: Int): Socket {
-        val raw = Socket()
-        ACTIVE_SSL_SOCKET_TRACKER.get()?.add(raw)
-        raw.connect(InetSocketAddress(host, port), 20_000)
-        return createSocket(raw, host, port, true)
-    }
-
-    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket {
-        val raw = Socket()
-        ACTIVE_SSL_SOCKET_TRACKER.get()?.add(raw)
-        raw.bind(InetSocketAddress(localHost, localPort))
-        raw.connect(InetSocketAddress(host, port), 20_000)
-        return createSocket(raw, host, port, true)
-    }
-
-    override fun createSocket(host: InetAddress, port: Int): Socket {
-        val raw = Socket()
-        ACTIVE_SSL_SOCKET_TRACKER.get()?.add(raw)
-        raw.connect(InetSocketAddress(host, port), 20_000)
-        return createSocket(raw, host.hostAddress.orEmpty(), port, true)
-    }
-
-    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket {
-        val raw = Socket()
-        ACTIVE_SSL_SOCKET_TRACKER.get()?.add(raw)
-        raw.bind(InetSocketAddress(localAddress, localPort))
-        raw.connect(InetSocketAddress(address, port), 20_000)
-        return createSocket(raw, address.hostAddress.orEmpty(), port, true)
-    }
-
-    override fun equals(other: Any?): Boolean =
-        this === other || (other is SharedAbortableSslSocketFactory && delegate == other.delegate)
-
-    override fun hashCode(): Int = delegate.hashCode()
-}
-
-internal fun attachAbortableSslSocketTracker(
-    conn: HttpURLConnection
-) {
-    if (conn is HttpsURLConnection) {
-        val base = conn.sslSocketFactory ?: HttpsURLConnection.getDefaultSSLSocketFactory()
-        if (base !is SharedAbortableSslSocketFactory) {
-            val shared = synchronized(SHARED_SSL_SOCKET_FACTORIES) {
-                SHARED_SSL_SOCKET_FACTORIES.getOrPut(base) { SharedAbortableSslSocketFactory(base) }
-            }
-            conn.sslSocketFactory = shared
-        }
-    }
-}
-
-internal fun closeTrackedSocketsRawFirst(trackedSockets: MutableCollection<Socket>) {
-    val snap = synchronized(trackedSockets) { trackedSockets.toList() }
-    for (s in snap) {
-        if (s !is javax.net.ssl.SSLSocket) {
-            runCatching { s.close() }
-        }
-    }
-    for (s in snap) {
-        if (s is javax.net.ssl.SSLSocket) {
-            runCatching { s.close() }
-        }
-    }
-}
-
-class HttpUrlConnectionStreamOpener : UpstreamStreamOpener {
-    private data class PooledPlainConn(
-        val socket: Socket,
-        val bufferedIn: BufferedInputStream,
-        val parkedAtMs: Long
-    )
-
-    private sealed interface PlainHttpStep {
-        data class Redirect(val nextUrl: String) : PlainHttpStep
-        data class Opened(val stream: OpenedUpstreamStream) : PlainHttpStep
-    }
-
-    private val idlePlainPool = ConcurrentHashMap<String, ArrayDeque<PooledPlainConn>>()
-
-    internal fun idlePlainPoolHostCountForTest(): Int = idlePlainPool.size
-
-    internal fun sweepExpiredPlainConns(now: Long = System.currentTimeMillis()) {
-        val expiredSockets = ArrayList<Socket>()
-        val iter = idlePlainPool.entries.iterator()
-        while (iter.hasNext()) {
-            val (key, deque) = iter.next()
-            synchronized(deque) {
-                val dqIter = deque.iterator()
-                while (dqIter.hasNext()) {
-                    val entry = dqIter.next()
-                    val s = entry.socket
-                    val fresh = (now - entry.parkedAtMs) <= IDLE_PLAIN_TTL_MS &&
-                        !s.isClosed && s.isConnected && !s.isInputShutdown && !s.isOutputShutdown
-                    if (!fresh) {
-                        dqIter.remove()
-                        expiredSockets.add(s)
-                    }
-                }
-                if (deque.isEmpty()) {
-                    idlePlainPool.remove(key, deque)
-                }
-            }
-        }
-        while (idlePlainPool.size > MAX_IDLE_PLAIN_HOSTS) {
-            val victimKey = idlePlainPool.keys.firstOrNull() ?: break
-            val removed = idlePlainPool.remove(victimKey) ?: continue
-            synchronized(removed) {
-                while (removed.isNotEmpty()) {
-                    expiredSockets.add(removed.removeFirst().socket)
-                }
-            }
-        }
-        for (s in expiredSockets) {
-            runCatching { s.close() }
-        }
-    }
-
+class OkHttpUpstreamStreamOpener(
+    private val client: OkHttpClient = CloudTuneHttp.mediaClient,
+    private val evictPoolOnClose: Boolean = false
+) : UpstreamStreamOpener {
     override fun close() {
-        val socketsToClose = ArrayList<Socket>()
-        val keys = idlePlainPool.keys.toList()
-        for (k in keys) {
-            val deque = idlePlainPool.remove(k) ?: continue
-            synchronized(deque) {
-                while (deque.isNotEmpty()) {
-                    socketsToClose.add(deque.removeFirst().socket)
-                }
-            }
-        }
-        for (s in socketsToClose) {
-            runCatching { s.close() }
-        }
-    }
-
-    private fun popReusablePlainConn(poolKey: String): Pair<Socket, BufferedInputStream>? {
-        val now = System.currentTimeMillis()
-        sweepExpiredPlainConns(now)
-        val deque = idlePlainPool[poolKey] ?: return null
-        var found: Pair<Socket, BufferedInputStream>? = null
-        val stale = ArrayList<Socket>()
-        synchronized(deque) {
-            while (deque.isNotEmpty()) {
-                val entry = deque.removeLast()
-                val s = entry.socket
-                val fresh = (now - entry.parkedAtMs) <= IDLE_PLAIN_TTL_MS &&
-                    !s.isClosed && s.isConnected && !s.isInputShutdown && !s.isOutputShutdown
-                if (fresh) {
-                    found = s to entry.bufferedIn
-                    break
-                }
-                stale.add(s)
-            }
-            if (deque.isEmpty()) {
-                idlePlainPool.remove(poolKey, deque)
-            }
-        }
-        for (s in stale) {
-            runCatching { s.close() }
-        }
-        return found
-    }
-
-    private fun pushReusablePlainConn(poolKey: String, sock: Socket, bufferedIn: BufferedInputStream) {
-        if (sock.isClosed || !sock.isConnected || sock.isInputShutdown || sock.isOutputShutdown) {
-            runCatching { sock.close() }
-            return
-        }
-        val now = System.currentTimeMillis()
-        val deque = idlePlainPool.computeIfAbsent(poolKey) { ArrayDeque() }
-        var evicted: Socket? = null
-        synchronized(deque) {
-            if (deque.size >= MAX_IDLE_PLAIN_CONNS_PER_HOST) {
-                evicted = deque.removeFirst().socket
-            }
-            deque.addLast(PooledPlainConn(sock, bufferedIn, now))
-        }
-        evicted?.let { runCatching { it.close() } }
-        sweepExpiredPlainConns(now)
-    }
-
-    private fun readHttpLineAscii(ins: InputStream): String? {
-        val buf = ByteArrayOutputStream(128)
-        var sawByte = false
-        while (buf.size() < 16_384) {
-            val b = ins.read()
-            if (b < 0) return if (sawByte) buf.toString(Charsets.ISO_8859_1.name()) else null
-            sawByte = true
-            if (b == '\n'.code) break
-            if (b != '\r'.code) buf.write(b)
-        }
-        return buf.toString(Charsets.ISO_8859_1.name())
-    }
-
-    private fun wrapBoundedOrChunkedSocketBody(
-        poolKey: String,
-        bufferedIn: BufferedInputStream,
-        sock: Socket,
-        contentLength: Long?,
-        isChunked: Boolean,
-        serverAllowsKeepAlive: Boolean,
-        abortedFlag: AtomicBoolean,
-        abortedByCaller: AtomicBoolean,
-        returnedToPool: AtomicBoolean,
-        closedOnce: AtomicBoolean,
-        trackedSockets: MutableCollection<Socket>
-    ): InputStream {
-        return object : InputStream() {
-            private var remainingInBody: Long = contentLength ?: -1L
-            private var chunkRemaining: Long = 0L
-            private var chunkedDone = false
-            private var reachedBodyEnd = (contentLength != null && contentLength == 0L)
-
-            override fun read(): Int {
-                val single = ByteArray(1)
-                val n = read(single, 0, 1)
-                return if (n == 1) (single[0].toInt() and 0xFF) else -1
-            }
-
-            override fun read(b: ByteArray, off: Int, len: Int): Int {
-                if (len == 0) return 0
-                return try {
-                    if (isChunked) {
-                        if (chunkedDone) return -1
-                        while (chunkRemaining <= 0L) {
-                            val sizeLine = readHttpLineAscii(bufferedIn)?.trim() ?: throw IOException("分块流提前结束")
-                            val hexPart = sizeLine.substringBefore(';').trim()
-                            if (hexPart.isEmpty()) continue
-                            val parsedChunk = hexPart.toLongOrNull(16) ?: throw IOException("无效的分块长度: $hexPart")
-                            if (parsedChunk == 0L) {
-                                while (true) {
-                                    val trailer = readHttpLineAscii(bufferedIn) ?: break
-                                    if (trailer.isEmpty()) break
-                                }
-                                chunkedDone = true
-                                reachedBodyEnd = true
-                                return -1
-                            }
-                            chunkRemaining = parsedChunk
-                        }
-                        val toRead = minOf(len.toLong(), chunkRemaining).toInt()
-                        val n = bufferedIn.read(b, off, toRead)
-                        if (n < 0) throw IOException("分块流数据截断")
-                        chunkRemaining -= n.toLong()
-                        if (chunkRemaining == 0L) {
-                            readHttpLineAscii(bufferedIn)
-                        }
-                        n
-                    } else if (contentLength != null && contentLength >= 0L) {
-                        if (remainingInBody <= 0L) {
-                            reachedBodyEnd = true
-                            return -1
-                        }
-                        val toRead = minOf(len.toLong(), remainingInBody).toInt()
-                        val n = bufferedIn.read(b, off, toRead)
-                        if (n > 0) {
-                            remainingInBody -= n.toLong()
-                            if (remainingInBody <= 0L) {
-                                reachedBodyEnd = true
-                            }
-                        }
-                        n
-                    } else {
-                        bufferedIn.read(b, off, len)
-                    }
-                } catch (t: Throwable) {
-                    runCatching { sock.close() }
-                    throw t
-                }
-            }
-
-            override fun close() {
-                if (!closedOnce.compareAndSet(false, true)) return
-                if (abortedByCaller.get() || abortedFlag.get()) {
-                    runCatching { sock.close() }
-                    return
-                }
-                if (!reachedBodyEnd && contentLength != null && remainingInBody in 1L..SMALL_DRAIN_MAX_BYTES) {
-                    val drained = runCatching {
-                        sock.soTimeout = 1_500
-                        val scratch = ByteArray(4096)
-                        var left = remainingInBody
-                        while (left > 0L) {
-                            val n = bufferedIn.read(scratch, 0, minOf(scratch.size.toLong(), left).toInt())
-                            if (n <= 0) break
-                            left -= n.toLong()
-                        }
-                        sock.soTimeout = 25_000
-                        left <= 0L
-                    }.getOrDefault(false)
-                    if (drained) {
-                        remainingInBody = 0L
-                        reachedBodyEnd = true
-                    }
-                }
-                if (reachedBodyEnd && serverAllowsKeepAlive && !abortedByCaller.get() && !abortedFlag.get()) {
-                    returnedToPool.set(true)
-                    trackedSockets.remove(sock)
-                    pushReusablePlainConn(poolKey, sock, bufferedIn)
-                } else {
-                    runCatching { sock.close() }
-                }
-            }
-        }
-    }
-
-    private fun openPlainHttpViaSocket(
-        currentUrl: String,
-        currentUri: java.net.URI,
-        rangeHeader: String?,
-        abortedFlag: AtomicBoolean,
-        trackedSockets: MutableCollection<Socket>
-    ): PlainHttpStep {
-        val host = currentUri.host ?: throw IOException("无效的 HTTP 主机: $currentUrl")
-        val port = if (currentUri.port > 0) currentUri.port else 80
-        val poolKey = "${host.lowercase(Locale.US)}:$port"
-        val pathPart = currentUri.rawPath?.takeIf { it.isNotEmpty() } ?: "/"
-        val reqTarget = if (!currentUri.rawQuery.isNullOrEmpty()) "$pathPart?${currentUri.rawQuery}" else pathPart
-        val hostHdr = if (currentUri.port > 0 && currentUri.port != 80) "$host:$port" else host
-        val reqBytes = buildString {
-            append("GET ").append(reqTarget).append(" HTTP/1.1\r\n")
-            append("Host: ").append(hostHdr).append("\r\n")
-            append("Accept: */*\r\n")
-            append("Accept-Encoding: identity\r\n")
-            append("Referer: ").append(Cloud189Constants.REFERER).append("\r\n")
-            append("User-Agent: ").append(Cloud189Constants.DESKTOP_BROWSER_USER_AGENT).append("\r\n")
-            if (rangeHeader != null) {
-                append("Range: ").append(rangeHeader).append("\r\n")
-            }
-            append("Connection: keep-alive\r\n\r\n")
-        }.toByteArray(Charsets.ISO_8859_1)
-
-        var sock: Socket? = null
-        var bufferedIn: BufferedInputStream? = null
-        var statusLine: String? = null
-
-        val reused = popReusablePlainConn(poolKey)
-        if (reused != null) {
-            val (s, bIn) = reused
-            trackedSockets.add(s)
-            if (abortedFlag.get()) {
-                runCatching { s.close() }
-                throw CancellationException("请求已取消")
-            }
-            val ok = runCatching {
-                s.soTimeout = 25_000
-                val out = s.getOutputStream()
-                out.write(reqBytes)
-                out.flush()
-                readHttpLineAscii(bIn)
-            }.getOrNull()
-            if (ok != null) {
-                sock = s
-                bufferedIn = bIn
-                statusLine = ok
-            } else {
-                trackedSockets.remove(s)
-                runCatching { s.close() }
-                if (abortedFlag.get()) throw CancellationException("请求已取消")
-            }
-        }
-
-        if (sock == null) {
-            val freshSock = Socket()
-            trackedSockets.add(freshSock)
-            if (abortedFlag.get()) {
-                runCatching { freshSock.close() }
-                throw CancellationException("请求已取消")
-            }
-            try {
-                freshSock.connect(InetSocketAddress(host, port), 20_000)
-                freshSock.soTimeout = 25_000
-                if (abortedFlag.get()) {
-                    runCatching { freshSock.close() }
-                    throw CancellationException("请求已取消")
-                }
-                val out = freshSock.getOutputStream()
-                out.write(reqBytes)
-                out.flush()
-                val freshIn = BufferedInputStream(freshSock.getInputStream(), UPSTREAM_READ_BUFFER_BYTES)
-                val line = readHttpLineAscii(freshIn) ?: throw IOException("上游未返回 HTTP 状态行")
-                sock = freshSock
-                bufferedIn = freshIn
-                statusLine = line
-            } catch (t: Throwable) {
-                trackedSockets.remove(freshSock)
-                runCatching { freshSock.close() }
-                throw t
-            }
-        }
-
-        val activeSock = sock
-        val activeBufIn = bufferedIn ?: throw IOException("上游输入流未就绪")
-        try {
-            val line0 = statusLine ?: throw IOException("上游未返回 HTTP 状态行")
-            val parts = line0.trim().split(' ', limit = 3)
-            val status = parts.getOrNull(1)?.toIntOrNull() ?: throw IOException("无效的 HTTP 状态行: $line0")
-            val isHttp10 = parts.firstOrNull()?.uppercase(Locale.US) == "HTTP/1.0"
-
-            val headers = LinkedHashMap<String, String>()
-            while (true) {
-                val line = readHttpLineAscii(activeBufIn) ?: break
-                if (line.isEmpty()) break
-                val colon = line.indexOf(':')
-                if (colon > 0) {
-                    val key = line.substring(0, colon).trim().lowercase(Locale.US)
-                    val value = line.substring(colon + 1).trim()
-                    headers[key] = value
-                }
-            }
-
-            val connHdr = headers["connection"]?.lowercase(Locale.US).orEmpty()
-            val contentLength = headers["content-length"]?.trim()?.toLongOrNull()
-            val isChunked = headers["transfer-encoding"]?.lowercase(Locale.US)?.contains("chunked") == true
-            val serverAllowsKeepAlive = if (isHttp10) {
-                connHdr.contains("keep-alive") && (contentLength != null || isChunked)
-            } else {
-                !connHdr.contains("close") && (contentLength != null || isChunked)
-            }
-
-            val abortedByCaller = AtomicBoolean(false)
-            val returnedToPool = AtomicBoolean(false)
-            val closedOnce = AtomicBoolean(false)
-            val bodyStream = wrapBoundedOrChunkedSocketBody(
-                poolKey = poolKey,
-                bufferedIn = activeBufIn,
-                sock = activeSock,
-                contentLength = contentLength,
-                isChunked = isChunked,
-                serverAllowsKeepAlive = serverAllowsKeepAlive,
-                abortedFlag = abortedFlag,
-                abortedByCaller = abortedByCaller,
-                returnedToPool = returnedToPool,
-                closedOnce = closedOnce,
-                trackedSockets = trackedSockets
-            )
-
-            if (status in REDIRECT_STATUS_CODES) {
-                val location = headers["location"]?.takeIf { it.isNotEmpty() }
-                if (location != null) {
-                    val resolvedTarget = runCatching { currentUri.resolve(location).toString() }.getOrElse { location }
-                    runCatching { bodyStream.close() }
-                    trackedSockets.remove(activeSock)
-                    return PlainHttpStep.Redirect(Cloud189Protocol.normalizeMediaStreamUrl(resolvedTarget))
-                }
-            }
-
-            val totalAssetSize = RangeHeaderValidator.extractFullAssetLength(
-                statusCode = status,
-                requestHadRange = rangeHeader != null || status == 206,
-                contentRangeHeader = headers["content-range"],
-                contentLengthHeader = headers["content-length"]
-            )
-            return PlainHttpStep.Opened(
-                OpenedUpstreamStream(
-                    statusCode = status,
-                    headers = headers,
-                    bodyStream = bodyStream,
-                    onClose = {
-                        if (!returnedToPool.get()) {
-                            if (closedOnce.compareAndSet(false, true)) {
-                                abortedByCaller.set(true)
-                            }
-                            trackedSockets.remove(activeSock)
-                            runCatching { activeSock.close() }
-                        }
-                    },
-                    finalUrl = currentUrl,
-                    totalSize = totalAssetSize
-                )
-            )
-        } catch (t: Throwable) {
-            trackedSockets.remove(activeSock)
-            runCatching { activeSock.close() }
-            throw t
+        if (evictPoolOnClose) {
+            runCatching { client.connectionPool.evictAll() }
         }
     }
 
     override suspend fun open(url: String, rangeHeader: String?): OpenedUpstreamStream {
-        val activeConn = AtomicReference<HttpURLConnection?>(null)
-        val trackedSockets: MutableSet<Socket> = Collections.synchronizedSet(LinkedHashSet())
+        val activeCall = AtomicReference<Call?>(null)
         val createdStream = AtomicReference<OpenedUpstreamStream?>(null)
         val returnedToCaller = AtomicBoolean(false)
         return runWithImmediateCancelAbort(
             onCancelAbort = {
-                closeTrackedSocketsRawFirst(trackedSockets)
-                activeConn.getAndSet(null)?.let { runCatching { it.disconnect() } }
+                activeCall.getAndSet(null)?.let { call ->
+                    CloudTuneHttp.unregisterActiveCall(call)
+                    runCatching { call.cancel() }
+                }
                 if (!returnedToCaller.get()) {
                     createdStream.getAndSet(null)?.abortImmediately()
                 }
@@ -992,90 +201,64 @@ class HttpUrlConnectionStreamOpener : UpstreamStreamOpener {
 
                 while (redirects < MAX_STREAM_REDIRECTS) {
                     ensureActive()
-                    val currentUri = runCatching { java.net.URI(currentUrl) }.getOrNull()
-                    if (currentUri?.scheme?.lowercase(Locale.US) == "http") {
-                        when (val step = openPlainHttpViaSocket(currentUrl, currentUri, rangeHeader, abortedFlag, trackedSockets)) {
-                            is PlainHttpStep.Redirect -> {
-                                currentUrl = step.nextUrl
-                                redirects += 1
-                                continue
-                            }
-                            is PlainHttpStep.Opened -> {
-                                val opened = step.stream
-                                createdStream.set(opened)
-                                if (abortedFlag.get() || !isActive) {
-                                    opened.abortImmediately()
-                                    ensureActive()
-                                }
-                                returnedToCaller.set(true)
-                                return@withContext opened
-                            }
-                        }
+                    val currentUri = runCatching { URI(currentUrl) }.getOrNull()
+                    val reqBuilder = Request.Builder()
+                        .url(currentUrl)
+                        .get()
+                        .header("Accept", "*/*")
+                        .header("Accept-Encoding", "identity")
+                        .header("Referer", Cloud189Constants.REFERER)
+                        .header("User-Agent", Cloud189Constants.DESKTOP_BROWSER_USER_AGENT)
+                    if (rangeHeader != null) {
+                        reqBuilder.header("Range", rangeHeader)
                     }
 
-                    val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                        attachAbortableSslSocketTracker(this)
-                        instanceFollowRedirects = false
-                        requestMethod = "GET"
-                        connectTimeout = 20_000
-                        readTimeout = 25_000
-                        useCaches = false
-                        setRequestProperty("Accept", "*/*")
-                        setRequestProperty("Accept-Encoding", "identity")
-                        setRequestProperty("Referer", Cloud189Constants.REFERER)
-                        setRequestProperty("User-Agent", Cloud189Constants.DESKTOP_BROWSER_USER_AGENT)
-                        if (rangeHeader != null) {
-                            setRequestProperty("Range", rangeHeader)
-                        }
-                    }
-                    activeConn.set(conn)
+                    val call = client.newCall(reqBuilder.build())
+                    val callEpoch = CloudTuneHttp.currentNetworkEpoch
+                    CloudTuneHttp.registerActiveCall(call, callEpoch)
+                    activeCall.set(call)
                     if (abortedFlag.get() || !isActive) {
-                        activeConn.set(null)
-                        runCatching { conn.disconnect() }
+                        activeCall.compareAndSet(call, null)
+                        CloudTuneHttp.unregisterActiveCall(call)
+                        runCatching { call.cancel() }
                         ensureActive()
                     }
+
+                    var handoffToStream = false
+                    var openedResponse: okhttp3.Response? = null
                     try {
-                        val status = withActiveSocketTracker(trackedSockets) {
-                            conn.responseCode
-                        }
+                        val response = call.execute()
+                        openedResponse = response
                         if (abortedFlag.get() || !isActive) {
-                            activeConn.set(null)
-                            closeTrackedSocketsRawFirst(trackedSockets)
-                            runCatching { conn.disconnect() }
+                            runCatching { response.close() }
+                            runCatching { call.cancel() }
                             ensureActive()
                         }
+
+                        val status = response.code
                         if (status in REDIRECT_STATUS_CODES) {
-                            val location = conn.getHeaderField("Location")?.trim()?.takeIf { it.isNotEmpty() }
+                            val location = response.header("Location")?.trim()?.takeIf { it.isNotEmpty() }
                             if (location != null) {
                                 val resolvedTarget = if (currentUri != null) {
                                     runCatching { currentUri.resolve(location).toString() }.getOrElse { location }
                                 } else {
                                     URL(URL(currentUrl), location).toString()
                                 }
-                                runCatching {
-                                    withActiveSocketTracker(trackedSockets) {
-                                        conn.inputStream?.use { it.readBytes() }
-                                    }
-                                    trackedSockets.clear()
-                                }.onFailure {
-                                    closeTrackedSocketsRawFirst(trackedSockets)
-                                    runCatching { conn.disconnect() }
-                                }
-                                activeConn.compareAndSet(conn, null)
+                                runCatching { response.close() }
+                                activeCall.compareAndSet(call, null)
+                                CloudTuneHttp.unregisterActiveCall(call)
                                 currentUrl = Cloud189Protocol.normalizeMediaStreamUrl(resolvedTarget)
                                 redirects += 1
                                 continue
                             }
                         }
 
-                        val headers = mutableMapOf<String, String>()
-                        for ((k, v) in conn.headerFields) {
-                            if (k != null && !v.isNullOrEmpty()) {
-                                headers[k.lowercase(Locale.US)] = v.last()
-                            }
+                        val headers = LinkedHashMap<String, String>(response.headers.size)
+                        for (i in 0 until response.headers.size) {
+                            headers[response.headers.name(i).lowercase(Locale.US)] = response.headers.value(i)
                         }
                         val resolvedFinalUrl = Cloud189Protocol.normalizeMediaStreamUrl(
-                            conn.url?.toString() ?: currentUrl
+                            response.request.url.toString()
                         )
                         val contentLength = headers["content-length"]?.trim()?.toLongOrNull()
                         val totalAssetSize = RangeHeaderValidator.extractFullAssetLength(
@@ -1084,22 +267,19 @@ class HttpUrlConnectionStreamOpener : UpstreamStreamOpener {
                             contentRangeHeader = headers["content-range"],
                             contentLengthHeader = headers["content-length"]
                         )
-                        val rawStream: InputStream? = withActiveSocketTracker(trackedSockets) {
-                            if (status in 200..299) {
-                                conn.inputStream
-                            } else {
-                                conn.errorStream
-                            }
-                        }
+                        val rawBody = response.body
+                        val rawStream: InputStream? = rawBody?.byteStream()
                         val reachedEof = AtomicBoolean(rawStream == null || contentLength == 0L)
-                        val rawBytesCounter = java.util.concurrent.atomic.AtomicLong(0L)
+                        val rawBytesCounter = AtomicLong(0L)
                         val closedOnce = AtomicBoolean(rawStream == null)
+                        val abortedByCaller = AtomicBoolean(false)
+
                         val stream: InputStream = if (rawStream != null) {
                             BufferedInputStream(
                                 object : FilterInputStream(rawStream) {
                                     override fun read(): Int {
                                         return try {
-                                            val b = withActiveSocketTracker(trackedSockets) { super.read() }
+                                            val b = super.read()
                                             if (b < 0) {
                                                 reachedEof.set(true)
                                             } else {
@@ -1110,14 +290,14 @@ class HttpUrlConnectionStreamOpener : UpstreamStreamOpener {
                                             }
                                             b
                                         } catch (t: Throwable) {
-                                            runCatching { conn.disconnect() }
+                                            runCatching { call.cancel() }
                                             throw t
                                         }
                                     }
 
                                     override fun read(b: ByteArray, off: Int, len: Int): Int {
                                         return try {
-                                            val n = withActiveSocketTracker(trackedSockets) { super.read(b, off, len) }
+                                            val n = super.read(b, off, len)
                                             if (n < 0) {
                                                 reachedEof.set(true)
                                             } else if (n > 0) {
@@ -1128,22 +308,22 @@ class HttpUrlConnectionStreamOpener : UpstreamStreamOpener {
                                             }
                                             n
                                         } catch (t: Throwable) {
-                                            runCatching { conn.disconnect() }
+                                            runCatching { call.cancel() }
                                             throw t
                                         }
                                     }
 
                                     override fun close() {
                                         if (!closedOnce.compareAndSet(false, true)) return
-                                        if (!reachedEof.get()) {
-                                            val remaining = if (contentLength != null && contentLength >= 0L) {
-                                                contentLength - rawBytesCounter.get()
-                                            } else {
-                                                Long.MAX_VALUE
-                                            }
-                                            if (remaining in 1L..SMALL_DRAIN_MAX_BYTES) {
-                                                val drained = runCatching {
-                                                    withActiveSocketTracker(trackedSockets) {
+                                        try {
+                                            if (!abortedByCaller.get() && !reachedEof.get()) {
+                                                val remaining = if (contentLength != null && contentLength >= 0L) {
+                                                    contentLength - rawBytesCounter.get()
+                                                } else {
+                                                    Long.MAX_VALUE
+                                                }
+                                                if (remaining in 1L..SMALL_DRAIN_MAX_BYTES) {
+                                                    val drained = runCatching {
                                                         val scratch = ByteArray(4096)
                                                         var left = remaining
                                                         while (left > 0L) {
@@ -1153,51 +333,57 @@ class HttpUrlConnectionStreamOpener : UpstreamStreamOpener {
                                                             left -= n.toLong()
                                                         }
                                                         left <= 0L
+                                                    }.getOrDefault(false)
+                                                    if (drained) {
+                                                        reachedEof.set(true)
+                                                    } else {
+                                                        runCatching { call.cancel() }
                                                     }
-                                                }.getOrDefault(false)
-                                                if (drained) {
-                                                    reachedEof.set(true)
                                                 } else {
-                                                    runCatching { conn.disconnect() }
+                                                    runCatching { call.cancel() }
                                                 }
-                                            } else {
-                                                runCatching { conn.disconnect() }
                                             }
-                                        }
-                                        runCatching { super.close() }
-                                        if (reachedEof.get()) {
-                                            trackedSockets.clear()
+                                        } finally {
+                                            runCatching { super.close() }
+                                            runCatching { response.close() }
+                                            CloudTuneHttp.unregisterActiveCall(call)
                                         }
                                     }
                                 },
                                 UPSTREAM_READ_BUFFER_BYTES
                             )
                         } else {
+                            runCatching { response.close() }
+                            CloudTuneHttp.unregisterActiveCall(call)
                             ByteArrayInputStream(ByteArray(0))
                         }
+
                         val opened = OpenedUpstreamStream(
                             statusCode = status,
                             headers = headers,
                             bodyStream = stream,
                             onClose = {
                                 if (closedOnce.compareAndSet(false, true)) {
-                                    // Abrupt abort called before bodyStream.close(): disconnect immediately without draining
+                                    abortedByCaller.set(true)
                                     if (!reachedEof.get()) {
-                                        closeTrackedSocketsRawFirst(trackedSockets)
-                                        runCatching { conn.disconnect() }
+                                        runCatching { call.cancel() }
                                     }
-                                    runCatching { rawStream?.close() }
-                                } else if (!reachedEof.get()) {
-                                    closeTrackedSocketsRawFirst(trackedSockets)
-                                    runCatching { conn.disconnect() }
+                                    runCatching { response.close() }
+                                    CloudTuneHttp.unregisterActiveCall(call)
+                                } else {
+                                    if (!reachedEof.get()) {
+                                        runCatching { call.cancel() }
+                                    }
+                                    runCatching { response.close() }
+                                    CloudTuneHttp.unregisterActiveCall(call)
                                 }
-                                trackedSockets.clear()
                             },
                             finalUrl = resolvedFinalUrl,
                             totalSize = totalAssetSize
                         )
                         createdStream.set(opened)
-                        activeConn.compareAndSet(conn, null)
+                        handoffToStream = true
+                        activeCall.compareAndSet(call, null)
                         if (abortedFlag.get() || !isActive) {
                             createdStream.getAndSet(null)?.abortImmediately()
                             ensureActive()
@@ -1205,9 +391,12 @@ class HttpUrlConnectionStreamOpener : UpstreamStreamOpener {
                         returnedToCaller.set(true)
                         return@withContext opened
                     } catch (t: Throwable) {
-                        activeConn.compareAndSet(conn, null)
-                        closeTrackedSocketsRawFirst(trackedSockets)
-                        runCatching { conn.disconnect() }
+                        if (!handoffToStream) {
+                            activeCall.compareAndSet(call, null)
+                            CloudTuneHttp.unregisterActiveCall(call)
+                            runCatching { call.cancel() }
+                            runCatching { openedResponse?.close() }
+                        }
                         if (abortedFlag.get() || !isActive) {
                             ensureActive()
                         }
@@ -1224,23 +413,20 @@ class HttpUrlConnectionStreamOpener : UpstreamStreamOpener {
         private const val MAX_STREAM_REDIRECTS = 6
         private const val UPSTREAM_READ_BUFFER_BYTES = 131_072
         private const val SMALL_DRAIN_MAX_BYTES = 32_768L
-        private const val IDLE_PLAIN_TTL_MS = 15_000L
-        private const val MAX_IDLE_PLAIN_CONNS_PER_HOST = 4
-        private const val MAX_IDLE_PLAIN_HOSTS = 32
     }
 }
 
 /**
- * Localhost (`127.0.0.1:0`) HTTP/1.1 Range streaming proxy with direct local-cache serving,
- * strict write-through, RFC 9110 suffix/non-zero Range validation, and `206` resume verification.
+ * Localhost (`127.0.0.1:0`) HTTP/1.1 Range streaming proxy (started lazily on external
+ * `registerSource()` only) with direct local-cache serving, in-process `cloudtune://` session
+ * leases, RFC 9110 suffix/non-zero Range validation, and `206` resume verification.
  */
 class LocalStreamServer(
     private val limiter: GlobalTransferLimiter,
-    private val opener: UpstreamStreamOpener = HttpUrlConnectionStreamOpener(),
+    private val opener: UpstreamStreamOpener = OkHttpUpstreamStreamOpener(),
     private val onAccountStreamStatusUpdate: ((String, String, TransferStatus?) -> Unit)? = null,
     private val onWriteThroughCompleted: ((String, String, File) -> Unit)? = null,
-    private val urlRefresher: (suspend (String) -> String)? = null,
-    private val urlRefresherWithFailedUrl: (suspend (String, String?) -> String)? = null,
+    private val urlRefresher: (suspend (String, String?) -> String)? = null,
     private val onEdgeUrlResolved: ((String, String) -> Unit)? = null,
     private val maxRegisteredSources: Int = MAX_REGISTERED_SOURCES,
     private val onEarlyMetadata: ((String, String, ExtractedAudioMetadata) -> Unit)? = null
@@ -1299,7 +485,7 @@ class LocalStreamServer(
         fun revoke() {
             revoked.set(true)
             val upstream = activeUpstream
-            NetworkAbortExecutor.execute {
+            dispatchNetworkAbort {
                 runCatching { socket.close() }
                 upstream?.abortImmediately()
             }
@@ -1314,8 +500,11 @@ class LocalStreamServer(
         val completionGate: CompletableFuture<Unit>
     )
 
-    private val serverSocket = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
-    val port: Int = serverSocket.localPort
+    @Volatile private var lazyServerSocket: ServerSocket? = null
+    val port: Int
+        get() = ensureLoopbackServerStarted()
+    internal val isLoopbackServerRunning: Boolean
+        get() = lazyServerSocket?.let { !it.isClosed } == true
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateLock = Any()
     private val sources = LinkedHashMap<String, Pair<StreamSourceRegistration, CacheManager>>()
@@ -1330,13 +519,27 @@ class LocalStreamServer(
         Thread(r, "cloudtune-session-finalize").apply { isDaemon = true }
     }
 
-    init {
+    private fun ensureLoopbackServerStarted(): Int {
+        lazyServerSocket?.let { existing ->
+            if (!existing.isClosed) return existing.localPort
+        }
+        val socketToServe: ServerSocket = synchronized(stateLock) {
+            lazyServerSocket?.let { existing ->
+                if (!existing.isClosed) return@ensureLoopbackServerStarted existing.localPort
+            }
+            if (isClosed) {
+                throw IllegalStateException("LocalStreamServer 已关闭")
+            }
+            val created = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+            lazyServerSocket = created
+            created
+        }
         scope.launch {
-            while (isActive && !serverSocket.isClosed) {
+            while (isActive && !socketToServe.isClosed) {
                 val client = try {
-                    serverSocket.accept()
+                    socketToServe.accept()
                 } catch (_: Throwable) {
-                    if (serverSocket.isClosed || !isActive) break
+                    if (socketToServe.isClosed || !isActive) break
                     continue
                 }
                 // Launch directly on supervisor `scope` (never as child of accept job) so client errors isolate cleanly
@@ -1354,15 +557,10 @@ class LocalStreamServer(
                 }
             }
         }
+        return socketToServe.localPort
     }
 
     private fun sessionKey(accountHash: String, trackId: String): String = "$accountHash:$trackId"
-
-    private fun buildEffectiveUrlRefresher(): (suspend (String, String?) -> String)? {
-        if (urlRefresherWithFailedUrl != null) return urlRefresherWithFailedUrl
-        if (urlRefresher != null) return { tid, _ -> urlRefresher.invoke(tid) }
-        return null
-    }
 
     private fun awaitPendingSessionFinalizer(key: String) {
         val pending = synchronized(stateLock) { pendingSessionFinalizers[key] }
@@ -1525,7 +723,7 @@ class LocalStreamServer(
                     cacheManager = cacheManager,
                     limiter = limiter,
                     opener = opener,
-                    urlRefresher = buildEffectiveUrlRefresher(),
+                    urlRefresher = urlRefresher,
                     onEdgeUrlResolved = onEdgeUrlResolved,
                     onStatusUpdate = onAccountStreamStatusUpdate,
                     onWriteThroughCompleted = onWriteThroughCompleted,
@@ -1845,7 +1043,12 @@ class LocalStreamServer(
         }
         sessionFinalizerExecutor.shutdown()
         runCatching { opener.close() }
-        runCatching { serverSocket.close() }
+        val sockToClose = synchronized(stateLock) {
+            val s = lazyServerSocket
+            lazyServerSocket = null
+            s
+        }
+        runCatching { sockToClose?.close() }
         scope.cancel()
     }
 
@@ -2586,19 +1789,15 @@ class LocalStreamServer(
         try {
             val initialRequestedUrl = source.remoteUrl
             val initial = opener.openWithCancelAbort(initialRequestedUrl, rangeHeader)
-            val hasRefresher = urlRefresherWithFailedUrl != null || urlRefresher != null
-            if (initial.statusCode in listOf(403, 404, 410) && hasRefresher) {
+            val refresher = urlRefresher
+            if (initial.statusCode in listOf(403, 404, 410) && refresher != null) {
                 val failedUrl = initialRequestedUrl
                 initial.abortImmediately()
                 // Release transfer permit BEFORE awaiting URL refresh to prevent multi-stream deadlock.
                 localPermit?.let { limiter.release(it) }
                 localPermit = null
                 onPermitStateChanged(null)
-                val refreshed = if (urlRefresherWithFailedUrl != null) {
-                    urlRefresherWithFailedUrl.invoke(source.trackId, failedUrl)
-                } else {
-                    urlRefresher!!.invoke(source.trackId)
-                }
+                val refreshed = refresher.invoke(source.trackId, failedUrl)
                 val regranted = limiter.acquire(TransferPriority.URGENT_PLAYBACK, ownerKey)
                 localPermit = regranted
                 onPermitStateChanged(regranted)
@@ -2693,9 +1892,5 @@ class LocalStreamServer(
         private const val HEADER_READ_TIMEOUT_MS = 15_000
         private const val MAX_HTTP_HEADER_BYTES = 16_384
         private const val LOCAL_CACHE_BUFFER_BYTES = 65_536
-        private const val WRITE_THROUGH_BUFFER_BYTES = 131_072
-        private const val EARLY_METADATA_INITIAL_THRESHOLD_BYTES = 65_536
-        private const val EARLY_METADATA_STEP_BYTES = 131_072
-        private const val EARLY_METADATA_MAX_PREFIX_BYTES = 1_572_864
     }
 }

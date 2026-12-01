@@ -531,7 +531,7 @@ class AuthAndRecoveryTest {
         }.apply { isDaemon = true; start() }
 
         try {
-            val realTransport = HttpUrlConnectionTransport()
+            val realTransport = OkHttpCloudTransport()
             val blockedJob = async(kotlinx.coroutines.Dispatchers.IO) {
                 realTransport.send(
                     url = "http://127.0.0.1:${hangServer.localPort}/hang-api",

@@ -67,11 +67,156 @@ def parse_elf64_aarch64_load_alignments(data: bytes) -> list[int]:
     return alignments
 
 
-def verify_merged_manifest_xmltree(xmltree_text: str) -> None:
-    if "networkSecurityConfig" not in xmltree_text:
-        raise ValueError("merged AndroidManifest.xml missing android:networkSecurityConfig")
+def verify_merged_manifest_xmltree(xmltree_text: str) -> str | None:
+    match = re.search(r"networkSecurityConfig(?:\([^)]*\))?=@(0x[0-9a-fA-F]+)", xmltree_text)
+    if not match:
+        if "networkSecurityConfig" not in xmltree_text:
+            raise ValueError("merged AndroidManifest.xml missing android:networkSecurityConfig")
+        res_id: str | None = None
+    else:
+        res_id = match.group(1).lower()
     if re.search(r"usesCleartextTraffic.*=\(type 0x12\)0xffffffff", xmltree_text):
         raise ValueError("merged AndroidManifest.xml must not set usesCleartextTraffic=true")
+    if re.search(r"usesCleartextTraffic(?:\([^)]*\))?=true\b", xmltree_text):
+        raise ValueError("merged AndroidManifest.xml must not set usesCleartextTraffic=true")
+    return res_id
+
+
+def _parse_xmltree_bool(raw_value: str) -> bool | None:
+    val = raw_value.strip().lower()
+    if val == "true" or val.endswith("0xffffffff") or val.endswith("0x1"):
+        return True
+    if val == "false" or val.endswith("0x0"):
+        return False
+    return None
+
+
+def resolve_network_security_config_path(
+    apk_path: Path,
+    manifest_res_id: str | None,
+    resources_text: str | None = None,
+) -> str:
+    with zipfile.ZipFile(apk_path) as package:
+        names = set(package.namelist())
+    if "res/xml/network_security_config.xml" in names:
+        return "res/xml/network_security_config.xml"
+    if resources_text and manifest_res_id:
+        lines = resources_text.splitlines()
+        for idx, line in enumerate(lines):
+            if f"resource {manifest_res_id}" in line.lower():
+                for sub in lines[idx + 1 : idx + 8]:
+                    if sub.lstrip().startswith("resource "):
+                        break
+                    file_match = re.search(r"\(file\)\s+(res/[^\s]+\.xml)", sub)
+                    if file_match and file_match.group(1) in names:
+                        return file_match.group(1)
+    if resources_text:
+        lines = resources_text.splitlines()
+        for idx, line in enumerate(lines):
+            if "xml/network_security_config" in line:
+                for sub in lines[idx + 1 : idx + 8]:
+                    if sub.lstrip().startswith("resource "):
+                        break
+                    file_match = re.search(r"\(file\)\s+(res/[^\s]+\.xml)", sub)
+                    if file_match and file_match.group(1) in names:
+                        return file_match.group(1)
+    raise ValueError("packaged APK missing network_security_config XML resource")
+
+
+def verify_network_security_config_xmltree(nsc_xmltree: str) -> None:
+    """Verify packaged network_security_config.xml denies cleartext globally and only exempts 127.0.0.1."""
+    stack: list[tuple[int, str, dict[str, str]]] = []
+    saw_root = False
+    base_config_cleartext: bool | None = None
+    cleartext_domains: list[tuple[str, bool | None]] = []
+    in_cleartext_domain_config = False
+    current_domain_include_subdomains: bool | None = None
+    in_domain_element = False
+    saw_domain_text_in_current = False
+
+    def close_element(tag: str) -> None:
+        nonlocal in_cleartext_domain_config, in_domain_element, current_domain_include_subdomains, saw_domain_text_in_current
+        if tag == "domain" and in_domain_element:
+            if in_cleartext_domain_config and not saw_domain_text_in_current:
+                raise ValueError("network_security_config cleartext <domain> element is empty")
+            in_domain_element = False
+            current_domain_include_subdomains = None
+            saw_domain_text_in_current = False
+        elif tag == "domain-config":
+            in_cleartext_domain_config = False
+
+    for raw_line in nsc_xmltree.splitlines():
+        if not raw_line.strip():
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        stripped = raw_line.strip()
+
+        if stripped.startswith("E:"):
+            while stack and stack[-1][0] >= indent:
+                _, closed_tag, _ = stack.pop()
+                close_element(closed_tag)
+            tag_match = re.match(r"E:\s*([^\s(]+)", stripped)
+            if not tag_match:
+                continue
+            tag = tag_match.group(1).split(":")[-1]
+            stack.append((indent, tag, {}))
+            if tag == "network-security-config":
+                saw_root = True
+            elif tag == "debug-overrides":
+                raise ValueError("network_security_config must not contain <debug-overrides>")
+            elif tag == "domain":
+                in_domain_element = True
+                current_domain_include_subdomains = None
+                saw_domain_text_in_current = False
+        elif stripped.startswith("A:") and stack:
+            attr_match = re.match(r"A:\s*([^=(]+)(?:\([^)]*\))?=(.+)$", stripped)
+            if not attr_match:
+                continue
+            attr_name = attr_match.group(1).strip().split(":")[-1]
+            attr_val = attr_match.group(2).strip()
+            cur_tag = stack[-1][1]
+            stack[-1][2][attr_name] = attr_val
+            if cur_tag == "base-config" and attr_name == "cleartextTrafficPermitted":
+                parsed_bool = _parse_xmltree_bool(attr_val)
+                if parsed_bool is None:
+                    raise ValueError(f"unparseable base-config cleartextTrafficPermitted={attr_val!r}")
+                base_config_cleartext = parsed_bool
+            elif cur_tag == "domain-config" and attr_name == "cleartextTrafficPermitted":
+                parsed_bool = _parse_xmltree_bool(attr_val)
+                if parsed_bool is None:
+                    raise ValueError(f"unparseable domain-config cleartextTrafficPermitted={attr_val!r}")
+                if parsed_bool:
+                    in_cleartext_domain_config = True
+            elif cur_tag == "domain" and attr_name == "includeSubdomains":
+                parsed_bool = _parse_xmltree_bool(attr_val)
+                if parsed_bool is None:
+                    raise ValueError(f"unparseable domain includeSubdomains={attr_val!r}")
+                current_domain_include_subdomains = parsed_bool
+        elif stripped.startswith("T:") and in_domain_element:
+            text_match = re.match(r"T:\s*'([^']*)'", stripped)
+            if not text_match:
+                text_match = re.match(r'T:\s*"([^"]*)"', stripped)
+            if text_match:
+                domain_text = text_match.group(1).strip()
+                saw_domain_text_in_current = True
+                if in_cleartext_domain_config:
+                    cleartext_domains.append((domain_text, current_domain_include_subdomains))
+
+    while stack:
+        _, closed_tag, _ = stack.pop()
+        close_element(closed_tag)
+
+    if not saw_root:
+        raise ValueError("network_security_config XML missing <network-security-config> root")
+    if base_config_cleartext is not False:
+        raise ValueError("network_security_config must explicitly set <base-config cleartextTrafficPermitted=\"false\">")
+    if not cleartext_domains:
+        raise ValueError("network_security_config must explicitly allow loopback 127.0.0.1 only")
+    for domain_host, include_subdomains in cleartext_domains:
+        if domain_host != "127.0.0.1":
+            raise ValueError(f"network_security_config must only allow cleartext for 127.0.0.1, found {domain_host!r}")
+        if include_subdomains is True:
+            raise ValueError("network_security_config 127.0.0.1 exemption must set includeSubdomains=\"false\"")
 
 
 def verify_apk_archive_and_manifest(
@@ -79,6 +224,7 @@ def verify_apk_archive_and_manifest(
     badging_text: str,
     xmltree_text: str | None = None,
     *,
+    nsc_xmltree_text: str | None = None,
     check_dex_privacy: bool = True,
 ) -> int:
     if not re.search(r"^(?:minSdkVersion|sdkVersion):'31'$", badging_text, re.MULTILINE):
@@ -87,6 +233,8 @@ def verify_apk_archive_and_manifest(
         raise ValueError("expected targetSdkVersion:'36' in APK manifest")
     if xmltree_text is not None:
         verify_merged_manifest_xmltree(xmltree_text)
+    if nsc_xmltree_text is not None:
+        verify_network_security_config_xmltree(nsc_xmltree_text)
 
     native_code_lines = re.findall(r"^(?:alt-)?native-code:\s*(.+)$", badging_text, re.MULTILINE)
     declared_abis = [abi for line in native_code_lines for abi in re.findall(r"'([^']+)'", line)]
@@ -146,10 +294,22 @@ def verify(
         runner(build_tools / "zipalign", "-c", "-P", "16", "4", apk)
     manifest = runner(build_tools / "aapt2", "dump", "badging", apk)
     xmltree = runner(build_tools / "aapt2", "dump", "xmltree", apk, "--file", "AndroidManifest.xml")
-    so_count = verify_apk_archive_and_manifest(apk, manifest, xmltree, check_dex_privacy=not allow_debug)
+    nsc_res_id = verify_merged_manifest_xmltree(xmltree)
+    with zipfile.ZipFile(apk) as package:
+        has_unobfuscated_nsc = "res/xml/network_security_config.xml" in package.namelist()
+    resources_text = None if has_unobfuscated_nsc else runner(build_tools / "aapt2", "dump", "resources", apk)
+    nsc_path = resolve_network_security_config_path(apk, nsc_res_id, resources_text)
+    nsc_xmltree = runner(build_tools / "aapt2", "dump", "xmltree", apk, "--file", nsc_path)
+    so_count = verify_apk_archive_and_manifest(
+        apk,
+        manifest,
+        xmltree,
+        nsc_xmltree_text=nsc_xmltree,
+        check_dex_privacy=not allow_debug,
+    )
     mode = f"{so_count} arm64-v8a native libraries (16 KB ELF)" if so_count else "pure DEX (0 native libraries)"
     variant = "debug ARM64 APK" if allow_debug else "signed ARM64 APK"
-    print(f"PASS: {variant}, Android 12+ (target 36), {mode}, networkSecurityConfig & ABI checks ok")
+    print(f"PASS: {variant}, Android 12+ (target 36), {mode}, networkSecurityConfig (127.0.0.1 only) & ABI checks ok")
 
 
 if __name__ == "__main__":

@@ -48,7 +48,7 @@ import com.gosu.cloudtune.core.ExportDownloadItem
 import com.gosu.cloudtune.core.FolderBrowsePayload
 import com.gosu.cloudtune.core.FolderSelection
 import com.gosu.cloudtune.core.GlobalTransferLimiter
-import com.gosu.cloudtune.core.HttpUrlConnectionStreamOpener
+import com.gosu.cloudtune.core.OkHttpUpstreamStreamOpener
 import com.gosu.cloudtune.core.LocalStreamServer
 import com.gosu.cloudtune.core.LoopMode
 import com.gosu.cloudtune.core.MediaCacheSession
@@ -359,7 +359,7 @@ class CloudTuneAppRuntime(
                         handleWriteThroughCompleted(accountHash, trackId, localFile)
                     }
                 },
-                urlRefresherWithFailedUrl = { trackId, failedUrl ->
+                urlRefresher = { trackId, failedUrl ->
                     cloudClient.refreshDownloadUrl(trackId, failedUrl)
                 },
                 onEdgeUrlResolved = { trackId, finalUrl ->
@@ -383,7 +383,7 @@ class CloudTuneAppRuntime(
         }
     }
 
-    private val sidecarOpener = HttpUrlConnectionStreamOpener()
+    private val sidecarOpener = OkHttpUpstreamStreamOpener()
     private val hasAndroidContext: Boolean = appCtx != null
     private val settingsMutexes = ConcurrentHashMap<String, Mutex>()
     private val librarySaveMutexes = ConcurrentHashMap<String, Mutex>()

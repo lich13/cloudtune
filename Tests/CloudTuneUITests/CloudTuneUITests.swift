@@ -109,33 +109,33 @@ private final class MutableTestState<Value>: @unchecked Sendable {
 private struct StaticAudioStreamFetcher: UpstreamStreamFetcher {
     let payload: Data
 
-    func openStream(url: URL, rangeHeader: String?) async throws -> (
-        statusCode: Int,
-        headers: [String: String],
-        chunks: AsyncThrowingStream<Data, Error>
-    ) {
+    func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
         if let rangeHeader,
            let parsed = RangeHeaderValidator.parseRequestRange(rangeHeader),
            let resolved = parsed.resolve(totalLength: UInt64(payload.count)) {
             let slice = payload.subdata(in: Int(resolved.start)..<(Int(resolved.end) + 1))
-            return (
-                206,
-                [
+            return OpenedUpstreamStream(
+                statusCode: 206,
+                headers: [
                     "accept-ranges": "bytes",
                     "content-range": "bytes \(resolved.start)-\(resolved.end)/\(payload.count)",
                     "content-length": "\(slice.count)"
                 ],
-                AsyncThrowingStream {
+                finalURL: url,
+                requestHadRange: true,
+                chunks: AsyncThrowingStream {
                     $0.yield(slice)
                     $0.finish()
                 }
             )
         }
         let body = payload
-        return (
-            200,
-            ["accept-ranges": "bytes", "content-length": "\(body.count)"],
-            AsyncThrowingStream {
+        return OpenedUpstreamStream(
+            statusCode: 200,
+            headers: ["accept-ranges": "bytes", "content-length": "\(body.count)"],
+            finalURL: url,
+            requestHadRange: false,
+            chunks: AsyncThrowingStream {
                 $0.yield(body)
                 $0.finish()
             }
@@ -144,11 +144,7 @@ private struct StaticAudioStreamFetcher: UpstreamStreamFetcher {
 }
 
 private struct PendingUntilCancelledStreamFetcher: UpstreamStreamFetcher {
-    func openStream(url: URL, rangeHeader: String?) async throws -> (
-        statusCode: Int,
-        headers: [String: String],
-        chunks: AsyncThrowingStream<Data, Error>
-    ) {
+    func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
         try Task.checkCancellation()
         while !Task.isCancelled {
             try await Task.sleep(for: .seconds(60))
@@ -1048,18 +1044,16 @@ struct CloudTuneUITests {
                 cancelledBodyStreamCount += 1
             }
 
-            func openStream(url: URL, rangeHeader: String?) async throws -> (
-                statusCode: Int,
-                headers: [String: String],
-                chunks: AsyncThrowingStream<Data, Error>
-            ) {
+            func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
                 if rangeHeader == "bytes=0-0" {
                     probeCount += 1
                     let probeData = payload.prefix(1)
-                    return (
-                        206,
-                        ["content-range": "bytes 0-0/\(payload.count)", "content-length": "1"],
-                        AsyncThrowingStream { $0.yield(probeData); $0.finish() }
+                    return OpenedUpstreamStream(
+                        statusCode: 206,
+                        headers: ["content-range": "bytes 0-0/\(payload.count)", "content-length": "1"],
+                        finalURL: url,
+                        requestHadRange: true,
+                        chunks: AsyncThrowingStream { $0.yield(probeData); $0.finish() }
                     )
                 }
                 bodyStreamCount += 1
@@ -1085,7 +1079,13 @@ struct CloudTuneUITests {
                         }
                     }
                 }
-                return (200, ["content-length": "\(payload.count)"], stream)
+                return OpenedUpstreamStream(
+                    statusCode: 200,
+                    headers: ["content-length": "\(payload.count)"],
+                    finalURL: url,
+                    requestHadRange: rangeHeader != nil,
+                    chunks: stream
+                )
             }
 
             private func waitForBodyRelease() async {
@@ -2051,15 +2051,6 @@ struct CloudTuneUITests {
             let terminatedStreams: MutableTestState<[String: Int]>
             let readBytes: MutableTestState<[String: Int]>
             let slowBodyGate: AsyncTestGate
-
-            func openStream(url: URL, rangeHeader: String?) async throws -> (
-                statusCode: Int,
-                headers: [String: String],
-                chunks: AsyncThrowingStream<Data, Error>
-            ) {
-                let opened = try await openUpstream(url: url, rangeHeader: rangeHeader)
-                return (opened.statusCode, opened.headers, opened.chunks)
-            }
 
             func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
                 let key = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))

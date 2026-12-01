@@ -29,7 +29,6 @@ class CacheManager(
     private val entries = mutableMapOf<String, CacheEntry>()
     private val sessionLedger = mutableMapOf<String, SessionLedgerEntry>()
     private val protectedTrackIds = mutableSetOf<String>()
-    private val activeWriters = mutableSetOf<String>()
     private var totalBytes: Long = 0L
     private var sessionQuotaBytes: Long = 0L
     private var indexDirty: Boolean = false
@@ -98,19 +97,6 @@ class CacheManager(
                 recomputeTotalBytesLocked()
             }
             scanPersistedSessionsLocked()
-        }
-    }
-
-    fun beginWriteThroughIfIdle(trackId: String): Boolean = synchronized(lock) {
-        if (activeWriters.contains(trackId)) return false
-        activeWriters.add(trackId)
-        true
-    }
-
-    fun finishWriteThrough(trackId: String) {
-        synchronized(lock) {
-            activeWriters.remove(trackId)
-            Unit
         }
     }
 
@@ -431,7 +417,6 @@ class CacheManager(
     fun clearAll() {
         synchronized(lock) {
             for ((trackId, entry) in entries.entries.toList()) {
-                if (trackId in activeWriters) continue
                 File(cacheDir, entry.fileName).delete()
                 entries.remove(trackId)
             }
@@ -487,7 +472,7 @@ class CacheManager(
             val sorted = entries.entries.sortedBy { it.value.lastAccessedMs }
             for ((trackId, entry) in sorted) {
                 if ((totalBytes + sessionQuotaBytes) <= limitBytes) break
-                if (trackId in protectedAll || trackId in activeWriters) continue
+                if (trackId in protectedAll) continue
                 File(cacheDir, entry.fileName).delete()
                 if (entries.remove(trackId) != null) {
                     totalBytes = (totalBytes - entry.sizeBytes).coerceAtLeast(0L)

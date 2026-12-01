@@ -36,7 +36,6 @@ package actor CacheStore {
     private var dirtyAccessCount: Int = 0
     private var lastIndexFlushTime: ContinuousClock.Instant = .now
     private var protectedTrackIDs: Set<String> = []
-    private var activeWriters: Set<String> = []
     private let fm = FileManager.default
 
     package init(cacheDirectory: URL, indexURL: URL? = nil) throws {
@@ -98,16 +97,6 @@ package actor CacheStore {
         if shouldPersistRepairedIndex {
             try? Self.writeIndex(self.entries, to: resolvedIndexURL)
         }
-    }
-
-    package func beginWriteThroughIfIdle(trackId: String) -> Bool {
-        guard !activeWriters.contains(trackId) else { return false }
-        activeWriters.insert(trackId)
-        return true
-    }
-
-    package func finishWriteThrough(trackId: String) {
-        activeWriters.remove(trackId)
     }
 
     package func setProtectedTrackIDs(_ ids: Set<String>) {
@@ -392,19 +381,12 @@ package actor CacheStore {
     }
 
     package func clearAll() throws {
-        var retained: [String: CacheEntry] = [:]
-        var retainedBytes: UInt64 = 0
-        for (trackId, entry) in entries {
-            if activeWriters.contains(trackId) {
-                retained[trackId] = entry
-                retainedBytes += entry.sizeBytes
-                continue
-            }
+        for (_, entry) in entries {
             let target = cacheDirectory.appendingPathComponent(entry.fileName)
             try? fm.removeItem(at: target)
         }
-        entries = retained
-        totalBytes = retainedBytes
+        entries = [:]
+        totalBytes = 0
 
         var retainedSessions: [String: SessionLedgerEntry] = [:]
         var retainedSessionQuota: UInt64 = 0
@@ -465,7 +447,7 @@ package actor CacheStore {
             let candidates = entries.sorted { $0.value.lastAccessedMs < $1.value.lastAccessedMs }
             for (trackId, entry) in candidates {
                 if (totalBytes + sessionQuotaBytes) <= limitBytes { break }
-                if protectedAll.contains(trackId) || activeWriters.contains(trackId) { continue }
+                if protectedAll.contains(trackId) { continue }
                 let target = cacheDirectory.appendingPathComponent(entry.fileName)
                 try? fm.removeItem(at: target)
                 entries.removeValue(forKey: trackId)

@@ -3,9 +3,7 @@ package com.gosu.cloudtune.core
 import java.net.CookieManager
 import java.net.CookiePolicy
 import java.net.HttpCookie
-import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URL
 import java.net.URLEncoder
 import java.util.Collections
 import java.util.Locale
@@ -33,6 +31,11 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -56,7 +59,9 @@ interface CloudHttpTransport {
     fun clearCookies()
 }
 
-class HttpUrlConnectionTransport : CloudHttpTransport {
+class OkHttpCloudTransport(
+    private val client: OkHttpClient = CloudTuneHttp.apiClient
+) : CloudHttpTransport {
     private val cookieLock = Any()
     private var cookieManager = CookieManager(null, CookiePolicy.ACCEPT_ALL)
 
@@ -71,12 +76,13 @@ class HttpUrlConnectionTransport : CloudHttpTransport {
         headers: Map<String, String>,
         formBody: List<Pair<String, String>>?
     ): CloudHttpResponse {
-        val activeConn = AtomicReference<HttpURLConnection?>(null)
-        val trackedSockets: MutableSet<java.net.Socket> = java.util.Collections.synchronizedSet(LinkedHashSet())
+        val activeCall = AtomicReference<Call?>(null)
         return runWithImmediateCancelAbort(
             onCancelAbort = {
-                closeTrackedSocketsRawFirst(trackedSockets)
-                activeConn.getAndSet(null)?.let { runCatching { it.disconnect() } }
+                activeCall.getAndSet(null)?.let { call ->
+                    CloudTuneHttp.unregisterActiveCall(call)
+                    runCatching { call.cancel() }
+                }
             }
         ) { abortedFlag ->
             withContext(Dispatchers.IO) {
@@ -90,60 +96,63 @@ class HttpUrlConnectionTransport : CloudHttpTransport {
                 while (redirects < 6) {
                     ensureActive()
                     val uri = URI(currentUrl)
-                    val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                        attachAbortableSslSocketTracker(this)
-                        instanceFollowRedirects = false
-                        requestMethod = currentMethod
-                        connectTimeout = 20_000
-                        readTimeout = 30_000
-                        useCaches = false
-                        setRequestProperty("User-Agent", Cloud189Constants.DESKTOP_BROWSER_USER_AGENT)
+                    val allowCookies = Cloud189Protocol.isSameOrigin(initialUri, uri) ||
+                        Cloud189Protocol.isTrustedTianyiOrigin(uri)
+
+                    val reqBuilder = Request.Builder()
+                        .url(currentUrl)
+                        .header("User-Agent", Cloud189Constants.DESKTOP_BROWSER_USER_AGENT)
+
+                    if (allowCookies) {
+                        val cookieValue = cookieHeaderFor(uri)
+                        if (cookieValue.isNotEmpty()) {
+                            reqBuilder.header("Cookie", cookieValue)
+                        }
                     }
-                    activeConn.set(conn)
+                    for ((k, v) in currentHeaders) {
+                        reqBuilder.header(k, v)
+                    }
+
+                    val requestBody = if (currentBody != null && currentMethod.equals("POST", ignoreCase = true)) {
+                        val encoded = currentBody.joinToString("&") { (k, v) ->
+                            "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+                        }.toByteArray(Charsets.UTF_8)
+                        encoded.toRequestBody(FORM_URL_ENCODED_MEDIA_TYPE)
+                    } else if (currentMethod.equals("POST", ignoreCase = true) ||
+                        currentMethod.equals("PUT", ignoreCase = true) ||
+                        currentMethod.equals("PATCH", ignoreCase = true)
+                    ) {
+                        ByteArray(0).toRequestBody(null)
+                    } else {
+                        null
+                    }
+                    reqBuilder.method(currentMethod, requestBody)
+
+                    val call = client.newCall(reqBuilder.build())
+                    val callEpoch = CloudTuneHttp.currentNetworkEpoch
+                    CloudTuneHttp.registerActiveCall(call, callEpoch)
+                    activeCall.set(call)
                     if (abortedFlag.get() || !isActive) {
-                        activeConn.compareAndSet(conn, null)
-                        runCatching { conn.disconnect() }
+                        activeCall.compareAndSet(call, null)
+                        CloudTuneHttp.unregisterActiveCall(call)
+                        runCatching { call.cancel() }
                         ensureActive()
                     }
 
-                    var keepAliveReusable = false
                     try {
-                        withActiveSocketTracker(trackedSockets) {
-                            val allowCookies = Cloud189Protocol.isSameOrigin(initialUri, uri) ||
-                                Cloud189Protocol.isTrustedTianyiOrigin(uri)
-                            if (allowCookies) {
-                                val cookieValue = cookieHeaderFor(uri)
-                                if (cookieValue.isNotEmpty()) {
-                                    conn.setRequestProperty("Cookie", cookieValue)
-                                }
-                            }
-                            for ((k, v) in currentHeaders) {
-                                conn.setRequestProperty(k, v)
-                            }
-
-                            if (currentBody != null && currentMethod == "POST") {
-                                conn.doOutput = true
-                                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-                                val encoded = currentBody.joinToString("&") { (k, v) ->
-                                    "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
-                                }.toByteArray(Charsets.UTF_8)
-                                conn.outputStream.use { it.write(encoded) }
-                            }
-
-                            val status = conn.responseCode
+                        call.execute().use { response ->
                             if (abortedFlag.get() || !isActive) {
                                 ensureActive()
                             }
-                            val rawHeaders = conn.headerFields
+                            val status = response.code
                             if (allowCookies) {
                                 synchronized(cookieLock) {
-                                    val cookieHeaders = rawHeaders.filterKeys { it != null }.mapKeys { it.key!! }
-                                    runCatching { cookieManager.put(uri, cookieHeaders) }
+                                    runCatching { cookieManager.put(uri, response.headers.toMultimap()) }
                                 }
                             }
 
-                            if (status in listOf(301, 302, 303, 307, 308)) {
-                                val location = conn.getHeaderField("Location")
+                            if (status in REDIRECT_STATUS_CODES) {
+                                val location = response.header("Location")
                                 if (!location.isNullOrBlank()) {
                                     val nextUri = runCatching { uri.resolve(location) }.getOrNull()
                                         ?: throw CloudTuneException("重定向地址无效")
@@ -160,30 +169,23 @@ class HttpUrlConnectionTransport : CloudHttpTransport {
                                             it.lowercase(Locale.US) !in SENSITIVE_REDIRECT_HEADERS
                                         }
                                     }
-                                    runCatching {
-                                        conn.inputStream?.use { it.readBytes() }
-                                        keepAliveReusable = !abortedFlag.get() && isActive
-                                    }
-                                    activeConn.compareAndSet(conn, null)
                                     currentUrl = nextUri.toString()
                                     if (status == 301 || status == 302 || status == 303) {
                                         currentMethod = "GET"
                                         currentBody = null
                                     }
                                     redirects += 1
-                                    return@withActiveSocketTracker null
+                                    return@use
                                 }
                             }
 
-                            val flatHeaders = mutableMapOf<String, String>()
-                            for ((k, v) in rawHeaders) {
-                                if (k != null && !v.isNullOrEmpty()) {
-                                    flatHeaders[k.lowercase(Locale.US)] = v.last()
-                                }
+                            val flatHeaders = LinkedHashMap<String, String>(response.headers.size)
+                            for (i in 0 until response.headers.size) {
+                                flatHeaders[response.headers.name(i).lowercase(Locale.US)] = response.headers.value(i)
                             }
 
                             val bytes = if (status in 200..299) {
-                                val payloadBytes = conn.inputStream?.use { it.readBytes() } ?: ByteArray(0)
+                                val payloadBytes = response.body?.bytes() ?: ByteArray(0)
                                 if (abortedFlag.get() || !isActive) {
                                     ensureActive()
                                 }
@@ -197,46 +199,26 @@ class HttpUrlConnectionTransport : CloudHttpTransport {
                                     (contentEncoding.isNullOrEmpty() || contentEncoding == "identity") &&
                                     payloadBytes.size.toLong() < declaredLength
                                 ) {
-                                    keepAliveReusable = false
                                     throw java.io.IOException("HTTP 响应体提前截断 (${payloadBytes.size}/$declaredLength 字节)")
                                 }
-                                keepAliveReusable = !abortedFlag.get() && isActive
                                 payloadBytes
-                            } else if (status in 300..399) {
-                                runCatching {
-                                    val payloadBytes = conn.inputStream?.use { it.readBytes() } ?: ByteArray(0)
-                                    keepAliveReusable = !abortedFlag.get() && isActive
-                                    payloadBytes
-                                }.getOrDefault(ByteArray(0))
                             } else {
-                                runCatching {
-                                    val errStream = conn.errorStream
-                                    val payloadBytes = errStream?.use { it.readBytes() } ?: ByteArray(0)
-                                    keepAliveReusable = !abortedFlag.get() && isActive
-                                    payloadBytes
-                                }.getOrDefault(ByteArray(0))
+                                runCatching { response.body?.bytes() ?: ByteArray(0) }.getOrDefault(ByteArray(0))
                             }
 
                             if (abortedFlag.get() || !isActive) {
-                                keepAliveReusable = false
                                 ensureActive()
                             }
-                            CloudHttpResponse(status, flatHeaders, bytes)
-                        }?.let { return@withContext it }
+                            return@withContext CloudHttpResponse(status, flatHeaders, bytes)
+                        }
                     } catch (t: Throwable) {
                         if (abortedFlag.get() || !isActive) {
-                            keepAliveReusable = false
                             ensureActive()
                         }
                         throw t
                     } finally {
-                        activeConn.compareAndSet(conn, null)
-                        if (keepAliveReusable) {
-                            trackedSockets.clear()
-                        } else {
-                            closeTrackedSocketsRawFirst(trackedSockets)
-                            runCatching { conn.disconnect() }
-                        }
+                        activeCall.compareAndSet(call, null)
+                        CloudTuneHttp.unregisterActiveCall(call)
                     }
                 }
                 throw CloudTuneException("请求重定向次数过多")
@@ -247,7 +229,7 @@ class HttpUrlConnectionTransport : CloudHttpTransport {
     override fun importCookieHeader(domainUrl: String, cookieHeader: String?) {
         if (cookieHeader.isNullOrBlank()) return
         val uri = runCatching { URI(domainUrl) }.getOrNull() ?: return
-        val host = uri.host?.lowercase(java.util.Locale.US)?.trimEnd('.') ?: return
+        val host = uri.host?.lowercase(Locale.US)?.trimEnd('.') ?: return
         val isTianyi = host == "cloud.189.cn" ||
             host.endsWith(".cloud.189.cn") ||
             host == "e.189.cn" ||
@@ -288,6 +270,8 @@ class HttpUrlConnectionTransport : CloudHttpTransport {
     }
 
     companion object {
+        private val FORM_URL_ENCODED_MEDIA_TYPE = "application/x-www-form-urlencoded; charset=UTF-8".toMediaType()
+        private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
         private val SENSITIVE_REDIRECT_HEADERS = setOf(
             "sessionkey",
             "signature",
@@ -307,7 +291,7 @@ data class ProgressiveRestoreResult(
 )
 
 class Cloud189Client(
-    private val transport: CloudHttpTransport = HttpUrlConnectionTransport(),
+    private val transport: CloudHttpTransport = OkHttpCloudTransport(),
     private val sleepMillis: suspend (Long) -> Unit = { delay(it) },
     private val nowEpochMillis: () -> Long = { System.currentTimeMillis() },
     @Volatile var onCredentialRefreshed: (suspend (PersistedRefreshCredential, Int) -> Unit)? = null

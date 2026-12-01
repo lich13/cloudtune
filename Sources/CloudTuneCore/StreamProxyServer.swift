@@ -105,26 +105,7 @@ package struct UpstreamConnectionMetricsSnapshot: Equatable, Sendable {
 }
 
 package protocol UpstreamStreamFetcher: Sendable {
-    func openStream(url: URL, rangeHeader: String?) async throws -> (
-        statusCode: Int,
-        headers: [String: String],
-        chunks: AsyncThrowingStream<Data, Error>
-    )
-
     func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream
-}
-
-extension UpstreamStreamFetcher {
-    package func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
-        let opened = try await openStream(url: url, rangeHeader: rangeHeader)
-        return OpenedUpstreamStream(
-            statusCode: opened.statusCode,
-            headers: opened.headers,
-            finalURL: url,
-            requestHadRange: rangeHeader != nil,
-            chunks: opened.chunks
-        )
-    }
 }
 
 private final class UpstreamTaskContext: @unchecked Sendable {
@@ -614,15 +595,6 @@ package struct URLSessionUpstreamStreamFetcher: UpstreamStreamFetcher {
             lowWaterMarkBytes: lowWaterMarkBytes
         )
     }
-
-    package func openStream(url: URL, rangeHeader: String?) async throws -> (
-        statusCode: Int,
-        headers: [String: String],
-        chunks: AsyncThrowingStream<Data, Error>
-    ) {
-        let opened = try await openUpstream(url: url, rangeHeader: rangeHeader)
-        return (opened.statusCode, opened.headers, opened.chunks)
-    }
 }
 
 private final class ActiveStreamConnection: @unchecked Sendable {
@@ -735,10 +707,6 @@ private final class ConnectionRegistry: @unchecked Sendable {
 package actor StreamProxyServer {
     private static let maxRegisteredSources = 128
     private static let localCacheSliceBytes = 64 * 1024
-    private static let writeThroughBufferBytes = 256 * 1024
-    private static let earlyMetadataInitialThresholdBytes = 64 * 1024
-    private static let earlyMetadataStepBytes = 128 * 1024
-    private static let earlyMetadataMaxPrefixBytes = 1_572_864
 
     package nonisolated let port: UInt16
     private nonisolated let acceptQueue: DispatchQueue
@@ -768,8 +736,7 @@ package actor StreamProxyServer {
         fetcher: UpstreamStreamFetcher = URLSessionUpstreamStreamFetcher(),
         onAccountStreamStatusUpdate: (@Sendable (String, String, TransferStatus?) async -> Void)? = nil,
         onWriteThroughCompleted: (@Sendable (String, String, URL) async -> Void)? = nil,
-        urlRefresher: (@Sendable (String) async throws -> URL)? = nil,
-        urlRefresherWithFailedURL: (@Sendable (String, URL?) async throws -> URL)? = nil,
+        urlRefresher: (@Sendable (String, URL?) async throws -> URL)? = nil,
         onEdgeURLResolved: (@Sendable (String, URL) async -> Void)? = nil,
         onEarlyMetadata: (@Sendable (String, String, ParsedAudioMetadata) async -> Void)? = nil
     ) throws {
@@ -813,13 +780,7 @@ package actor StreamProxyServer {
         self.fetcher = fetcher
         self.onAccountStreamStatusUpdate = onAccountStreamStatusUpdate
         self.onWriteThroughCompleted = onWriteThroughCompleted
-        if let urlRefresherWithFailedURL {
-            self.urlRefresher = urlRefresherWithFailedURL
-        } else if let urlRefresher {
-            self.urlRefresher = { trackId, _ in try await urlRefresher(trackId) }
-        } else {
-            self.urlRefresher = nil
-        }
+        self.urlRefresher = urlRefresher
         self.onEdgeURLResolved = onEdgeURLResolved
         self.onEarlyMetadata = onEarlyMetadata
 

@@ -208,55 +208,6 @@ object AudioMetadataHelper {
         }
     }
 
-    fun compactHiResArtworkBytes(
-        rawBytes: ByteArray?,
-        maxDimensionPx: Int = MAX_HIRES_ARTWORK_DIMENSION_PX
-    ): ByteArray? {
-        if (rawBytes == null || rawBytes.isEmpty() || maxDimensionPx <= 0) return null
-        return try {
-            val boundsOpts = BitmapFactory.Options().apply {
-                inJustDecodeBounds = true
-            }
-            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
-            val outW = boundsOpts.outWidth
-            val outH = boundsOpts.outHeight
-            if (outW <= 0 || outH <= 0) {
-                return if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES) rawBytes else null
-            }
-            if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES && outW <= maxDimensionPx && outH <= maxDimensionPx) {
-                return rawBytes
-            }
-            val bitmap = decodeSampledBitmap(rawBytes, maxDimensionPx)
-                ?: return if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES) rawBytes else null
-            try {
-                if (bitmap.hasAlpha()) {
-                    val pngOut = ByteArrayOutputStream()
-                    if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, pngOut) &&
-                        pngOut.size() in 1..MAX_HIRES_ARTWORK_BYTES
-                    ) {
-                        return pngOut.toByteArray()
-                    }
-                }
-                val jpegOut = ByteArrayOutputStream()
-                if (bitmap.compress(Bitmap.CompressFormat.JPEG, 88, jpegOut) && jpegOut.size() > 0) {
-                    if (jpegOut.size() <= MAX_HIRES_ARTWORK_BYTES) {
-                        return jpegOut.toByteArray()
-                    }
-                    val smallerOut = ByteArrayOutputStream()
-                    if (bitmap.compress(Bitmap.CompressFormat.JPEG, 76, smallerOut) && smallerOut.size() > 0) {
-                        return smallerOut.toByteArray()
-                    }
-                    return jpegOut.toByteArray()
-                }
-                if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES) rawBytes else null
-            } finally {
-                bitmap.recycle()
-            }
-        } catch (_: Throwable) {
-            if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES) rawBytes else null
-        }
-    }
-
     private class MutableParsedAudio {
         var title: String? = null
         var artist: String? = null

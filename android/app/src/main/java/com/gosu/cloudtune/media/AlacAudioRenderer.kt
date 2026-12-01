@@ -719,7 +719,6 @@ class AlacDecoder(
         val half = if (denShift > 0) (1 shl (denShift - 1)) else 0
         when (numActive) {
             4 -> unpcOrder4(pc1, out, num, coefs, chanBits, denShift, half)
-            8 -> unpcOrder8(pc1, out, num, coefs, chanBits, denShift, half)
             else -> unpcGeneral(pc1, out, num, coefs, numActive, chanBits, denShift, half)
         }
     }
@@ -788,18 +787,6 @@ class AlacDecoder(
         coefs[1] = a1.toShort()
         coefs[2] = a2.toShort()
         coefs[3] = a3.toShort()
-    }
-
-    private fun unpcOrder8(
-        pc1: IntArray,
-        out: IntArray,
-        num: Int,
-        coefs: ShortArray,
-        chanBits: Int,
-        denShift: Int,
-        half: Int
-    ) {
-        unpcGeneral(pc1, out, num, coefs, 8, chanBits, denShift, half)
     }
 
     private fun unpcGeneral(

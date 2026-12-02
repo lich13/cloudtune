@@ -577,6 +577,16 @@ object RangeHeaderValidator {
         return ParsedContentRange(start, end, total)
     }
 
+    fun parseUnsatisfiableTotalLength(rawHeader: String?): Long? {
+        val raw = rawHeader?.trim() ?: return null
+        if (!raw.lowercase(Locale.US).startsWith("bytes ")) return null
+        val rest = raw.substring("bytes ".length).trim()
+        if (!rest.startsWith("*/")) return null
+        val totalPart = rest.substring(2).trim()
+        if (totalPart.isEmpty() || !totalPart.all { it.isDigit() }) return null
+        return totalPart.toLongOrNull()?.takeIf { it >= 0L }
+    }
+
     fun extractFullAssetLength(
         statusCode: Int,
         requestHadRange: Boolean,
@@ -605,7 +615,7 @@ object RangeHeaderValidator {
             if (statusCode == 206 && rawCr.isNotEmpty()) {
                 val cr = parseContentRange(rawCr)
                 if (cr == null || cr.start != 0L) {
-                    throw CloudTuneException("上游 206 Content-Range 起点与偏移 0 不匹配")
+                    throw CloudTuneException("上游 206 Content-Range 起点与偏移 0 不匹配", reasonCode = "BAD_CONTENT_RANGE")
                 }
             }
             return
@@ -615,7 +625,7 @@ object RangeHeaderValidator {
         }
         val cr = parseContentRange(contentRangeHeader)
         if (cr == null || cr.start != expectedStartOffset) {
-            throw CloudTuneException("上游 Content-Range 起点与续传偏移 $expectedStartOffset 不匹配")
+            throw CloudTuneException("上游 Content-Range 起点与续传偏移 $expectedStartOffset 不匹配", reasonCode = "BAD_CONTENT_RANGE")
         }
     }
 
@@ -625,21 +635,21 @@ object RangeHeaderValidator {
         contentRangeHeader: String?
     ): ParsedContentRange {
         if (suffixLength <= 0L) {
-            throw CloudTuneException("无效的后缀 Range 长度: $suffixLength")
+            throw CloudTuneException("无效的后缀 Range 长度: $suffixLength", reasonCode = "BAD_CONTENT_RANGE")
         }
         if (statusCode != 206) {
             throw CloudTuneException("后缀 Range 请求要求 HTTP 206，但上游返回 $statusCode", httpStatusCode = statusCode)
         }
         val cr = parseContentRange(contentRangeHeader)
-            ?: throw CloudTuneException("上游缺少有效的 Content-Range 响应头")
+            ?: throw CloudTuneException("上游缺少有效的 Content-Range 响应头", reasonCode = "BAD_CONTENT_RANGE")
         val total = cr.totalLength
-            ?: throw CloudTuneException("上游后缀 Range 响应缺少总字节长度")
+            ?: throw CloudTuneException("上游后缀 Range 响应缺少总字节长度", reasonCode = "BAD_CONTENT_RANGE")
         if (total <= 0L || cr.end != total - 1L) {
-            throw CloudTuneException("上游后缀 Content-Range 终点不匹配: $contentRangeHeader")
+            throw CloudTuneException("上游后缀 Content-Range 终点不匹配: $contentRangeHeader", reasonCode = "BAD_CONTENT_RANGE")
         }
         val expectedStart = if (total > suffixLength) total - suffixLength else 0L
         if (cr.start != expectedStart) {
-            throw CloudTuneException("上游后缀 Content-Range 起点与期望偏移 $expectedStart 不匹配")
+            throw CloudTuneException("上游后缀 Content-Range 起点与期望偏移 $expectedStart 不匹配", reasonCode = "BAD_CONTENT_RANGE")
         }
         return cr
     }
@@ -676,6 +686,12 @@ object RecoveryRetryPolicy {
     val URL_REFRESH_TRIGGER_STATUS_CODES: Set<Int> = setOf(401, 403, 404, 410, 502, 503, 504)
     val RETRYABLE_TRANSIENT_STATUS_CODES: Set<Int> = setOf(408, 429, 500, 502, 503, 504)
     val NON_RETRYABLE_TERMINAL_HTTP_STATUS_CODES: Set<Int> = setOf(400, 401, 403, 404, 410, 416)
+    val NON_RETRYABLE_TERMINAL_REASON_CODES: Set<String> = setOf(
+        "INVALID_MEDIA_URL",
+        "INVALID_HEADER",
+        "REDIRECT_BLOCKED",
+        "SERVER_CLOSED"
+    )
 
     fun shouldTriggerUrlRefresh(statusCode: Int): Boolean =
         statusCode in URL_REFRESH_TRIGGER_STATUS_CODES
@@ -683,15 +699,26 @@ object RecoveryRetryPolicy {
     fun isTerminalNonRetryableError(err: Throwable?): Boolean {
         var cur: Throwable? = err
         var depth = 0
+        val visited = ArrayList<Throwable>(8)
         while (cur != null && depth < 8) {
+            if (visited.any { it === cur }) break
+            visited.add(cur)
             if (cur is CloudTuneException) {
                 if (cur.isSessionExpired) return true
+                val rc = cur.reasonCode
+                if (rc != null && rc in NON_RETRYABLE_TERMINAL_REASON_CODES) return true
                 val code = cur.httpStatusCode
                 if (code != null && code in NON_RETRYABLE_TERMINAL_HTTP_STATUS_CODES) return true
             }
             if (cur is java.net.UnknownServiceException) return true
             if (cur is java.io.FileNotFoundException) return true
-            cur = cur.cause
+            if (cur is IllegalArgumentException) return true
+            if (cur is SecurityException) return true
+            if (cur is UnsupportedOperationException) return true
+            if (cur is java.net.URISyntaxException) return true
+            val next = cur.cause
+            if (next === cur) break
+            cur = next
             depth += 1
         }
         return false

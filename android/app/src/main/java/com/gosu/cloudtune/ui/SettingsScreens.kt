@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
@@ -36,6 +37,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -638,6 +640,14 @@ internal fun DiagnosticLogDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        val listState = rememberLazyListState()
+        val latestEntryId = entries.lastOrNull()?.id
+        LaunchedEffect(latestEntryId, entries.size) {
+            if (entries.isNotEmpty()) {
+                listState.scrollToItem(entries.lastIndex)
+            }
+            copiedNotice = false
+        }
         Surface(
             modifier = Modifier
                 .fillMaxWidth(0.94f)
@@ -711,6 +721,7 @@ internal fun DiagnosticLogDialog(
                         }
                     } else {
                         LazyColumn(
+                            state = listState,
                             modifier = Modifier.fillMaxWidth(),
                             contentPadding = PaddingValues(10.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)

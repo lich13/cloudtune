@@ -10,6 +10,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import kotlin.math.exp
@@ -201,6 +202,7 @@ class MediaCacheSession(
         metadataFile = File(sessionDir, "session.json")
 
         var hadConflictingSavedSize = false
+        var hadWeakEtagDiscard = false
         if (metadataFile.isFile) {
             runCatching {
                 val obj = JSONObject(metadataFile.readText(Charsets.UTF_8))
@@ -224,13 +226,16 @@ class MediaCacheSession(
                         hadConflictingSavedSize = true
                     } else {
                         if (savedTotal != null) totalSize = savedTotal
-                        if (obj.has("supportsRange") && !obj.isNull("supportsRange")) {
-                            supportsRange = obj.optBoolean("supportsRange")
-                        }
                         val etag = Cloud189Protocol.optNonBlank(obj, "etag")
                         val lastMod = Cloud189Protocol.optNonBlank(obj, "lastModified")
                         if (etag != null || lastMod != null) {
                             validator = AssetVersionValidator(etag, lastMod)
+                        }
+                        val isWeakEtag = AssetVersionValidator.isWeakEtag(etag)
+                        if (isWeakEtag) {
+                            supportsRange = false
+                        } else if (obj.has("supportsRange") && !obj.isNull("supportsRange")) {
+                            supportsRange = obj.optBoolean("supportsRange")
                         }
                         isOversizedBlockPool = shouldUseOversizedBlockPool(
                             fileName,
@@ -238,18 +243,28 @@ class MediaCacheSession(
                             cacheLimitBytes
                         )
                         countsTowardQuota = !isOversizedBlockPool
-                        intervals = parsedSpans
+                        val isCompletePersisted = !isOversizedBlockPool &&
+                            savedTotal != null &&
+                            parsedSpans.isComplete(savedTotal) &&
+                            payloadFile.isFile &&
+                            payloadFile.length() >= savedTotal
+                        if (isWeakEtag && !isCompletePersisted) {
+                            hadWeakEtagDiscard = true
+                            intervals = DisjointByteIntervals()
+                        } else {
+                            intervals = parsedSpans
+                        }
                     }
                 }
             }
         }
 
-        if (hadConflictingSavedSize) {
+        if (hadConflictingSavedSize || hadWeakEtagDiscard) {
             metadataFile.delete()
             removeOversizedBlockFiles(sessionDir)
             payloadFile.delete()
         }
-        if (countsTowardQuota != initialCounts || (hadConflictingSavedSize && countsTowardQuota)) {
+        if (countsTowardQuota != initialCounts || ((hadConflictingSavedSize || hadWeakEtagDiscard) && countsTowardQuota)) {
             val syncSeq = nextTransitionSeq()
             activityTransitionSeq = syncSeq
             cacheManager.syncSessionQuotaReset(trackId, countsTowardQuota, cacheLimitBytes, syncSeq, sessionId = sessionId)
@@ -1264,7 +1279,7 @@ class MediaCacheSession(
     }
 
     private fun blockFile(index: Long): File =
-        File(sessionDir, String.format("block-%06d.bin", index))
+        File(sessionDir, String.format(Locale.US, "block-%06d.bin", index))
 
     private fun isDiskFullError(err: Throwable): Boolean {
         var cur: Throwable? = err
@@ -2248,7 +2263,7 @@ class MediaCacheSession(
 
     fun applyUpstreamMetadata(
         newTotal: Long?,
-        newSupportsRange: Boolean,
+        newSupportsRange: Boolean?,
         incomingValidator: AssetVersionValidator?,
         forceDisableRange: Boolean = false,
         requireConfirmedSameVersion: Boolean = false
@@ -2303,9 +2318,9 @@ class MediaCacheSession(
                     pendingWindowSlices.clear()
                     lastScheduledWindowCursor = -1L
                     lastScheduledWindowEnd = 0L
-                } else if (newSupportsRange) {
+                } else if (newSupportsRange == true) {
                     supportsRange = true
-                } else if (supportsRange == null) {
+                } else if (newSupportsRange == false && supportsRange == null) {
                     supportsRange = false
                 }
                 if (incomingValidator != null) {
@@ -2323,6 +2338,7 @@ class MediaCacheSession(
         }
 
         var didSyncQuota = false
+        var didVersionReset = false
         var syncedCountsTowardQuota = true
         var syncTransitionSeq = 0L
         var cancelledSeqGraceJob: Job? = null
@@ -2368,9 +2384,9 @@ class MediaCacheSession(
                     pendingWindowSlices.clear()
                     lastScheduledWindowCursor = -1L
                     lastScheduledWindowEnd = 0L
-                } else if (newSupportsRange) {
+                } else if (newSupportsRange == true) {
                     supportsRange = true
-                } else if (supportsRange == null) {
+                } else if (newSupportsRange == false && supportsRange == null) {
                     supportsRange = false
                 }
                 if (resetStorage) {
@@ -2413,6 +2429,7 @@ class MediaCacheSession(
                     waitersToWake.addAll(coroutineWaiters.values)
                     coroutineWaiters.clear()
                     if (resetStorage) {
+                        didVersionReset = true
                         didAttemptInitialHeaderPass = false
                         nextEarlyMetadataThreshold = EARLY_METADATA_INITIAL_BYTES
                         lastEmittedMeta = null
@@ -2448,12 +2465,12 @@ class MediaCacheSession(
             if (oldCh != null || oldRaf != null) {
                 runCatching { oldCh?.close() }
                 runCatching { oldRaf?.close() }
-                payloadFile.delete()
+                runCatching { payloadFile.delete() }
             }
             if (shouldDeleteBlocksAndMeta) {
-                closeAllOversizedBlockChannels()
-                removeOversizedBlockFiles(sessionDir)
-                metadataFile.delete()
+                runCatching { closeAllOversizedBlockChannels() }
+                runCatching { removeOversizedBlockFiles(sessionDir) }
+                runCatching { metadataFile.delete() }
             }
             if (shouldTruncate) {
                 val ch = synchronized(lock) { payloadChannel }
@@ -2461,14 +2478,23 @@ class MediaCacheSession(
             }
         } finally {
             wl.unlock()
+            for (w in waitersToWake) {
+                w.cont.resume(Unit)
+            }
         }
 
         cancelledSeqGraceJob?.cancel()
-        for (w in waitersToWake) {
-            w.cont.resume(Unit)
-        }
         if (didSyncQuota) {
             cacheManager.syncSessionQuotaReset(trackId, syncedCountsTowardQuota, cacheLimitBytes, syncTransitionSeq, sessionId = sessionId)
+        }
+        if (didVersionReset) {
+            CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "cache",
+                op = "version_reset",
+                reasonCode = "VERSION_RESET",
+                fileExt = CloudTuneDiagLog.safeFileExt(fileName)
+            )
         }
         return updatedEpoch
     }
@@ -2529,6 +2555,7 @@ class MediaCacheSession(
         val known = synchronized(lock) { totalSize != null && supportsRange != null }
         if (known) return
 
+        val probeStartNs = System.nanoTime()
         val deadlineMs = System.currentTimeMillis() + RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
         var attempt = 0
         while (true) {
@@ -2547,7 +2574,7 @@ class MediaCacheSession(
                     if (opened.statusCode == 206) {
                         val cr = RangeHeaderValidator.parseContentRange(opened.headers["content-range"])
                         if (cr == null || cr.start != 0L) {
-                            throw CloudTuneException("上游 206 Content-Range 响应无效")
+                            throw CloudTuneException("上游 206 Content-Range 响应无效", reasonCode = "BAD_CONTENT_RANGE")
                         }
                         val probeEpoch = applyUpstreamMetadata(
                             newTotal = cr.totalLength ?: opened.totalSize,
@@ -2604,11 +2631,16 @@ class MediaCacheSession(
             } catch (err: Throwable) {
                 heldPermit?.let { limiter.release(it); heldPermit = null }
                 if (RecoveryRetryPolicy.isTerminalNonRetryableError(err)) {
+                    val durMs = ((System.nanoTime() - probeStartNs) / 1_000_000L).coerceAtLeast(0L)
                     CloudTuneDiagLog.record(
                         level = CloudTuneDiagLog.Level.WARN,
                         stage = "cache",
+                        op = "probe",
                         httpStatus = CloudTuneDiagLog.extractHttpStatus(err),
                         reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
+                        exc = CloudTuneDiagLog.describeExceptionChain(err),
+                        durMs = durMs,
+                        attempt = attempt + 1,
                         fileExt = CloudTuneDiagLog.safeFileExt(fileName)
                     )
                     throw err
@@ -2631,6 +2663,18 @@ class MediaCacheSession(
                     delay(waitMs)
                     continue
                 }
+                val durMs = ((System.nanoTime() - probeStartNs) / 1_000_000L).coerceAtLeast(0L)
+                CloudTuneDiagLog.record(
+                    level = CloudTuneDiagLog.Level.WARN,
+                    stage = "cache",
+                    op = "probe",
+                    httpStatus = CloudTuneDiagLog.extractHttpStatus(err),
+                    reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
+                    exc = CloudTuneDiagLog.describeExceptionChain(err),
+                    durMs = durMs,
+                    attempt = attempt,
+                    fileExt = CloudTuneDiagLog.safeFileExt(fileName)
+                )
                 throw err
             } finally {
                 heldPermit?.let { limiter.release(it) }
@@ -2646,6 +2690,7 @@ class MediaCacheSession(
         priority: TransferPriority = TransferPriority.ACTIVE_STREAM_WINDOW,
         parallelThreads: Int
     ): File {
+        val cacheStartNs = System.nanoTime()
         synchronized(lock) {
             if (isPromoted) return promotedFile ?: cacheDestination
             cacheThreads = maxOf(cacheThreads, parallelThreads.coerceIn(1, AccountSettings.MAX_DOWNLOAD_THREADS))
@@ -2691,6 +2736,15 @@ class MediaCacheSession(
                 }
                 delay(25L)
             }
+            val durMs = ((System.nanoTime() - cacheStartNs) / 1_000_000L).coerceAtLeast(0L)
+            CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "cache",
+                op = "promote_fail",
+                reasonCode = "PROMOTE_TIMEOUT",
+                durMs = durMs,
+                fileExt = CloudTuneDiagLog.safeFileExt(fileName)
+            )
             throw IOException("等待共享缓存晋升超时")
         } catch (ce: CancellationException) {
             cancelled = true
@@ -3212,6 +3266,7 @@ class MediaCacheSession(
         ownerKeyOverride: String? = null
     ): Boolean {
         val buf = ByteArray(131_072)
+        val sliceStartNs = System.nanoTime()
         val sliceDeadlineMs = System.currentTimeMillis() + RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
         var sliceFailed = false
         var hitTerminalError = false
@@ -3291,12 +3346,56 @@ class MediaCacheSession(
                                 return@useWithCancelAbort false
                             }
 
+                            val rawContentRange = Cloud189Protocol.headerValue(opened.headers, "content-range")
+                            if (opened.statusCode == 416) {
+                                val completeLen = RangeHeaderValidator.parseUnsatisfiableTotalLength(rawContentRange)
+                                if (completeLen != null && cursor >= completeLen) {
+                                    if (completeLen > 0L) {
+                                        val alreadyAtSameSizeNoValidator = opened.validator == null && synchronized(lock) {
+                                            totalSize == completeLen
+                                        }
+                                        if (alreadyAtSameSizeNoValidator) {
+                                            val waitersToWake = ArrayList<CoroutineWaiter>()
+                                            synchronized(lock) {
+                                                val iter = coroutineWaiters.entries.iterator()
+                                                while (iter.hasNext()) {
+                                                    val entry = iter.next()
+                                                    if (entry.value.offset >= completeLen) {
+                                                        waitersToWake.add(entry.value)
+                                                        iter.remove()
+                                                    }
+                                                }
+                                                lock.notifyAll()
+                                            }
+                                            for (w in waitersToWake) {
+                                                w.cont.resume(Unit)
+                                            }
+                                        } else {
+                                            applyUpstreamMetadata(
+                                                newTotal = completeLen,
+                                                newSupportsRange = null,
+                                                incomingValidator = opened.validator
+                                            )
+                                        }
+                                        return@useWithCancelAbort true
+                                    } else {
+                                        val epochIfUnknown = synchronized(lock) {
+                                            if (totalSize == null) storageEpoch else null
+                                        }
+                                        if (epochIfUnknown != null) {
+                                            finalizeUnknownLengthStreamAtEof(0L, epochIfUnknown)
+                                            return@useWithCancelAbort true
+                                        }
+                                    }
+                                }
+                            }
+
                             RangeHeaderValidator.validateResumeResponse(
                                 expectedStartOffset = cursor,
                                 statusCode = opened.statusCode,
-                                contentRangeHeader = opened.headers["content-range"]
+                                contentRangeHeader = rawContentRange
                             )
-                            val cr = RangeHeaderValidator.parseContentRange(opened.headers["content-range"])
+                            val cr = RangeHeaderValidator.parseContentRange(rawContentRange)
                             val streamEpoch = applyUpstreamMetadata(
                                 newTotal = cr?.totalLength ?: opened.totalSize,
                                 newSupportsRange = true,
@@ -3357,6 +3456,17 @@ class MediaCacheSession(
                 } catch (stale: StaleStorageEpochException) {
                     epochResetCount += 1
                     if (epochResetCount > 4) {
+                        val durMs = ((System.nanoTime() - sliceStartNs) / 1_000_000L).coerceAtLeast(0L)
+                        CloudTuneDiagLog.record(
+                            level = CloudTuneDiagLog.Level.WARN,
+                            stage = "cache",
+                            op = "slice_read",
+                            reasonCode = "STALE_EPOCH",
+                            exc = CloudTuneDiagLog.describeExceptionChain(stale),
+                            durMs = durMs,
+                            attempt = epochResetCount,
+                            fileExt = CloudTuneDiagLog.safeFileExt(fileName)
+                        )
                         sliceFailed = true
                         synchronized(lock) {
                             recordScopedWorkerErrorLocked(stale, slice, storageEpoch)
@@ -3374,14 +3484,19 @@ class MediaCacheSession(
                         sliceFailed = true
                         if (isTerminal) {
                             hitTerminalError = true
-                            CloudTuneDiagLog.record(
-                                level = CloudTuneDiagLog.Level.WARN,
-                                stage = "cache",
-                                httpStatus = CloudTuneDiagLog.extractHttpStatus(err),
-                                reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
-                                fileExt = CloudTuneDiagLog.safeFileExt(fileName)
-                            )
                         }
+                        val durMs = ((System.nanoTime() - sliceStartNs) / 1_000_000L).coerceAtLeast(0L)
+                        CloudTuneDiagLog.record(
+                            level = CloudTuneDiagLog.Level.WARN,
+                            stage = "cache",
+                            op = "slice_read",
+                            httpStatus = CloudTuneDiagLog.extractHttpStatus(err),
+                            reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
+                            exc = CloudTuneDiagLog.describeExceptionChain(err),
+                            durMs = durMs,
+                            attempt = attempt,
+                            fileExt = CloudTuneDiagLog.safeFileExt(fileName)
+                        )
                         synchronized(lock) {
                             if (isTerminal) {
                                 pendingWindowSlices.clear()
@@ -3542,6 +3657,7 @@ class MediaCacheSession(
 
     private suspend fun runSequentialFallback(fallbackToken: Long) {
         val buf = ByteArray(65_536)
+        val fallbackStartNs = System.nanoTime()
         val deadlineMs = System.currentTimeMillis() + RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
         var attempt = 0
         try {
@@ -3636,7 +3752,17 @@ class MediaCacheSession(
                     throw CloudTuneException("顺序回退流失败 (HTTP $statusCodeToFail)", httpStatusCode = statusCodeToFail)
                 } catch (ce: CancellationException) {
                     throw ce
-                } catch (_: StaleStorageEpochException) {
+                } catch (stale: StaleStorageEpochException) {
+                    val durMs = ((System.nanoTime() - fallbackStartNs) / 1_000_000L).coerceAtLeast(0L)
+                    CloudTuneDiagLog.record(
+                        level = CloudTuneDiagLog.Level.WARN,
+                        stage = "cache",
+                        op = "slice_read",
+                        reasonCode = "STALE_EPOCH",
+                        exc = CloudTuneDiagLog.describeExceptionChain(stale),
+                        durMs = durMs,
+                        fileExt = CloudTuneDiagLog.safeFileExt(fileName)
+                    )
                     return
                 } catch (t: Throwable) {
                     heldPermit?.let { limiter.release(it); heldPermit = null }
@@ -3659,15 +3785,18 @@ class MediaCacheSession(
                         delay(waitMs)
                         continue
                     }
-                    if (isTerminal) {
-                        CloudTuneDiagLog.record(
-                            level = CloudTuneDiagLog.Level.WARN,
-                            stage = "cache",
-                            httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
-                            reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
-                            fileExt = CloudTuneDiagLog.safeFileExt(fileName)
-                        )
-                    }
+                    val durMs = ((System.nanoTime() - fallbackStartNs) / 1_000_000L).coerceAtLeast(0L)
+                    CloudTuneDiagLog.record(
+                        level = CloudTuneDiagLog.Level.WARN,
+                        stage = "cache",
+                        op = "slice_read",
+                        httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
+                        reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                        exc = CloudTuneDiagLog.describeExceptionChain(t),
+                        durMs = durMs,
+                        attempt = attempt,
+                        fileExt = CloudTuneDiagLog.safeFileExt(fileName)
+                    )
                     synchronized(lock) {
                         recordScopedWorkerErrorLocked(t, null, storageEpoch)
                         lock.notifyAll()
@@ -3980,7 +4109,9 @@ class MediaCacheSession(
             for (child in children) {
                 val name = child.name
                 if ((name.startsWith("block-") && name.endsWith(".bin")) || name.endsWith(".tmp")) {
-                    child.deleteRecursively()
+                    runCatching {
+                        if (child.isDirectory) child.deleteRecursively() else child.delete()
+                    }
                 }
             }
         }

@@ -68,9 +68,39 @@ class OkHttpCloudTransport(
     private val cookieLock = Any()
     private var cookieManager = CookieManager(null, CookiePolicy.ACCEPT_ALL)
 
-    internal fun cookieHeaderFor(uri: URI): String = synchronized(cookieLock) {
-        cookieManager.cookieStore.get(uri)
-            .joinToString("; ") { "${it.name}=${it.value}" }
+    private fun isValidCookiePair(name: String, value: String): Boolean {
+        return Cloud189Protocol.isValidOkHttpHeaderName(name) &&
+            !name.contains('=') &&
+            !name.contains(';') &&
+            Cloud189Protocol.isValidOkHttpHeaderValue(value) &&
+            !value.contains(';')
+    }
+
+    internal fun cookieHeaderFor(uri: URI): String {
+        var skippedInvalid = false
+        val header = synchronized(cookieLock) {
+            val cookies = cookieManager.cookieStore.get(uri)
+            val validPairs = ArrayList<String>(cookies.size)
+            for (cookie in cookies) {
+                val name = cookie.name.orEmpty()
+                val value = cookie.value.orEmpty()
+                if (isValidCookiePair(name, value)) {
+                    validPairs.add("$name=$value")
+                } else {
+                    skippedInvalid = true
+                }
+            }
+            validPairs.joinToString("; ")
+        }
+        if (skippedInvalid) {
+            CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "api",
+                op = "cookie_sanitize",
+                urlForHost = uri.toString()
+            )
+        }
+        return header
     }
 
     override suspend fun send(
@@ -90,9 +120,12 @@ class OkHttpCloudTransport(
         ) { abortedFlag ->
             withContext(Dispatchers.IO) {
                 val initialHttpUrl = url.toHttpUrlOrNull()
-                val initialUri = initialHttpUrl?.toUri() ?: URI(url)
-                var currentHttpUrl: HttpUrl? = initialHttpUrl
-                var currentUrl = url
+                    ?: throw CloudTuneException("无效的请求地址", reasonCode = "INVALID_MEDIA_URL")
+                val initialUri = runCatching { initialHttpUrl.toUri() }.getOrElse { err ->
+                    throw CloudTuneException("无效的请求地址", reasonCode = "INVALID_MEDIA_URL", cause = err)
+                }
+                var currentHttpUrl: HttpUrl = initialHttpUrl
+                var currentUri: URI = initialUri
                 var currentMethod = method
                 var currentHeaders = headers.toMap()
                 var currentBody = formBody
@@ -100,15 +133,12 @@ class OkHttpCloudTransport(
 
                 while (redirects < 6) {
                     ensureActive()
-                    val uri = currentHttpUrl?.toUri() ?: URI(currentUrl)
+                    val uri = currentUri
                     val allowCookies = Cloud189Protocol.isSameOrigin(initialUri, uri) ||
                         Cloud189Protocol.isTrustedTianyiOrigin(uri)
 
                     val reqBuilder = Request.Builder()
-                        .apply {
-                            val hUrl = currentHttpUrl
-                            if (hUrl != null) url(hUrl) else url(currentUrl)
-                        }
+                        .url(currentHttpUrl)
                         .header("User-Agent", Cloud189Constants.DESKTOP_BROWSER_USER_AGENT)
 
                     if (allowCookies) {
@@ -118,6 +148,9 @@ class OkHttpCloudTransport(
                         }
                     }
                     for ((k, v) in currentHeaders) {
+                        if (!Cloud189Protocol.isValidOkHttpHeaderName(k) || !Cloud189Protocol.isValidOkHttpHeaderValue(v)) {
+                            throw CloudTuneException("请求头格式无效", reasonCode = "INVALID_HEADER")
+                        }
                         reqBuilder.header(k, v)
                     }
 
@@ -163,28 +196,28 @@ class OkHttpCloudTransport(
                             }
 
                             if (status in REDIRECT_STATUS_CODES) {
-                                val location = response.header("Location")
+                                val location = response.header("Location")?.trim()
                                 if (!location.isNullOrBlank()) {
                                     val resolvedHttpUrl = response.request.url.resolve(location)
-                                    val nextUri = runCatching { uri.resolve(location) }.getOrNull()
-                                        ?: runCatching { resolvedHttpUrl?.toUri() }.getOrNull()
-                                        ?: throw CloudTuneException("重定向地址无效")
-                                    val nextHttpUrl = resolvedHttpUrl ?: nextUri.toString().toHttpUrlOrNull()
+                                        ?: throw CloudTuneException("无效的请求地址", reasonCode = "INVALID_MEDIA_URL")
+                                    val nextUri = runCatching { resolvedHttpUrl.toUri() }.getOrElse { err ->
+                                        throw CloudTuneException("无效的请求地址", reasonCode = "INVALID_MEDIA_URL", cause = err)
+                                    }
                                     val sameOrigin = Cloud189Protocol.isSameOrigin(initialUri, nextUri) &&
                                         Cloud189Protocol.isSameOrigin(uri, nextUri)
                                     if (!sameOrigin) {
                                         if (!Cloud189Protocol.isTrustedTianyiOrigin(nextUri)) {
-                                            throw CloudTuneException("拒绝向非受信域名重定向鉴权请求")
+                                            throw CloudTuneException("拒绝向非受信域名重定向鉴权请求", reasonCode = "REDIRECT_BLOCKED")
                                         }
                                         if ((status == 307 || status == 308) && currentBody != null) {
-                                            throw CloudTuneException("拒绝跨源重定向转发鉴权表单请求")
+                                            throw CloudTuneException("拒绝跨源重定向转发鉴权表单请求", reasonCode = "REDIRECT_BLOCKED")
                                         }
                                         currentHeaders = currentHeaders.filterKeys {
                                             it.lowercase(Locale.US) !in SENSITIVE_REDIRECT_HEADERS
                                         }
                                     }
-                                    currentHttpUrl = nextHttpUrl
-                                    currentUrl = nextHttpUrl?.toString() ?: nextUri.toString()
+                                    currentHttpUrl = resolvedHttpUrl
+                                    currentUri = nextUri
                                     if (status == 301 || status == 302 || status == 303) {
                                         currentMethod = "GET"
                                         currentBody = null
@@ -236,7 +269,7 @@ class OkHttpCloudTransport(
                         CloudTuneHttp.unregisterActiveCall(call)
                     }
                 }
-                throw CloudTuneException("请求重定向次数过多")
+                throw CloudTuneException("请求重定向次数过多", reasonCode = "TOO_MANY_REDIRECTS")
             }
         }
     }
@@ -259,22 +292,41 @@ class OkHttpCloudTransport(
                 runCatching { add(URI(Cloud189Constants.WEB_URL)) }
             }
         }
+        var skippedInvalid = false
         synchronized(cookieLock) {
             for (part in cookieHeader.split(";")) {
                 val eq = part.indexOf('=')
                 if (eq <= 0) continue
-                val name = part.substring(0, eq).trim()
-                val value = part.substring(eq + 1).trim()
+                val name = part.substring(0, eq).trim { it == ' ' || it == '\t' }
+                val value = part.substring(eq + 1).trim { it == ' ' || it == '\t' }
                 if (name.isEmpty()) continue
+                if (!isValidCookiePair(name, value)) {
+                    skippedInvalid = true
+                    continue
+                }
                 for (target in targetUris) {
                     val targetHost = target.host ?: continue
-                    val cookie = HttpCookie(name, value).apply {
-                        domain = targetHost
-                        path = "/"
+                    val added = runCatching {
+                        val cookie = HttpCookie(name, value).apply {
+                            domain = targetHost
+                            path = "/"
+                        }
+                        cookieManager.cookieStore.add(target, cookie)
+                        true
+                    }.getOrDefault(false)
+                    if (!added) {
+                        skippedInvalid = true
                     }
-                    runCatching { cookieManager.cookieStore.add(target, cookie) }
                 }
             }
+        }
+        if (skippedInvalid) {
+            CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "api",
+                op = "cookie_sanitize",
+                urlForHost = domainUrl
+            )
         }
     }
 
@@ -311,6 +363,9 @@ class Cloud189Client(
     private val nowEpochMillis: () -> Long = { System.currentTimeMillis() },
     @Volatile var onCredentialRefreshed: (suspend (PersistedRefreshCredential, Int) -> Unit)? = null
 ) {
+    @Volatile
+    internal var signatureComputer: (String, String, String, String, String) -> Pair<String, String> =
+        Cloud189Protocol::computeSignature
     private data class PendingQrLogin(
         val lt: String,
         val paramId: String,
@@ -926,7 +981,7 @@ class Cloud189Client(
 
     fun recordResolvedEdgeUrl(fileId: String, finalUrl: String) {
         val normalized = Cloud189Protocol.normalizeMediaStreamUrl(finalUrl)
-        if (normalized.isEmpty()) return
+        if (normalized.isEmpty() || normalized.toHttpUrlOrNull() == null) return
         synchronized(sessionLock) {
             if (activeSession == null) return
             val key = ResolvedLinkKey(authCycleId = authCycleId, fileId = fileId)
@@ -969,6 +1024,7 @@ class Cloud189Client(
 
         if (shouldLaunch) {
             val launchedJob = singleFlightScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                val resolveStartNs = System.nanoTime()
                 try {
                     // Callers (CloudTuneViewModel / MediaCacheSession / TransferEngine) manage unified recovery deadlines;
                     // avoid layered retry multiplication on getFileDownloadUrl.action.
@@ -978,15 +1034,18 @@ class Cloud189Client(
                         maxTransientRetries = 0
                     )
                     val raw = Cloud189Protocol.optNonBlank(json, "fileDownloadUrl")
-                        ?: throw CloudTuneException("没有获取到文件下载地址")
+                        ?: throw CloudTuneException("没有获取到文件下载地址", reasonCode = "EMPTY_DOWNLOAD_URL")
                     val normalized = Cloud189Protocol.normalizeMediaStreamUrl(raw)
+                    if (normalized.toHttpUrlOrNull() == null) {
+                        throw CloudTuneException("获取到无效的文件下载地址", reasonCode = "INVALID_MEDIA_URL")
+                    }
                     synchronized(sessionLock) {
                         val isOwner = (inFlightLinkResolutions[key] === entry)
                         if (isOwner) {
                             inFlightLinkResolutions.remove(key)
                         }
                         if (authCycleId != key.authCycleId || activeSession == null) {
-                            throw CloudTuneException("登录会话已变更，请重试")
+                            throw CloudTuneException("登录会话已变更，请重试", reasonCode = "SESSION_CHANGED")
                         }
                         if (isOwner) {
                             val now = nowEpochMillis()
@@ -1007,6 +1066,19 @@ class Cloud189Client(
                             inFlightLinkResolutions.remove(key)
                         }
                     }
+                    if (t !is CancellationException) {
+                        val durMs = ((System.nanoTime() - resolveStartNs) / 1_000_000L).coerceAtLeast(0L)
+                        CloudTuneDiagLog.record(
+                            level = CloudTuneDiagLog.Level.WARN,
+                            stage = "api",
+                            op = "url_resolve",
+                            urlForHost = Cloud189Constants.API_URL,
+                            httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
+                            reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                            exc = CloudTuneDiagLog.describeExceptionChain(t),
+                            durMs = durMs
+                        )
+                    }
                     entry.deferred.completeExceptionally(t)
                 }
             }
@@ -1026,7 +1098,7 @@ class Cloud189Client(
             val resolved = entry.deferred.await()
             synchronized(sessionLock) {
                 if (authCycleId != key.authCycleId || activeSession == null) {
-                    throw CloudTuneException("登录会话已变更，请重试")
+                    throw CloudTuneException("登录会话已变更，请重试", reasonCode = "SESSION_CHANGED")
                 }
             }
             resolved
@@ -1312,8 +1384,13 @@ class Cloud189Client(
         if (resp.statusCode !in 200..299) {
             throw CloudTuneException("刷新登录态失败 (HTTP ${resp.statusCode})", httpStatusCode = resp.statusCode)
         }
-        val json = runCatching { JSONObject(resp.text) }.getOrElse {
-            throw CloudTuneException("刷新登录态失败 (HTTP ${resp.statusCode})")
+        val json = runCatching { JSONObject(resp.text) }.getOrElse { err ->
+            throw CloudTuneException(
+                "刷新登录态失败 (HTTP ${resp.statusCode})",
+                httpStatusCode = resp.statusCode.takeIf { it !in 200..299 },
+                reasonCode = "INVALID_API_JSON",
+                cause = err
+            )
         }
         val accessToken = Cloud189Protocol.optNonBlank(json, "accessToken")
             ?: throw CloudTuneException("刷新登录态失败，未拿到 accessToken")
@@ -1330,25 +1407,61 @@ class Cloud189Client(
         val fullQuery = buildQuery(clientSuffix() + query)
         val fullUrl = "${Cloud189Constants.API_URL}$path?$fullQuery"
         val dateHeader = Cloud189Protocol.formatHttpDate()
-        val (_, signature) = Cloud189Protocol.computeSignature(
-            sessionKey = sessionKey,
-            sessionSecret = sessionSecret,
-            method = "GET",
-            urlString = fullUrl,
-            dateHeader = dateHeader
-        )
-        return transport.send(
-            url = fullUrl,
-            method = "GET",
-            headers = mapOf(
-                "Accept" to "application/json;charset=UTF-8",
-                "Referer" to Cloud189Constants.REFERER,
-                "Date" to dateHeader,
-                "SessionKey" to sessionKey,
-                "X-Request-ID" to UUID.randomUUID().toString(),
-                "Signature" to signature
+        val signStartNs = System.nanoTime()
+        val (_, signature) = try {
+            signatureComputer(
+                sessionKey,
+                sessionSecret,
+                "GET",
+                fullUrl,
+                dateHeader
             )
-        )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val durMs = ((System.nanoTime() - signStartNs) / 1_000_000L).coerceAtLeast(0L)
+            CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "api",
+                op = "api_sign",
+                urlForHost = Cloud189Constants.API_URL,
+                httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
+                reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                exc = CloudTuneDiagLog.describeExceptionChain(t),
+                durMs = durMs
+            )
+            throw t
+        }
+        val sendStartNs = System.nanoTime()
+        return try {
+            transport.send(
+                url = fullUrl,
+                method = "GET",
+                headers = mapOf(
+                    "Accept" to "application/json;charset=UTF-8",
+                    "Referer" to Cloud189Constants.REFERER,
+                    "Date" to dateHeader,
+                    "SessionKey" to sessionKey,
+                    "X-Request-ID" to UUID.randomUUID().toString(),
+                    "Signature" to signature
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val durMs = ((System.nanoTime() - sendStartNs) / 1_000_000L).coerceAtLeast(0L)
+            CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "api",
+                op = "http_send",
+                urlForHost = Cloud189Constants.API_URL,
+                httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
+                reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                exc = CloudTuneDiagLog.describeExceptionChain(t),
+                durMs = durMs
+            )
+            throw t
+        }
     }
 
     private suspend fun renewSessionSingleFlight(
@@ -1537,7 +1650,7 @@ class Cloud189Client(
         while (true) {
             currentCoroutineContext().ensureActive()
             val (session, requestEpoch, requestAuthCycle) = synchronized(sessionLock) {
-                val active = activeSession ?: throw CloudTuneException("请先登录天翼云盘")
+                val active = activeSession ?: throw CloudTuneException("请先登录天翼云盘", reasonCode = "NO_SESSION")
                 Triple(active, sessionEpoch, authCycleId)
             }
             val resp = try {
@@ -1609,8 +1722,13 @@ class Cloud189Client(
             if (resp.statusCode !in 200..299) {
                 throw CloudTuneException("读取天翼云盘接口失败 (HTTP ${resp.statusCode})", httpStatusCode = resp.statusCode)
             }
-            return runCatching { JSONObject(body) }.getOrElse {
-                throw CloudTuneException("读取天翼云盘接口失败 (HTTP ${resp.statusCode})")
+            return runCatching { JSONObject(body) }.getOrElse { err ->
+                throw CloudTuneException(
+                    "读取天翼云盘接口失败 (HTTP ${resp.statusCode})",
+                    httpStatusCode = resp.statusCode.takeIf { it !in 200..299 },
+                    reasonCode = "INVALID_API_JSON",
+                    cause = err
+                )
             }
         }
     }

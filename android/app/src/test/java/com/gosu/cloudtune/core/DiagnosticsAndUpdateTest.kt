@@ -126,10 +126,11 @@ class DiagnosticsAndUpdateTest {
             assertFalse("Sanitized diagnostics MUST NEVER contain '$secret'", export.contains(secret))
         }
 
-        // 2) Concurrent writers & ring buffer cap (MAX_ENTRIES = 200)
+        // 2) Concurrent writers & ring buffer cap (MAX_ENTRIES = 400)
+        assertEquals(400, CloudTuneDiagLog.MAX_ENTRIES)
         CloudTuneDiagLog.clear()
         val threads = 6
-        val perThread = 60 // 360 total > 200 cap
+        val perThread = 80 // 480 total > 400 cap
         val pool = Executors.newFixedThreadPool(threads)
         val latch = CountDownLatch(threads)
         try {
@@ -363,5 +364,263 @@ class DiagnosticsAndUpdateTest {
             assertTrue("Expected Failed on 403, got $rateLimited", rateLimited is UpdateCheckState.Failed)
             assertEquals("HTTP_403", (rateLimited as UpdateCheckState.Failed).reasonCode)
         }
+    }
+
+    private class PrivateSecretTrackNameException(msg: String) : RuntimeException(msg)
+    private class PrivateSecretError(msg: String) : Error(msg)
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    @Test
+    fun verifyStructuredDiagnosticsClassificationExceptionChainAndAdversarialRedaction() {
+        CloudTuneDiagLog.clear()
+
+        // 1) Wrapper penetration: DataSourceException / PlaybackException / UnexpectedLoaderException
+        // (HttpDataSourceException with real android.net.Uri is also verified under Robolectric in MediaAndLyricsTest)
+        val dsWrappingSsl = androidx.media3.datasource.DataSourceException(
+            javax.net.ssl.SSLHandshakeException("handshake failed"),
+            2000
+        )
+        assertEquals("TLS_ERROR", CloudTuneDiagLog.classifyThrowableReason(dsWrappingSsl))
+
+        val dsWrappingDns = androidx.media3.datasource.DataSourceException(
+            java.net.UnknownHostException("cdn.example.invalid"),
+            2001
+        )
+        assertEquals("DNS_ERROR", CloudTuneDiagLog.classifyThrowableReason(dsWrappingDns))
+
+        val pbWrappingTimeout = androidx.media3.common.PlaybackException(
+            "Source error",
+            androidx.media3.datasource.DataSourceException(java.net.SocketTimeoutException("timed out"), 2000),
+            androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+        )
+        assertEquals("TIMEOUT", CloudTuneDiagLog.classifyThrowableReason(pbWrappingTimeout))
+
+        val loaderWrappingIllegalArg = androidx.media3.exoplayer.upstream.Loader.UnexpectedLoaderException(
+            IllegalArgumentException("bad header token=secret")
+        )
+        assertEquals("ILLEGAL_ARG", CloudTuneDiagLog.classifyThrowableReason(loaderWrappingIllegalArg))
+
+        // Standalone wrappers without more specific inner cause still fall back cleanly
+        assertEquals(
+            "DATASOURCE_2000",
+            CloudTuneDiagLog.classifyThrowableReason(androidx.media3.datasource.DataSourceException(2000))
+        )
+        assertEquals(
+            "OUT_OF_RANGE",
+            CloudTuneDiagLog.classifyThrowableReason(
+                androidx.media3.datasource.DataSourceException(
+                    androidx.media3.common.PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
+                )
+            )
+        )
+        assertEquals(
+            "ERROR_CODE_IO_NETWORK_CONNECTION_FAILED",
+            CloudTuneDiagLog.classifyThrowableReason(
+                androidx.media3.common.PlaybackException(
+                    "net fail",
+                    null,
+                    androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+                )
+            )
+        )
+
+        // 2) CloudTuneException.reasonCode, ALAC digits + default ALAC_DECODE_ERROR, non-IO & Media3 types
+        assertEquals("INVALID_MEDIA_URL", CloudTuneDiagLog.classifyThrowableReason(CloudTuneException("bad", reasonCode = "INVALID_MEDIA_URL")))
+        assertEquals("INVALID_HEADER", CloudTuneDiagLog.classifyThrowableReason(CloudTuneException("bad", reasonCode = "INVALID_HEADER")))
+        assertEquals("SERVER_CLOSED", CloudTuneDiagLog.classifyThrowableReason(CloudTuneException("closed", reasonCode = "SERVER_CLOSED")))
+        assertEquals("EMPTY_DOWNLOAD_URL", CloudTuneDiagLog.classifyThrowableReason(CloudTuneException("empty", reasonCode = "EMPTY_DOWNLOAD_URL")))
+        assertEquals("SESSION_EXPIRED", CloudTuneDiagLog.classifyThrowableReason(CloudTuneException("expired", isSessionExpired = true)))
+        assertEquals("ALAC_DECODE_ERROR", CloudTuneDiagLog.classifyThrowableReason(com.gosu.cloudtune.media.AlacDecoderException("bad")))
+        assertEquals("ALAC_V2_ERR", CloudTuneDiagLog.classifyThrowableReason(com.gosu.cloudtune.media.AlacDecoderException("bad", "ALAC_V2_ERR")))
+        assertEquals("ILLEGAL_ARG", CloudTuneDiagLog.classifyThrowableReason(IllegalArgumentException("x")))
+        assertEquals("ILLEGAL_STATE", CloudTuneDiagLog.classifyThrowableReason(IllegalStateException("x")))
+        assertEquals("SECURITY_ERROR", CloudTuneDiagLog.classifyThrowableReason(SecurityException("x")))
+        assertEquals("UNSUPPORTED_OP", CloudTuneDiagLog.classifyThrowableReason(UnsupportedOperationException("x")))
+        assertEquals("NULL_POINTER", CloudTuneDiagLog.classifyThrowableReason(NullPointerException("x")))
+        assertEquals("INDEX_BOUNDS", CloudTuneDiagLog.classifyThrowableReason(IndexOutOfBoundsException("x")))
+        assertEquals("URI_SYNTAX", CloudTuneDiagLog.classifyThrowableReason(java.net.URISyntaxException("x", "y")))
+        assertEquals("JSON_PARSE", CloudTuneDiagLog.classifyThrowableReason(org.json.JSONException("x")))
+        assertEquals("CRYPTO_ERROR", CloudTuneDiagLog.classifyThrowableReason(java.security.InvalidKeyException("x")))
+        assertEquals("BINDER_IPC", CloudTuneDiagLog.classifyThrowableReason(android.os.RemoteException("x")))
+        assertEquals(
+            "UNHANDLED_AUDIO_FORMAT",
+            CloudTuneDiagLog.classifyThrowableReason(
+                androidx.media3.common.audio.AudioProcessor.UnhandledAudioFormatException(
+                    androidx.media3.common.audio.AudioProcessor.AudioFormat.NOT_SET
+                )
+            )
+        )
+        assertEquals(
+            "DECODER_ERROR",
+            CloudTuneDiagLog.classifyThrowableReason(
+                object : androidx.media3.decoder.DecoderException("dec") {}
+            )
+        )
+
+        // 3) R8-safe 3-hop exception chain (caps at 3 hops, masks unknown/custom classes, ignores .message)
+        val fourHop = IOException(
+            "secret outer /Users/a",
+            CloudTuneException(
+                "secret middle token=123",
+                cause = IllegalArgumentException("secret inner", NullPointerException("4th hop"))
+            )
+        )
+        assertEquals(
+            "IOException>CloudTuneException>IllegalArgumentException",
+            CloudTuneDiagLog.describeExceptionChain(fourHop)
+        )
+        assertEquals(
+            "OtherException",
+            CloudTuneDiagLog.describeExceptionChain(PrivateSecretTrackNameException("secret msg"))
+        )
+        assertEquals(
+            "OtherError",
+            CloudTuneDiagLog.describeExceptionChain(PrivateSecretError("secret err"))
+        )
+
+        // 4) Adversarial redaction: pseudo-sensitive inputs matching ^[A-Za-z0-9._-]+$ MUST all be rejected
+        val adversarialSamples = listOf(
+            "my_secret_track_01.m4a",
+            "token_998877",
+            "c2.android.my_secret_track.decoder",
+            "audio/my_secret_track",
+            "SecretRenderer_01",
+            "ErrnoException(SECRET_TOKEN)"
+        )
+        for (sample in adversarialSamples) {
+            val rejected = CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "prep",
+                op = sample,
+                mode = sample,
+                exc = sample,
+                renderer = sample,
+                mime = sample,
+                codec = sample,
+                reasonCode = sample
+            )
+            assertNull("op must reject '$sample'", rejected.op)
+            assertNull("mode must reject '$sample'", rejected.mode)
+            assertNull("exc must reject '$sample'", rejected.exc)
+            assertNull("renderer must reject '$sample'", rejected.renderer)
+            assertNull("mime must reject '$sample'", rejected.mime)
+            assertNull("codec must reject '$sample'", rejected.codec)
+            assertNull("reasonCode must reject '$sample'", rejected.reasonCode)
+            assertFalse("formattedLine must never contain '$sample'", rejected.formattedLine.contains(sample))
+        }
+
+        // 5) Valid structured fields + UTC Z timestamp + RuntimeSnapshot header
+        CloudTuneDiagLog.clear()
+        val good = CloudTuneDiagLog.record(
+            level = CloudTuneDiagLog.Level.ERROR,
+            stage = "playback",
+            op = "player_error",
+            mode = "stream",
+            gen = 7,
+            codeNum = 2001,
+            errorCodeName = "ERROR_CODE_DECODING_FAILED",
+            reasonCode = "DECODER_INIT",
+            exc = "ExoPlaybackException>CloudTuneException>IllegalArgumentException",
+            renderer = "CloudTuneAlacAudioRenderer",
+            mime = "audio/alac",
+            codec = "c2.android.aac.decoder",
+            durMs = 42L,
+            fileExt = ".m4a"
+        )
+        assertTrue(
+            "Timestamp must end with explicit UTC Z, got=${good.formattedLine}",
+            Regex("^\\[[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z\\]").containsMatchIn(good.formattedLine)
+        )
+        assertEquals("player_error", good.op)
+        assertEquals("stream", good.mode)
+        assertEquals(7, good.gen)
+        assertEquals(2001, good.codeNum)
+        assertEquals("CloudTuneAlacAudioRenderer", good.renderer)
+        assertEquals("audio/alac", good.mime)
+        assertEquals("c2.android.aac.decoder", good.codec)
+        assertEquals(42L, good.durMs)
+
+        val snap = CloudTuneDiagLog.RuntimeSnapshot(
+            isDebugBuild = false,
+            playbackMode = PlaybackMode.STREAM_CACHE,
+            transport = "wifi",
+            networkEpoch = 1L,
+            controllerConnected = true,
+            rawPlayerBound = true,
+            serverState = CloudTuneDiagLog.ServerState.UP,
+            recoveryState = PlaybackRecoveryState.IDLE
+        )
+        assertEquals(
+            "Runtime: build=release mode=stream net=wifi(ep=1) ctrl=connected raw=bound srv=up rec=IDLE",
+            snap.formatLine()
+        )
+        val exported = CloudTuneDiagLog.formatExportText(
+            versionName = "1.5.2",
+            versionCode = 10502,
+            androidApi = 37,
+            abi = "arm64-v8a",
+            runtimeSnapshot = snap
+        )
+        assertTrue(exported.contains("Runtime: build=release mode=stream net=wifi(ep=1) ctrl=connected raw=bound srv=up rec=IDLE"))
+        assertTrue(exported.contains("op=player_error"))
+        assertTrue(exported.contains("renderer=CloudTuneAlacAudioRenderer"))
+        assertTrue(exported.contains("mime=audio/alac"))
+        assertTrue(exported.contains("codec=c2.android.aac.decoder"))
+        assertTrue(exported.contains("durMs=42"))
+        assertTrue(exported.contains("gen=7"))
+        assertTrue(exported.contains("codeNum=2001"))
+
+        // 6) Regression: 2-hop cause cycles (A -> B -> A) must NOT emit duplicate hop A>B>A
+        class CyclicThrowable(private var nextCause: Throwable? = null) : IOException("secret cycle") {
+            fun link(t: Throwable) { nextCause = t }
+            override val cause: Throwable? get() = nextCause
+        }
+        class CyclicState(private val nextCause: Throwable) : IllegalStateException("secret state") {
+            override val cause: Throwable get() = nextCause
+        }
+        val cycA = CyclicThrowable()
+        val cycB = CyclicState(cycA)
+        cycA.link(cycB)
+        assertEquals("IOException>IllegalStateException", CloudTuneDiagLog.describeExceptionChain(cycA))
+        assertEquals("ILLEGAL_STATE", CloudTuneDiagLog.classifyThrowableReason(cycA))
+        assertNull(CloudTuneDiagLog.extractHttpStatus(cycA))
+        assertFalse(CloudTuneDiagLog.isAuthExpiredCause(cycA))
+        assertFalse(RecoveryRetryPolicy.isTerminalNonRetryableError(cycA))
+
+        // 7) Regression: stdlib exception subclasses retain parent stdlib type (not OtherException) while private RuntimeException subclasses remain OtherException
+        assertEquals(
+            "IllegalArgumentException",
+            CloudTuneDiagLog.describeExceptionChain(java.util.regex.PatternSyntaxException("bad", "[", 0))
+        )
+        assertEquals(
+            "UnsupportedOperationException",
+            CloudTuneDiagLog.describeExceptionChain(java.nio.file.ReadOnlyFileSystemException())
+        )
+        assertEquals(
+            "IllegalStateException",
+            CloudTuneDiagLog.describeExceptionChain(object : IllegalStateException("hidden api 37 fgs error") {})
+        )
+        assertEquals(
+            "OtherException",
+            CloudTuneDiagLog.describeExceptionChain(PrivateSecretTrackNameException("secret"))
+        )
+
+        // 8) Regression: specific PlaybackException error code wins over generic DataSourceException(2000)
+        val pbFileNotFoundWrappingGenericDs = androidx.media3.common.PlaybackException(
+            "not found",
+            androidx.media3.datasource.DataSourceException(
+                IOException("missing"),
+                androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+            ),
+            androidx.media3.common.PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND
+        )
+        assertEquals("FILE_NOT_FOUND", CloudTuneDiagLog.classifyThrowableReason(pbFileNotFoundWrappingGenericDs))
+        val dsTimeout = androidx.media3.datasource.DataSourceException(
+            IOException("timeout"),
+            androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+        )
+        assertEquals("TIMEOUT", CloudTuneDiagLog.classifyThrowableReason(dsTimeout))
+
+        CloudTuneDiagLog.clear()
     }
 }

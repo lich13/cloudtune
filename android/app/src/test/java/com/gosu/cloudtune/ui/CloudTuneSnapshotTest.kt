@@ -1460,33 +1460,36 @@ class CloudTuneSnapshotTest {
         val phoneHeight = 2400
 
         // Seed representative sanitized diagnostic entries
-        com.gosu.cloudtune.core.CloudTuneDiagLog.clear()
-        com.gosu.cloudtune.core.CloudTuneDiagLog.record(
-            level = com.gosu.cloudtune.core.CloudTuneDiagLog.Level.INFO,
-            stage = "network",
-            reasonCode = "HANDOFF",
-            networkEpoch = 2L,
-            transport = "cellular"
-        )
-        com.gosu.cloudtune.core.CloudTuneDiagLog.record(
-            level = com.gosu.cloudtune.core.CloudTuneDiagLog.Level.WARN,
-            stage = "upstream",
-            urlForHost = "https://cdn-edge01.cloud.189.cn/download/secret.flac?sig=xyz%2B1",
-            redirectCount = 1,
-            httpStatus = 403,
-            reasonCode = "HTTP_403"
-        )
-        com.gosu.cloudtune.core.CloudTuneDiagLog.record(
-            level = com.gosu.cloudtune.core.CloudTuneDiagLog.Level.ERROR,
-            stage = "playback",
-            httpStatus = 503,
-            errorCodeName = "ERROR_CODE_IO_UNSPECIFIED",
-            reasonCode = "HTTP_503",
-            attempt = 1,
-            networkEpoch = 2L,
-            transport = "cellular",
-            fileExt = ".flac"
-        )
+        fun seedDiagFixture() {
+            com.gosu.cloudtune.core.CloudTuneDiagLog.clear()
+            com.gosu.cloudtune.core.CloudTuneDiagLog.record(
+                level = com.gosu.cloudtune.core.CloudTuneDiagLog.Level.INFO,
+                stage = "network",
+                reasonCode = "HANDOFF",
+                networkEpoch = 2L,
+                transport = "cellular"
+            )
+            com.gosu.cloudtune.core.CloudTuneDiagLog.record(
+                level = com.gosu.cloudtune.core.CloudTuneDiagLog.Level.WARN,
+                stage = "upstream",
+                urlForHost = "https://cdn-edge01.cloud.189.cn/download/secret.flac?sig=xyz%2B1",
+                redirectCount = 1,
+                httpStatus = 403,
+                reasonCode = "HTTP_403"
+            )
+            com.gosu.cloudtune.core.CloudTuneDiagLog.record(
+                level = com.gosu.cloudtune.core.CloudTuneDiagLog.Level.ERROR,
+                stage = "playback",
+                httpStatus = 503,
+                errorCodeName = "ERROR_CODE_IO_UNSPECIFIED",
+                reasonCode = "HTTP_503",
+                attempt = 1,
+                networkEpoch = 2L,
+                transport = "cellular",
+                fileExt = ".flac"
+            )
+        }
+        seedDiagFixture()
 
         for ((themeName, themeMode, expectDark) in listOf(
             Triple("light", AppearanceMode.LIGHT, false),
@@ -1633,10 +1636,42 @@ class CloudTuneSnapshotTest {
                     "Copy feedback must appear",
                     findNodeByExactText(findSemanticsNodes(dialogDecor), "已复制脱敏诊断日志到剪贴板")
                 )
+
+                // Live-append 40 new entries while dialog is open: must reset copiedNotice and auto-scroll to latest entry
+                for (i in 1..40) {
+                    com.gosu.cloudtune.core.CloudTuneDiagLog.record(
+                        level = com.gosu.cloudtune.core.CloudTuneDiagLog.Level.INFO,
+                        stage = "prep",
+                        op = "prep_start",
+                        mode = "stream",
+                        gen = if (i == 40) 99 else i,
+                        attempt = i
+                    )
+                }
+                rt.refreshDiagLogs()
+                repeat(6) {
+                    Snapshot.sendApplyNotifications()
+                    settingsClock.sendFrame(frameNanos)
+                    frameNanos += 16_000_000L
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+                }
+                val liveNodes = findSemanticsNodes(dialogDecor)
+                assertNotNull("Dialog title must update to live count 43", findNodeByExactText(liveNodes, "诊断日志 (43)"))
+                assertNull(
+                    "copiedNotice must reset to false when new diagnostic entries arrive",
+                    findNodeByExactText(liveNodes, "已复制脱敏诊断日志到剪贴板")
+                )
+                assertTrue(
+                    "LazyColumn must auto-scroll to latest appended entry (gen=99 attempt=40)",
+                    liveNodes.any { n -> n.allTexts().any { it.contains("gen=99") && it.contains("attempt=40") } }
+                )
+                diagDialog.dismiss()
+                rt.scope.cancel()
             } finally {
                 settingsRecomposer.cancel()
                 settingsScope.cancel()
                 settingsController.pause().stop().destroy()
+                seedDiagFixture()
             }
 
             // === 2) Login screen footer entry (vX.Y.Z · 诊断日志 · 检查更新) ===
@@ -1680,8 +1715,14 @@ class CloudTuneSnapshotTest {
             // === 3) NowPlayingFullSheetContent + TabletNowPlayingQueuePane in BUFFERING_RETRY with StatusNoticeBanner ===
             val retryBannerText = "播放波动，正在重试《Waltz for Debby》[HTTP 503]"
             val npController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            val npClock = BroadcastFrameClock()
+            val npScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + npClock)
+            val npRecomposer = Recomposer(npScope.coroutineContext)
+            npScope.launch { npRecomposer.runRecomposeAndApplyChanges() }
             try {
                 val activity = npController.get()
+                val decor = activity.window.decorView
+                decor.compositionContext = npRecomposer
                 val rt = CloudTuneAppRuntime.fixture(SnapshotScene.MUSIC, fixture, appearanceMode = themeMode)
                 rt.recoveryState = com.gosu.cloudtune.core.PlaybackRecoveryState.BUFFERING_RETRY
                 rt.isPlaying = false
@@ -1691,8 +1732,18 @@ class CloudTuneSnapshotTest {
                         NowPlayingFullSheetContent(runtime = rt, applySystemInsets = false, onCollapse = {})
                     }
                 }
-                val decor = activity.window.decorView
-                measureLayoutAndIdle(decor, phoneWidth, phoneHeight)
+                var npFrameNanos = 1_000_000_000L
+                repeat(4) {
+                    Snapshot.sendApplyNotifications()
+                    npClock.sendFrame(npFrameNanos)
+                    npFrameNanos += 16_000_000L
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+                    decor.measure(
+                        View.MeasureSpec.makeMeasureSpec(phoneWidth, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(phoneHeight, View.MeasureSpec.EXACTLY)
+                    )
+                    decor.layout(0, 0, phoneWidth, phoneHeight)
+                }
 
                 val npNodes = findSemanticsNodes(decor)
                 assertNotNull(
@@ -1708,7 +1759,10 @@ class CloudTuneSnapshotTest {
                 }
                 assertBitmapContrastAndLuminance(npBmp, "now-playing-retry-$themeName", expectDark)
                 npBmp.recycle()
+                rt.scope.cancel()
             } finally {
+                npRecomposer.cancel()
+                npScope.cancel()
                 npController.pause().stop().destroy()
             }
         }
@@ -1730,16 +1784,32 @@ class CloudTuneSnapshotTest {
         )) {
             val tabletDir = File("build/outputs/snapshots/tablet/$themeName").apply { mkdirs() }
             val tabController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            val tabClock = BroadcastFrameClock()
+            val tabScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + tabClock)
+            val tabRecomposer = Recomposer(tabScope.coroutineContext)
+            tabScope.launch { tabRecomposer.runRecomposeAndApplyChanges() }
             try {
                 val activity = tabController.get()
+                val decor = activity.window.decorView
+                decor.compositionContext = tabRecomposer
                 val rt = CloudTuneAppRuntime.fixture(SnapshotScene.MUSIC, fixture, appearanceMode = themeMode)
                 rt.recoveryState = com.gosu.cloudtune.core.PlaybackRecoveryState.BUFFERING_RETRY
                 rt.isPlaying = false
                 rt.setStatus(retryBannerText, StatusKind.INFO)
                 val vm = CloudTuneViewModel(runtime = rt)
                 activity.setContent { CloudTuneRootApp(viewModel = vm) }
-                val decor = activity.window.decorView
-                measureLayoutAndIdle(decor, tabletWidth, tabletHeight)
+                var tabFrameNanos = 1_000_000_000L
+                repeat(4) {
+                    Snapshot.sendApplyNotifications()
+                    tabClock.sendFrame(tabFrameNanos)
+                    tabFrameNanos += 16_000_000L
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+                    decor.measure(
+                        View.MeasureSpec.makeMeasureSpec(tabletWidth, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(tabletHeight, View.MeasureSpec.EXACTLY)
+                    )
+                    decor.layout(0, 0, tabletWidth, tabletHeight)
+                }
 
                 val tabNodes = findSemanticsNodes(decor)
                 assertTrue(
@@ -1755,7 +1825,10 @@ class CloudTuneSnapshotTest {
                 }
                 assertBitmapContrastAndLuminance(tabBmp, "tablet-now-playing-retry-$themeName", expectDark)
                 tabBmp.recycle()
+                rt.scope.cancel()
             } finally {
+                tabRecomposer.cancel()
+                tabScope.cancel()
                 tabController.pause().stop().destroy()
             }
         }

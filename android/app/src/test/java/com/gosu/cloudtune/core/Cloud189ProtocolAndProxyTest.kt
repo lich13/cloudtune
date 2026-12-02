@@ -35,6 +35,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
@@ -1283,6 +1284,413 @@ class Cloud189ProtocolAndProxyTest {
                 403,
                 (err403 as CloudTuneException).httpStatusCode
             )
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyCookieSanitizationHeaderUrlBoundariesSignDiagAndServerCloseRace(): Unit = runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-v152-proto-test").toFile()
+        try {
+            // 1) Cookie sanitization on Set-Cookie & importCookieHeader + strict header rejection (INVALID_HEADER)
+            CloudTuneDiagLog.clear()
+            val receivedCookieHeaders = Collections.synchronizedList(mutableListOf<String>())
+            val serverHits = AtomicInteger(0)
+            ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { srv ->
+                val srvThread = Thread {
+                    while (!srv.isClosed) {
+                        val sock = runCatching { srv.accept() }.getOrNull() ?: break
+                        runCatching {
+                            sock.use { s ->
+                                serverHits.incrementAndGet()
+                                val reqLine = readAsciiLine(s.getInputStream()) ?: return@use
+                                var cookieHdr = ""
+                                while (true) {
+                                    val line = readAsciiLine(s.getInputStream()) ?: break
+                                    if (line.isEmpty()) break
+                                    if (line.startsWith("Cookie:", ignoreCase = true)) {
+                                        cookieHdr = line.substringAfter(':').trim()
+                                    }
+                                }
+                                if (reqLine.startsWith("GET /check-cookie")) {
+                                    receivedCookieHeaders.add(cookieHdr)
+                                    val body = "{\"ok\":true}"
+                                    val resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                                    s.getOutputStream().write(resp.toByteArray(Charsets.ISO_8859_1))
+                                } else if (reqLine.startsWith("GET /set-cookie")) {
+                                    val body = "{\"ok\":true}"
+                                    val headerPrefix = (
+                                        "HTTP/1.1 200 OK\r\n" +
+                                            "Set-Cookie: GOOD_ASCII=abc123; Path=/\r\n" +
+                                            "Set-Cookie: BAD_CTRL=foo\u0007bar; Path=/\r\n" +
+                                            "Set-Cookie: BAD_CN="
+                                        ).toByteArray(Charsets.ISO_8859_1)
+                                    val cnBytes = "中文用户".toByteArray(Charsets.UTF_8)
+                                    val headerSuffix = (
+                                        "; Path=/\r\n" +
+                                            "Content-Length: ${body.length}\r\n" +
+                                            "Connection: close\r\n\r\n$body"
+                                        ).toByteArray(Charsets.ISO_8859_1)
+                                    s.getOutputStream().write(headerPrefix)
+                                    s.getOutputStream().write(cnBytes)
+                                    s.getOutputStream().write(headerSuffix)
+                                } else if (reqLine.startsWith("GET /bad-redirect")) {
+                                    val resp = "HTTP/1.1 302 Found\r\nLocation: javascript:alert(1)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    s.getOutputStream().write(resp.toByteArray(Charsets.ISO_8859_1))
+                                } else if (reqLine.startsWith("GET /proto-rel-redirect")) {
+                                    val resp = "HTTP/1.1 302 Found\r\nLocation: //127.0.0.1:${srv.localPort}/check-cookie\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    s.getOutputStream().write(resp.toByteArray(Charsets.ISO_8859_1))
+                                } else {
+                                    val body = "{\"ok\":true}"
+                                    val resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                                    s.getOutputStream().write(resp.toByteArray(Charsets.ISO_8859_1))
+                                }
+                                s.getOutputStream().flush()
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+
+                val baseUrl = "http://127.0.0.1:${srv.localPort}"
+                val transport = OkHttpCloudTransport(CloudTuneHttp.apiClient)
+
+                // Set-Cookie containing non-ASCII & control char: stored by CookieManager, skipped cleanly on next request
+                val setResp = transport.send("$baseUrl/set-cookie")
+                assertEquals(200, setResp.statusCode)
+                val checkResp = transport.send("$baseUrl/check-cookie")
+                assertEquals(200, checkResp.statusCode)
+                assertEquals(1, receivedCookieHeaders.size)
+                assertTrue("Valid ASCII cookie must be sent verbatim", receivedCookieHeaders[0].contains("GOOD_ASCII=abc123"))
+                assertFalse("Non-ASCII cookie must be skipped completely", receivedCookieHeaders[0].contains("BAD_CN"))
+                assertFalse("Control-char cookie must be skipped completely", receivedCookieHeaders[0].contains("BAD_CTRL"))
+                val cookieDiag1 = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "api" && it.op == "cookie_sanitize" }
+                assertNotNull("Set-Cookie sanitization must emit op=cookie_sanitize", cookieDiag1)
+                assertFalse(cookieDiag1!!.formattedLine.contains("GOOD_ASCII"))
+                assertFalse(cookieDiag1.formattedLine.contains("BAD_CN"))
+
+                // importCookieHeader with Chinese, embedded & trailing control chars (CRLF/BEL/NUL), and invalid cookie name
+                CloudTuneDiagLog.clear()
+                transport.clearCookies()
+                transport.importCookieHeader(
+                    baseUrl,
+                    "GOOD_IMPORT=val_1; CN_COOKIE=中文值; CTRL_COOKIE=a\u0001b; TRAILING_CRLF=val\r\n; BELL_ONLY=\u0007; BAD\nNAME=x; BAD\u007FNAME=x; GOOD_TWO=val_2"
+                )
+                assertTrue(
+                    "importCookieHeader skipping invalid pairs must emit op=cookie_sanitize",
+                    CloudTuneDiagLog.snapshot().any { it.stage == "api" && it.op == "cookie_sanitize" }
+                )
+                receivedCookieHeaders.clear()
+                val importCheck = transport.send("$baseUrl/check-cookie")
+                assertEquals(200, importCheck.statusCode)
+                assertTrue(receivedCookieHeaders[0].contains("GOOD_IMPORT=val_1"))
+                assertTrue(receivedCookieHeaders[0].contains("GOOD_TWO=val_2"))
+                assertFalse(receivedCookieHeaders[0].contains("CN_COOKIE"))
+                assertFalse(receivedCookieHeaders[0].contains("CTRL_COOKIE"))
+                assertFalse("Trailing CRLF cookie MUST be rejected whole-pair, not trimmed", receivedCookieHeaders[0].contains("TRAILING_CRLF"))
+                assertFalse("BEL-only cookie MUST be rejected whole-pair, not trimmed to empty", receivedCookieHeaders[0].contains("BELL_ONLY"))
+                assertFalse("Newline in cookie name MUST be rejected whole-pair", receivedCookieHeaders[0].contains("BAD"))
+
+                // Protocol-relative Location redirect resolves cleanly on same origin
+                val protoRelResp = transport.send("$baseUrl/proto-rel-redirect")
+                assertEquals(200, protoRelResp.statusCode)
+
+                // Invalid required auth header MUST fail immediately with INVALID_HEADER (never silently drop)
+                val hitsBeforeBadHeader = serverHits.get()
+                val badHeaderErr = runCatching {
+                    transport.send(
+                        url = "$baseUrl/check-cookie",
+                        headers = mapOf("SessionKey" to "非法中文Key")
+                    )
+                }.exceptionOrNull()
+                assertTrue("Expected CloudTuneException, got $badHeaderErr", badHeaderErr is CloudTuneException)
+                assertEquals("INVALID_HEADER", (badHeaderErr as CloudTuneException).reasonCode)
+                assertEquals("Request with invalid required header must NOT hit network", hitsBeforeBadHeader, serverHits.get())
+
+                // Boundary 1: Initial malformed URL -> INVALID_MEDIA_URL
+                val badInitErr = runCatching { transport.send("not-a-valid-url://bad host") }.exceptionOrNull()
+                assertTrue(badInitErr is CloudTuneException)
+                assertEquals("INVALID_MEDIA_URL", (badInitErr as CloudTuneException).reasonCode)
+
+                // Boundary 2: Redirect target malformed / non-HTTP scheme -> INVALID_MEDIA_URL
+                val badRedirErr = runCatching { transport.send("$baseUrl/bad-redirect") }.exceptionOrNull()
+                assertTrue("Expected CloudTuneException on bad redirect, got $badRedirErr", badRedirErr is CloudTuneException)
+                assertEquals("INVALID_MEDIA_URL", (badRedirErr as CloudTuneException).reasonCode)
+            }
+
+            // 2) normalizeMediaStreamUrl protocol-relative // + :8080 retention + %XX fidelity
+            assertEquals(
+                "https://cdn.example.invalid:8080/a%20b.flac?sig=a%2Bb%3Dc",
+                Cloud189Protocol.normalizeMediaStreamUrl("http://cdn.example.invalid:8080/a%20b.flac?sig=a%2Bb%3Dc")
+            )
+            val protoRel = Cloud189Protocol.normalizeMediaStreamUrl(
+                "//cdn.example.invalid/music/%E4%B8%AD%E6%96%87%20Track.flac?sig=a%2Bb%3Dc&amp;Expires=1893456000"
+            )
+            assertEquals(
+                "https://cdn.example.invalid/music/%E4%B8%AD%E6%96%87%20Track.flac?sig=a%2Bb%3Dc&Expires=1893456000",
+                protoRel
+            )
+            assertFalse("Protocol-relative normalization must never double-escape %", protoRel.contains("%25"))
+            assertEquals(
+                "https://cdn.example.invalid/a%20b.flac?sig=a%2Bb",
+                Cloud189Protocol.normalizeMediaStreamUrl("//cdn.example.invalid:80/a%20b.flac?sig=a%2Bb")
+            )
+            assertEquals(
+                "http://127.0.0.1:18080/stream/a%20b.flac?sig=a%2Bb",
+                Cloud189Protocol.normalizeMediaStreamUrl("//127.0.0.1:18080/stream/a%20b.flac?sig=a%2Bb")
+            )
+            assertEquals(
+                "http://[::1]:8080/stream/a.flac",
+                Cloud189Protocol.normalizeMediaStreamUrl("//[::1]:8080/stream/a.flac")
+            )
+            assertEquals("//[", Cloud189Protocol.normalizeMediaStreamUrl("//["))
+            assertEquals("//[]", Cloud189Protocol.normalizeMediaStreamUrl("//[]"))
+            assertEquals("///path", Cloud189Protocol.normalizeMediaStreamUrl("///path"))
+
+            // 3) Boundary 3 & 4: fetchDownloadUrlSingleFlight & recordResolvedEdgeUrl reject invalid URLs
+            CloudTuneDiagLog.clear()
+            val urlReturn = AtomicReference("not-a-valid-download-url")
+            val apiTransport = ScriptedHttpTransport { url, _, _, _, _ ->
+                if (url.contains("getSessionForPC.action")) {
+                    CloudHttpResponse(
+                        200,
+                        emptyMap(),
+                        """{"res_code":0,"loginName":"u@example.invalid","sessionKey":"sk","sessionSecret":"ss"}""".toByteArray()
+                    )
+                } else {
+                    CloudHttpResponse(
+                        200,
+                        emptyMap(),
+                        """{"res_code":0,"fileDownloadUrl":"${urlReturn.get()}"}""".toByteArray()
+                    )
+                }
+            }
+            val apiClient = Cloud189Client(transport = apiTransport)
+            apiClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=urltest")
+            val invalidResolvedErr = runCatching { apiClient.resolveDownloadUrl("f-bad-url") }.exceptionOrNull()
+            assertTrue("Expected CloudTuneException, got $invalidResolvedErr", invalidResolvedErr is CloudTuneException)
+            assertEquals("INVALID_MEDIA_URL", (invalidResolvedErr as CloudTuneException).reasonCode)
+            val urlResolveLog = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "api" && it.op == "url_resolve" }
+            assertNotNull("fetchDownloadUrlSingleFlight failure must log stage=api op=url_resolve", urlResolveLog)
+            assertEquals("api.cloud.189.cn", urlResolveLog!!.hostCategory)
+            assertEquals("INVALID_MEDIA_URL", urlResolveLog.reasonCode)
+            assertNotNull(urlResolveLog.durMs)
+
+            // recordResolvedEdgeUrl ignores invalid URL so resolvedLinks is never poisoned
+            apiClient.recordResolvedEdgeUrl("f-edge", ":::bad-edge-url")
+            urlReturn.set("https://cdn.example.invalid/valid.m4a?expires=1893456000")
+            assertEquals(
+                "https://cdn.example.invalid/valid.m4a?expires=1893456000",
+                apiClient.resolveDownloadUrl("f-edge")
+            )
+
+            // 4) sendSignedGetRaw signature exceptions record op=api_sign with CRYPTO_ERROR / URI_SYNTAX
+            CloudTuneDiagLog.clear()
+            apiClient.signatureComputer = { _, _, _, _, _ -> throw java.security.InvalidKeyException("empty key") }
+            val cryptoErr = runCatching { apiClient.resolveDownloadUrl("f-sign-crypto") }.exceptionOrNull()
+            assertTrue(cryptoErr is java.security.InvalidKeyException)
+            val signCryptoLog = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "api" && it.op == "api_sign" }
+            assertNotNull(signCryptoLog)
+            assertEquals("CRYPTO_ERROR", signCryptoLog!!.reasonCode)
+            assertEquals("InvalidKeyException", signCryptoLog.exc)
+            assertNotNull(signCryptoLog.durMs)
+
+            CloudTuneDiagLog.clear()
+            apiClient.signatureComputer = { _, _, _, _, _ -> throw java.net.URISyntaxException("bad", "syntax") }
+            val uriSignErr = runCatching { apiClient.resolveDownloadUrl("f-sign-uri") }.exceptionOrNull()
+            assertTrue(uriSignErr is java.net.URISyntaxException)
+            val signUriLog = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "api" && it.op == "api_sign" }
+            assertNotNull(signUriLog)
+            assertEquals("URI_SYNTAX", signUriLog!!.reasonCode)
+            assertEquals("URISyntaxException", signUriLog.exc)
+
+            // 5) OkHttpUpstreamStreamOpener invalid URL records stage=upstream with INVALID_MEDIA_URL + exc + durMs
+            CloudTuneDiagLog.clear()
+            val opener = OkHttpUpstreamStreamOpener(CloudTuneHttp.mediaClient)
+            val upstreamBadErr = runCatching { opener.open("ftp://bad.example.invalid/song.m4a", null) }.exceptionOrNull()
+            assertTrue("Expected CloudTuneException, got $upstreamBadErr", upstreamBadErr is CloudTuneException)
+            assertEquals("INVALID_MEDIA_URL", (upstreamBadErr as CloudTuneException).reasonCode)
+            val upstreamLog = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "upstream" }
+            assertNotNull("Invalid upstream URL must record stage=upstream", upstreamLog)
+            assertEquals("INVALID_MEDIA_URL", upstreamLog!!.reasonCode)
+            assertEquals("CloudTuneException", upstreamLog.exc)
+            assertNotNull(upstreamLog.durMs)
+
+            // 6) LocalStreamServer close() concurrent race with registerInProcessSource / acquireInProcessLease / obtainOrCreateSession
+            val cm = CacheManager(File(tempRoot, "close-race-cache"))
+            val limiter = GlobalTransferLimiter(2, 4)
+            repeat(12) { round ->
+                val srv = LocalStreamServer(
+                    limiter = limiter,
+                    opener = { _, _ ->
+                        OpenedUpstreamStream(200, emptyMap(), ByteArrayInputStream(ByteArray(16)), totalSize = 16L, supportsRange = true)
+                    }
+                )
+                val reg = StreamSourceRegistration(
+                    token = "race-tok-$round",
+                    accountHash = "acct-race",
+                    trackId = "trk-race-$round",
+                    remoteUrl = "https://cdn.example.invalid/race.m4a",
+                    cacheDestination = cm.cacheFile("trk-race-$round", "race.m4a"),
+                    expectedSize = 16L,
+                    fileName = "race.m4a",
+                    cacheLimitBytes = 8L * 1024 * 1024
+                )
+                val jobs = listOf(
+                    async(Dispatchers.IO) {
+                        runCatching { srv.registerInProcessSource(reg, cm) }
+                    },
+                    async(Dispatchers.IO) {
+                        runCatching { srv.obtainOrCreateSession(reg, cm) }
+                    },
+                    async(Dispatchers.IO) {
+                        runCatching { srv.acquireInProcessLease("acct-race", reg.token)?.close() }
+                    },
+                    async(Dispatchers.IO) {
+                        runCatching { srv.resolveInProcessSource("acct-race", reg.token) }
+                    },
+                    async(Dispatchers.IO) {
+                        srv.close()
+                        Result.success(Unit)
+                    }
+                )
+                val outcomes = jobs.awaitAll()
+                for (outcome in outcomes) {
+                    val ex = outcome.exceptionOrNull()
+                    if (ex != null) {
+                        assertTrue("Concurrent close race must only throw CloudTuneException(SERVER_CLOSED), got $ex", ex is CloudTuneException)
+                        val ce = ex as CloudTuneException
+                        assertEquals("SERVER_CLOSED", ce.reasonCode)
+                        assertFalse("SERVER_CLOSED must NEVER set isSessionExpired=true", ce.isSessionExpired)
+                        assertFalse(ce.message.orEmpty().contains("会话已失效"))
+                        assertFalse(ce.message.orEmpty().contains("请重新登录"))
+                    }
+                }
+                // Post-close deterministic checks
+                assertTrue(srv.isServerClosed)
+                assertNull(srv.acquireInProcessLease("acct-race", reg.token))
+                assertNull(srv.resolveInProcessSource("acct-race", reg.token))
+                val regAfterClose = runCatching { srv.registerInProcessSource(reg, cm) }.exceptionOrNull()
+                assertTrue(regAfterClose is CloudTuneException && regAfterClose.reasonCode == "SERVER_CLOSED")
+                val sessAfterClose = runCatching { srv.obtainOrCreateSession(reg, cm) }.exceptionOrNull()
+                assertTrue(sessAfterClose is CloudTuneException && sessAfterClose.reasonCode == "SERVER_CLOSED")
+            }
+
+            // 7) Chained session revokes racing with LocalStreamServer.close() must NEVER deadlock or drop completionGate
+            withTimeout(10_000L) {
+                repeat(20) { round ->
+                    val srv = LocalStreamServer(
+                        limiter = limiter,
+                        opener = { _, _ ->
+                            OpenedUpstreamStream(200, emptyMap(), ByteArrayInputStream(ByteArray(32)), totalSize = 32L, supportsRange = true)
+                        }
+                    )
+                    val reg1 = StreamSourceRegistration(
+                        token = "chain-tok-a-$round",
+                        accountHash = "acct-chain",
+                        trackId = "trk-chain-$round",
+                        remoteUrl = "https://cdn.example.invalid/chain.m4a",
+                        cacheDestination = cm.cacheFile("trk-chain-$round", "chain.m4a"),
+                        expectedSize = 32L,
+                        fileName = "chain.m4a",
+                        cacheLimitBytes = 8L * 1024 * 1024
+                    )
+                    val reg2 = reg1.copy(token = "chain-tok-b-$round", expectedSize = 64L)
+                    srv.registerInProcessSource(reg1, cm)
+                    val s1 = srv.obtainOrCreateSession(reg1, cm)
+                    val registerJob = async(Dispatchers.IO) { runCatching { srv.registerInProcessSource(reg2, cm) } }
+                    val revoke1Job = async(Dispatchers.IO) { srv.revokeSource(reg1.token) }
+                    val revoke2Job = async(Dispatchers.IO) { srv.revokeSource(reg2.token) }
+                    val closeJob = async(Dispatchers.IO) { srv.close() }
+                    val regOutcome = registerJob.await()
+                    revoke1Job.await()
+                    revoke2Job.await()
+                    closeJob.await()
+                    val regErr = regOutcome.exceptionOrNull()
+                    if (regErr != null) {
+                        assertTrue(
+                            "registerInProcessSource racing with close() must only throw CloudTuneException(SERVER_CLOSED), got $regErr",
+                            regErr is CloudTuneException
+                        )
+                        val ce = regErr as CloudTuneException
+                        assertEquals("SERVER_CLOSED", ce.reasonCode)
+                        assertFalse("SERVER_CLOSED must NEVER set isSessionExpired=true", ce.isSessionExpired)
+                    }
+                    assertTrue(srv.isServerClosed)
+                    assertTrue("Previously obtained session s1 must be revoked after close()", s1.isSessionRevoked)
+                }
+            }
+
+            // 8) Concurrent session replacement/revocation on an OPEN server must retry acquireOrCreateSessionCore and NEVER misreport SERVER_CLOSED
+            withTimeout(10_000L) {
+                val srvOpen = LocalStreamServer(
+                    limiter = limiter,
+                    opener = { _, _ ->
+                        OpenedUpstreamStream(200, emptyMap(), ByteArrayInputStream(ByteArray(32)), totalSize = 32L, supportsRange = true)
+                    }
+                )
+                try {
+                    val regDeterministic = StreamSourceRegistration(
+                        token = "replace-det-tok",
+                        accountHash = "acct-replace",
+                        trackId = "trk-replace-det",
+                        remoteUrl = "https://cdn.example.invalid/replace-det.m4a",
+                        cacheDestination = cm.cacheFile("trk-replace-det", "replace-det.m4a"),
+                        expectedSize = 32L,
+                        fileName = "replace-det.m4a",
+                        cacheLimitBytes = 8L * 1024 * 1024
+                    )
+                    srvOpen.registerInProcessSource(regDeterministic, cm)
+                    var firstCreated: MediaCacheSession? = null
+                    val triggered = AtomicBoolean(false)
+                    srvOpen.onPostCreateBeforeValidateForTest = { created ->
+                        if (triggered.compareAndSet(false, true)) {
+                            firstCreated = created
+                            // Simulate concurrent revoke/replacement between put() and stillValidAfterCreate on an OPEN server
+                            srvOpen.revokeSource(regDeterministic.token)
+                        }
+                    }
+                    val recovered = srvOpen.obtainOrCreateSession(regDeterministic, cm)
+                    srvOpen.onPostCreateBeforeValidateForTest = null
+                    assertTrue("Deterministic post-create revoke hook must have fired", triggered.get())
+                    assertNotNull(firstCreated)
+                    assertTrue("Revoked first session must be marked revoked", firstCreated!!.isSessionRevoked)
+                    assertNotSame("obtainOrCreateSession must loop and create a fresh replacement session instead of returning null/SERVER_CLOSED", firstCreated, recovered)
+                    assertFalse("Replacement session on open server must remain active", recovered.isSessionRevoked)
+                    assertFalse("Server must remain open", srvOpen.isServerClosed)
+                    srvOpen.releaseSharedSessionIfUnreferenced(regDeterministic.accountHash, regDeterministic.trackId, recovered)
+                    srvOpen.awaitPendingSessionFinalizerForTest(regDeterministic.accountHash, regDeterministic.trackId)
+
+                    // Multi-threaded concurrent replacement & revoke stress on open server must never throw SERVER_CLOSED
+                    repeat(25) { round ->
+                        val regA = StreamSourceRegistration(
+                            token = "replace-race-a-$round",
+                            accountHash = "acct-replace-race",
+                            trackId = "trk-replace-race-$round",
+                            remoteUrl = "https://cdn.example.invalid/replace-race.m4a",
+                            cacheDestination = cm.cacheFile("trk-replace-race-$round", "replace-race.m4a"),
+                            expectedSize = 32L,
+                            fileName = "replace-race.m4a",
+                            cacheLimitBytes = 8L * 1024 * 1024
+                        )
+                        val regB = regA.copy(token = "replace-race-b-$round")
+                        srvOpen.registerInProcessSource(regA, cm)
+                        val obtainJob = async(Dispatchers.IO) { srvOpen.obtainOrCreateSession(regA, cm) }
+                        val replaceJob = async(Dispatchers.IO) {
+                            srvOpen.revokeSource(regA.token)
+                            srvOpen.registerInProcessSource(regB, cm)
+                            srvOpen.revokeSource(regB.token)
+                        }
+                        val obtained = obtainJob.await()
+                        replaceJob.await()
+                        assertNotNull(obtained)
+                        assertFalse(srvOpen.isServerClosed)
+                        srvOpen.releaseSharedSessionIfUnreferenced(regA.accountHash, regA.trackId)
+                    }
+                } finally {
+                    srvOpen.close()
+                }
+            }
         } finally {
             tempRoot.deleteRecursively()
         }

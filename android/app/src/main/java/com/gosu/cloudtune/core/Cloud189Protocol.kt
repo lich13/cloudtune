@@ -18,8 +18,10 @@ import org.json.JSONObject
 class CloudTuneException(
     message: String,
     val isSessionExpired: Boolean = false,
-    val httpStatusCode: Int? = null
-) : Exception(message)
+    val httpStatusCode: Int? = null,
+    val reasonCode: String? = null,
+    cause: Throwable? = null
+) : Exception(message, cause)
 
 object Cloud189Constants {
     const val ROOT_FOLDER_ID = "-11"
@@ -138,7 +140,7 @@ object Cloud189Protocol {
     ): Pair<String, String> {
         val uri = URI(urlString)
         val requestUri = uri.path?.takeIf { it.isNotEmpty() }
-            ?: throw CloudTuneException("无效的请求地址")
+            ?: throw CloudTuneException("无效的请求地址", reasonCode = "INVALID_MEDIA_URL")
         val payload = "SessionKey=$sessionKey&Operate=$method&RequestURI=$requestUri&Date=$dateHeader"
         val mac = Mac.getInstance("HmacSHA1")
         mac.init(SecretKeySpec(sessionSecret.toByteArray(Charsets.UTF_8), "HmacSHA1"))
@@ -437,11 +439,59 @@ object Cloud189Protocol {
         return cleaned == "127.0.0.1" || cleaned == "localhost" || cleaned == "::1"
     }
 
+    /**
+     * Validates an HTTP header name against OkHttp / RFC 7230 constraints (visible ASCII 0x21..0x7E, non-empty, no ':').
+     */
+    fun isValidOkHttpHeaderName(name: String): Boolean {
+        if (name.isEmpty()) return false
+        for (i in name.indices) {
+            val c = name[i]
+            if (c !in '\u0021'..'\u007e' || c == ':') return false
+        }
+        return true
+    }
+
+    /**
+     * Validates an HTTP header value against OkHttp / RFC 7230 constraints (only HTAB `\t` and 0x20..0x7E).
+     */
+    fun isValidOkHttpHeaderValue(value: String): Boolean {
+        for (i in value.indices) {
+            val c = value[i]
+            if (c != '\t' && c !in '\u0020'..'\u007e') return false
+        }
+        return true
+    }
+
     private const val MIN_VALID_EXPIRATION_EPOCH_SECONDS: Long = 946_684_800L
 
     fun normalizeMediaStreamUrl(rawUrl: String): String {
         val cleaned = rawUrl.trim().replace("&amp;", "&")
         if (cleaned.isEmpty()) return cleaned
+        if (cleaned.startsWith("//")) {
+            val rest = cleaned.substring(2)
+            val pathIdx = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+            val authority = if (pathIdx >= 0) rest.substring(0, pathIdx) else rest
+            val suffix = if (pathIdx >= 0) rest.substring(pathIdx) else ""
+            val hostPort = authority.substringAfterLast('@')
+            val hostOnly = if (hostPort.startsWith("[")) {
+                hostPort.substringBefore(']', "").trimStart('[')
+            } else {
+                hostPort.substringBefore(':')
+            }
+            if (hostOnly.isEmpty()) return cleaned
+            if (isLoopbackHost(hostOnly)) {
+                return "http://$authority$suffix"
+            }
+            val normalizedAuthority = if (
+                (!hostPort.startsWith("[") && hostPort.endsWith(":80")) ||
+                hostPort.endsWith("]:80")
+            ) {
+                authority.removeSuffix(":80")
+            } else {
+                authority
+            }
+            return "https://$normalizedAuthority$suffix"
+        }
         val httpUrl = cleaned.toHttpUrlOrNull()
         if (httpUrl != null) {
             if (httpUrl.scheme == "http" && !isLoopbackHost(httpUrl.host)) {

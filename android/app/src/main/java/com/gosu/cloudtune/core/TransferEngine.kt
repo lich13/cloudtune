@@ -871,7 +871,7 @@ class TransferEngine(
             }
 
             if (!stagedFile.isFile || (totalSize > 0L && stagedFile.length() != totalSize)) {
-                throw CloudTuneException("缓存文件长度不匹配：${stagedFile.length()} != $totalSize")
+                throw CloudTuneException("缓存文件长度不匹配：${stagedFile.length()} != $totalSize", reasonCode = "SIZE_MISMATCH")
             }
             cacheManager.promoteSessionPayloadToCache(
                 trackId = track.id,
@@ -967,7 +967,7 @@ class TransferEngine(
                 staging.syncAndClose(totalSize.takeIf { it > 0L })
             }
             if (!stagedFile.isFile || (totalSize > 0L && stagedFile.length() != totalSize)) {
-                throw CloudTuneException("独立视频文件长度不匹配：${stagedFile.length()} != $totalSize")
+                throw CloudTuneException("独立视频文件长度不匹配：${stagedFile.length()} != $totalSize", reasonCode = "SIZE_MISMATCH")
             }
             AtomicFileIO.replaceAtomically(stagedFile, destinationFile)
             destinationFile
@@ -1358,7 +1358,7 @@ class TransferEngine(
             }
 
             if (!stagedFile.isFile || (totalSize > 0L && stagedFile.length() != totalSize)) {
-                throw CloudTuneException("暂存文件长度不匹配：${stagedFile.length()} != $totalSize")
+                throw CloudTuneException("暂存文件长度不匹配：${stagedFile.length()} != $totalSize", reasonCode = "SIZE_MISMATCH")
             }
 
             val exportedDisplay = exporter.export(
@@ -1522,17 +1522,22 @@ class TransferEngine(
                             null
                         } else {
                             if (opened.statusCode != 200 && opened.statusCode != 206) {
-                                throw CloudTuneException("探测媒体长度失败 (HTTP ${opened.statusCode})")
+                                throw CloudTuneException(
+                                    "探测媒体长度失败 (HTTP ${opened.statusCode})",
+                                    httpStatusCode = opened.statusCode
+                                )
                             }
-                            if (opened.statusCode == 206 && opened.headers["content-length"]?.trim() == "1") {
+                            val probeContentLength = Cloud189Protocol.headerValue(opened.headers, "content-length")
+                            val probeContentRange = Cloud189Protocol.headerValue(opened.headers, "content-range")
+                            if (opened.statusCode == 206 && probeContentLength == "1") {
                                 runCatching { while (opened.bodyStream.read() >= 0) { /* drain 1-byte probe for keep-alive */ } }
                             }
                             val total = opened.totalSize
                                 ?: RangeHeaderValidator.extractFullAssetLength(
                                     statusCode = opened.statusCode,
                                     requestHadRange = opened.statusCode == 206,
-                                    contentRangeHeader = opened.headers["content-range"],
-                                    contentLengthHeader = opened.headers["content-length"]
+                                    contentRangeHeader = probeContentRange,
+                                    contentLengthHeader = probeContentLength
                                 )
                                 ?: fallbackSize
                             val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() } ?: candidateUrl
@@ -1662,9 +1667,11 @@ class TransferEngine(
             val sliceEndExclusive = minOf(activeLimit, cursor + BOUNDED_RANGE_SLICE_BYTES)
             val rangeSpec = ParsedByteRange(cursor, sliceEndExclusive - 1L).headerValue
             var bytesThisSlice = 0L
+            var refreshExhaustedErr: CloudTuneException? = null
 
             try {
                 var needsRefresh = false
+                var refreshStatusCode = 403
                 val failedUrlSnapshot = currentUrl
                 limiter.withPermit(priority = priority, ownerKey = ownerKey) {
                     val opened = opener.openWithCancelAbort(currentUrl, rangeSpec)
@@ -1672,6 +1679,7 @@ class TransferEngine(
                         opened.useWithCancelAbort { abortedFlag ->
                             if (opened.statusCode in listOf(403, 404, 410)) {
                                 opened.abortImmediately()
+                                refreshStatusCode = opened.statusCode
                                 needsRefresh = true
                             } else {
                                 val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() }
@@ -1690,15 +1698,11 @@ class TransferEngine(
                                         edgeUrlRecorder?.invoke(trackId, resolvedFinal)
                                     }
                                 }
-                                if (cursor > 0L) {
-                                    RangeHeaderValidator.validateResumeResponse(
-                                        expectedStartOffset = cursor,
-                                        statusCode = opened.statusCode,
-                                        contentRangeHeader = opened.headers["content-range"]
-                                    )
-                                } else if (opened.statusCode != 206 && opened.statusCode != 200) {
-                                    throw CloudTuneException("分片请求失败 (HTTP ${opened.statusCode})")
-                                }
+                                RangeHeaderValidator.validateResumeResponse(
+                                    expectedStartOffset = cursor,
+                                    statusCode = opened.statusCode,
+                                    contentRangeHeader = Cloud189Protocol.headerValue(opened.headers, "content-range")
+                                )
 
                                 while (!abortedFlag.get()) {
                                     currentCoroutineContext().ensureActive()
@@ -1739,36 +1743,62 @@ class TransferEngine(
                 }
 
                 if (needsRefresh) {
-                    currentUrl = refreshTrackUrl(trackId, failedUrlSnapshot)
                     attempt += 1
                     if (attempt > MAX_PART_RETRIES) {
-                        coordinator.requeueUnfinished(workerId, cursor, lease.endExclusive)
-                        throw CloudTuneException("下载地址刷新后仍不可用 (HTTP 403)")
+                        refreshExhaustedErr = CloudTuneException(
+                            "下载地址刷新后仍不可用 (HTTP $refreshStatusCode)",
+                            httpStatusCode = refreshStatusCode
+                        )
+                    } else {
+                        currentUrl = refreshTrackUrl(trackId, failedUrlSnapshot)
+                        continue
                     }
-                    continue
+                } else {
+                    val latestEnd = coordinator.currentEndExclusive(workerId, lease.endExclusive)
+                    if (cursor >= latestEnd) {
+                        coordinator.finishLease(workerId)
+                        return
+                    }
+                    if (bytesThisSlice > 0L) {
+                        attempt = 0
+                        continue
+                    }
+                    throw IOException("上游分片提前 EOF")
                 }
-
-                val latestEnd = coordinator.currentEndExclusive(workerId, lease.endExclusive)
-                if (cursor >= latestEnd) {
-                    coordinator.finishLease(workerId)
-                    return
-                }
-                if (bytesThisSlice > 0L) {
-                    attempt = 0
-                    continue
-                }
-                throw IOException("上游分片提前 EOF")
             } catch (ce: CancellationException) {
                 coordinator.requeueUnfinished(workerId, cursor, lease.endExclusive)
                 throw ce
             } catch (err: Exception) {
+                val isTerminal = RecoveryRetryPolicy.isTerminalNonRetryableError(err)
                 attempt += 1
-                if (attempt > MAX_PART_RETRIES) {
+                if (isTerminal || attempt > MAX_PART_RETRIES) {
+                    CloudTuneDiagLog.record(
+                        level = CloudTuneDiagLog.Level.WARN,
+                        stage = "cache",
+                        op = "cache_download",
+                        httpStatus = CloudTuneDiagLog.extractHttpStatus(err),
+                        reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
+                        exc = CloudTuneDiagLog.describeExceptionChain(err),
+                        attempt = attempt
+                    )
                     coordinator.requeueUnfinished(workerId, cursor, lease.endExclusive)
                     throw err
                 }
                 val backoff = retryDelayBaseMs.coerceAtLeast(0L) * attempt
                 if (backoff > 0L) delay(backoff)
+            }
+            refreshExhaustedErr?.let { err ->
+                CloudTuneDiagLog.record(
+                    level = CloudTuneDiagLog.Level.WARN,
+                    stage = "cache",
+                    op = "cache_download",
+                    httpStatus = CloudTuneDiagLog.extractHttpStatus(err),
+                    reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
+                    exc = CloudTuneDiagLog.describeExceptionChain(err),
+                    attempt = attempt
+                )
+                coordinator.requeueUnfinished(workerId, cursor, lease.endExclusive)
+                throw err
             }
         }
     }
@@ -1789,8 +1819,10 @@ class TransferEngine(
         while (true) {
             currentCoroutineContext().ensureActive()
             var written = 0L
+            var refreshExhaustedErr: CloudTuneException? = null
             try {
                 var needsRefresh = false
+                var refreshStatusCode = 403
                 val failedUrlSnapshot = currentUrl
                 limiter.withPermit(priority = priority, ownerKey = ownerKey) {
                     val opened = opener.openWithCancelAbort(currentUrl, null)
@@ -1798,6 +1830,7 @@ class TransferEngine(
                         opened.useWithCancelAbort { abortedFlag ->
                             if (opened.statusCode in listOf(403, 404, 410)) {
                                 opened.abortImmediately()
+                                refreshStatusCode = opened.statusCode
                                 needsRefresh = true
                             } else {
                                 val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() }
@@ -1816,9 +1849,11 @@ class TransferEngine(
                                         edgeUrlRecorder?.invoke(trackId, resolvedFinal)
                                     }
                                 }
-                                if (opened.statusCode != 200 && opened.statusCode != 206) {
-                                    throw CloudTuneException("流式下载请求失败 (HTTP ${opened.statusCode})")
-                                }
+                                RangeHeaderValidator.validateResumeResponse(
+                                    expectedStartOffset = 0L,
+                                    statusCode = opened.statusCode,
+                                    contentRangeHeader = Cloud189Protocol.headerValue(opened.headers, "content-range")
+                                )
                                 while (!abortedFlag.get()) {
                                     currentCoroutineContext().ensureActive()
                                     val n = opened.bodyStream.read(buf)
@@ -1845,24 +1880,53 @@ class TransferEngine(
                     }
                 }
                 if (needsRefresh) {
-                    currentUrl = refreshTrackUrl(trackId, failedUrlSnapshot)
                     attempt += 1
                     if (attempt > MAX_PART_RETRIES) {
-                        throw CloudTuneException("下载地址刷新后仍不可用 (HTTP 403)")
+                        refreshExhaustedErr = CloudTuneException(
+                            "下载地址刷新后仍不可用 (HTTP $refreshStatusCode)",
+                            httpStatusCode = refreshStatusCode
+                        )
+                    } else {
+                        currentUrl = refreshTrackUrl(trackId, failedUrlSnapshot)
+                        continue
                     }
-                    continue
+                } else {
+                    if (expectedTotal != null && written < expectedTotal) {
+                        throw IOException("无 Range 上游提前 EOF ($written / $expectedTotal)")
+                    }
+                    return
                 }
-                if (expectedTotal != null && written < expectedTotal) {
-                    throw IOException("无 Range 上游提前 EOF ($written / $expectedTotal)")
-                }
-                return
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Exception) {
+                val isTerminal = RecoveryRetryPolicy.isTerminalNonRetryableError(err)
                 attempt += 1
-                if (attempt > MAX_PART_RETRIES) throw err
+                if (isTerminal || attempt > MAX_PART_RETRIES) {
+                    CloudTuneDiagLog.record(
+                        level = CloudTuneDiagLog.Level.WARN,
+                        stage = "cache",
+                        op = "cache_download",
+                        httpStatus = CloudTuneDiagLog.extractHttpStatus(err),
+                        reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
+                        exc = CloudTuneDiagLog.describeExceptionChain(err),
+                        attempt = attempt
+                    )
+                    throw err
+                }
                 val backoff = retryDelayBaseMs.coerceAtLeast(0L) * attempt
                 if (backoff > 0L) delay(backoff)
+            }
+            refreshExhaustedErr?.let { err ->
+                CloudTuneDiagLog.record(
+                    level = CloudTuneDiagLog.Level.WARN,
+                    stage = "cache",
+                    op = "cache_download",
+                    httpStatus = CloudTuneDiagLog.extractHttpStatus(err),
+                    reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
+                    exc = CloudTuneDiagLog.describeExceptionChain(err),
+                    attempt = attempt
+                )
+                throw err
             }
         }
     }

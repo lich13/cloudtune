@@ -1291,6 +1291,235 @@ class MediaCacheSessionConcurrencyTest {
                 shortSess.detachReader()
             }
 
+            // 7b) RFC 9110 HTTP 416 Content-Range: bytes */<total> past EOF resolves cleanly without ensureMetadataProbed,
+            // while bogus 416 (completeLen > cursor or missing Content-Range) still fails fast in 1 request.
+            assertEquals(400_000L, RangeHeaderValidator.parseUnsatisfiableTotalLength("bytes */400000"))
+            assertEquals(0L, RangeHeaderValidator.parseUnsatisfiableTotalLength("BYTES */0"))
+            assertNull(RangeHeaderValidator.parseUnsatisfiableTotalLength("bytes */*"))
+            assertNull(RangeHeaderValidator.parseUnsatisfiableTotalLength("bytes 0-99/100"))
+            assertNull(RangeHeaderValidator.parseUnsatisfiableTotalLength("bytes */-1"))
+            assertNull(RangeHeaderValidator.parseUnsatisfiableTotalLength(null))
+
+            val eof416Calls = AtomicInteger(0)
+            MediaCacheSession(
+                StreamSourceRegistration(
+                    accountHash = "acctShort416",
+                    trackId = "track-short-416-eof",
+                    remoteUrl = "https://cdn.example.invalid/short416.flac",
+                    cacheDestination = pfCm.cacheFile("track-short-416-eof", "short416.flac"),
+                    expectedSize = 0L,
+                    fileName = "short416.flac",
+                    cacheLimitBytes = 32L * 1024 * 1024,
+                    cacheThreads = 2
+                ),
+                pfCm,
+                limiter,
+                UpstreamStreamOpener { _, _ ->
+                    eof416Calls.incrementAndGet()
+                    OpenedUpstreamStream(
+                        statusCode = 416,
+                        headers = mapOf("content-range" to "bytes */400000"),
+                        bodyStream = ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+            ).use { eof416Sess ->
+                eof416Sess.attachReader(600_000L)
+                val n = withTimeout(10_000L) {
+                    eof416Sess.readThroughSession(600_000L, ByteArray(4096), 0, 4096)
+                }
+                assertEquals(-1, n)
+                assertEquals(400_000L, eof416Sess.knownTotalSize)
+                assertNull("416 EOF must not lock supportsRange before a 206/200 probe", eof416Sess.knownSupportsRange)
+                assertEquals(1, eof416Calls.get())
+                eof416Sess.detachReader()
+            }
+
+            val bogus416Calls = AtomicInteger(0)
+            MediaCacheSession(
+                StreamSourceRegistration(
+                    accountHash = "acctBogus416",
+                    trackId = "track-bogus-416",
+                    remoteUrl = "https://cdn.example.invalid/bogus416.flac",
+                    cacheDestination = pfCm.cacheFile("track-bogus-416", "bogus416.flac"),
+                    expectedSize = 900_000L,
+                    fileName = "bogus416.flac",
+                    cacheLimitBytes = 32L * 1024 * 1024,
+                    cacheThreads = 2
+                ),
+                pfCm,
+                limiter,
+                UpstreamStreamOpener { _, _ ->
+                    bogus416Calls.incrementAndGet()
+                    OpenedUpstreamStream(
+                        statusCode = 416,
+                        headers = mapOf("content-range" to "bytes */900000"),
+                        bodyStream = ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+            ).use { bogus416Sess ->
+                bogus416Sess.attachReader(100_000L)
+                val err = runCatching {
+                    withTimeout(10_000L) {
+                        bogus416Sess.readThroughSession(100_000L, ByteArray(4096), 0, 4096)
+                    }
+                }.exceptionOrNull()
+                assertNotNull("Bogus 416 with completeLen > cursor must fail fast", err)
+                assertEquals(416, CloudTuneDiagLog.extractHttpStatus(err))
+                assertEquals("Bogus 416 must fail fast in 1 request", 1, bogus416Calls.get())
+                bogus416Sess.detachReader()
+            }
+
+            // 7c) 416 Content-Range: bytes */<smallerTotal> with NO ETag header MUST NOT fabricate the old validator:
+            //     both unknown-total (cached with ETag "v1") and shrunk-total (500KB -> 300KB) MUST bump storageEpoch
+            //     and discard stale cached bytes so mixed-version data can never be served.
+            val unkResetPhase = AtomicBoolean(false)
+            val unknownTotal416Opener = UpstreamStreamOpener { _, rangeHdr ->
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                val reqStart = parsed?.start ?: 0L
+                if (!unkResetPhase.get() && reqStart < 300_000L) {
+                    val end = minOf(reqStart + 65_535L, 299_999L)
+                    val len = (end - reqStart + 1L).toInt()
+                    OpenedUpstreamStream(
+                        statusCode = 206,
+                        headers = mapOf(
+                            "content-range" to "bytes $reqStart-$end/*",
+                            "content-length" to len.toString(),
+                            "etag" to "\"v1-unknown\""
+                        ),
+                        bodyStream = ByteArrayInputStream(ByteArray(len) { 0x11 }),
+                        totalSize = null,
+                        supportsRange = true,
+                        validator = AssetVersionValidator(etag = "\"v1-unknown\"")
+                    )
+                } else {
+                    OpenedUpstreamStream(
+                        statusCode = 416,
+                        headers = mapOf("content-range" to "bytes */300000"),
+                        bodyStream = ByteArrayInputStream(ByteArray(0)),
+                        validator = null
+                    )
+                }
+            }
+            MediaCacheSession(
+                StreamSourceRegistration(
+                    accountHash = "acct416NoEtag",
+                    trackId = "track-416-unknown-total-reset",
+                    remoteUrl = "https://cdn.example.invalid/416-unk.flac",
+                    cacheDestination = pfCm.cacheFile("track-416-unknown-total-reset", "416-unk.flac"),
+                    expectedSize = 0L,
+                    fileName = "416-unk.flac",
+                    cacheLimitBytes = 32L * 1024 * 1024,
+                    cacheThreads = 1
+                ),
+                pfCm,
+                limiter,
+                unknownTotal416Opener
+            ).use { unk416Sess ->
+                unk416Sess.attachReader(0L)
+                val head = ByteArray(4096)
+                val gotHead = withTimeout(10_000L) { unk416Sess.readThroughSession(0L, head, 0, head.size) }
+                assertTrue(gotHead > 0)
+                unk416Sess.detachReader()
+                unk416Sess.deactivateIfIdle()
+                assertNull("Initial 206 bytes 0-65535/* must keep totalSize unknown", unk416Sess.knownTotalSize)
+                assertTrue(unk416Sess.currentCoveredIntervals().totalCoveredBytes > 0L)
+                val epochBefore416 = unk416Sess.currentStorageEpoch
+                unkResetPhase.set(true)
+                unk416Sess.attachReader(450_000L)
+                val eofRes = withTimeout(10_000L) { unk416Sess.readThroughSession(450_000L, ByteArray(4096), 0, 4096) }
+                assertEquals(-1, eofRes)
+                assertEquals(300_000L, unk416Sess.knownTotalSize)
+                assertTrue(
+                    "416 with no ETag on cached unknown-total session holding ETag v1 MUST bump storageEpoch",
+                    unk416Sess.currentStorageEpoch > epochBefore416
+                )
+                assertEquals(
+                    "Stale cached bytes must be discarded on unconfirmed 416 version reset",
+                    0L,
+                    unk416Sess.currentCoveredIntervals().totalCoveredBytes
+                )
+                unk416Sess.detachReader()
+            }
+
+            val shrunkResetPhase = AtomicBoolean(false)
+            val shrunk416Opener = UpstreamStreamOpener { _, rangeHdr ->
+                val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                val reqStart = parsed?.start ?: 0L
+                if (!shrunkResetPhase.get() && reqStart < 300_000L) {
+                    val end = minOf(reqStart + 65_535L, 299_999L)
+                    val len = (end - reqStart + 1L).toInt()
+                    OpenedUpstreamStream(
+                        statusCode = 206,
+                        headers = mapOf(
+                            "content-range" to "bytes $reqStart-$end/500000",
+                            "content-length" to len.toString(),
+                            "etag" to "\"v1-shrunk\""
+                        ),
+                        bodyStream = ByteArrayInputStream(ByteArray(len) { 0x22 }),
+                        totalSize = 500_000L,
+                        supportsRange = true,
+                        validator = AssetVersionValidator(etag = "\"v1-shrunk\"")
+                    )
+                } else {
+                    OpenedUpstreamStream(
+                        statusCode = 416,
+                        headers = mapOf("content-range" to "bytes */300000"),
+                        bodyStream = ByteArrayInputStream(ByteArray(0)),
+                        validator = null
+                    )
+                }
+            }
+            MediaCacheSession(
+                StreamSourceRegistration(
+                    accountHash = "acct416Shrunk",
+                    trackId = "track-416-shrunk-reset",
+                    remoteUrl = "https://cdn.example.invalid/416-shrunk.flac",
+                    cacheDestination = pfCm.cacheFile("track-416-shrunk-reset", "416-shrunk.flac"),
+                    expectedSize = 500_000L,
+                    fileName = "416-shrunk.flac",
+                    cacheLimitBytes = 32L * 1024 * 1024,
+                    cacheThreads = 1
+                ),
+                pfCm,
+                limiter,
+                shrunk416Opener
+            ).use { shrunkSess ->
+                shrunkSess.attachReader(0L)
+                var deliveredEpoch: Long? = null
+                val head = ByteArray(4096)
+                val gotHead = shrunkSess.readThroughSessionBlocking(
+                    offset = 0L,
+                    dest = head,
+                    destOffset = 0,
+                    maxLength = head.size,
+                    onEpochObserved = { ep -> deliveredEpoch = ep }
+                )
+                assertTrue(gotHead > 0)
+                shrunkSess.detachReader()
+                shrunkSess.deactivateIfIdle()
+                assertNotNull(deliveredEpoch)
+                assertEquals(500_000L, shrunkSess.knownTotalSize)
+                shrunkResetPhase.set(true)
+                shrunkSess.attachReader(450_000L)
+                // Epoch-bound reader seeking to 450KB receives version-changed IOException after 416 reveals shrink to 300KB
+                val epochErr = runCatching {
+                    shrunkSess.readThroughSessionBlocking(
+                        offset = 450_000L,
+                        dest = ByteArray(4096),
+                        destOffset = 0,
+                        maxLength = 4096,
+                        expectedDeliveredEpoch = deliveredEpoch
+                    )
+                }.exceptionOrNull()
+                assertTrue("Epoch-bound reader must receive IOException on shrunk-asset 416 reset, got $epochErr", epochErr is java.io.IOException)
+                assertEquals(300_000L, shrunkSess.knownTotalSize)
+                assertTrue("Shrunk-asset 416 must bump storageEpoch", shrunkSess.currentStorageEpoch > deliveredEpoch!!)
+                assertEquals("Shrunk-asset 416 must clear stale cached bytes", 0L, shrunkSess.currentCoveredIntervals().totalCoveredBytes)
+                // Fresh reader at 450KB sees clean EOF (-1)
+                assertEquals(-1, withTimeout(10_000L) { shrunkSess.readThroughSession(450_000L, ByteArray(4096), 0, 4096) })
+                shrunkSess.detachReader()
+            }
+
             val v1Direct = ByteArray(80_000) { 0x1A }
             val v2Direct = ByteArray(90_000) { 0x2B }
             val mutateCalls = AtomicInteger(0)
@@ -3281,6 +3510,274 @@ class MediaCacheSessionConcurrencyTest {
                 }
             }
         } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyWeakEtagColdStartLocaleBlockNamesAndCacheDiagLogs(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("cloudtune-v152-cache-test").toFile()
+        val prevLocale = java.util.Locale.getDefault()
+        try {
+            // 1) Weak ETag cold start disables supportsRange AND still triggers version_reset on mutated content (zero byte mixing!)
+            CloudTuneDiagLog.clear()
+            val cmWeak = CacheManager(File(tempDir, "weak-cold-cache"))
+            val limiter = GlobalTransferLimiter(2, 4)
+            val trackId = "weak-cold-trk"
+            val totalLen = 32_768L
+            val sessionDir = cmWeak.sessionDir(trackId).apply { mkdirs() }
+            // Seed persisted partial session with weak ETag W/"same" and legacy supportsRange=true + 8 KiB of 0xAA
+            File(sessionDir, "payload.part").writeBytes(ByteArray(8_192) { 0xAA.toByte() })
+            File(sessionDir, "session.json").writeText(
+                """{"trackId":"$trackId","totalSize":$totalLen,"supportsRange":true,"etag":"W/\"same\"","intervals":[{"start":0,"endExclusive":8192}]}""",
+                Charsets.UTF_8
+            )
+            val rangeHeadersSeen = Collections.synchronizedList(mutableListOf<String?>())
+            val coldWeakSession = MediaCacheSession(
+                registration = StreamSourceRegistration(
+                    accountHash = "acctWeakCold",
+                    trackId = trackId,
+                    remoteUrl = "https://cdn.example.invalid/weak-cold.flac",
+                    cacheDestination = cmWeak.cacheFile(trackId, "weak-cold.flac"),
+                    expectedSize = totalLen,
+                    fileName = "weak-cold.flac",
+                    cacheLimitBytes = 32L * 1024 * 1024,
+                    cacheThreads = 2
+                ),
+                cacheManager = cmWeak,
+                limiter = limiter,
+                opener = { _, range ->
+                    rangeHeadersSeen.add(range)
+                    // Same length, SAME weak ETag W/"same", but content mutated to ALL 0xBB!
+                    OpenedUpstreamStream(
+                        statusCode = 200,
+                        headers = mapOf("content-length" to totalLen.toString(), "etag" to "W/\"same\""),
+                        bodyStream = ByteArrayInputStream(ByteArray(totalLen.toInt()) { 0xBB.toByte() }),
+                        totalSize = totalLen,
+                        supportsRange = false,
+                        validator = AssetVersionValidator(etag = "W/\"same\"")
+                    )
+                },
+                sequentialIdleGraceMs = 0L
+            )
+            try {
+                assertEquals("Weak ETag cold start MUST disable supportsRange", false, coldWeakSession.knownSupportsRange)
+                val promotedFile = coldWeakSession.ensureFullyCached(parallelThreads = 2)
+                assertTrue("Cold-started weak ETag MUST NEVER issue Range requests", rangeHeadersSeen.all { it == null })
+                val finalBytes = promotedFile.readBytes()
+                assertEquals(totalLen.toInt(), finalBytes.size)
+                assertTrue(
+                    "Same-length same-weak-ETag mutated content MUST reset cleanly with ZERO 0xAA/0xBB byte mixing",
+                    finalBytes.all { it == 0xBB.toByte() }
+                )
+                assertTrue(
+                    "Version reset MUST emit WARN stage=cache op=version_reset",
+                    CloudTuneDiagLog.snapshot().any { it.stage == "cache" && it.op == "version_reset" && it.reasonCode == "VERSION_RESET" }
+                )
+            } finally {
+                coldWeakSession.revokeAndCancelAll()
+            }
+
+            // 1b) Weak ETag cold start via streaming readThroughSessionBlocking MUST discard stale partial bytes on init
+            //     so the VERY FIRST read from offset 0 serves ONLY fresh 0xBB content (zero stale 0xAA bytes served!)
+            CloudTuneDiagLog.clear()
+            val weakStreamCacheRoot = File(tempDir, "weak-cold-stream-cache")
+            val streamTrackId = "weak-cold-stream-trk"
+            // Seed stale partial session BEFORE creating CacheManager so cold-start quota scan observes 8 KiB on disk
+            val seedCmWeakStream = CacheManager(weakStreamCacheRoot)
+            val streamSessionDir = seedCmWeakStream.sessionDir(streamTrackId).apply { mkdirs() }
+            File(streamSessionDir, "payload.part").writeBytes(ByteArray(8_192) { 0xAA.toByte() })
+            File(streamSessionDir, "session.json").writeText(
+                """{"trackId":"$streamTrackId","totalSize":$totalLen,"supportsRange":true,"etag":"W/\"same\"","intervals":[{"start":0,"endExclusive":8192}]}""",
+                Charsets.UTF_8
+            )
+            val cmWeakStream = CacheManager(weakStreamCacheRoot)
+            assertEquals("Cold-start CacheManager scan should observe seeded 8 KiB partial session", 8_192L, cmWeakStream.usageBytes())
+            val streamRangesSeen = Collections.synchronizedList(mutableListOf<String?>())
+            val coldWeakStreamSess = MediaCacheSession(
+                registration = StreamSourceRegistration(
+                    accountHash = "acctWeakColdStream",
+                    trackId = streamTrackId,
+                    remoteUrl = "https://cdn.example.invalid/weak-cold-stream.flac",
+                    cacheDestination = cmWeakStream.cacheFile(streamTrackId, "weak-cold-stream.flac"),
+                    expectedSize = totalLen,
+                    fileName = "weak-cold-stream.flac",
+                    cacheLimitBytes = 32L * 1024 * 1024,
+                    cacheThreads = 1
+                ),
+                cacheManager = cmWeakStream,
+                limiter = limiter,
+                opener = { _, range ->
+                    streamRangesSeen.add(range)
+                    OpenedUpstreamStream(
+                        statusCode = 200,
+                        headers = mapOf("content-length" to totalLen.toString(), "etag" to "W/\"same\""),
+                        bodyStream = ByteArrayInputStream(ByteArray(totalLen.toInt()) { 0xBB.toByte() }),
+                        totalSize = totalLen,
+                        supportsRange = false,
+                        validator = AssetVersionValidator(etag = "W/\"same\"")
+                    )
+                },
+                sequentialIdleGraceMs = 0L
+            )
+            try {
+                assertEquals("Weak ETag cold start MUST disable supportsRange", false, coldWeakStreamSess.knownSupportsRange)
+                assertEquals(
+                    "Weak ETag cold start MUST discard stale incomplete intervals before serving readers",
+                    0L,
+                    coldWeakStreamSess.currentCoveredIntervals().totalCoveredBytes
+                )
+                assertEquals(
+                    "Weak ETag cold start MUST reset discarded partial session quota cleanly",
+                    0L,
+                    cmWeakStream.usageBytes()
+                )
+                coldWeakStreamSess.attachReader(0L)
+                var observedEpoch: Long? = null
+                val fullStreamed = ByteArray(totalLen.toInt())
+                var cursor = 0
+                while (cursor < fullStreamed.size) {
+                    val got = coldWeakStreamSess.readThroughSessionBlocking(
+                        offset = cursor.toLong(),
+                        dest = fullStreamed,
+                        destOffset = cursor,
+                        maxLength = fullStreamed.size - cursor,
+                        expectedDeliveredEpoch = observedEpoch,
+                        onEpochObserved = { ep -> if (observedEpoch == null) observedEpoch = ep }
+                    )
+                    assertTrue("Expected positive bytes from fresh sequential GET, got $got", got > 0)
+                    cursor += got
+                }
+                assertNotNull("Fresh sequential stream must establish delivered epoch", observedEpoch)
+                assertTrue("Weak ETag cold start MUST NEVER issue Range requests", streamRangesSeen.all { it == null })
+                assertTrue(
+                    "Very first read from offset 0 MUST receive 100% fresh 0xBB content (zero stale 0xAA bytes served!)",
+                    fullStreamed.all { it == 0xBB.toByte() }
+                )
+                assertTrue(
+                    "First sequential GET on weak-ETag cold start MUST still emit WARN stage=cache op=version_reset",
+                    CloudTuneDiagLog.snapshot().any { it.stage == "cache" && it.op == "version_reset" && it.reasonCode == "VERSION_RESET" }
+                )
+                coldWeakStreamSess.detachReader()
+            } finally {
+                coldWeakStreamSess.revokeAndCancelAll()
+            }
+
+            // 2) Non-Latin locale (ar-EG) MUST still generate ASCII block-000000.bin filenames
+            val arabicLocale = java.util.Locale.forLanguageTag("ar-EG")
+            java.util.Locale.setDefault(arabicLocale)
+            try {
+                val cmLocale = CacheManager(File(tempDir, "locale-cache"))
+                val oversizedSize = 40L * 1024 * 1024
+                val localeSess = MediaCacheSession(
+                    registration = StreamSourceRegistration(
+                        accountHash = "acctLocale",
+                        trackId = "locale-vid",
+                        remoteUrl = "https://cdn.example.invalid/movie.mp4",
+                        cacheDestination = cmLocale.cacheFile("locale-vid", "movie.mp4"),
+                        expectedSize = oversizedSize,
+                        fileName = "movie.mp4",
+                        cacheLimitBytes = 8L * 1024 * 1024,
+                        cacheThreads = 1
+                    ),
+                    cacheManager = cmLocale,
+                    limiter = limiter,
+                    opener = { _, _ ->
+                        OpenedUpstreamStream(
+                            206,
+                            mapOf("content-range" to "bytes 0-1023/$oversizedSize", "content-length" to "1024"),
+                            ByteArrayInputStream(ByteArray(1024) { 0x55 }),
+                            totalSize = oversizedSize,
+                            supportsRange = true
+                        )
+                    }
+                )
+                try {
+                    assertTrue(localeSess.usesOversizedBlockPool)
+                    localeSess.attachReader(0L)
+                    localeSess.recordDirectStreamChunk(ByteArray(1024) { 0x55 }, 0, 1024, 0L, localeSess.currentStorageEpoch)
+                    val sDir = cmLocale.sessionDir("locale-vid")
+                    val files = sDir.listFiles()?.map { it.name }.orEmpty()
+                    assertTrue("Oversized block filename MUST be ASCII block-000000.bin under ar-EG locale, got=$files", "block-000000.bin" in files)
+                    localeSess.detachReader()
+                } finally {
+                    localeSess.revokeAndCancelAll()
+                }
+            } finally {
+                java.util.Locale.setDefault(prevLocale)
+            }
+
+            // 3) Retry exhaustion in probe records WARN stage=cache op=probe
+            CloudTuneDiagLog.clear()
+            val cmRetry = CacheManager(File(tempDir, "retry-exhaust-cache"))
+            val retrySess = MediaCacheSession(
+                registration = StreamSourceRegistration(
+                    accountHash = "acctRetry",
+                    trackId = "retry-trk",
+                    remoteUrl = "https://cdn.example.invalid/retry.m4a",
+                    cacheDestination = cmRetry.cacheFile("retry-trk", "retry.m4a"),
+                    expectedSize = 4096L,
+                    fileName = "retry.m4a",
+                    cacheLimitBytes = 8L * 1024 * 1024,
+                    cacheThreads = 1
+                ),
+                cacheManager = cmRetry,
+                limiter = limiter,
+                opener = { _, _ -> throw IOException("simulated transient probe failure") }
+            )
+            try {
+                val probeErr = runCatching { retrySess.ensureMetadataProbed() }.exceptionOrNull()
+                assertNotNull(probeErr)
+                val probeLog = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "cache" && it.op == "probe" }
+                assertNotNull("Probe retry exhaustion must record WARN stage=cache op=probe", probeLog)
+                assertEquals(CloudTuneDiagLog.Level.WARN, probeLog!!.level)
+                assertEquals("IO_ERROR", probeLog.reasonCode)
+                assertEquals("IOException", probeLog.exc)
+                assertNotNull(probeLog.durMs)
+            } finally {
+                retrySess.revokeAndCancelAll()
+            }
+
+            // 4) CacheManager index rebuild, corrupt eviction, and promote failure emit WARN stage=cache
+            CloudTuneDiagLog.clear()
+            val cmDiagDir = File(tempDir, "cm-diag").apply { mkdirs() }
+            File(cmDiagDir, "index.json").writeText("{corrupt-json", Charsets.UTF_8)
+            val cmDiag = CacheManager(cmDiagDir)
+            assertTrue(
+                "Corrupt index.json rebuild must emit stage=cache op=index_rebuild",
+                CloudTuneDiagLog.snapshot().any { it.stage == "cache" && it.op == "index_rebuild" && it.reasonCode == "INDEX_CORRUPT" }
+            )
+
+            val goodFile = cmDiag.cacheFile("trk-evict", "Evict.m4a")
+            goodFile.writeBytes(ByteArray(512) { 0x11 })
+            cmDiag.recordCompletedFile("trk-evict", goodFile, 512L, 8L * 1024 * 1024)
+            // Corrupt file size on disk -> existingCachedFile evicts & logs cache_evict
+            goodFile.writeBytes(ByteArray(100) { 0x22 })
+            CloudTuneDiagLog.clear()
+            assertNull(cmDiag.existingCachedFile("trk-evict"))
+            assertTrue(
+                "Corrupt cache eviction must emit stage=cache op=cache_evict",
+                CloudTuneDiagLog.snapshot().any { it.stage == "cache" && it.op == "cache_evict" && it.reasonCode == "CACHE_CORRUPT" && it.fileExt == ".m4a" }
+            )
+
+            // Promotion failure (non-existent staged payload) logs promote_fail
+            CloudTuneDiagLog.clear()
+            val promoErr = runCatching {
+                cmDiag.promoteSessionPayloadToCache(
+                    trackId = "trk-promo-fail",
+                    stagedPayloadFile = File(cmDiagDir, "does-not-exist.part"),
+                    destinationFile = cmDiag.cacheFile("trk-promo-fail", "Fail.m4a"),
+                    sizeBytes = 100L,
+                    limitBytes = 8L * 1024 * 1024
+                )
+            }.exceptionOrNull()
+            assertNotNull(promoErr)
+            assertTrue(
+                "Promotion failure must emit stage=cache op=promote_fail",
+                CloudTuneDiagLog.snapshot().any { it.stage == "cache" && it.op == "promote_fail" && it.fileExt == ".m4a" }
+            )
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
             tempDir.deleteRecursively()
         }
     }

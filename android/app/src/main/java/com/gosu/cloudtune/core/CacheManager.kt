@@ -41,6 +41,7 @@ class CacheManager(
 
     init {
         cacheDir.mkdirs()
+        var didRebuildCorruptIndex = false
         synchronized(lock) {
             if (indexFile.isFile) {
                 var hadMissingOrStale = false
@@ -85,6 +86,7 @@ class CacheManager(
                     entries.clear()
                     rebuildEntriesFromDiskLocked()
                     rebuiltFromCorruptIndex = true
+                    didRebuildCorruptIndex = true
                     cleanupOrphanedFiles()
                     recomputeTotalBytesLocked()
                     persistIndexLocked()
@@ -101,6 +103,14 @@ class CacheManager(
             }
             scanPersistedSessionsLocked()
         }
+        if (didRebuildCorruptIndex) {
+            CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "cache",
+                op = "index_rebuild",
+                reasonCode = "INDEX_CORRUPT"
+            )
+        }
     }
 
     fun setProtectedTrackIds(ids: Set<String>) {
@@ -114,50 +124,65 @@ class CacheManager(
     fun cacheFile(trackId: String, originalFileName: String): File =
         File(cacheDir, "$trackId-${Cloud189Protocol.sanitizeFileName(originalFileName)}")
 
-    fun existingCachedFile(trackId: String, expectedSizeBytes: Long? = null): File? = synchronized(lock) {
-        var resolvedKey = trackId
-        var entry = entries[trackId]
-        if (entry == null && rebuiltFromCorruptIndex) {
-            val prefix = "$trackId-"
-            val match = entries.entries.firstOrNull { (_, v) -> v.fileName.startsWith(prefix) }
-            if (match != null) {
-                resolvedKey = match.key
-                entry = match.value
-            }
-        }
-        val found = entry ?: return null
-        val file = File(cacheDir, found.fileName)
-        val actualLen = if (file.isFile) file.length() else 0L
-        val onDiskCorrupt = actualLen <= 0L || (found.sizeBytes > 0L && actualLen != found.sizeBytes)
-        val expectedMismatch = expectedSizeBytes != null &&
-            expectedSizeBytes > 0L &&
-            actualLen != expectedSizeBytes &&
-            found.sourceExpectedSizeBytes != expectedSizeBytes
-        if (onDiskCorrupt || expectedMismatch) {
-            val removedFromDisk = !file.exists() || runCatching { file.delete() }.getOrDefault(false) || !file.exists()
-            if (removedFromDisk) {
-                val removed = entries.remove(resolvedKey)
-                if (removed != null) {
-                    totalBytes = (totalBytes - removed.sizeBytes).coerceAtLeast(0L)
+    fun existingCachedFile(trackId: String, expectedSizeBytes: Long? = null): File? {
+        var evictedDiag: Pair<String, String?>? = null
+        val hitFile = synchronized(lock) {
+            var resolvedKey = trackId
+            var entry = entries[trackId]
+            if (entry == null && rebuiltFromCorruptIndex) {
+                val prefix = "$trackId-"
+                val match = entries.entries.firstOrNull { (_, v) -> v.fileName.startsWith(prefix) }
+                if (match != null) {
+                    resolvedKey = match.key
+                    entry = match.value
                 }
-                persistIndexLocked()
             }
-            return null
+            val found = entry ?: return@synchronized null
+            val file = File(cacheDir, found.fileName)
+            val actualLen = if (file.isFile) file.length() else 0L
+            val onDiskCorrupt = actualLen <= 0L || (found.sizeBytes > 0L && actualLen != found.sizeBytes)
+            val expectedMismatch = expectedSizeBytes != null &&
+                expectedSizeBytes > 0L &&
+                actualLen != expectedSizeBytes &&
+                found.sourceExpectedSizeBytes != expectedSizeBytes
+            if (onDiskCorrupt || expectedMismatch) {
+                val removedFromDisk = !file.exists() || runCatching { file.delete() }.getOrDefault(false) || !file.exists()
+                if (removedFromDisk) {
+                    val removed = entries.remove(resolvedKey)
+                    if (removed != null) {
+                        totalBytes = (totalBytes - removed.sizeBytes).coerceAtLeast(0L)
+                    }
+                    persistIndexLocked()
+                }
+                evictedDiag = (if (onDiskCorrupt) "CACHE_CORRUPT" else "SIZE_MISMATCH") to
+                    CloudTuneDiagLog.safeFileExt(found.fileName)
+                return@synchronized null
+            }
+            val now = clockMs()
+            if (resolvedKey != trackId) {
+                entries.remove(resolvedKey)
+            }
+            entries[trackId] = found.copy(
+                sizeBytes = actualLen,
+                lastAccessedMs = now
+            )
+            indexDirty = true
+            dirtyHits += 1
+            if (dirtyHits >= DIRTY_FLUSH_HITS || (now - lastFlushMs) >= DIRTY_FLUSH_INTERVAL_MS) {
+                persistIndexLocked(now)
+            }
+            file
         }
-        val now = clockMs()
-        if (resolvedKey != trackId) {
-            entries.remove(resolvedKey)
+        evictedDiag?.let { (reason, ext) ->
+            CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "cache",
+                op = "cache_evict",
+                reasonCode = reason,
+                fileExt = ext
+            )
         }
-        entries[trackId] = found.copy(
-            sizeBytes = actualLen,
-            lastAccessedMs = now
-        )
-        indexDirty = true
-        dirtyHits += 1
-        if (dirtyHits >= DIRTY_FLUSH_HITS || (now - lastFlushMs) >= DIRTY_FLUSH_INTERVAL_MS) {
-            persistIndexLocked(now)
-        }
-        file
+        return hitFile
     }
 
     fun recordCompletedFile(
@@ -459,19 +484,35 @@ class CacheManager(
         limitBytes: Long,
         sourceExpectedSizeBytes: Long? = null,
         shouldCommit: (() -> Boolean)? = null
-    ): Long = synchronized(lock) {
-        if (shouldCommit != null && !shouldCommit()) {
-            runCatching { stagedPayloadFile.delete() }
-            throw kotlinx.coroutines.CancellationException("缓存晋升已取消")
+    ): Long {
+        return try {
+            synchronized(lock) {
+                if (shouldCommit != null && !shouldCommit()) {
+                    runCatching { stagedPayloadFile.delete() }
+                    throw kotlinx.coroutines.CancellationException("缓存晋升已取消")
+                }
+                AtomicFileIO.replaceAtomically(stagedPayloadFile, destinationFile)
+                recordCompletedFileLocked(
+                    trackId = trackId,
+                    file = destinationFile,
+                    sizeBytes = sizeBytes,
+                    limitBytes = limitBytes,
+                    sourceExpectedSizeBytes = sourceExpectedSizeBytes
+                )
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "cache",
+                op = "promote_fail",
+                reasonCode = CloudTuneDiagLog.classifyThrowableReason(err).takeIf { it != "UNKNOWN_ERROR" } ?: "PROMOTE_FAILED",
+                exc = CloudTuneDiagLog.describeExceptionChain(err),
+                fileExt = CloudTuneDiagLog.safeFileExt(destinationFile.name)
+            )
+            throw err
         }
-        AtomicFileIO.replaceAtomically(stagedPayloadFile, destinationFile)
-        recordCompletedFileLocked(
-            trackId = trackId,
-            file = destinationFile,
-            sizeBytes = sizeBytes,
-            limitBytes = limitBytes,
-            sourceExpectedSizeBytes = sourceExpectedSizeBytes
-        )
     }
 
     fun usageBytes(): Long = synchronized(lock) {

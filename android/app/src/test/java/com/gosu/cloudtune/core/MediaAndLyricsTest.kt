@@ -1706,4 +1706,975 @@ class MediaAndLyricsTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    @Test
+    fun verifyV152MetadataRetrieverFallbackPrepDiagnosticsFastFailAndControllerHandoff(): Unit = kotlinx.coroutines.runBlocking {
+        val tempDir = Files.createTempDirectory("cloudtune-v152-media-test").toFile()
+        val prevFactory = AudioMetadataHelper.retrieverFactory
+        try {
+            // 1) ErrnoException & HttpDataSourceException wrapper penetration under real Android/Robolectric
+            val enospc = android.system.ErrnoException("write", android.system.OsConstants.ENOSPC)
+            val eacces = android.system.ErrnoException("open", android.system.OsConstants.EACCES)
+            val econnreset = android.system.ErrnoException("recv", android.system.OsConstants.ECONNRESET)
+            val bigErrno = android.system.ErrnoException("ioctl", 12_345)
+            val hugeErrno = android.system.ErrnoException("ioctl", 1_000_000)
+            assertEquals("ENOSPC", CloudTuneDiagLog.classifyThrowableReason(enospc))
+            assertEquals("ERRNO_EACCES", CloudTuneDiagLog.classifyThrowableReason(eacces))
+            assertEquals("ERRNO_ECONNRESET", CloudTuneDiagLog.classifyThrowableReason(econnreset))
+            assertEquals("ERRNO_12345", CloudTuneDiagLog.classifyThrowableReason(bigErrno))
+            assertEquals("ERRNO_OTHER", CloudTuneDiagLog.classifyThrowableReason(hugeErrno))
+            assertEquals("ErrnoException(ENOSPC)", CloudTuneDiagLog.describeExceptionChain(enospc))
+            assertEquals("ErrnoException(EACCES)", CloudTuneDiagLog.describeExceptionChain(eacces))
+            assertEquals("ErrnoException(ECONNRESET)", CloudTuneDiagLog.describeExceptionChain(econnreset))
+            assertEquals(
+                "IOException>ErrnoException(12345)",
+                CloudTuneDiagLog.sanitizeExc(CloudTuneDiagLog.describeExceptionChain(java.io.IOException("wrap", bigErrno)))
+            )
+            assertEquals(
+                "IOException>ErrnoException",
+                CloudTuneDiagLog.sanitizeExc(CloudTuneDiagLog.describeExceptionChain(java.io.IOException("wrap", hugeErrno)))
+            )
+            assertEquals("ERRNO_12345", CloudTuneDiagLog.sanitizeReasonCode(CloudTuneDiagLog.classifyThrowableReason(bigErrno)))
+            assertEquals("ERRNO_OTHER", CloudTuneDiagLog.sanitizeReasonCode(CloudTuneDiagLog.classifyThrowableReason(hugeErrno)))
+
+            val httpDsWrappingDns = androidx.media3.datasource.HttpDataSource.HttpDataSourceException(
+                java.net.UnknownHostException("cdn.example.invalid"),
+                androidx.media3.datasource.DataSpec(android.net.Uri.parse("https://cdn.example.invalid/a.flac")),
+                2001,
+                androidx.media3.datasource.HttpDataSource.HttpDataSourceException.TYPE_OPEN
+            )
+            assertEquals("DNS_ERROR", CloudTuneDiagLog.classifyThrowableReason(httpDsWrappingDns))
+            val httpDsWrappingSsl = androidx.media3.datasource.HttpDataSource.HttpDataSourceException(
+                javax.net.ssl.SSLException("tls fail"),
+                androidx.media3.datasource.DataSpec(android.net.Uri.parse("https://cdn.example.invalid/a.flac")),
+                2001,
+                androidx.media3.datasource.HttpDataSource.HttpDataSourceException.TYPE_OPEN
+            )
+            assertEquals("TLS_ERROR", CloudTuneDiagLog.classifyThrowableReason(httpDsWrappingSsl))
+
+            // 2) AudioMetadataHelper.extract survives MediaMetadataRetriever() constructor throwing RuntimeException
+            CloudTuneDiagLog.clear()
+            val cachedFlacFile = File(tempDir, "cached-song.flac")
+            // Build minimal FLAC with title tag only (missing artist/album/art -> triggers needsRetriever=true)
+            val flacBytes = makeSyntheticFlac(
+                sampleRate = 44100,
+                channels = 2,
+                bitDepth = 16,
+                totalSamples = 44100L * 10L,
+                comments = listOf("TITLE" to "Pure Binary Title"),
+                picturePng = null
+            )
+            cachedFlacFile.writeBytes(flacBytes)
+            AudioMetadataHelper.retrieverFactory = { throw RuntimeException("native retriever init failed") }
+            val extracted = AudioMetadataHelper.extract(
+                localFile = cachedFlacFile,
+                fallbackTitle = "Fallback Title",
+                fallbackArtist = null,
+                fallbackAlbum = "Fallback Album"
+            )
+            assertEquals("Pure Binary Title", extracted.title)
+            assertEquals("Fallback Album", extracted.album)
+            assertEquals("16-bit / 44.1 kHz · FLAC", extracted.qualityBadge)
+            val metaDiag = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "prep" && it.op == "metadata_extract" }
+            assertNotNull("Retriever construction failure must record WARN stage=prep op=metadata_extract", metaDiag)
+            assertEquals(CloudTuneDiagLog.Level.WARN, metaDiag!!.level)
+            assertEquals("RuntimeException", metaDiag.exc)
+            assertEquals(".flac", metaDiag.fileExt)
+
+            // 3) TransferEngine deterministic non-IO error fails fast immediately (1 attempt, not MAX_PART_RETRIES) + stage=cache
+            CloudTuneDiagLog.clear()
+            val teAttempts = AtomicInteger(0)
+            val teLimiter = GlobalTransferLimiter(2, 4)
+            val teCm = CacheManager(File(tempDir, "te-cache"))
+            val te = TransferEngine(
+                limiter = teLimiter,
+                opener = { _, range ->
+                    if (range == "bytes=0-0") {
+                        OpenedUpstreamStream(
+                            206,
+                            mapOf("content-range" to "bytes 0-0/1024", "content-length" to "1"),
+                            ByteArrayInputStream(byteArrayOf(0x01)),
+                            totalSize = 1024L,
+                            supportsRange = true
+                        )
+                    } else {
+                        teAttempts.incrementAndGet()
+                        throw IllegalArgumentException("bad header in transfer")
+                    }
+                },
+                urlRefresher = { _, _ -> "https://cdn.example.invalid/te.m4a" },
+                urlResolver = { "https://cdn.example.invalid/te.m4a" }
+            )
+            te.retryDelayBaseMs = 5L
+            val teTrack = TrackSummary("trk-te", "FastFail.m4a", "Music", 1024L)
+            val teErr = runCatching {
+                te.downloadTrackToCache(
+                    track = teTrack,
+                    cacheManager = teCm,
+                    parallelThreads = 1,
+                    cacheLimitBytes = 8L * 1024 * 1024,
+                    kind = "playback",
+                    accountHash = "acct-te"
+                )
+            }.exceptionOrNull()
+            assertNotNull(teErr)
+            assertEquals("TransferEngine must fail fast on IllegalArgumentException without retrying", 1, teAttempts.get())
+            val teDiag = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "cache" && it.op == "cache_download" }
+            assertNotNull("TransferEngine fail-fast must log stage=cache op=cache_download", teDiag)
+            assertEquals("ILLEGAL_ARG", teDiag!!.reasonCode)
+            assertEquals("IllegalArgumentException", teDiag.exc)
+
+            // 3b) TransferEngine unbounded 200-only stream also fails fast on deterministic SecurityException (1 attempt)
+            CloudTuneDiagLog.clear()
+            val teUnboundedAttempts = AtomicInteger(0)
+            val teUnbounded = TransferEngine(
+                limiter = teLimiter,
+                opener = { _, range ->
+                    if (range == "bytes=0-0") {
+                        OpenedUpstreamStream(
+                            200,
+                            mapOf("content-length" to "1024"),
+                            ByteArrayInputStream(ByteArray(0)),
+                            totalSize = 1024L,
+                            supportsRange = false
+                        )
+                    } else {
+                        teUnboundedAttempts.incrementAndGet()
+                        throw SecurityException("denied unbounded stream")
+                    }
+                },
+                urlRefresher = { _, _ -> "https://cdn.example.invalid/te-unbounded.m4a" },
+                urlResolver = { "https://cdn.example.invalid/te-unbounded.m4a" }
+            )
+            teUnbounded.retryDelayBaseMs = 5L
+            val teUnboundedErr = runCatching {
+                teUnbounded.downloadTrackToCache(
+                    track = TrackSummary("trk-te-200", "Unbounded.m4a", "Music", 1024L),
+                    cacheManager = teCm,
+                    parallelThreads = 1,
+                    cacheLimitBytes = 8L * 1024 * 1024,
+                    kind = "playback",
+                    accountHash = "acct-te"
+                )
+            }.exceptionOrNull()
+            assertNotNull(teUnboundedErr)
+            assertEquals("Unbounded stream download must fail fast on SecurityException", 1, teUnboundedAttempts.get())
+            val teUnboundedDiag = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "cache" && it.op == "cache_download" }
+            assertNotNull(teUnboundedDiag)
+            assertEquals("SECURITY_ERROR", teUnboundedDiag!!.reasonCode)
+            assertEquals("SecurityException", teUnboundedDiag.exc)
+
+            // 3c) Offset-0 segmented download MUST reject HTTP 206 with non-zero Content-Range start without writing or promoting to cache
+            CloudTuneDiagLog.clear()
+            val badCrTrack = TrackSummary("trk-te-badcr0", "BadContentRange0.m4a", "Music", 1024L)
+            val teBadCr = TransferEngine(
+                limiter = teLimiter,
+                opener = { _, range ->
+                    if (range == "bytes=0-0") {
+                        OpenedUpstreamStream(
+                            206,
+                            mapOf("content-range" to "bytes 0-0/1024", "content-length" to "1"),
+                            ByteArrayInputStream(byteArrayOf(0x01)),
+                            totalSize = 1024L,
+                            supportsRange = true
+                        )
+                    } else {
+                        OpenedUpstreamStream(
+                            206,
+                            mapOf("content-range" to "bytes 128-1023/1024", "content-length" to "896"),
+                            ByteArrayInputStream(ByteArray(1024) { 0x42 }),
+                            totalSize = 1024L,
+                            supportsRange = true
+                        )
+                    }
+                },
+                urlRefresher = { _, _ -> "https://cdn.example.invalid/te-badcr.m4a" },
+                urlResolver = { "https://cdn.example.invalid/te-badcr.m4a" }
+            )
+            teBadCr.retryDelayBaseMs = 5L
+            val teBadCrErr = runCatching {
+                teBadCr.downloadTrackToCache(
+                    track = badCrTrack,
+                    cacheManager = teCm,
+                    parallelThreads = 1,
+                    cacheLimitBytes = 8L * 1024 * 1024,
+                    kind = "playback",
+                    accountHash = "acct-te"
+                )
+            }.exceptionOrNull()
+            assertTrue("Offset-0 206 with non-zero Content-Range start must throw CloudTuneException(BAD_CONTENT_RANGE), got $teBadCrErr", teBadCrErr is CloudTuneException)
+            assertEquals("BAD_CONTENT_RANGE", (teBadCrErr as CloudTuneException).reasonCode)
+            assertNull("Misaligned offset-0 206 response must NEVER promote to cache", teCm.existingCachedFile(badCrTrack.id))
+            val badCrDest = teCm.cacheFile(badCrTrack.id, badCrTrack.name)
+            assertFalse("Misaligned offset-0 206 response must NEVER leave destination cache file", badCrDest.exists())
+            val badCrStagingDir = File(teCm.cacheDir, ".staging")
+            val badCrWrittenBytes = badCrStagingDir.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".part") }
+                ?.sumOf { it.length() }
+                ?: 0L
+            assertEquals("Misaligned offset-0 206 response must NEVER write bytes to staging file", 0L, badCrWrittenBytes)
+
+            // 3d) Both offset-0 segmented download and unbounded sequential download fail fast in 1 request on HTTP 400 / 416 with accurate diagnostics
+            for (terminalHttp in listOf(400, 416)) {
+                CloudTuneDiagLog.clear()
+                val segHttpAttempts = AtomicInteger(0)
+                val teSegHttp = TransferEngine(
+                    limiter = teLimiter,
+                    opener = { _, range ->
+                        if (range == "bytes=0-0") {
+                            OpenedUpstreamStream(
+                                206,
+                                mapOf("content-range" to "bytes 0-0/1024", "content-length" to "1"),
+                                ByteArrayInputStream(byteArrayOf(0x01)),
+                                totalSize = 1024L,
+                                supportsRange = true
+                            )
+                        } else {
+                            segHttpAttempts.incrementAndGet()
+                            OpenedUpstreamStream(
+                                terminalHttp,
+                                emptyMap(),
+                                ByteArrayInputStream(ByteArray(0)),
+                                totalSize = null,
+                                supportsRange = false
+                            )
+                        }
+                    },
+                    urlRefresher = { _, _ -> "https://cdn.example.invalid/te-seg-$terminalHttp.m4a" },
+                    urlResolver = { "https://cdn.example.invalid/te-seg-$terminalHttp.m4a" }
+                )
+                teSegHttp.retryDelayBaseMs = 5L
+                val segErr = runCatching {
+                    teSegHttp.downloadTrackToCache(
+                        track = TrackSummary("trk-te-seg-$terminalHttp", "Seg$terminalHttp.m4a", "Music", 1024L),
+                        cacheManager = teCm,
+                        parallelThreads = 1,
+                        cacheLimitBytes = 8L * 1024 * 1024,
+                        kind = "playback",
+                        accountHash = "acct-te"
+                    )
+                }.exceptionOrNull()
+                assertTrue("Offset-0 segmented HTTP $terminalHttp must throw CloudTuneException", segErr is CloudTuneException)
+                assertEquals(terminalHttp, (segErr as CloudTuneException).httpStatusCode)
+                assertEquals("Offset-0 segmented HTTP $terminalHttp must fail fast in 1 request", 1, segHttpAttempts.get())
+                val segDiag = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "cache" && it.op == "cache_download" }
+                assertNotNull(segDiag)
+                assertEquals(terminalHttp, segDiag!!.httpStatus)
+                assertEquals("HTTP_$terminalHttp", segDiag.reasonCode)
+                assertEquals(1, segDiag.attempt)
+
+                CloudTuneDiagLog.clear()
+                val seqHttpAttempts = AtomicInteger(0)
+                val teSeqHttp = TransferEngine(
+                    limiter = teLimiter,
+                    opener = { _, range ->
+                        if (range == "bytes=0-0") {
+                            OpenedUpstreamStream(
+                                200,
+                                mapOf("content-length" to "1024"),
+                                ByteArrayInputStream(ByteArray(0)),
+                                totalSize = 1024L,
+                                supportsRange = false
+                            )
+                        } else {
+                            seqHttpAttempts.incrementAndGet()
+                            OpenedUpstreamStream(
+                                terminalHttp,
+                                emptyMap(),
+                                ByteArrayInputStream(ByteArray(0)),
+                                totalSize = null,
+                                supportsRange = false
+                            )
+                        }
+                    },
+                    urlRefresher = { _, _ -> "https://cdn.example.invalid/te-seq-$terminalHttp.m4a" },
+                    urlResolver = { "https://cdn.example.invalid/te-seq-$terminalHttp.m4a" }
+                )
+                teSeqHttp.retryDelayBaseMs = 5L
+                val seqErr = runCatching {
+                    teSeqHttp.downloadTrackToCache(
+                        track = TrackSummary("trk-te-seq-$terminalHttp", "Seq$terminalHttp.m4a", "Music", 1024L),
+                        cacheManager = teCm,
+                        parallelThreads = 1,
+                        cacheLimitBytes = 8L * 1024 * 1024,
+                        kind = "playback",
+                        accountHash = "acct-te"
+                    )
+                }.exceptionOrNull()
+                assertTrue("Unbounded sequential HTTP $terminalHttp must throw CloudTuneException", seqErr is CloudTuneException)
+                assertEquals(terminalHttp, (seqErr as CloudTuneException).httpStatusCode)
+                assertEquals("Unbounded sequential HTTP $terminalHttp must fail fast in 1 request", 1, seqHttpAttempts.get())
+                val seqDiag = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "cache" && it.op == "cache_download" }
+                assertNotNull(seqDiag)
+                assertEquals(terminalHttp, seqDiag!!.httpStatus)
+                assertEquals("HTTP_$terminalHttp", seqDiag.reasonCode)
+                assertEquals(1, seqDiag.attempt)
+            }
+
+            // 3e) Unbounded sequential download rejects HTTP 206 with non-zero Content-Range start;
+            //     403/404 refresh exhaustion logs exact attempt = MAX_PART_RETRIES + 1 (not double-incremented) without wasted final refresh
+            CloudTuneDiagLog.clear()
+            val badSeq206Track = TrackSummary("trk-te-seq-bad206", "SeqBad206.m4a", "Music", 1024L)
+            val teSeqBad206 = TransferEngine(
+                limiter = teLimiter,
+                opener = { _, range ->
+                    if (range == "bytes=0-0") {
+                        OpenedUpstreamStream(
+                            200,
+                            mapOf("Content-Length" to "1024"),
+                            ByteArrayInputStream(ByteArray(0)),
+                            totalSize = 1024L,
+                            supportsRange = false
+                        )
+                    } else {
+                        OpenedUpstreamStream(
+                            206,
+                            mapOf("Content-Range" to "bytes 128-1023/1024", "Content-Length" to "896"),
+                            ByteArrayInputStream(ByteArray(1024) { 0x33 }),
+                            totalSize = 1024L,
+                            supportsRange = false
+                        )
+                    }
+                },
+                urlRefresher = { _, _ -> "https://cdn.example.invalid/te-seq-bad206.m4a" },
+                urlResolver = { "https://cdn.example.invalid/te-seq-bad206.m4a" }
+            )
+            teSeqBad206.retryDelayBaseMs = 5L
+            val badSeq206Err = runCatching {
+                teSeqBad206.downloadTrackToCache(
+                    track = badSeq206Track,
+                    cacheManager = teCm,
+                    parallelThreads = 1,
+                    cacheLimitBytes = 8L * 1024 * 1024,
+                    kind = "playback",
+                    accountHash = "acct-te"
+                )
+            }.exceptionOrNull()
+            assertTrue("Unbounded 206 with non-zero Content-Range must throw BAD_CONTENT_RANGE, got $badSeq206Err", badSeq206Err is CloudTuneException)
+            assertEquals("BAD_CONTENT_RANGE", (badSeq206Err as CloudTuneException).reasonCode)
+            assertNull("Misaligned unbounded 206 must NEVER promote to cache", teCm.existingCachedFile(badSeq206Track.id))
+
+            CloudTuneDiagLog.clear()
+            val refreshCallsOn403 = AtomicInteger(0)
+            val dataOpensOn403 = AtomicInteger(0)
+            val te403Exhaust = TransferEngine(
+                limiter = teLimiter,
+                opener = { _, range ->
+                    if (range == "bytes=0-0") {
+                        OpenedUpstreamStream(
+                            206,
+                            mapOf("Content-Range" to "bytes 0-0/1024", "Content-Length" to "1"),
+                            ByteArrayInputStream(byteArrayOf(0x01)),
+                            totalSize = 1024L,
+                            supportsRange = true
+                        )
+                    } else {
+                        dataOpensOn403.incrementAndGet()
+                        OpenedUpstreamStream(
+                            404,
+                            emptyMap(),
+                            ByteArrayInputStream(ByteArray(0)),
+                            totalSize = null,
+                            supportsRange = false
+                        )
+                    }
+                },
+                urlRefresher = { _, _ ->
+                    val n = refreshCallsOn403.incrementAndGet()
+                    "https://cdn.example.invalid/te-404-refreshed-$n.m4a"
+                },
+                urlResolver = { "https://cdn.example.invalid/te-404-init.m4a" }
+            )
+            te403Exhaust.retryDelayBaseMs = 5L
+            val err404Exhaust = runCatching {
+                te403Exhaust.downloadTrackToCache(
+                    track = TrackSummary("trk-te-404-exhaust", "Exhaust404.m4a", "Music", 1024L),
+                    cacheManager = teCm,
+                    parallelThreads = 1,
+                    cacheLimitBytes = 8L * 1024 * 1024,
+                    kind = "playback",
+                    accountHash = "acct-te"
+                )
+            }.exceptionOrNull()
+            assertTrue("Exhausted refresh must throw CloudTuneException, got $err404Exhaust", err404Exhaust is CloudTuneException)
+            assertEquals(404, (err404Exhaust as CloudTuneException).httpStatusCode)
+            assertEquals(TransferEngine.MAX_PART_RETRIES + 1, dataOpensOn403.get())
+            assertEquals("Exhausted refresh must not issue a wasted extra urlRefresher call", TransferEngine.MAX_PART_RETRIES, refreshCallsOn403.get())
+            val diag404 = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "cache" && it.op == "cache_download" }
+            assertNotNull(diag404)
+            assertEquals(404, diag404!!.httpStatus)
+            assertEquals("HTTP_404", diag404.reasonCode)
+            assertEquals("Refresh exhaustion attempt count must equal MAX_PART_RETRIES + 1 (not double-incremented)", TransferEngine.MAX_PART_RETRIES + 1, diag404.attempt)
+
+            // 4) CloudTuneAppRuntime: cached track plays cleanly even when MediaMetadataRetriever() throws,
+            // plus prep diagnostics, SERVER_CLOSED != authExpired, fast-fail on deterministic exceptions,
+            // unconnected prep_queued -> attachAudioPlayer sync error, connected sync error rollback, and post_start isolation
+            val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+            val modeTrigger = java.util.concurrent.atomic.AtomicReference<String>("ok")
+            val apiTransport = ScriptedHttpTransport { url, _, _, _, _ ->
+                when {
+                    url.contains("getSessionForPC.action") -> CloudHttpResponse(
+                        200,
+                        emptyMap(),
+                        """{"res_code":0,"loginName":"v152@example.invalid","sessionKey":"sk-152","sessionSecret":"ss-152"}""".toByteArray()
+                    )
+                    modeTrigger.get() == "illegal_arg" -> throw IllegalArgumentException("simulated OkHttp header error")
+                    modeTrigger.get() == "security" -> throw SecurityException("simulated security error")
+                    modeTrigger.get() == "unknown_rt" -> throw RuntimeException("opaque failure")
+                    else -> CloudHttpResponse(
+                        200,
+                        emptyMap(),
+                        """{"res_code":0,"fileDownloadUrl":"https://cdn.example.invalid/v152.m4a?expires=1893456000"}""".toByteArray()
+                    )
+                }
+            }
+            val accountStore = com.gosu.cloudtune.data.AccountStore(File(tempDir, "accounts"))
+            // Pre-populate a cached FLAC track before activating the account so rt's CacheManager loads it from index.json
+            val cachedTrack = TrackSummary("trk-cached-152", "Cached152.flac", "Music", flacBytes.size.toLong())
+            run {
+                val seedCm = CacheManager(accountStore.paths("v152@example.invalid").cacheDir)
+                val cachedDest = seedCm.cacheFile(cachedTrack.id, cachedTrack.name)
+                cachedDest.parentFile?.mkdirs()
+                cachedDest.writeBytes(flacBytes)
+                seedCm.recordCompletedFile(cachedTrack.id, cachedDest, flacBytes.size.toLong(), 64L * 1024 * 1024)
+            }
+            val cloudClient = Cloud189Client(transport = apiTransport)
+            cloudClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=v152")
+            val rt = com.gosu.cloudtune.ui.CloudTuneAppRuntime(
+                appContext = ctx,
+                cloudClient = cloudClient,
+                accountStore = accountStore,
+                credentialStore = null,
+                enableLiveLoops = true,
+                dispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+                ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined
+            )
+            rt.allowIndefiniteOnlineBackoff = false
+            rt.retryBaseDelayMs = 10L
+            rt.activateAccount("v152@example.invalid", "V152 User")
+            val acctHash152 = Cloud189Protocol.accountBucketHash("v152@example.invalid")
+            val baseExo = androidx.media3.exoplayer.ExoPlayer.Builder(ctx).build()
+            val controllerListeners = mutableListOf<androidx.media3.common.Player.Listener>()
+            var fakeItem: androidx.media3.common.MediaItem? = null
+            var fakeError: androidx.media3.common.PlaybackException? = null
+            var fakeIsPlaying = false
+            var fakePlayWhenReady = true
+            var fakePositionMs = 0L
+            var lastSetMediaItemStartPosMs = 0L
+            var throwOnSetMediaItem: RuntimeException? = null
+            var onPrepareHook: (() -> Unit)? = null
+            val setMediaItemCount = AtomicInteger(0)
+            val playCallCount = AtomicInteger(0)
+            val pauseCallCount = AtomicInteger(0)
+            val fakeController = object : androidx.media3.common.ForwardingPlayer(baseExo) {
+                override fun isPlaying(): Boolean = fakeIsPlaying
+                override fun getPlaybackState(): Int = androidx.media3.common.Player.STATE_BUFFERING
+                override fun getPlayWhenReady(): Boolean = fakePlayWhenReady
+                override fun getCurrentPosition(): Long = fakePositionMs
+                override fun getDuration(): Long = androidx.media3.common.C.TIME_UNSET
+                override fun getMediaItemCount(): Int = if (fakeItem != null) 1 else 0
+                override fun getCurrentMediaItem(): androidx.media3.common.MediaItem? = fakeItem
+                override fun getPlayerError(): androidx.media3.common.PlaybackException? = fakeError
+                override fun getCurrentTracks(): androidx.media3.common.Tracks = androidx.media3.common.Tracks.EMPTY
+                override fun setMediaItem(mediaItem: androidx.media3.common.MediaItem) {
+                    setMediaItemCount.incrementAndGet()
+                    throwOnSetMediaItem?.let { throw it }
+                    lastSetMediaItemStartPosMs = 0L
+                    fakeItem = mediaItem
+                }
+                override fun setMediaItem(mediaItem: androidx.media3.common.MediaItem, startPositionMs: Long) {
+                    setMediaItemCount.incrementAndGet()
+                    throwOnSetMediaItem?.let { throw it }
+                    lastSetMediaItemStartPosMs = startPositionMs
+                    fakeItem = mediaItem
+                }
+                override fun prepare() {
+                    onPrepareHook?.invoke()
+                }
+                override fun play() {
+                    playCallCount.incrementAndGet()
+                    fakePlayWhenReady = true
+                }
+                override fun pause() {
+                    pauseCallCount.incrementAndGet()
+                    fakePlayWhenReady = false
+                    fakeIsPlaying = false
+                }
+                override fun stop() {}
+                override fun addListener(listener: androidx.media3.common.Player.Listener) { controllerListeners += listener }
+                override fun removeListener(listener: androidx.media3.common.Player.Listener) { controllerListeners -= listener }
+            }
+            try {
+                val track = TrackSummary("trk-v152", "Track152.m4a", "Music", 4_000_000L)
+
+                // 4a) Unconnected controller (hasAndroidContext=true, mediaController=null) -> prep_queued, isPlaying=false, isBuffering=true
+                CloudTuneDiagLog.clear()
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                assertFalse("Unconnected controller on Android MUST NOT report isPlaying=true", rt.isPlaying)
+                assertTrue("Unconnected controller on Android MUST report isBuffering=true", rt.isBuffering)
+                assertEquals(PlaybackRecoveryState.RECOVERING_POSITION, rt.recoveryState)
+                assertTrue(
+                    "Unconnected controller must record op=prep_queued",
+                    CloudTuneDiagLog.snapshot().any { it.stage == "prep" && it.op == "prep_queued" }
+                )
+
+                // Delayed attachAudioPlayer throws IllegalArgumentException synchronously -> logged as controller_start (with mode) + fast-fails + revokes pending token!
+                CloudTuneDiagLog.clear()
+                val initialPendingToken = rt.pendingAudioSourceToken
+                assertNotNull("Queued stream item holds pendingAudioSourceToken prior to attach", initialPendingToken)
+                assertNull("Unconnected queue with no prior track must leave activeAudioSourceToken null", rt.activeAudioSourceToken)
+                assertNotNull(rt.acquireInProcessStreamLease(acctHash152, initialPendingToken!!)?.also { it.close() })
+                throwOnSetMediaItem = IllegalArgumentException("sync controller failure on delayed attach")
+                rt.attachAudioPlayer(fakeController)
+                throwOnSetMediaItem = null
+                assertEquals(PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
+                assertNull("Terminal delayed attach failure must clear pendingAudioSourceToken", rt.pendingAudioSourceToken)
+                assertNull("Terminal delayed attach failure must leave activeAudioSourceToken null", rt.activeAudioSourceToken)
+                assertNull("Terminal delayed attach failure must revoke queued stream token", rt.acquireInProcessStreamLease(acctHash152, initialPendingToken))
+                val delayedErrLog = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "prep" && it.op == "controller_start" }
+                assertNotNull("Delayed attach failure must record stage=prep op=controller_start", delayedErrLog)
+                assertEquals("stream", delayedErrLog!!.mode)
+                assertEquals("ILLEGAL_ARG", delayedErrLog.reasonCode)
+                assertEquals("IllegalArgumentException", delayedErrLog.exc)
+                assertTrue(
+                    "Delayed attach deterministic failure must record op=retry_stop",
+                    CloudTuneDiagLog.snapshot().any { it.stage == "playback" && it.op == "retry_stop" }
+                )
+
+                // 4a2) Verify causal log ordering on delayed connect: prep_queued -> ctrl_connect -> prep_handoff (with mode=stream)
+                val rtDelayed = com.gosu.cloudtune.ui.CloudTuneAppRuntime(
+                    appContext = ctx,
+                    cloudClient = cloudClient,
+                    accountStore = accountStore,
+                    credentialStore = null,
+                    enableLiveLoops = false,
+                    dispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+                    ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined
+                )
+                try {
+                    rtDelayed.activateAccount("v152@example.invalid", "V152 User")
+                    val delayedFakeController = object : androidx.media3.common.ForwardingPlayer(baseExo) {
+                        override fun isPlaying(): Boolean = false
+                        override fun getPlaybackState(): Int = androidx.media3.common.Player.STATE_BUFFERING
+                        override fun getPlayWhenReady(): Boolean = true
+                        override fun getCurrentPosition(): Long = 0L
+                        override fun getDuration(): Long = androidx.media3.common.C.TIME_UNSET
+                        override fun getCurrentMediaItem(): androidx.media3.common.MediaItem? = null
+                        override fun getPlayerError(): androidx.media3.common.PlaybackException? = null
+                        override fun getCurrentTracks(): androidx.media3.common.Tracks = androidx.media3.common.Tracks.EMPTY
+                        override fun setMediaItem(mediaItem: androidx.media3.common.MediaItem) {}
+                        override fun setMediaItem(mediaItem: androidx.media3.common.MediaItem, startPositionMs: Long) {}
+                        override fun prepare() {}
+                        override fun play() {}
+                        override fun stop() {}
+                        override fun addListener(listener: androidx.media3.common.Player.Listener) {}
+                        override fun removeListener(listener: androidx.media3.common.Player.Listener) {}
+                    }
+                    CloudTuneDiagLog.clear()
+                    rtDelayed.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                    assertTrue(rtDelayed.applyConnectedMediaController(expectedGeneration = 0, controller = delayedFakeController))
+                    val causalOps = CloudTuneDiagLog.snapshot().mapNotNull { it.op }
+                    val queuedIdx = causalOps.indexOf("prep_queued")
+                    val connectIdx = causalOps.indexOf("ctrl_connect")
+                    val handoffIdx = causalOps.indexOf("prep_handoff")
+                    assertTrue("Expected prep_queued -> ctrl_connect -> prep_handoff, got $causalOps", queuedIdx in 0 until connectIdx && connectIdx < handoffIdx)
+                    val delayedHandoff = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "prep" && it.op == "prep_handoff" }
+                    assertEquals("stream", delayedHandoff?.mode)
+                } finally {
+                    rtDelayed.streamServer?.close()
+                    rtDelayed.networkMonitor.stop()
+                    rtDelayed.scope.cancel()
+                }
+
+                // 4a3) CloudTuneCacheDataSource.open records WARN stage=cache op=ds_open on PROTOCOL_INVALID and LEASE_INVALID
+                CloudTuneDiagLog.clear()
+                val ds = com.gosu.cloudtune.media.CloudTuneCacheDataSource(rt)
+                assertNotNull(runCatching {
+                    ds.open(androidx.media3.datasource.DataSpec(android.net.Uri.parse("https://bad.example.invalid/song.m4a")))
+                }.exceptionOrNull())
+                assertTrue(
+                    CloudTuneDiagLog.snapshot().any {
+                        it.stage == "cache" && it.op == "ds_open" && it.hostCategory == "local-stream" && it.reasonCode == "PROTOCOL_INVALID"
+                    }
+                )
+                CloudTuneDiagLog.clear()
+                assertNotNull(runCatching {
+                    ds.open(androidx.media3.datasource.DataSpec(android.net.Uri.parse("cloudtune://stream/acct-bad/tok-missing/song.m4a")))
+                }.exceptionOrNull())
+                assertTrue(
+                    CloudTuneDiagLog.snapshot().any {
+                        it.stage == "cache" && it.op == "ds_open" && it.hostCategory == "local-stream" && it.reasonCode == "LEASE_INVALID"
+                    }
+                )
+
+                // 4a4) Queueing while disconnected keeps active prior token alive until reconnect succeeds;
+                //      superseding or failing the queued item revokes ONLY the pending token!
+                val track2 = TrackSummary("trk-v152-2", "Track152Two.m4a", "Music", 4_000_000L)
+                val track3 = TrackSummary("trk-v152-3", "Track152Three.m4a", "Music", 4_000_000L)
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                val activeTokenA = rt.activeAudioSourceToken
+                assertNotNull("Connected stream playback must establish activeAudioSourceToken", activeTokenA)
+                assertNull(rt.pendingAudioSourceToken)
+                assertNotNull(rt.acquireInProcessStreamLease(acctHash152, activeTokenA!!)?.also { it.close() })
+
+                // Disconnect controller (service continues streaming Track A) and queue Track B
+                rt.detachAudioPlayerForTest()
+                rt.playTrack(track2, modeOverride = PlaybackMode.STREAM_CACHE)
+                val pendingTokenB = rt.pendingAudioSourceToken
+                assertNotNull("Queueing while disconnected must record pendingAudioSourceToken", pendingTokenB)
+                assertTrue(pendingTokenB != activeTokenA)
+                assertEquals("Queueing while disconnected must keep activeAudioSourceToken intact", activeTokenA, rt.activeAudioSourceToken)
+                assertNotNull("Prior active token A must remain alive while B is queued", rt.acquireInProcessStreamLease(acctHash152, activeTokenA)?.also { it.close() })
+                assertNotNull("Pending token B must be alive while queued", rt.acquireInProcessStreamLease(acctHash152, pendingTokenB!!)?.also { it.close() })
+
+                // Supersede queued B with Track C while still disconnected -> revokes ONLY pendingTokenB, keeps activeTokenA alive!
+                rt.playTrack(track3, modeOverride = PlaybackMode.STREAM_CACHE)
+                val pendingTokenC = rt.pendingAudioSourceToken
+                assertNotNull(pendingTokenC)
+                assertTrue(pendingTokenC != pendingTokenB && pendingTokenC != activeTokenA)
+                assertEquals("Superseding queued track must keep activeAudioSourceToken intact", activeTokenA, rt.activeAudioSourceToken)
+                assertNull("Superseded pending token B must be revoked", rt.acquireInProcessStreamLease(acctHash152, pendingTokenB))
+                assertNotNull("Active token A must stay alive after discarding pending B", rt.acquireInProcessStreamLease(acctHash152, activeTokenA)?.also { it.close() })
+                assertNotNull("New pending token C must be alive", rt.acquireInProcessStreamLease(acctHash152, pendingTokenC!!)?.also { it.close() })
+
+                // Reconnect with failing setMediaItem -> revokes ONLY pendingTokenC, keeps activeTokenA alive!
+                throwOnSetMediaItem = IllegalArgumentException("delayed reconnect failed")
+                rt.attachAudioPlayer(fakeController)
+                throwOnSetMediaItem = null
+                assertNull("Failed delayed handoff must clear pendingAudioSourceToken", rt.pendingAudioSourceToken)
+                assertNull("Failed delayed handoff must revoke pending token C", rt.acquireInProcessStreamLease(acctHash152, pendingTokenC))
+                assertEquals("Failed delayed handoff must keep prior activeAudioSourceToken intact", activeTokenA, rt.activeAudioSourceToken)
+                assertNotNull("Prior active token A must remain alive after delayed handoff failure", rt.acquireInProcessStreamLease(acctHash152, activeTokenA)?.also { it.close() })
+
+                // Detach again, queue Track B, then reconnect cleanly -> promotes tokenB2 and revokes prior activeTokenA!
+                rt.detachAudioPlayerForTest()
+                rt.playTrack(track2, modeOverride = PlaybackMode.STREAM_CACHE)
+                val pendingTokenB2 = rt.pendingAudioSourceToken
+                assertNotNull(pendingTokenB2)
+                assertEquals(activeTokenA, rt.activeAudioSourceToken)
+                assertNotNull(rt.acquireInProcessStreamLease(acctHash152, activeTokenA)?.also { it.close() })
+                rt.attachAudioPlayer(fakeController)
+                assertNull("Successful reconnect handoff must clear pendingAudioSourceToken", rt.pendingAudioSourceToken)
+                assertEquals("Successful reconnect handoff must promote pending token to activeAudioSourceToken", pendingTokenB2, rt.activeAudioSourceToken)
+                assertNull("Successful reconnect handoff must revoke prior active token A", rt.acquireInProcessStreamLease(acctHash152, activeTokenA))
+                assertNotNull("Promoted token B2 must remain alive", rt.acquireInProcessStreamLease(acctHash152, pendingTokenB2!!)?.also { it.close() })
+
+                // Stale pendingMediaItem on attachAudioPlayer revokes ONLY pending token, keeping activeTokenB2 alive!
+                rt.detachAudioPlayerForTest()
+                rt.playTrack(track3, modeOverride = PlaybackMode.STREAM_CACHE)
+                val stalePendingToken = rt.pendingAudioSourceToken
+                assertNotNull(stalePendingToken)
+                assertEquals(pendingTokenB2, rt.activeAudioSourceToken)
+                rt.currentTrackId = track.id // make queued track3 MediaItem stale
+                rt.attachAudioPlayer(fakeController)
+                assertNull("Stale pending item must clear pendingAudioSourceToken", rt.pendingAudioSourceToken)
+                assertNull("Stale pending item must revoke ONLY its pending token", rt.acquireInProcessStreamLease(acctHash152, stalePendingToken!!))
+                assertEquals("Stale pending item must keep activeAudioSourceToken intact", pendingTokenB2, rt.activeAudioSourceToken)
+                assertNotNull("Active token B2 must remain alive when stale pending item is discarded", rt.acquireInProcessStreamLease(acctHash152, pendingTokenB2)?.also { it.close() })
+
+                // 4b) Cached track playback succeeds cleanly even when MediaMetadataRetriever() throws!
+                CloudTuneDiagLog.clear()
+                rt.playTrack(cachedTrack, modeOverride = PlaybackMode.STREAM_CACHE)
+                assertEquals(PlaybackRecoveryState.RECOVERING_POSITION, rt.recoveryState)
+                assertTrue(
+                    "Cached track must still complete prep_handoff when MediaMetadataRetriever() throws",
+                    CloudTuneDiagLog.snapshot().any { it.stage == "prep" && it.op == "prep_handoff" && it.mode == "cached" }
+                )
+
+                // 4c) Connected controller: Track A -> Track B sync controller failure rolls back activeAudioSourceToken to A;
+                //     pressing Play again (togglePlayback) MUST re-prepare Track B instead of resuming Track A!
+                for (controllerWasPaused in listOf(true, false)) {
+                    fakeIsPlaying = !controllerWasPaused
+                    fakePlayWhenReady = !controllerWasPaused
+                    rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                    val priorToken = rt.activeAudioSourceToken
+                    assertNotNull("Stream playback must establish activeAudioSourceToken", priorToken)
+                    assertEquals(track.id, fakeController.currentMediaItem?.mediaId)
+                    assertEquals(1, fakeController.mediaItemCount)
+                    fakeIsPlaying = !controllerWasPaused
+                    fakePlayWhenReady = !controllerWasPaused
+
+                    CloudTuneDiagLog.clear()
+                    throwOnSetMediaItem = IllegalArgumentException("controller commit failed")
+                    rt.playTrack(track2, modeOverride = PlaybackMode.STREAM_CACHE)
+                    throwOnSetMediaItem = null
+                    assertEquals(
+                        "Failed controller commit MUST roll back activeAudioSourceToken to priorToken",
+                        priorToken,
+                        rt.activeAudioSourceToken
+                    )
+                    assertEquals(PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
+                    assertEquals("UI must hold Track B after failed switch", track2.id, rt.currentTrack?.id)
+                    assertEquals("Controller still holds Track A after sync setMediaItem failure", track.id, fakeController.currentMediaItem?.mediaId)
+                    assertEquals(1, fakeController.mediaItemCount)
+                    val rollbackLog = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "prep" && it.op == "controller_start" }
+                    assertNotNull(rollbackLog)
+                    assertEquals("stream", rollbackLog!!.mode)
+                    assertEquals("IllegalArgumentException", rollbackLog.exc)
+                    assertNotNull(rollbackLog.durMs)
+                    assertNotNull(rollbackLog.gen)
+
+                    // Pressing Play now must re-prepare Track B (setMediaItem(track2)) instead of calling controller.play() on Track A!
+                    val setBeforeToggle = setMediaItemCount.get()
+                    val pauseBeforeToggle = pauseCallCount.get()
+                    rt.togglePlayback()
+                    assertEquals(
+                        "togglePlayback after failed Track A -> B switch (controllerWasPaused=$controllerWasPaused) must re-prepare Track B",
+                        setBeforeToggle + 1,
+                        setMediaItemCount.get()
+                    )
+                    assertEquals(
+                        "togglePlayback must NOT merely pause Track A when UI shows failed Track B",
+                        pauseBeforeToggle,
+                        pauseCallCount.get()
+                    )
+                    assertEquals("Controller must now hold Track B after retry via togglePlayback", track2.id, fakeController.currentMediaItem?.mediaId)
+                    assertTrue("Successful re-prepare of Track B must replace Track A's stream token", rt.activeAudioSourceToken != priorToken)
+                    assertNull("Prior Track A token must be revoked after Track B succeeds", rt.acquireInProcessStreamLease(acctHash152, priorToken!!))
+                }
+                fakeIsPlaying = false
+                fakePlayWhenReady = true
+
+                // 4c2) If setMediaItem(B) SUCCEEDS (leaving B_gen2 on controller) and prepare() THROWS synchronously
+                //      (revoking B's stream token and rolling back activeAudioSourceToken to A), togglePlayback()
+                //      MUST still re-prepare Track B with a fresh live token instead of calling play() on the revoked token!
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                val tokenBeforePrepareFail = rt.activeAudioSourceToken
+                assertNotNull(tokenBeforePrepareFail)
+                onPrepareHook = { throw IllegalArgumentException("sync prepare failed after setMediaItem") }
+                rt.playTrack(track2, modeOverride = PlaybackMode.STREAM_CACHE)
+                onPrepareHook = null
+                assertEquals(PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
+                assertEquals("Controller now holds half-applied Track B item after setMediaItem succeeded", track2.id, fakeController.currentMediaItem?.mediaId)
+                assertEquals("Rollback must preserve Track A token when prepare() throws", tokenBeforePrepareFail, rt.activeAudioSourceToken)
+                val setBeforePrepareRetry = setMediaItemCount.get()
+                rt.togglePlayback()
+                assertEquals(
+                    "togglePlayback after prepare() failure MUST re-prepare Track B with a fresh token instead of calling play() on revoked token",
+                    setBeforePrepareRetry + 1,
+                    setMediaItemCount.get()
+                )
+                assertTrue("Re-prepared Track B must have a fresh live token", rt.activeAudioSourceToken != tokenBeforePrepareFail)
+                assertNotNull("Fresh Track B token must be alive", rt.acquireInProcessStreamLease(acctHash152, rt.activeAudioSourceToken!!)?.also { it.close() })
+                assertNull("Rolled-back Track A token must be revoked after fresh Track B succeeds", rt.acquireInProcessStreamLease(acctHash152, tokenBeforePrepareFail!!))
+
+                // Same check on delayed attachAudioPlayer when setMediaItem succeeds and prepare() throws
+                val activeBeforeDelayedPrepareFail = rt.activeAudioSourceToken!!
+                rt.detachAudioPlayerForTest()
+                rt.playTrack(track3, modeOverride = PlaybackMode.STREAM_CACHE)
+                val delayedPrepPendingTok = rt.pendingAudioSourceToken!!
+                onPrepareHook = { throw IllegalArgumentException("delayed prepare failed after setMediaItem") }
+                rt.attachAudioPlayer(fakeController)
+                onPrepareHook = null
+                assertEquals(PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
+                assertEquals(track3.id, fakeController.currentMediaItem?.mediaId)
+                assertNull("Delayed prepare() failure must revoke pending token", rt.acquireInProcessStreamLease(acctHash152, delayedPrepPendingTok))
+                assertEquals("Delayed prepare() failure must keep prior active token", activeBeforeDelayedPrepareFail, rt.activeAudioSourceToken)
+                val setBeforeDelayedToggle = setMediaItemCount.get()
+                rt.togglePlayback()
+                assertEquals(
+                    "togglePlayback after delayed prepare() failure must re-prepare Track C instead of play() on revoked token",
+                    setBeforeDelayedToggle + 1,
+                    setMediaItemCount.get()
+                )
+                assertNotNull("Re-prepared Track C token must be alive", rt.acquireInProcessStreamLease(acctHash152, rt.activeAudioSourceToken!!)?.also { it.close() })
+
+                // 4c3) Reentrant playTrack inside prepare() (both connected and delayed attachAudioPlayer)
+                //      must NEVER overwrite newer activeAudioSourceToken or revoke the newer live token!
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                var reentrantDone = false
+                onPrepareHook = {
+                    if (!reentrantDone) {
+                        reentrantDone = true
+                        onPrepareHook = null
+                        rt.playTrack(track3, modeOverride = PlaybackMode.STREAM_CACHE)
+                    }
+                }
+                rt.playTrack(track2, modeOverride = PlaybackMode.STREAM_CACHE)
+                val tokenAfterConnectedReentrant = rt.activeAudioSourceToken
+                assertEquals("Reentrant track3 must remain current track", track3.id, rt.currentTrack?.id)
+                assertNotNull(tokenAfterConnectedReentrant)
+                assertNotNull(
+                    "Outer startControllerPlayback must NOT revoke newer reentrant activeAudioSourceToken",
+                    rt.acquireInProcessStreamLease(acctHash152, tokenAfterConnectedReentrant!!)?.also { it.close() }
+                )
+
+                rt.detachAudioPlayerForTest()
+                rt.playTrack(track2, modeOverride = PlaybackMode.STREAM_CACHE)
+                val supersededDelayedTok = rt.pendingAudioSourceToken!!
+                var delayedReentrantDone = false
+                onPrepareHook = {
+                    if (!delayedReentrantDone) {
+                        delayedReentrantDone = true
+                        onPrepareHook = null
+                        rt.playTrack(track3, modeOverride = PlaybackMode.STREAM_CACHE)
+                    }
+                }
+                rt.attachAudioPlayer(fakeController)
+                val tokenAfterDelayedReentrant = rt.activeAudioSourceToken
+                assertEquals("Reentrant track3 during delayed attach must remain current track", track3.id, rt.currentTrack?.id)
+                assertNotNull(tokenAfterDelayedReentrant)
+                assertTrue("Outer delayed attach must NOT clobber newer token with stale queued token", tokenAfterDelayedReentrant != supersededDelayedTok)
+                assertNull("Stale queued token superseded during reentrant prepare must be revoked", rt.acquireInProcessStreamLease(acctHash152, supersededDelayedTok))
+                assertNotNull(
+                    "Newer reentrant token must remain alive after delayed attach returns",
+                    rt.acquireInProcessStreamLease(acctHash152, tokenAfterDelayedReentrant!!)?.also { it.close() }
+                )
+
+                // 4c4) Stale controller position from Track A (120s) MUST NOT leak into Track B retry or playAdjacent(-1)!
+                val prevMode = rt.committedSettings.playbackMode
+                rt.updatePlaybackMode(PlaybackMode.STREAM_CACHE)
+                rt.shuffle = false
+                rt.tracks = listOf(track, track2)
+                fakePositionMs = 120_000L
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                assertEquals(track.id, fakeController.currentMediaItem?.mediaId)
+                // Fail switching to Track B so controller stays on Track A at 120s while UI shows Track B at 0s
+                throwOnSetMediaItem = IllegalArgumentException("sync switch failed")
+                rt.playTrack(track2, modeOverride = PlaybackMode.STREAM_CACHE)
+                throwOnSetMediaItem = null
+                assertEquals(track2.id, rt.currentTrack?.id)
+                assertEquals(track.id, fakeController.currentMediaItem?.mediaId)
+                assertEquals(0.0, rt.currentTime, 0.001)
+                // playAdjacent(-1) must go to previous track (Track A), NOT treat Track B as >= 3.5s and seek Track A!
+                rt.playAdjacent(-1)
+                assertEquals("playAdjacent(-1) on failed Track B at 0s must navigate to Track A instead of reading Track A's 120s position", track.id, rt.currentTrack?.id)
+                // Automatic recovery retry (isRecoveryRetry=true) of Track B while controller still holds Track A at 120s
+                // must start Track B at 0ms, NOT inherit Track A's 120_000ms controller position!
+                rt.networkMonitor.simulateNetworkTransitionForTest(online = true, transportKey = "wifi", networkHandle = 101L)
+                rt.retryBaseDelayMs = 5L
+                lastSetMediaItemStartPosMs = -1L
+                onPrepareHook = null
+                val prevThrow = throwOnSetMediaItem
+                throwOnSetMediaItem = null
+                val retryTrackB = TrackSummary("trk-v152-retry-pos", "Track152RetryPos.m4a", "Music", 4_000_000L)
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                assertEquals(track.id, fakeController.currentMediaItem?.mediaId)
+                // Inject a single retryable IllegalStateException on setMediaItem so handlePlaybackErrorWithAction schedules
+                // an automatic isRecoveryRetry=true retry for retryTrackB while fakeController still holds Track A at 120s.
+                throwOnSetMediaItem = IllegalStateException("transient controller glitch")
+                rt.playTrack(retryTrackB, modeOverride = PlaybackMode.STREAM_CACHE)
+                throwOnSetMediaItem = null
+                val retryDeadline = System.nanoTime() + 5_000_000_000L
+                while (fakeController.currentMediaItem?.mediaId != retryTrackB.id && System.nanoTime() < retryDeadline) {
+                    kotlinx.coroutines.delay(10L)
+                }
+                assertEquals(
+                    "Automatic retry must eventually load retryTrackB (state=${rt.recoveryState}, status=${rt.statusMessage}, mode=${rt.committedSettings.playbackMode}, logs=${CloudTuneDiagLog.snapshot().takeLast(6).map { "${it.stage}/${it.op}/${it.reasonCode}/${it.exc}" }})",
+                    retryTrackB.id,
+                    fakeController.currentMediaItem?.mediaId
+                )
+                assertEquals(
+                    "Automatic isRecoveryRetry=true of Track B must NOT inherit Track A's 120s controller position",
+                    0L,
+                    lastSetMediaItemStartPosMs
+                )
+                rt.updatePlaybackMode(prevMode)
+                throwOnSetMediaItem = prevThrow
+                fakePositionMs = 0L
+
+                // 4d) post_start bookkeeping exception (uiPrefs throwing) logs WARN op=post_start without rollback or replay!
+                CloudTuneDiagLog.clear()
+                val prevPrefs = rt.uiPrefs
+                val throwingPrefs = java.lang.reflect.Proxy.newProxyInstance(
+                    android.content.SharedPreferences::class.java.classLoader,
+                    arrayOf(android.content.SharedPreferences::class.java)
+                ) { _, method, _ ->
+                    when (method.name) {
+                        "contains" -> false
+                        "edit" -> throw RuntimeException("disk prefs unavailable")
+                        else -> null
+                    }
+                } as android.content.SharedPreferences
+                rt.uiPrefs = throwingPrefs
+                val beforeSetCount = setMediaItemCount.get()
+                try {
+                    rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE, resumePositionMs = 5_000L)
+                } finally {
+                    rt.uiPrefs = prevPrefs
+                }
+                assertEquals("post_start exception must NOT trigger replay", beforeSetCount + 1, setMediaItemCount.get())
+                assertEquals(PlaybackRecoveryState.RECOVERING_POSITION, rt.recoveryState)
+                val postStartLog = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "prep" && it.op == "post_start" }
+                assertNotNull("post_start exception must be isolated and logged as WARN op=post_start", postStartLog)
+                assertEquals(CloudTuneDiagLog.Level.WARN, postStartLog!!.level)
+                assertEquals("RuntimeException", postStartLog.exc)
+
+                // 4e) playTrackInternal deterministic exceptions (IllegalArgumentException & SecurityException) fast-fail + op=retry_stop
+                for ((trigger, expectedReason, expectedExc) in listOf(
+                    Triple("illegal_arg", "ILLEGAL_ARG", "IllegalArgumentException"),
+                    Triple("security", "SECURITY_ERROR", "SecurityException")
+                )) {
+                    CloudTuneDiagLog.clear()
+                    modeTrigger.set(trigger)
+                    val freshTrack = TrackSummary("trk-v152-$trigger", "Track152.m4a", "Music", 4_000_000L)
+                    rt.playTrack(freshTrack, modeOverride = PlaybackMode.STREAM_CACHE)
+                    modeTrigger.set("ok")
+                    assertEquals("Deterministic $trigger must fail fast", PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
+                    val prepErr = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "prep" && it.level == CloudTuneDiagLog.Level.ERROR }
+                    assertNotNull(prepErr)
+                    assertEquals("url_resolve", prepErr!!.op)
+                    assertEquals("stream", prepErr.mode)
+                    assertEquals(expectedReason, prepErr.reasonCode)
+                    assertEquals(expectedExc, prepErr.exc)
+                    assertNotNull(prepErr.durMs)
+                    assertNotNull(prepErr.gen)
+                    assertTrue(
+                        "Deterministic $trigger must record op=retry_stop",
+                        CloudTuneDiagLog.snapshot().any { it.stage == "playback" && it.op == "retry_stop" && it.reasonCode == expectedReason }
+                    )
+                }
+
+                // 4f) Player callback (onPlayerError) with deterministic SecurityException fast-fails + logs player_error & retry_stop
+                CloudTuneDiagLog.clear()
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                val secPlayerErr = androidx.media3.exoplayer.ExoPlaybackException.createForSource(
+                    java.io.IOException("blocked", SecurityException("denied")),
+                    androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+                )
+                fakeError = secPlayerErr
+                controllerListeners.forEach { it.onPlayerError(secPlayerErr) }
+                assertEquals(PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
+                assertTrue(
+                    CloudTuneDiagLog.snapshot().any {
+                        it.stage == "playback" && it.op == "player_error" && it.reasonCode == "SECURITY_ERROR" && it.codeNum == secPlayerErr.errorCode
+                    }
+                )
+                assertTrue(
+                    CloudTuneDiagLog.snapshot().any { it.stage == "playback" && it.op == "retry_stop" && it.reasonCode == "SECURITY_ERROR" }
+                )
+
+                // 4g) buildDiagnosticBannerSuffix never leaks bare [UNKNOWN_ERROR]
+                CloudTuneDiagLog.clear()
+                modeTrigger.set("unknown_rt")
+                val unknownTrack = TrackSummary("trk-v152-unknown", "Track152.m4a", "Music", 4_000_000L)
+                rt.playTrack(unknownTrack, modeOverride = PlaybackMode.STREAM_CACHE)
+                modeTrigger.set("ok")
+                assertFalse("Banner must never expose bare [UNKNOWN_ERROR], got=${rt.statusMessage}", rt.statusMessage.orEmpty().contains("[UNKNOWN_ERROR]"))
+
+                // 4h) SERVER_CLOSED on closed LocalStreamServer NEVER misreports account session expiration!
+                CloudTuneDiagLog.clear()
+                rt.streamServer?.close()
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                assertEquals(PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
+                assertFalse("SERVER_CLOSED must NEVER claim session expired", rt.statusMessage.orEmpty().contains("会话已失效"))
+                assertFalse("SERVER_CLOSED must NEVER prompt re-login", rt.statusMessage.orEmpty().contains("请重新登录"))
+                assertTrue("SERVER_CLOSED banner should show [SERVER_CLOSED], got=${rt.statusMessage}", rt.statusMessage.orEmpty().contains("[SERVER_CLOSED]"))
+
+                // 4i) formatDiagLogsForExport includes Runtime: snapshot reflecting srv=closed & ctrl=connected
+                val exportText = rt.formatDiagLogsForExport()
+                assertTrue("Export must include structured Runtime: line, got:\n$exportText", exportText.contains("Runtime: build="))
+                assertTrue("Export must show ctrl=connected and srv=closed", exportText.contains("ctrl=connected") && exportText.contains("srv=closed"))
+            } finally {
+                rt.streamServer?.close()
+                rt.networkMonitor.stop()
+                rt.scope.cancel()
+                baseExo.release()
+            }
+        } finally {
+            AudioMetadataHelper.retrieverFactory = prevFactory
+            tempDir.deleteRecursively()
+        }
+    }
 }

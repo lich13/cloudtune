@@ -41,11 +41,13 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.gosu.cloudtune.MainActivity
 import com.gosu.cloudtune.R
 import com.gosu.cloudtune.core.Cloud189Protocol
+import com.gosu.cloudtune.core.CloudTuneDiagLog
 import com.gosu.cloudtune.core.CloudTuneException
 import com.gosu.cloudtune.core.LocalStreamServer
 import com.gosu.cloudtune.core.MediaCacheSession
 import com.gosu.cloudtune.core.RecoveryRetryPolicy
 import com.gosu.cloudtune.ui.CloudTuneAppRuntime
+import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
@@ -107,6 +109,9 @@ object AudioMetadataHelper {
     private const val INITIAL_PREFIX_READ_BYTES = 65_536
     private const val RICH_PREFIX_READ_CAP_BYTES = 4 * 1024 * 1024
     private const val TRAILING_MOOV_MAX_BYTES = 16 * 1024 * 1024
+
+    @Volatile
+    internal var retrieverFactory: () -> MediaMetadataRetriever = { MediaMetadataRetriever() }
 
     /**
      * Inspects an initial prefix (typically 64 KiB) to estimate where the container metadata header ends,
@@ -515,35 +520,45 @@ object AudioMetadataHelper {
             )
 
         if (needsRetriever) {
-            val retriever = MediaMetadataRetriever()
+            var retriever: MediaMetadataRetriever? = null
             try {
-                retriever.setDataSource(localFile.absolutePath)
+                val created = retrieverFactory()
+                retriever = created
+                created.setDataSource(localFile.absolutePath)
                 if (raw.title == null) {
-                    raw.title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                    raw.title = created.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
                         ?.trim()?.takeIf { it.isNotEmpty() }
                 }
                 if (raw.artist == null) {
-                    raw.artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                    raw.artist = created.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
                         ?.trim()?.takeIf { it.isNotEmpty() }
                 }
                 if (raw.album == null) {
-                    raw.album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                    raw.album = created.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
                         ?.trim()?.takeIf { it.isNotEmpty() }
                 }
                 if (raw.rawArtwork == null) {
-                    raw.rawArtwork = retriever.embeddedPicture?.takeIf { it.isNotEmpty() }
+                    raw.rawArtwork = created.embeddedPicture?.takeIf { it.isNotEmpty() }
                 }
                 if (raw.durationSeconds == null) {
-                    val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    val durMs = created.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                         ?.trim()?.toLongOrNull()
                     if (durMs != null && durMs > 0L) {
                         raw.durationSeconds = durMs.toDouble() / 1000.0
                     }
                 }
-            } catch (_: Throwable) {
-                // Keep pure binary metadata when platform retriever is unavailable
+            } catch (t: Throwable) {
+                // Keep pure binary metadata when platform retriever fails or cannot be constructed
+                CloudTuneDiagLog.record(
+                    level = CloudTuneDiagLog.Level.WARN,
+                    stage = "prep",
+                    op = "metadata_extract",
+                    reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                    exc = CloudTuneDiagLog.describeExceptionChain(t),
+                    fileExt = CloudTuneDiagLog.safeFileExt(localFile.name)
+                )
             } finally {
-                runCatching { retriever.release() }
+                runCatching { retriever?.release() }
             }
         }
 
@@ -1360,20 +1375,43 @@ class CloudTuneCacheDataSource(
     private var opened: Boolean = false
 
     override fun open(dataSpec: DataSpec): Long {
+        val openStartNs = System.nanoTime()
         deliveredStorageEpoch = null
         transferInitializing(dataSpec)
         val uri = dataSpec.uri
         if (uri.scheme != "cloudtune" || uri.host != "stream") {
+            CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "cache",
+                op = "ds_open",
+                hostCategoryOverride = "local-stream",
+                reasonCode = "PROTOCOL_INVALID"
+            )
             throw IOException("不支持的流协议: ${uri.scheme}")
         }
         val segments = uri.pathSegments
         if (segments.size < 2) {
+            CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "cache",
+                op = "ds_open",
+                hostCategoryOverride = "local-stream",
+                reasonCode = "PROTOCOL_INVALID"
+            )
             throw IOException("无效的 cloudtune 流路径")
         }
         val accountHash = segments[0]
         val token = segments[1]
-        val lease = runtime.acquireInProcessStreamLease(accountHash, token)
-            ?: throw IOException("媒体流令牌已失效或已切换账号")
+        val lease = runtime.acquireInProcessStreamLease(accountHash, token) ?: run {
+            CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "cache",
+                op = "ds_open",
+                hostCategoryOverride = "local-stream",
+                reasonCode = "LEASE_INVALID"
+            )
+            throw IOException("媒体流令牌已失效或已切换账号")
+        }
         activeLease = lease
         currentUri = uri
 
@@ -1461,6 +1499,25 @@ class CloudTuneCacheDataSource(
             transferStarted(dataSpec)
             return returnLen
         } catch (t: Throwable) {
+            if (t !is CancellationException) {
+                val durMs = ((System.nanoTime() - openStartNs) / 1_000_000L).coerceAtLeast(0L)
+                val reason = if (t !is DataSourceException && lease.isClosedOrRevoked) {
+                    "LEASE_INVALID"
+                } else {
+                    CloudTuneDiagLog.classifyThrowableReason(t)
+                }
+                CloudTuneDiagLog.record(
+                    level = CloudTuneDiagLog.Level.WARN,
+                    stage = "cache",
+                    op = "ds_open",
+                    hostCategoryOverride = "local-stream",
+                    httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
+                    reasonCode = reason,
+                    exc = CloudTuneDiagLog.describeExceptionChain(t),
+                    durMs = durMs,
+                    fileExt = CloudTuneDiagLog.safeFileExt(lease.registration.fileName)
+                )
+            }
             currentUri = null
             activeSession = null
             activeLease = null

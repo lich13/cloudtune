@@ -35,6 +35,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -217,37 +218,45 @@ class OkHttpUpstreamStreamOpener(
 
                 while (redirects < MAX_STREAM_REDIRECTS) {
                     ensureActive()
-                    val currentUri = runCatching { URI(currentUrl) }.getOrNull()
-                    val reqBuilder = Request.Builder()
-                        .url(currentUrl)
-                        .get()
-                        .header("Accept", "*/*")
-                        .header("Accept-Encoding", "identity")
-                        .header("Referer", Cloud189Constants.REFERER)
-                        .header("User-Agent", Cloud189Constants.DESKTOP_BROWSER_USER_AGENT)
-                    if (rangeHeader != null) {
-                        reqBuilder.header("Range", rangeHeader)
-                    }
-
-                    val call = client.newCall(reqBuilder.build())
-                    val callEpoch = CloudTuneHttp.currentNetworkEpoch
-                    CloudTuneHttp.registerActiveCall(call, callEpoch)
-                    activeCall.set(call)
-                    if (abortedFlag.get() || !isActive) {
-                        activeCall.compareAndSet(call, null)
-                        CloudTuneHttp.unregisterActiveCall(call)
-                        runCatching { call.cancel() }
-                        ensureActive()
-                    }
-
+                    val attemptStartNs = System.nanoTime()
+                    var call: Call? = null
                     var handoffToStream = false
                     var openedResponse: okhttp3.Response? = null
                     try {
-                        val response = call.execute()
+                        val httpUrl = currentUrl.toHttpUrlOrNull()
+                            ?: throw CloudTuneException("上游媒体地址无效", reasonCode = "INVALID_MEDIA_URL")
+                        val currentUri = runCatching { httpUrl.toUri() }.getOrNull()
+                        val reqBuilder = Request.Builder()
+                            .url(httpUrl)
+                            .get()
+                            .header("Accept", "*/*")
+                            .header("Accept-Encoding", "identity")
+                            .header("Referer", Cloud189Constants.REFERER)
+                            .header("User-Agent", Cloud189Constants.DESKTOP_BROWSER_USER_AGENT)
+                        if (rangeHeader != null) {
+                            if (!Cloud189Protocol.isValidOkHttpHeaderValue(rangeHeader)) {
+                                throw CloudTuneException("Range 请求头无效", reasonCode = "INVALID_HEADER")
+                            }
+                            reqBuilder.header("Range", rangeHeader)
+                        }
+
+                        val createdCall = client.newCall(reqBuilder.build())
+                        call = createdCall
+                        val callEpoch = CloudTuneHttp.currentNetworkEpoch
+                        CloudTuneHttp.registerActiveCall(createdCall, callEpoch)
+                        activeCall.set(createdCall)
+                        if (abortedFlag.get() || !isActive) {
+                            activeCall.compareAndSet(createdCall, null)
+                            CloudTuneHttp.unregisterActiveCall(createdCall)
+                            runCatching { createdCall.cancel() }
+                            ensureActive()
+                        }
+
+                        val response = createdCall.execute()
                         openedResponse = response
                         if (abortedFlag.get() || !isActive) {
                             runCatching { response.close() }
-                            runCatching { call.cancel() }
+                            runCatching { createdCall.cancel() }
                             ensureActive()
                         }
 
@@ -265,19 +274,15 @@ class OkHttpUpstreamStreamOpener(
                                         !resolvedTarget.startsWith("https://", ignoreCase = true))
                                 ) {
                                     runCatching { response.close() }
-                                    CloudTuneDiagLog.record(
-                                        level = CloudTuneDiagLog.Level.WARN,
-                                        stage = "upstream",
-                                        urlForHost = currentUrl,
-                                        redirectCount = redirects,
-                                        httpStatus = status,
+                                    throw CloudTuneException(
+                                        "媒体流重定向地址无效",
+                                        httpStatusCode = status,
                                         reasonCode = "INVALID_REDIRECT"
                                     )
-                                    throw CloudTuneException("媒体流重定向地址无效", httpStatusCode = status)
                                 }
                                 runCatching { response.close() }
-                                activeCall.compareAndSet(call, null)
-                                CloudTuneHttp.unregisterActiveCall(call)
+                                activeCall.compareAndSet(createdCall, null)
+                                CloudTuneHttp.unregisterActiveCall(createdCall)
                                 currentUrl = Cloud189Protocol.normalizeMediaStreamUrl(resolvedTarget)
                                 redirects += 1
                                 continue
@@ -285,13 +290,15 @@ class OkHttpUpstreamStreamOpener(
                         }
 
                         if (status !in 200..299) {
+                            val durMs = ((System.nanoTime() - attemptStartNs) / 1_000_000L).coerceAtLeast(0L)
                             CloudTuneDiagLog.record(
                                 level = CloudTuneDiagLog.Level.WARN,
                                 stage = "upstream",
                                 urlForHost = currentUrl,
                                 redirectCount = redirects,
                                 httpStatus = status,
-                                reasonCode = "HTTP_$status"
+                                reasonCode = "HTTP_$status",
+                                durMs = durMs
                             )
                         }
 
@@ -331,8 +338,8 @@ class OkHttpUpstreamStreamOpener(
                                                 }
                                             }
                                             b
-                                        } catch (t: Throwable) {
-                                            runCatching { call.cancel() }
+                                            } catch (t: Throwable) {
+                                            runCatching { createdCall.cancel() }
                                             throw t
                                         }
                                     }
@@ -350,7 +357,7 @@ class OkHttpUpstreamStreamOpener(
                                             }
                                             n
                                         } catch (t: Throwable) {
-                                            runCatching { call.cancel() }
+                                            runCatching { createdCall.cancel() }
                                             throw t
                                         }
                                     }
@@ -379,16 +386,16 @@ class OkHttpUpstreamStreamOpener(
                                                     if (drained) {
                                                         reachedEof.set(true)
                                                     } else {
-                                                        runCatching { call.cancel() }
+                                                        runCatching { createdCall.cancel() }
                                                     }
                                                 } else {
-                                                    runCatching { call.cancel() }
+                                                    runCatching { createdCall.cancel() }
                                                 }
                                             }
                                         } finally {
                                             runCatching { super.close() }
                                             runCatching { response.close() }
-                                            CloudTuneHttp.unregisterActiveCall(call)
+                                            CloudTuneHttp.unregisterActiveCall(createdCall)
                                         }
                                     }
                                 },
@@ -396,7 +403,7 @@ class OkHttpUpstreamStreamOpener(
                             )
                         } else {
                             runCatching { response.close() }
-                            CloudTuneHttp.unregisterActiveCall(call)
+                            CloudTuneHttp.unregisterActiveCall(createdCall)
                             ByteArrayInputStream(ByteArray(0))
                         }
 
@@ -408,16 +415,16 @@ class OkHttpUpstreamStreamOpener(
                                 if (closedOnce.compareAndSet(false, true)) {
                                     abortedByCaller.set(true)
                                     if (!reachedEof.get()) {
-                                        runCatching { call.cancel() }
+                                        runCatching { createdCall.cancel() }
                                     }
                                     runCatching { response.close() }
-                                    CloudTuneHttp.unregisterActiveCall(call)
+                                    CloudTuneHttp.unregisterActiveCall(createdCall)
                                 } else {
                                     if (!reachedEof.get()) {
-                                        runCatching { call.cancel() }
+                                        runCatching { createdCall.cancel() }
                                     }
                                     runCatching { response.close() }
-                                    CloudTuneHttp.unregisterActiveCall(call)
+                                    CloudTuneHttp.unregisterActiveCall(createdCall)
                                 }
                             },
                             finalUrl = resolvedFinalUrl,
@@ -425,7 +432,7 @@ class OkHttpUpstreamStreamOpener(
                         )
                         createdStream.set(opened)
                         handoffToStream = true
-                        activeCall.compareAndSet(call, null)
+                        activeCall.compareAndSet(createdCall, null)
                         if (abortedFlag.get() || !isActive) {
                             createdStream.getAndSet(null)?.abortImmediately()
                             ensureActive()
@@ -434,22 +441,27 @@ class OkHttpUpstreamStreamOpener(
                         return@withContext opened
                     } catch (t: Throwable) {
                         if (!handoffToStream) {
-                            activeCall.compareAndSet(call, null)
-                            CloudTuneHttp.unregisterActiveCall(call)
-                            runCatching { call.cancel() }
+                            call?.let { c ->
+                                activeCall.compareAndSet(c, null)
+                                CloudTuneHttp.unregisterActiveCall(c)
+                                runCatching { c.cancel() }
+                            }
                             runCatching { openedResponse?.close() }
                         }
                         if (abortedFlag.get() || !isActive) {
                             ensureActive()
                         }
                         if (t !is CancellationException) {
+                            val durMs = ((System.nanoTime() - attemptStartNs) / 1_000_000L).coerceAtLeast(0L)
                             CloudTuneDiagLog.record(
                                 level = CloudTuneDiagLog.Level.WARN,
                                 stage = "upstream",
                                 urlForHost = currentUrl,
                                 redirectCount = redirects,
                                 httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
-                                reasonCode = CloudTuneDiagLog.classifyThrowableReason(t)
+                                reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                                exc = CloudTuneDiagLog.describeExceptionChain(t),
+                                durMs = durMs
                             )
                         }
                         throw t
@@ -462,7 +474,7 @@ class OkHttpUpstreamStreamOpener(
                     redirectCount = redirects,
                     reasonCode = "TOO_MANY_REDIRECTS"
                 )
-                throw CloudTuneException("媒体流重定向次数过多")
+                throw CloudTuneException("媒体流重定向次数过多", reasonCode = "TOO_MANY_REDIRECTS")
             }
         }
     }
@@ -622,6 +634,7 @@ class LocalStreamServer(
     private val activeInProcessLeases = HashMap<UUID, InProcessStreamLease>()
     private val pendingSessionFinalizers = HashMap<String, CompletableFuture<*>>()
     private var isClosed = false
+    val isServerClosed: Boolean get() = synchronized(stateLock) { isClosed }
     private val sessionFinalizerExecutor = Executors.newCachedThreadPool { r ->
         Thread(r, "cloudtune-session-finalize").apply { isDaemon = true }
     }
@@ -635,7 +648,7 @@ class LocalStreamServer(
                 if (!existing.isClosed) return@ensureLoopbackServerStarted existing.localPort
             }
             if (isClosed) {
-                throw IllegalStateException("LocalStreamServer 已关闭")
+                throw CloudTuneException("本地流服务已关闭，无法启动代理", reasonCode = "SERVER_CLOSED")
             }
             val created = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
             lazyServerSocket = created
@@ -656,8 +669,16 @@ class LocalStreamServer(
                         handleClient(client, clientJob)
                     } catch (ce: CancellationException) {
                         throw ce
-                    } catch (_: Throwable) {
-                        // Isolated per-connection failure
+                    } catch (t: Throwable) {
+                        CloudTuneDiagLog.record(
+                            level = CloudTuneDiagLog.Level.WARN,
+                            stage = "proxy",
+                            op = "slice_read",
+                            hostCategoryOverride = "loopback",
+                            httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
+                            reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                            exc = CloudTuneDiagLog.describeExceptionChain(t)
+                        )
                     } finally {
                         runCatching { client.close() }
                     }
@@ -708,47 +729,47 @@ class LocalStreamServer(
         }
         val runClosedInline = synchronized(stateLock) { isClosed }
         val prev = enqueued.prevFinalizer
+        fun runInlineNow() {
+            try {
+                runCatching { enqueued.session.completeRevokeDiskFinalization(handle) }
+            } finally {
+                enqueued.completionGate.complete(Unit)
+            }
+        }
+        fun submitOrRunInline() {
+            val closedNow = synchronized(stateLock) { isClosed }
+            if (!closedNow) {
+                val submitted = runCatching {
+                    sessionFinalizerExecutor.execute { runInlineNow() }
+                    true
+                }.getOrDefault(false)
+                if (submitted) return
+            }
+            runInlineNow()
+        }
         if (!runClosedInline) {
-            val submitted = runCatching {
-                if (prev == null) {
-                    sessionFinalizerExecutor.execute {
-                        try {
-                            runCatching { enqueued.session.completeRevokeDiskFinalization(handle) }
-                        } finally {
-                            enqueued.completionGate.complete(Unit)
-                        }
-                    }
-                } else {
-                    prev.whenCompleteAsync({ _, _ ->
-                        try {
-                            runCatching { enqueued.session.completeRevokeDiskFinalization(handle) }
-                        } finally {
-                            enqueued.completionGate.complete(Unit)
-                        }
-                    }, sessionFinalizerExecutor)
-                }
+            if (prev == null) {
+                submitOrRunInline()
+                return
+            }
+            val chained = runCatching {
+                prev.whenComplete { _, _ -> submitOrRunInline() }
                 true
             }.getOrDefault(false)
-            if (submitted) return
+            if (chained) return
         }
-        try {
-            prev?.let { runCatching { it.join() } }
-            runCatching { enqueued.session.completeRevokeDiskFinalization(handle) }
-        } finally {
-            enqueued.completionGate.complete(Unit)
-        }
+        prev?.let { runCatching { it.join() } }
+        runInlineNow()
     }
 
     fun obtainOrCreateSession(reg: StreamSourceRegistration, cacheManager: CacheManager): MediaCacheSession =
-        requireNotNull(
-            acquireOrCreateSessionCore(
-                reg = reg,
-                cacheManager = cacheManager,
-                attachInitialOffset = null,
-                activeGuard = null,
-                preserveExistingUrl = false
-            )
-        )
+        acquireOrCreateSessionCore(
+            reg = reg,
+            cacheManager = cacheManager,
+            attachInitialOffset = null,
+            activeGuard = null,
+            preserveExistingUrl = false
+        ) ?: throw CloudTuneException("本地流服务已关闭，无法获取媒体会话", reasonCode = "SERVER_CLOSED")
 
     private fun obtainOrCreateSessionGuarded(
         reg: StreamSourceRegistration,
@@ -778,7 +799,7 @@ class LocalStreamServer(
             var waitFuture: CompletableFuture<*>? = null
             var myCreateGate: CompletableFuture<Unit>? = null
             val allowedBeforeCreate = synchronized(stateLock) {
-                if ((activeGuard != null && !activeGuard.invoke()) || (activeGuard != null && isClosed)) {
+                if (isClosed || (activeGuard != null && !activeGuard.invoke())) {
                     false
                 } else {
                     val existing = cacheSessionsByKey[key]
@@ -819,7 +840,8 @@ class LocalStreamServer(
                     existing.attachReader(attachInitialOffset)
                 }
                 val stillValid = synchronized(stateLock) {
-                    (activeGuard == null || (!isClosed && activeGuard.invoke())) &&
+                    !isClosed &&
+                        (activeGuard == null || activeGuard.invoke()) &&
                         !existing.isSessionRevoked &&
                         cacheSessionsByKey[key] === existing
                 }
@@ -827,7 +849,7 @@ class LocalStreamServer(
                     if (attachInitialOffset != null) {
                         existing.detachReader()
                     }
-                    if (activeGuard != null && synchronized(stateLock) { isClosed || !activeGuard.invoke() }) {
+                    if (synchronized(stateLock) { isClosed || (activeGuard != null && !activeGuard.invoke()) }) {
                         return null
                     }
                     continue
@@ -852,10 +874,12 @@ class LocalStreamServer(
                     onEarlyMetadata = onEarlyMetadata
                 )
                 var abortedRevoke: EnqueuedSessionRevoke? = null
+                var abortedBecauseGuardFailed = false
                 synchronized(stateLock) {
                     inFlightSessionCreations.remove(key, gate)
-                    val guardFailed = (activeGuard != null && (isClosed || !activeGuard.invoke())) || (activeGuard == null && isClosed)
+                    val guardFailed = isClosed || (activeGuard != null && !activeGuard.invoke())
                     if (guardFailed) {
+                        abortedBecauseGuardFailed = true
                         abortedRevoke = enqueueSessionRevokeLocked(key, created)
                     } else {
                         val prev = cacheSessionsByKey.put(key, created)
@@ -865,16 +889,18 @@ class LocalStreamServer(
                     }
                 }
                 val toAbort = abortedRevoke
-                if (toAbort != null && synchronized(stateLock) { cacheSessionsByKey[key] !== created }) {
-                    dispatchEnqueuedSessionRevoke(toAbort)
+                if (abortedBecauseGuardFailed) {
+                    toAbort?.let { dispatchEnqueuedSessionRevoke(it) }
                     return null
                 }
                 toAbort?.let { dispatchEnqueuedSessionRevoke(it) }
                 if (attachInitialOffset != null) {
                     created.attachReader(attachInitialOffset)
                 }
+                onPostCreateBeforeValidateForTest?.invoke(created)
                 val stillValidAfterCreate = synchronized(stateLock) {
-                    (activeGuard == null || (!isClosed && activeGuard.invoke())) &&
+                    !isClosed &&
+                        (activeGuard == null || activeGuard.invoke()) &&
                         !created.isSessionRevoked &&
                         cacheSessionsByKey[key] === created
                 }
@@ -882,7 +908,10 @@ class LocalStreamServer(
                     if (attachInitialOffset != null) {
                         created.detachReader()
                     }
-                    return null
+                    if (synchronized(stateLock) { isClosed || (activeGuard != null && !activeGuard.invoke()) }) {
+                        return null
+                    }
+                    continue
                 }
                 return created
             } finally {
@@ -941,11 +970,15 @@ class LocalStreamServer(
         return false
     }
 
+    @Volatile
+    internal var onPostCreateBeforeValidateForTest: ((MediaCacheSession) -> Unit)? = null
+
     internal fun awaitPendingSessionFinalizerForTest(accountHash: String, trackId: String) {
         awaitPendingSessionFinalizer(sessionKey(accountHash, trackId))
     }
 
     fun acquireInProcessLease(accountHash: String, token: String): InProcessStreamLease? = synchronized(stateLock) {
+        if (isClosed) return@synchronized null
         val found = sources[token] ?: return@synchronized null
         if (found.first.accountHash != accountHash) return@synchronized null
         val lease = InProcessStreamLease(
@@ -989,19 +1022,18 @@ class LocalStreamServer(
         token: String
     ): Triple<StreamSourceRegistration, CacheManager, MediaCacheSession>? {
         val pair = synchronized(stateLock) {
+            if (isClosed) return@synchronized null
             val found = sources[token] ?: return@synchronized null
             if (found.first.accountHash != accountHash) return@synchronized null
             found
         } ?: return null
-        val mediaSession = requireNotNull(
-            acquireOrCreateSessionCore(
-                reg = pair.first,
-                cacheManager = pair.second,
-                attachInitialOffset = null,
-                activeGuard = null,
-                preserveExistingUrl = true
-            )
-        )
+        val mediaSession = acquireOrCreateSessionCore(
+            reg = pair.first,
+            cacheManager = pair.second,
+            attachInitialOffset = null,
+            activeGuard = null,
+            preserveExistingUrl = true
+        ) ?: return null
         return Triple(pair.first, pair.second, mediaSession)
     }
 
@@ -1025,6 +1057,9 @@ class LocalStreamServer(
         val clientSessionsToRevoke = ArrayList<ActiveClientSession>()
         val leasesToRevoke = ArrayList<InProcessStreamLease>()
         synchronized(stateLock) {
+            if (isClosed) {
+                throw CloudTuneException("本地流服务已关闭，无法创建音源", reasonCode = "SERVER_CLOSED")
+            }
             val prevPair = sources.remove(reg.token)
             if (prevPair != null) {
                 val sessIter = activeSessions.entries.iterator()
@@ -1248,6 +1283,7 @@ class LocalStreamServer(
         socket: Socket,
         job: Job?
     ): Triple<StreamSourceRegistration, CacheManager, ActiveClientSession>? = synchronized(stateLock) {
+        if (isClosed) return null
         val pair = sources[token] ?: return null
         val session = ActiveClientSession(
             accountHash = pair.first.accountHash,
@@ -1477,12 +1513,28 @@ class LocalStreamServer(
             val segments = req.path.trim('/').split('/')
             val out = client.getOutputStream()
             if (segments.size < 2 || segments[0] != "stream") {
+                CloudTuneDiagLog.record(
+                    level = CloudTuneDiagLog.Level.WARN,
+                    stage = "proxy",
+                    op = "ds_open",
+                    hostCategoryOverride = "loopback",
+                    httpStatus = 404,
+                    reasonCode = "HTTP_404"
+                )
                 runCatching {
                     out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                 }
                 return
             }
             val acquired = acquireSession(segments[1], client, clientJob) ?: run {
+                CloudTuneDiagLog.record(
+                    level = CloudTuneDiagLog.Level.WARN,
+                    stage = "proxy",
+                    op = "ds_open",
+                    hostCategoryOverride = "loopback",
+                    httpStatus = 404,
+                    reasonCode = "LEASE_INVALID"
+                )
                 runCatching {
                     out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                 }
@@ -1501,6 +1553,15 @@ class LocalStreamServer(
                 }
 
                 if (hasRangeHeader && requestedRange == null) {
+                    CloudTuneDiagLog.record(
+                        level = CloudTuneDiagLog.Level.WARN,
+                        stage = "proxy",
+                        op = "ds_open",
+                        hostCategoryOverride = "loopback",
+                        httpStatus = 416,
+                        reasonCode = "OUT_OF_RANGE",
+                        fileExt = CloudTuneDiagLog.safeFileExt(source.fileName)
+                    )
                     val crLine = if (source.expectedSize > 0L) "Content-Range: bytes */${source.expectedSize}\r\n" else ""
                     runCatching {
                         out.write("HTTP/1.1 416 Range Not Satisfiable\r\n${crLine}Content-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
@@ -1615,9 +1676,11 @@ class LocalStreamServer(
                             CloudTuneDiagLog.record(
                                 level = CloudTuneDiagLog.Level.WARN,
                                 stage = "proxy",
+                                op = "slice_read",
                                 hostCategoryOverride = "loopback",
                                 httpStatus = CloudTuneDiagLog.extractHttpStatus(t) ?: 502,
                                 reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                                exc = CloudTuneDiagLog.describeExceptionChain(t),
                                 fileExt = CloudTuneDiagLog.safeFileExt(source.fileName)
                             )
                             runCatching {
@@ -1675,9 +1738,11 @@ class LocalStreamServer(
                                 CloudTuneDiagLog.record(
                                     level = CloudTuneDiagLog.Level.WARN,
                                     stage = "proxy",
+                                    op = "ds_open",
                                     hostCategoryOverride = "loopback",
                                     httpStatus = CloudTuneDiagLog.extractHttpStatus(t) ?: 502,
                                     reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                                    exc = CloudTuneDiagLog.describeExceptionChain(t),
                                     fileExt = CloudTuneDiagLog.safeFileExt(source.fileName)
                                 )
                                 runCatching {
@@ -1703,6 +1768,7 @@ class LocalStreamServer(
                             CloudTuneDiagLog.record(
                                 level = CloudTuneDiagLog.Level.WARN,
                                 stage = "proxy",
+                                op = "ds_open",
                                 hostCategoryOverride = "loopback",
                                 httpStatus = currentUpstream.statusCode,
                                 reasonCode = "UPSTREAM_HTTP_${currentUpstream.statusCode}",
@@ -1787,9 +1853,11 @@ class LocalStreamServer(
                             CloudTuneDiagLog.record(
                                 level = CloudTuneDiagLog.Level.WARN,
                                 stage = "proxy",
+                                op = "ds_open",
                                 hostCategoryOverride = "loopback",
                                 httpStatus = ce.httpStatusCode ?: 502,
                                 reasonCode = CloudTuneDiagLog.classifyThrowableReason(ce),
+                                exc = CloudTuneDiagLog.describeExceptionChain(ce),
                                 fileExt = CloudTuneDiagLog.safeFileExt(source.fileName)
                             )
                             runCatching {
@@ -1927,13 +1995,24 @@ class LocalStreamServer(
                                 } catch (ce: CancellationException) {
                                     completedCleanly = false
                                     throw ce
-                                } catch (_: Exception) {
+                                } catch (err: Exception) {
                                     if (session.revoked.get() || !currentCoroutineContext().isActive) {
                                         completedCleanly = false
                                         break@streamLoop
                                     }
                                     resumeAttempts += 1
                                     if (resumeAttempts > MAX_STREAM_RETRIES) {
+                                        CloudTuneDiagLog.record(
+                                            level = CloudTuneDiagLog.Level.WARN,
+                                            stage = "proxy",
+                                            op = "slice_read",
+                                            hostCategoryOverride = "loopback",
+                                            httpStatus = CloudTuneDiagLog.extractHttpStatus(err),
+                                            reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
+                                            exc = CloudTuneDiagLog.describeExceptionChain(err),
+                                            attempt = resumeAttempts,
+                                            fileExt = CloudTuneDiagLog.safeFileExt(source.fileName)
+                                        )
                                         completedCleanly = false
                                         break@streamLoop
                                     }
@@ -1953,7 +2032,18 @@ class LocalStreamServer(
                                     } catch (ce: CancellationException) {
                                         completedCleanly = false
                                         throw ce
-                                    } catch (_: Throwable) {
+                                    } catch (t: Throwable) {
+                                        CloudTuneDiagLog.record(
+                                            level = CloudTuneDiagLog.Level.WARN,
+                                            stage = "proxy",
+                                            op = "slice_read",
+                                            hostCategoryOverride = "loopback",
+                                            httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
+                                            reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                                            exc = CloudTuneDiagLog.describeExceptionChain(t),
+                                            attempt = resumeAttempts,
+                                            fileExt = CloudTuneDiagLog.safeFileExt(source.fileName)
+                                        )
                                         null
                                     } ?: run {
                                         completedCleanly = false

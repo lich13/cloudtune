@@ -44,7 +44,8 @@ class MediaCacheSession(
     private val onStatusUpdate: ((String, String, TransferStatus?) -> Unit)? = null,
     private val onWriteThroughCompleted: ((String, String, File) -> Unit)? = null,
     private val onEarlyMetadata: ((String, String, ExtractedAudioMetadata) -> Unit)? = null,
-    private val oversizedIdleGraceMs: Long = DEFAULT_OVERSIZED_IDLE_GRACE_MS
+    private val oversizedIdleGraceMs: Long = DEFAULT_OVERSIZED_IDLE_GRACE_MS,
+    private val sequentialIdleGraceMs: Long = DEFAULT_SEQUENTIAL_IDLE_GRACE_MS
 ) : AutoCloseable {
     private class CoroutineWaiter(
         val id: UUID,
@@ -75,6 +76,7 @@ class MediaCacheSession(
         @Volatile var job: Job? = null
     }
 
+    val sessionId: UUID = UUID.randomUUID()
     val accountHash: String = registration.accountHash
     val trackId: String = registration.trackId
     val fileName: String = registration.fileName
@@ -97,6 +99,7 @@ class MediaCacheSession(
     private val metadataFile: File
 
     private var remoteUrl: String = registration.remoteUrl
+    private var lastFailedUpstreamUrlValue: String? = null
     private var registeredExpectedSize: Long = registration.expectedSize
     private var cacheThreads: Int = registration.cacheThreads.coerceIn(1, AccountSettings.MAX_CACHE_THREADS)
     private var payloadRaf: RandomAccessFile? = null
@@ -107,6 +110,7 @@ class MediaCacheSession(
     private var isPromoted: Boolean = false
     private var isPromoting: Boolean = false
     private var isRevoked: Boolean = false
+    @Volatile private var isRevokedVolatile: Boolean = false
     private var eofReachedForUnknownTotal: Boolean = false
 
     private var storageEpoch: Long = 0L
@@ -126,6 +130,15 @@ class MediaCacheSession(
     )
     private var countsTowardQuota: Boolean = !isOversizedBlockPool
     private var oversizedIdlePurgeJob: Job? = null
+    private var sequentialIdleGraceJob: Job? = null
+    private var sequentialGraceResumeSignal: CompletableDeferred<Unit>? = null
+
+    private data class QuotaReserveSnapshot(
+        val coveredBytes: Long,
+        val countsTowardQuota: Boolean,
+        val transitionSeq: Long,
+        val quotaSeq: Long
+    )
 
     private var mutationSeq: Long = 0L
     private var persistedSeq: Long = 0L
@@ -141,7 +154,7 @@ class MediaCacheSession(
     private val coroutineWaiters = HashMap<UUID, CoroutineWaiter>()
     private val idleWaiters = HashMap<UUID, CompletableDeferred<Unit>>()
     private val blockingProbeLatches = HashSet<CountDownLatch>()
-    private var scopedWorkerError: ScopedWorkerError? = null
+    private val scopedWorkerErrors = ArrayDeque<ScopedWorkerError>(MAX_SCOPED_WORKER_ERRORS)
     private var memoryPassthroughMode: Boolean = false
     private var memoryIntervals = DisjointByteIntervals()
     private val memoryChunks = HashMap<Long, ByteArray>()
@@ -176,8 +189,14 @@ class MediaCacheSession(
         val initialCounts = countsTowardQuota
         val initialSeq = nextTransitionSeq()
         activityTransitionSeq = initialSeq
-        sessionDir = cacheManager.markSessionActive(trackId, initialCounts, initialSeq)
-        sessionDir.mkdirs()
+        sessionDir = cacheManager.markSessionActive(
+            trackId = trackId,
+            countsTowardQuota = initialCounts,
+            transitionSeq = initialSeq,
+            sessionId = sessionId,
+            allowClaimOwnership = true,
+            ensureDirCreated = true
+        )
         payloadFile = File(sessionDir, "payload.part")
         metadataFile = File(sessionDir, "session.json")
 
@@ -233,7 +252,7 @@ class MediaCacheSession(
         if (countsTowardQuota != initialCounts || (hadConflictingSavedSize && countsTowardQuota)) {
             val syncSeq = nextTransitionSeq()
             activityTransitionSeq = syncSeq
-            cacheManager.syncSessionQuotaReset(trackId, countsTowardQuota, cacheLimitBytes, syncSeq)
+            cacheManager.syncSessionQuotaReset(trackId, countsTowardQuota, cacheLimitBytes, syncSeq, sessionId = sessionId)
         }
 
         if (isOversizedBlockPool) {
@@ -255,6 +274,8 @@ class MediaCacheSession(
 
     val knownTotalSize: Long? get() = synchronized(lock) { totalSize }
     val knownSupportsRange: Boolean? get() = synchronized(lock) { supportsRange }
+    val currentRemoteUrl: String get() = synchronized(lock) { remoteUrl }
+    val lastFailedUpstreamUrl: String? get() = synchronized(lock) { lastFailedUpstreamUrlValue }
     val isSessionRevoked: Boolean get() = synchronized(lock) { isRevoked }
     val isPrefetchingActive: Boolean get() = synchronized(lock) { !isRevoked && isPrefetching }
     val currentStorageEpoch: Long get() = synchronized(lock) { storageEpoch }
@@ -308,11 +329,23 @@ class MediaCacheSession(
             return payloadFile.isFile
         }
 
-    fun updateRegistration(registration: StreamSourceRegistration) {
+    fun updateRegistration(
+        registration: StreamSourceRegistration,
+        preserveRefreshedUrl: Boolean = false
+    ) {
         val clampedThreads = registration.cacheThreads.coerceIn(1, AccountSettings.MAX_CACHE_THREADS)
         val fastHandled = synchronized(lock) {
             if (isRevoked || isPromoted || isPromoting) {
-                remoteUrl = registration.remoteUrl
+                if (!preserveRefreshedUrl) {
+                    val urlChanged = remoteUrl != registration.remoteUrl
+                    remoteUrl = registration.remoteUrl
+                    if (urlChanged) {
+                        scopedWorkerErrors.clear()
+                    }
+                    if (lastFailedUpstreamUrlValue != null && lastFailedUpstreamUrlValue != registration.remoteUrl) {
+                        lastFailedUpstreamUrlValue = null
+                    }
+                }
                 cacheThreads = clampedThreads
                 registeredExpectedSize = registration.expectedSize
                 return@synchronized true
@@ -331,7 +364,16 @@ class MediaCacheSession(
                     (curTotal == null && wantOversized != isOversizedBlockPool)
                 )
             if (!sizeConflict) {
-                remoteUrl = registration.remoteUrl
+                if (!preserveRefreshedUrl) {
+                    val urlChanged = remoteUrl != registration.remoteUrl
+                    remoteUrl = registration.remoteUrl
+                    if (urlChanged) {
+                        scopedWorkerErrors.clear()
+                    }
+                    if (lastFailedUpstreamUrlValue != null && lastFailedUpstreamUrlValue != registration.remoteUrl) {
+                        lastFailedUpstreamUrlValue = null
+                    }
+                }
                 cacheThreads = clampedThreads
                 registeredExpectedSize = incomingExp
                 true
@@ -355,7 +397,16 @@ class MediaCacheSession(
             var reopenPayload = false
             var truncateExisting = false
             synchronized(lock) {
-                remoteUrl = registration.remoteUrl
+                if (!preserveRefreshedUrl) {
+                    val urlChanged = remoteUrl != registration.remoteUrl
+                    remoteUrl = registration.remoteUrl
+                    if (urlChanged) {
+                        scopedWorkerErrors.clear()
+                    }
+                    if (lastFailedUpstreamUrlValue != null && lastFailedUpstreamUrlValue != registration.remoteUrl) {
+                        lastFailedUpstreamUrlValue = null
+                    }
+                }
                 cacheThreads = clampedThreads
                 val incomingExp = registration.expectedSize
                 val curTotal = totalSize
@@ -381,6 +432,7 @@ class MediaCacheSession(
                 supportsRange = null
                 validator = null
                 intervals = DisjointByteIntervals()
+                scopedWorkerErrors.clear()
                 residentBlockAccessSeq.clear()
                 eofReachedForUnknownTotal = false
                 tailWarmupScheduled = false
@@ -402,6 +454,10 @@ class MediaCacheSession(
                 sequentialFallbackJob?.let { jobsToCancel.add(it) }
                 sequentialFallbackJob = null
                 sequentialFallbackToken = 0L
+                sequentialIdleGraceJob?.let { jobsToCancel.add(it) }
+                sequentialIdleGraceJob = null
+                sequentialGraceResumeSignal?.complete(Unit)
+                sequentialGraceResumeSignal = null
                 waitersToWake.addAll(coroutineWaiters.values)
                 coroutineWaiters.clear()
 
@@ -463,7 +519,7 @@ class MediaCacheSession(
             w.cont.resume(Unit)
         }
         if (didReset) {
-            cacheManager.syncSessionQuotaReset(trackId, newCountsTowardQuota, cacheLimitBytes, resetTransitionSeq)
+            cacheManager.syncSessionQuotaReset(trackId, newCountsTowardQuota, cacheLimitBytes, resetTransitionSeq, sessionId = sessionId)
         }
     }
 
@@ -607,6 +663,7 @@ class MediaCacheSession(
         synchronized(lock) {
             if (isRevoked) return null
             isRevoked = true
+            isRevokedVolatile = true
             isPrefetching = false
             activeReaderCount = 0
             seqSnapshot = nextTransitionSeq()
@@ -630,6 +687,10 @@ class MediaCacheSession(
             sequentialFallbackJob?.let { jobsToCancel.add(it) }
             sequentialFallbackJob = null
             sequentialFallbackToken = 0L
+            sequentialIdleGraceJob?.let { jobsToCancel.add(it) }
+            sequentialIdleGraceJob = null
+            sequentialGraceResumeSignal?.complete(Unit)
+            sequentialGraceResumeSignal = null
             oversizedIdlePurgeJob?.let { jobsToCancel.add(it) }
             oversizedIdlePurgeJob = null
             earlyJob = earlyMetadataJob
@@ -668,7 +729,8 @@ class MediaCacheSession(
         cacheManager.markSessionInactiveInMemoryImmediate(
             trackId = trackId,
             allocatedBytes = if (!wasOversized && hadPayloadChannel) allocatedSnapshot.takeIf { it > 0L } else null,
-            transitionSeq = seqSnapshot
+            transitionSeq = seqSnapshot,
+            sessionId = sessionId
         )
         return RevokeFinalizationHandle(
             seqSnapshot = seqSnapshot,
@@ -688,9 +750,10 @@ class MediaCacheSession(
         }
         closeChannels()
         cacheManager.markSessionInactive(
-            trackId,
-            if (hasPayloadOnDisk) handle.allocatedSnapshot.takeIf { it > 0L } else null,
-            handle.seqSnapshot
+            trackId = trackId,
+            allocatedBytes = if (hasPayloadOnDisk) handle.allocatedSnapshot.takeIf { it > 0L } else null,
+            transitionSeq = handle.seqSnapshot,
+            sessionId = sessionId
         )
         scope.cancel()
     }
@@ -734,16 +797,29 @@ class MediaCacheSession(
         var oversized = false
         var promoteSeq: Long? = null
         var cancelledGraceJob: Job? = null
+        var cancelledSequentialGraceJob: Job? = null
         synchronized(lock) {
             val wasIdle = (activeReaderCount == 0 && !isPrefetching && !isRevoked && !isPromoted)
             val shouldPromoteOwner = !isRevoked && activeReaderCount == 0
+            val wasZeroReaders = (activeReaderCount == 0)
             activeReaderCount += 1
             playheadOffset = initialOffset
-            scopedWorkerError = null
+            if (wasZeroReaders) {
+                scopedWorkerErrors.clear()
+            } else {
+                scopedWorkerErrors.removeAll { it.epoch != storageEpoch || (it.range != null && initialOffset >= it.range.start && initialOffset < it.range.endExclusive) }
+            }
             oversizedIdlePurgeJob?.let {
                 cancelledGraceJob = it
                 oversizedIdlePurgeJob = null
             }
+            sequentialIdleGraceJob?.let {
+                cancelledSequentialGraceJob = it
+                sequentialIdleGraceJob = null
+            }
+            val resumeSeqGrace = sequentialGraceResumeSignal
+            sequentialGraceResumeSignal = null
+            resumeSeqGrace?.complete(Unit)
             if (wasIdle) {
                 val seq = nextTransitionSeq()
                 activityTransitionSeq = seq
@@ -758,13 +834,19 @@ class MediaCacheSession(
             }
         }
         cancelledGraceJob?.cancel()
+        cancelledSequentialGraceJob?.cancel()
         promoteSeq?.let { promoteToActivePlaybackWithSeq(it) }
         val seq = reactivateSeq
         if (seq != null) {
-            if (oversized) {
-                sessionDir.mkdirs()
-            }
-            cacheManager.markSessionActive(trackId, counts, seq)
+            cacheManager.markSessionActive(
+                trackId = trackId,
+                countsTowardQuota = counts,
+                transitionSeq = seq,
+                sessionId = sessionId,
+                allowClaimOwnership = false,
+                ensureDirCreated = oversized,
+                isCallerStillValid = { !isRevokedVolatile }
+            )
         }
     }
 
@@ -775,9 +857,12 @@ class MediaCacheSession(
         var allocated: Long? = null
         var seqSnapshot: Long? = null
         var becameIdleOversized = false
+        var keepingSequentialGrace = false
         var wasRevoked = false
         var graceToStart: Job? = null
         var oldGraceToCancel: Job? = null
+        var seqGraceToStart: Job? = null
+        var oldSeqGraceToCancel: Job? = null
         synchronized(lock) {
             activeReaderCount = (activeReaderCount - 1).coerceAtLeast(0)
             if (isRevoked) {
@@ -796,9 +881,16 @@ class MediaCacheSession(
                     inFlightSlices.clear()
                     inFlightSliceTokens.clear()
                 }
-                sequentialFallbackJob?.let { collected.add(it) }
-                sequentialFallbackJob = null
-                sequentialFallbackToken = 0L
+                val hasLiveSequential = sequentialFallbackJob != null
+                if (hasLiveSequential && sequentialIdleGraceMs > 0L) {
+                    // Keep sequential fallback alive briefly (~2s) so immediate extractor close/reopen
+                    // (e.g. weak-ETag or 200-only stream probe->play) reuses the exact same live GET stream.
+                    keepingSequentialGrace = true
+                } else {
+                    sequentialFallbackJob?.let { collected.add(it) }
+                    sequentialFallbackJob = null
+                    sequentialFallbackToken = 0L
+                }
                 idleWorkers = collected
                 if (inFlightSlices.isEmpty() && sequentialFallbackJob == null && didPublishRunningStatus) {
                     didPublishRunningStatus = false
@@ -812,7 +904,65 @@ class MediaCacheSession(
                 if (!isPromoted) {
                     allocated = intervals.totalCoveredBytes
                 }
-                if (isOversizedBlockPool && oversizedIdleGraceMs > 0L) {
+                if (keepingSequentialGrace) {
+                    oldSeqGraceToCancel = sequentialIdleGraceJob
+                    val graceSeq = seq
+                    val graceMs = sequentialIdleGraceMs
+                    val job = scope.launch(start = CoroutineStart.LAZY) {
+                        delay(graceMs)
+                        var seqJobToCancel: Job? = null
+                        var clearStatusAfterGrace = false
+                        var purgeSeq: Long? = null
+                        var allocAfterGrace: Long? = null
+                        var oversizedAfterGrace = false
+                        val graceIdleWake = ArrayList<CompletableDeferred<Unit>>()
+                        synchronized(lock) {
+                            if (isRevoked || activeReaderCount > 0 || isPrefetching || activityTransitionSeq != graceSeq) {
+                                return@synchronized
+                            }
+                            sequentialIdleGraceJob = null
+                            sequentialGraceResumeSignal?.complete(Unit)
+                            sequentialGraceResumeSignal = null
+                            seqJobToCancel = sequentialFallbackJob
+                            sequentialFallbackJob = null
+                            sequentialFallbackToken = 0L
+                            if (inFlightSlices.isEmpty() && activeWindowWorkers.isEmpty() && didPublishRunningStatus) {
+                                didPublishRunningStatus = false
+                                clearStatusAfterGrace = true
+                            }
+                            val nextSeq = nextTransitionSeq()
+                            activityTransitionSeq = nextSeq
+                            purgeSeq = nextSeq
+                            oversizedAfterGrace = isOversizedBlockPool
+                            if (!isPromoted) {
+                                allocAfterGrace = intervals.totalCoveredBytes
+                            }
+                            graceIdleWake.addAll(drainIdleWaitersLocked())
+                            lock.notifyAll()
+                        }
+                        seqJobToCancel?.cancel()
+                        for (w in graceIdleWake) w.complete(Unit)
+                        val finalSeq = purgeSeq ?: return@launch
+                        limiter.clearPromotedOwner(ownerKey(), finalSeq)
+                        limiter.clearPromotedOwner(tailOwnerKey(), finalSeq)
+                        if (oversizedAfterGrace) {
+                            for (j in purgeOversizedPoolIfIdleOrRevoked()) {
+                                j.cancel()
+                            }
+                            cacheManager.markSessionInactive(trackId, 0L, finalSeq, sessionId = sessionId)
+                        } else {
+                            persistMetadataIfNeeded(force = true)
+                            if (allocAfterGrace != null) {
+                                cacheManager.markSessionInactive(trackId, allocAfterGrace, finalSeq, sessionId = sessionId)
+                            }
+                        }
+                        if (clearStatusAfterGrace) {
+                            onStatusUpdate?.invoke("stream:$trackId", accountHash, null)
+                        }
+                    }
+                    sequentialIdleGraceJob = job
+                    seqGraceToStart = job
+                } else if (isOversizedBlockPool && oversizedIdleGraceMs > 0L) {
                     oldGraceToCancel = oversizedIdlePurgeJob
                     val graceSeq = seq
                     val graceMs = oversizedIdleGraceMs
@@ -830,7 +980,7 @@ class MediaCacheSession(
                         for (j in purgeOversizedPoolIfIdleOrRevoked()) {
                             j.cancel()
                         }
-                        cacheManager.markSessionInactive(trackId, 0L, purgeSeq)
+                        cacheManager.markSessionInactive(trackId, 0L, purgeSeq, sessionId = sessionId)
                     }
                     oversizedIdlePurgeJob = job
                     graceToStart = job
@@ -841,29 +991,33 @@ class MediaCacheSession(
             }
         }
         oldGraceToCancel?.cancel()
+        oldSeqGraceToCancel?.cancel()
         graceToStart?.start()
+        seqGraceToStart?.start()
         for (w in idleToWake) w.complete(Unit)
         if (wasRevoked) return
         for (j in idleWorkers) {
             j.cancel()
         }
         if (seqSnapshot != null) {
-            limiter.clearPromotedOwner(ownerKey(), seqSnapshot)
-            limiter.clearPromotedOwner(tailOwnerKey(), seqSnapshot)
-            if (becameIdleOversized) {
-                if (oversizedIdleGraceMs <= 0L) {
-                    for (j in purgeOversizedPoolIfIdleOrRevoked()) {
-                        j.cancel()
+            if (!keepingSequentialGrace) {
+                limiter.clearPromotedOwner(ownerKey(), seqSnapshot)
+                limiter.clearPromotedOwner(tailOwnerKey(), seqSnapshot)
+                if (becameIdleOversized) {
+                    if (oversizedIdleGraceMs <= 0L) {
+                        for (j in purgeOversizedPoolIfIdleOrRevoked()) {
+                            j.cancel()
+                        }
+                        cacheManager.markSessionInactive(trackId, 0L, seqSnapshot, sessionId = sessionId)
                     }
-                    cacheManager.markSessionInactive(trackId, 0L, seqSnapshot)
+                } else {
+                    persistMetadataIfNeeded(force = true)
+                    if (allocated != null) {
+                        cacheManager.markSessionInactive(trackId, allocated, seqSnapshot, sessionId = sessionId)
+                    }
                 }
-                // During brief grace window, keep session active in ledger so blocks remain synced & protected
-                // until either attachReader() reuses them or grace expiry / revokeAndCancelAll() purges them.
             } else {
                 persistMetadataIfNeeded(force = true)
-                if (allocated != null) {
-                    cacheManager.markSessionInactive(trackId, allocated, seqSnapshot)
-                }
             }
         } else {
             persistMetadataIfNeeded(force = true)
@@ -893,6 +1047,10 @@ class MediaCacheSession(
             sequentialFallbackJob?.let { jobsToCancel.add(it) }
             sequentialFallbackJob = null
             sequentialFallbackToken = 0L
+            sequentialIdleGraceJob?.let { jobsToCancel.add(it) }
+            sequentialIdleGraceJob = null
+            sequentialGraceResumeSignal?.complete(Unit)
+            sequentialGraceResumeSignal = null
             oversizedIdlePurgeJob?.let { jobsToCancel.add(it) }
             oversizedIdlePurgeJob = null
             if (didPublishRunningStatus) {
@@ -921,7 +1079,7 @@ class MediaCacheSession(
         } else {
             persistMetadataIfNeeded(force = true)
         }
-        cacheManager.markSessionInactive(trackId, allocated, seq)
+        cacheManager.markSessionInactive(trackId, allocated, seq, sessionId = sessionId)
         if (clearStatus) {
             onStatusUpdate?.invoke("stream:$trackId", accountHash, null)
         }
@@ -959,10 +1117,15 @@ class MediaCacheSession(
             return alreadySatisfied
         }
         activateSeq?.let { seq ->
-            if (activateOversized) {
-                sessionDir.mkdirs()
-            }
-            cacheManager.markSessionActive(trackId, activateCounts, seq)
+            cacheManager.markSessionActive(
+                trackId = trackId,
+                countsTowardQuota = activateCounts,
+                transitionSeq = seq,
+                sessionId = sessionId,
+                allowClaimOwnership = false,
+                ensureDirCreated = activateOversized,
+                isCallerStillValid = { !isRevokedVolatile }
+            )
         }
         var probeSucceeded = false
         try {
@@ -997,6 +1160,10 @@ class MediaCacheSession(
                     sequentialFallbackJob?.let { jobsToCancel.add(it) }
                     sequentialFallbackJob = null
                     sequentialFallbackToken = 0L
+                    sequentialIdleGraceJob?.let { jobsToCancel.add(it) }
+                    sequentialIdleGraceJob = null
+                    sequentialGraceResumeSignal?.complete(Unit)
+                    sequentialGraceResumeSignal = null
                     if (didPublishRunningStatus) {
                         didPublishRunningStatus = false
                         clearStatus = true
@@ -1027,7 +1194,7 @@ class MediaCacheSession(
                     } else {
                         persistMetadataIfNeeded(force = true)
                     }
-                    cacheManager.markSessionInactive(trackId, allocated, seqSnapshot)
+                    cacheManager.markSessionInactive(trackId, allocated, seqSnapshot, sessionId = sessionId)
                 } else {
                     persistMetadataIfNeeded(force = true)
                 }
@@ -1127,17 +1294,50 @@ class MediaCacheSession(
         return maxOf(diskAvail, memAvail)
     }
 
-    private fun matchingScopedErrorLocked(offset: Long): Throwable? {
-        val err = scopedWorkerError ?: return null
-        if (err.epoch != storageEpoch) return null
+    private fun recordScopedWorkerErrorLocked(error: Throwable, range: ByteInterval?, epoch: Long) {
+        scopedWorkerErrors.removeAll { it.epoch != epoch || it.range == range }
+        if (scopedWorkerErrors.size >= MAX_SCOPED_WORKER_ERRORS) {
+            val nonPlayheadIdx = scopedWorkerErrors.indexOfFirst { entry ->
+                val r = entry.range
+                r != null && (playheadOffset < r.start || playheadOffset >= r.endExclusive)
+            }
+            if (nonPlayheadIdx >= 0) {
+                scopedWorkerErrors.removeAt(nonPlayheadIdx)
+            } else {
+                scopedWorkerErrors.removeFirst()
+            }
+        }
+        scopedWorkerErrors.addLast(ScopedWorkerError(error, range, epoch))
+    }
+
+    private fun clearScopedErrorsOverlappingLocked(epoch: Long, start: Long, endExclusive: Long) {
+        scopedWorkerErrors.removeAll { entry ->
+            entry.epoch != epoch || (entry.range != null && entry.range.start < endExclusive && entry.range.endExclusive > start)
+        }
+    }
+
+    private fun matchingScopedErrorLocked(offset: Long, consume: Boolean = false): Throwable? {
+        scopedWorkerErrors.removeAll { it.epoch != storageEpoch }
+        if (scopedWorkerErrors.isEmpty()) return null
         if (sequentialFallbackJob != null) return null
         if (inFlightSlices.keys.any { it.start <= offset && it.endExclusive > offset }) return null
-        val r = err.range
-        if (r != null) {
-            return if (offset >= r.start && offset < r.endExclusive) err.error else null
+        for (i in scopedWorkerErrors.indices.reversed()) {
+            val entry = scopedWorkerErrors[i]
+            val r = entry.range
+            if (r != null && offset >= r.start && offset < r.endExclusive) {
+                if (consume) scopedWorkerErrors.removeAt(i)
+                return entry.error
+            }
         }
         if (inFlightSlices.isNotEmpty() || activeWindowWorkers.isNotEmpty()) return null
-        return err.error
+        for (i in scopedWorkerErrors.indices.reversed()) {
+            val entry = scopedWorkerErrors[i]
+            if (entry.range == null) {
+                if (consume) scopedWorkerErrors.removeAt(i)
+                return entry.error
+            }
+        }
+        return null
     }
 
     private fun writeBytesToMemoryPassthroughLocked(bytes: ByteArray, offsetInBuf: Int, length: Int, fileOffset: Long) {
@@ -1213,7 +1413,7 @@ class MediaCacheSession(
 
         val waitersToWake = ArrayList<CoroutineWaiter>()
         var shouldFlushMeta = false
-        var reserveRequest: Pair<Long, Boolean>? = null
+        var reserveRequest: QuotaReserveSnapshot? = null
         var shouldPromote: Pair<Long, Long>? = null
         var triggerEarlyMeta = false
 
@@ -1225,7 +1425,9 @@ class MediaCacheSession(
             val aborted: Boolean
             val useMemoryOnly: Boolean
             synchronized(lock) {
-                if (isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching)) {
+                if (isRevoked || isPromoted || isPromoting ||
+                    (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching && sequentialIdleGraceJob == null)
+                ) {
                     aborted = true
                     useBlockPool = false
                     ch = null
@@ -1325,7 +1527,9 @@ class MediaCacheSession(
                     }
                 } else {
                     synchronized(lock) {
-                        if (isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching)) return
+                        if (isRevoked || isPromoted || isPromoting ||
+                            (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching && sequentialIdleGraceJob == null)
+                        ) return
                         if (expectedEpoch != null && storageEpoch != expectedEpoch) {
                             throw StaleStorageEpochException()
                         }
@@ -1340,9 +1544,14 @@ class MediaCacheSession(
                             shouldFlushMeta = true
                         }
                         val covered = intervals.totalCoveredBytes
-                        if (countsTowardQuota && (covered >= lastReservedQuotaBytes + 524_288L || (totalSize != null && covered == totalSize))) {
+                        if (countsTowardQuota && !isRevoked && (covered >= lastReservedQuotaBytes + 524_288L || (totalSize != null && covered == totalSize))) {
                             lastReservedQuotaBytes = covered
-                            reserveRequest = covered to countsTowardQuota
+                            reserveRequest = QuotaReserveSnapshot(
+                                coveredBytes = covered,
+                                countsTowardQuota = countsTowardQuota,
+                                transitionSeq = activityTransitionSeq,
+                                quotaSeq = mutationSeq
+                            )
                         }
                         val knownTotal = totalSize
                         if (!isOversizedBlockPool && !memoryPassthroughMode && !isPromoted && !isPromoting && knownTotal != null && knownTotal > 0L && intervals.isComplete(knownTotal)) {
@@ -1377,8 +1586,16 @@ class MediaCacheSession(
         if (shouldFlushMeta) {
             persistMetadataIfNeeded(force = false)
         }
-        reserveRequest?.let { (covered, counts) ->
-            cacheManager.reserveSessionBytes(trackId, covered, cacheLimitBytes, counts)
+        reserveRequest?.let { snap ->
+            cacheManager.reserveSessionBytes(
+                trackId = trackId,
+                allocatedBytes = snap.coveredBytes,
+                limitBytes = cacheLimitBytes,
+                countsTowardQuota = snap.countsTowardQuota,
+                sessionId = sessionId,
+                transitionSeq = snap.transitionSeq,
+                quotaSeq = snap.quotaSeq
+            )
         }
         if (triggerEarlyMeta) {
             scheduleEarlyMetadataEvaluation()
@@ -1426,7 +1643,9 @@ class MediaCacheSession(
                     if (expectedEpoch != null && storageEpoch != expectedEpoch) {
                         throw StaleStorageEpochException()
                     }
-                    if (isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching)) {
+                    if (isRevoked || isPromoted || isPromoting ||
+                        (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching && sequentialIdleGraceJob == null)
+                    ) {
                         abortedInactive = true
                         cleanupUntrackedWrite = !residentBlockAccessSeq.containsKey(blockIdx)
                         return@synchronized
@@ -2030,17 +2249,28 @@ class MediaCacheSession(
     fun applyUpstreamMetadata(
         newTotal: Long?,
         newSupportsRange: Boolean,
-        incomingValidator: AssetVersionValidator?
+        incomingValidator: AssetVersionValidator?,
+        forceDisableRange: Boolean = false,
+        requireConfirmedSameVersion: Boolean = false
     ): Long {
         val incomingHasWeakEtag = AssetVersionValidator.isWeakEtag(incomingValidator?.etag)
         val fastWaitersToWake = ArrayList<CoroutineWaiter>()
         val fastEpoch: Long? = synchronized(lock) {
             var needsReset = false
             val existingVal = validator
+            val hasCachedBytes = intervals.totalCoveredBytes > 0L || memoryIntervals.totalCoveredBytes > 0L
             // RFC 9110 §15.3.7.3: if a strong validator existed previously and incoming omits or mismatches it,
-            // NEVER blind-splice — reset storage conservatively!
+            // or if cached intervals cannot be proven to belong to the same version as a new sequential/weak-ETag
+            // response, NEVER blind-splice — reset storage conservatively!
             if (existingVal != null && !existingVal.matches(incomingValidator)) {
                 needsReset = true
+            } else if (hasCachedBytes && (incomingHasWeakEtag || requireConfirmedSameVersion)) {
+                val confirmedSame = existingVal != null &&
+                    (existingVal.etag != null || existingVal.lastModified != null) &&
+                    existingVal.matches(incomingValidator)
+                if (!confirmedSame) {
+                    needsReset = true
+                }
             }
             val existingTotal = totalSize
             if (existingTotal != null && existingTotal > 0L &&
@@ -2066,10 +2296,9 @@ class MediaCacheSession(
                         }
                     }
                 }
-                if (incomingHasWeakEtag) {
-                    // RFC 9110 §15.3.7.3: Weak ETags cannot be combined across partial 206 byte ranges.
-                    // Disable multi-range splicing so subsequent reads stream continuously via sequential fallback
-                    // instead of livelocking on repeated cross-slice epoch resets.
+                if (incomingHasWeakEtag || forceDisableRange) {
+                    // RFC 9110 §15.3.7.3 & 200-only probe downgrade: disable multi-range splicing so
+                    // subsequent reads stream continuously via sequential fallback.
                     supportsRange = false
                     pendingWindowSlices.clear()
                     lastScheduledWindowCursor = -1L
@@ -2096,6 +2325,7 @@ class MediaCacheSession(
         var didSyncQuota = false
         var syncedCountsTowardQuota = true
         var syncTransitionSeq = 0L
+        var cancelledSeqGraceJob: Job? = null
         val waitersToWake = ArrayList<CoroutineWaiter>()
         val updatedEpoch: Long
         val wl = storageRwLock.writeLock()
@@ -2112,8 +2342,16 @@ class MediaCacheSession(
                 }
                 var resetStorage = false
                 val existingVal = validator
+                val hasCachedBytes = intervals.totalCoveredBytes > 0L || memoryIntervals.totalCoveredBytes > 0L
                 if (existingVal != null && !existingVal.matches(incomingValidator)) {
                     resetStorage = true
+                } else if (hasCachedBytes && (incomingHasWeakEtag || requireConfirmedSameVersion)) {
+                    val confirmedSame = existingVal != null &&
+                        (existingVal.etag != null || existingVal.lastModified != null) &&
+                        existingVal.matches(incomingValidator)
+                    if (!confirmedSame) {
+                        resetStorage = true
+                    }
                 }
                 val existingTotal = totalSize
                 if (existingTotal != null && existingTotal > 0L &&
@@ -2125,7 +2363,7 @@ class MediaCacheSession(
                 if (newTotal != null && newTotal > 0L) {
                     totalSize = newTotal
                 }
-                if (incomingHasWeakEtag) {
+                if (incomingHasWeakEtag || forceDisableRange) {
                     supportsRange = false
                     pendingWindowSlices.clear()
                     lastScheduledWindowCursor = -1L
@@ -2157,7 +2395,7 @@ class MediaCacheSession(
                     memoryIntervals = DisjointByteIntervals()
                     memoryChunks.clear()
                     memoryChunkAccessSeq.clear()
-                    scopedWorkerError = null
+                    scopedWorkerErrors.clear()
                     residentBlockAccessSeq.clear()
                     lastScheduledWindowCursor = -1L
                     lastScheduledWindowEnd = 0L
@@ -2166,6 +2404,12 @@ class MediaCacheSession(
                     lastReservedQuotaBytes = 0L
                     dirtySidecarBytes = 0L
                     mutationSeq += 1L
+                    sequentialIdleGraceJob?.let {
+                        cancelledSeqGraceJob = it
+                        sequentialIdleGraceJob = null
+                    }
+                    sequentialGraceResumeSignal?.complete(Unit)
+                    sequentialGraceResumeSignal = null
                     waitersToWake.addAll(coroutineWaiters.values)
                     coroutineWaiters.clear()
                     if (resetStorage) {
@@ -2219,11 +2463,12 @@ class MediaCacheSession(
             wl.unlock()
         }
 
+        cancelledSeqGraceJob?.cancel()
         for (w in waitersToWake) {
             w.cont.resume(Unit)
         }
         if (didSyncQuota) {
-            cacheManager.syncSessionQuotaReset(trackId, syncedCountsTowardQuota, cacheLimitBytes, syncTransitionSeq)
+            cacheManager.syncSessionQuotaReset(trackId, syncedCountsTowardQuota, cacheLimitBytes, syncTransitionSeq, sessionId = sessionId)
         }
         return updatedEpoch
     }
@@ -2309,16 +2554,22 @@ class MediaCacheSession(
                             newSupportsRange = true,
                             incomingValidator = opened.validator
                         )
+                        val probeHasWeakEtag = AssetVersionValidator.isWeakEtag(opened.validator?.etag)
                         val one = ByteArray(1)
                         val n = opened.bodyStream.read(one, 0, 1)
-                        if (n == 1) {
+                        // RFC 9110 §15.3.7.3: Weak-ETag probes establish metadata only; do NOT expose
+                        // byte 0 from the probe response before the live sequential GET establishes a single stream.
+                        if (n == 1 && !probeHasWeakEtag) {
                             runCatching { writeBytesToStorage(one, 0, 1, 0L, probeEpoch) }
                         }
                     } else if (opened.statusCode == 200) {
+                        val fullLen = opened.headers["content-length"]?.trim()?.toLongOrNull()?.takeIf { it > 0L }
+                            ?: opened.totalSize
                         applyUpstreamMetadata(
-                            newTotal = opened.totalSize,
-                            newSupportsRange = opened.supportsRange,
-                            incomingValidator = opened.validator
+                            newTotal = fullLen,
+                            newSupportsRange = false,
+                            incomingValidator = opened.validator,
+                            forceDisableRange = true
                         )
                     } else if (opened.statusCode in RecoveryRetryPolicy.RETRYABLE_TRANSIENT_STATUS_CODES) {
                         retryableStatus = true
@@ -2352,6 +2603,16 @@ class MediaCacheSession(
                 throw ce
             } catch (err: Throwable) {
                 heldPermit?.let { limiter.release(it); heldPermit = null }
+                if (RecoveryRetryPolicy.isTerminalNonRetryableError(err)) {
+                    CloudTuneDiagLog.record(
+                        level = CloudTuneDiagLog.Level.WARN,
+                        stage = "cache",
+                        httpStatus = CloudTuneDiagLog.extractHttpStatus(err),
+                        reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
+                        fileExt = CloudTuneDiagLog.safeFileExt(fileName)
+                    )
+                    throw err
+                }
                 attempt += 1
                 val remMs = deadlineMs - System.currentTimeMillis()
                 val waitMs = if (attempt <= 4) {
@@ -2442,10 +2703,53 @@ class MediaCacheSession(
         }
     }
 
-    fun ensureMetadataProbedBlocking() {
+    private fun dropContradictoryCoverageForOffset(offset: Long, expectedEpoch: Long) {
+        val rl = storageRwLock.readLock()
+        rl.lock()
+        try {
+            val actualPayloadLen: Long? = runCatching {
+                val ch = synchronized(lock) { if (!isOversizedBlockPool && !isPromoted) payloadChannel else null }
+                ch?.size()?.coerceAtLeast(0L)
+            }.getOrNull()
+            synchronized(lock) {
+                if (isRevoked || storageEpoch != expectedEpoch) return
+                if (isPromoted) {
+                    throw IOException("本地缓存文件已截断")
+                }
+                if (memoryPassthroughMode) {
+                    val chunkIdx = offset / MEMORY_CHUNK_BYTES
+                    val chunkStart = chunkIdx * MEMORY_CHUNK_BYTES
+                    memoryChunks.remove(chunkIdx)
+                    memoryChunkAccessSeq.remove(chunkIdx)
+                    memoryIntervals.removeRange(chunkStart, chunkStart + MEMORY_CHUNK_BYTES)
+                }
+                if (isOversizedBlockPool) {
+                    val blockIdx = offset / OVERSIZED_BLOCK_BYTES
+                    residentBlockAccessSeq.remove(blockIdx)
+                    intervals = removeBlockInterval(intervals, blockIdx)
+                } else {
+                    if (actualPayloadLen != null && actualPayloadLen <= offset) {
+                        intervals.clamp(actualPayloadLen)
+                    } else {
+                        val dropEnd = if (Long.MAX_VALUE - offset < URGENT_SLICE_BYTES) Long.MAX_VALUE else offset + URGENT_SLICE_BYTES
+                        intervals.removeRange(offset, dropEnd)
+                    }
+                }
+                mutationSeq += 1L
+                lock.notifyAll()
+            }
+        } finally {
+            rl.unlock()
+        }
+    }
+
+    fun ensureMetadataProbedBlocking(
+        isLeaseRevoked: (() -> Boolean)? = null,
+        registerCancelHook: ((() -> Unit) -> (() -> Unit))? = null
+    ) {
         val done = CountDownLatch(1)
         val skipProbe = synchronized(lock) {
-            if (isRevoked) throw InterruptedIOException("媒体流已取消")
+            if (isRevoked || isLeaseRevoked?.invoke() == true) throw InterruptedIOException("媒体流已取消")
             if (totalSize != null && supportsRange != null) {
                 true
             } else {
@@ -2464,8 +2768,12 @@ class MediaCacheSession(
                 done.countDown()
             }
         }
+        val unregisterHook = registerCancelHook?.invoke {
+            probeJob.cancel()
+            done.countDown()
+        }
         try {
-            if (Thread.currentThread().isInterrupted || isSessionRevoked) {
+            if (Thread.currentThread().isInterrupted || isSessionRevoked || isLeaseRevoked?.invoke() == true) {
                 probeJob.cancel()
                 throw InterruptedIOException("媒体流已取消")
             }
@@ -2475,11 +2783,12 @@ class MediaCacheSession(
             Thread.currentThread().interrupt()
             throw InterruptedIOException("媒体流探测中断")
         } finally {
+            unregisterHook?.invoke()
             synchronized(lock) {
                 blockingProbeLatches.remove(done)
             }
         }
-        if (isSessionRevoked || Thread.currentThread().isInterrupted) {
+        if (isSessionRevoked || isLeaseRevoked?.invoke() == true || Thread.currentThread().isInterrupted) {
             probeJob.cancel()
             throw InterruptedIOException("媒体流已取消")
         }
@@ -2499,6 +2808,7 @@ class MediaCacheSession(
         windowCapEnd: Long? = null
     ): Int {
         if (maxLength <= 0) return 0
+        var zeroReadRecoveries = 0
         while (true) {
             var shouldReturnZero = false
             var immediateAvail = 0L
@@ -2519,10 +2829,9 @@ class MediaCacheSession(
                 immediateAvail = curAvail
                 supports = supportsRange
                 if (immediateAvail <= 0L) {
-                    val err = matchingScopedErrorLocked(offset)
+                    val err = matchingScopedErrorLocked(offset, consume = true)
                     if (err != null) {
                         fatalErr = err
-                        scopedWorkerError = null
                     }
                 }
             }
@@ -2533,6 +2842,19 @@ class MediaCacheSession(
                 if (toRead <= 0) return -1
                 val actual = readBytesFromStorage(offset, dest, destOffset, toRead, expectedEpoch = readEpoch)
                 if (actual == OVERSIZED_BLOCK_EVICTED_RETRY) continue
+                if (actual == 0) {
+                    val stateChanged = synchronized(lock) {
+                        storageEpoch != readEpoch || availableBytesLocked(offset) <= 0L
+                    }
+                    if (stateChanged) continue
+                    zeroReadRecoveries += 1
+                    if (zeroReadRecoveries > MAX_ZERO_READ_RECOVERIES) {
+                        throw IOException("缓存文件截断读取异常 (offset=$offset)")
+                    }
+                    dropContradictoryCoverageForOffset(offset, readEpoch)
+                    continue
+                }
+                zeroReadRecoveries = 0
                 if (actual > 0 && supports == true) {
                     scheduleSlidingWindowIfNeeded(offset + actual.toLong(), null)
                 }
@@ -2566,9 +2888,8 @@ class MediaCacheSession(
                         cont.resume(Unit)
                         return@suspendCancellableCoroutine
                     }
-                    val err = matchingScopedErrorLocked(offset)
+                    val err = matchingScopedErrorLocked(offset, consume = true)
                     if (err != null) {
-                        scopedWorkerError = null
                         cont.resumeWithException(IOException(err.message ?: "流缓存分片异常", err))
                         return@suspendCancellableCoroutine
                     }
@@ -2586,79 +2907,115 @@ class MediaCacheSession(
         dest: ByteArray,
         destOffset: Int,
         maxLength: Int,
-        windowCapEnd: Long? = null
+        windowCapEnd: Long? = null,
+        isLeaseRevoked: (() -> Boolean)? = null,
+        registerCancelHook: ((() -> Unit) -> (() -> Unit))? = null,
+        expectedDeliveredEpoch: Long? = null,
+        onEpochObserved: ((Long) -> Unit)? = null
     ): Int {
         if (maxLength <= 0) return 0
-        while (true) {
-            if (Thread.currentThread().isInterrupted) {
-                throw InterruptedIOException("播放器读取线程中断")
+        var zeroReadRecoveries = 0
+        val unregisterHook = registerCancelHook?.invoke {
+            synchronized(lock) {
+                lock.notifyAll()
             }
-            var eof = false
-            var avail = 0L
-            var readEpoch = 0L
-            var supports: Boolean? = null
-            var fatalErr: Throwable? = null
+        }
+        try {
+            while (true) {
+                if (Thread.currentThread().isInterrupted) {
+                    throw InterruptedIOException("播放器读取线程中断")
+                }
+                if (isLeaseRevoked?.invoke() == true) {
+                    throw InterruptedIOException("媒体流令牌已失效")
+                }
+                var eof = false
+                var avail = 0L
+                var readEpoch = 0L
+                var supports: Boolean? = null
+                var fatalErr: Throwable? = null
 
-            synchronized(lock) {
-                if (isRevoked) throw IOException("流缓存会话已取消")
-                playheadOffset = offset
-                readEpoch = storageEpoch
-                val t = totalSize
-                val curAvail = availableBytesLocked(offset)
-                if ((t != null && t > 0L && offset >= t) || (t == null && eofReachedForUnknownTotal && curAvail <= 0L)) {
-                    eof = true
-                    return@synchronized
+                synchronized(lock) {
+                    if (isRevoked || isLeaseRevoked?.invoke() == true) throw InterruptedIOException("流缓存会话已取消")
+                    playheadOffset = offset
+                    readEpoch = storageEpoch
+                    if (expectedDeliveredEpoch != null && readEpoch != expectedDeliveredEpoch) {
+                        throw IOException("媒体资源版本已变更，需重新打开流")
+                    }
+                    val t = totalSize
+                    val curAvail = availableBytesLocked(offset)
+                    if ((t != null && t > 0L && offset >= t) || (t == null && eofReachedForUnknownTotal && curAvail <= 0L)) {
+                        eof = true
+                        return@synchronized
+                    }
+                    avail = curAvail
+                    supports = supportsRange
+                    if (avail <= 0L) {
+                        val err = matchingScopedErrorLocked(offset, consume = true)
+                        if (err != null) {
+                            fatalErr = err
+                        }
+                    }
                 }
-                avail = curAvail
-                supports = supportsRange
-                if (avail <= 0L) {
-                    val err = matchingScopedErrorLocked(offset)
-                    if (err != null) {
-                        fatalErr = err
-                        scopedWorkerError = null
+                if (eof) return -1
+                if (avail > 0L) {
+                    val capRem = windowCapEnd?.let { (it - offset).coerceAtLeast(0L) } ?: Long.MAX_VALUE
+                    val toRead = minOf(maxLength.toLong(), minOf(avail, capRem)).toInt()
+                    if (toRead <= 0) return -1
+                    val n = readBytesFromStorage(offset, dest, destOffset, toRead, expectedEpoch = readEpoch)
+                    if (n == OVERSIZED_BLOCK_EVICTED_RETRY) continue
+                    if (n == 0) {
+                        val stateChanged = synchronized(lock) {
+                            storageEpoch != readEpoch || availableBytesLocked(offset) <= 0L
+                        }
+                        if (stateChanged) continue
+                        zeroReadRecoveries += 1
+                        if (zeroReadRecoveries > MAX_ZERO_READ_RECOVERIES) {
+                            throw IOException("缓存文件截断读取异常 (offset=$offset)")
+                        }
+                        dropContradictoryCoverageForOffset(offset, readEpoch)
+                        continue
+                    }
+                    zeroReadRecoveries = 0
+                    if (n > 0) {
+                        onEpochObserved?.invoke(readEpoch)
+                        if (supports == true) {
+                            scheduleSlidingWindowIfNeeded(offset + n.toLong(), null)
+                        }
+                    }
+                    return if (n > 0) n else -1
+                }
+                val blockingErr = fatalErr
+                if (blockingErr != null) {
+                    throw IOException(blockingErr.message ?: "流缓存读取异常", blockingErr)
+                }
+                if (supports == false) {
+                    ensureSequentialFallbackRunning()
+                } else {
+                    scheduleUrgentSliceIfNeeded(offset)
+                    scheduleSlidingWindowIfNeeded(offset, null)
+                }
+                synchronized(lock) {
+                    val curTotal = totalSize
+                    val reachedKnownEnd = (curTotal != null && curTotal > 0L && offset >= curTotal) ||
+                        (curTotal == null && eofReachedForUnknownTotal)
+                    if (!isRevoked &&
+                        isLeaseRevoked?.invoke() != true &&
+                        !isPromoted &&
+                        !reachedKnownEnd &&
+                        availableBytesLocked(offset) <= 0L &&
+                        matchingScopedErrorLocked(offset) == null
+                    ) {
+                        try {
+                            lock.wait(200L)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            throw InterruptedIOException("播放器读取中断")
+                        }
                     }
                 }
             }
-            if (eof) return -1
-            if (avail > 0L) {
-                val capRem = windowCapEnd?.let { (it - offset).coerceAtLeast(0L) } ?: Long.MAX_VALUE
-                val toRead = minOf(maxLength.toLong(), minOf(avail, capRem)).toInt()
-                if (toRead <= 0) return -1
-                val n = readBytesFromStorage(offset, dest, destOffset, toRead, expectedEpoch = readEpoch)
-                if (n == OVERSIZED_BLOCK_EVICTED_RETRY) continue
-                if (n > 0 && supports == true) {
-                    scheduleSlidingWindowIfNeeded(offset + n.toLong(), null)
-                }
-                return if (n > 0) n else -1
-            }
-            val blockingErr = fatalErr
-            if (blockingErr != null) {
-                throw IOException(blockingErr.message ?: "流缓存读取异常", blockingErr)
-            }
-            if (supports == false) {
-                ensureSequentialFallbackRunning()
-            } else {
-                scheduleUrgentSliceIfNeeded(offset)
-                scheduleSlidingWindowIfNeeded(offset, null)
-            }
-            synchronized(lock) {
-                val curTotal = totalSize
-                val reachedKnownEnd = (curTotal != null && curTotal > 0L && offset >= curTotal) ||
-                    (curTotal == null && eofReachedForUnknownTotal)
-                if (!isRevoked &&
-                    !isPromoted &&
-                    !reachedKnownEnd &&
-                    availableBytesLocked(offset) <= 0L &&
-                    matchingScopedErrorLocked(offset) == null
-                ) {
-                    try {
-                        lock.wait(200L)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        throw InterruptedIOException("播放器读取中断")
-                    }
-                }
-            }
+        } finally {
+            unregisterHook?.invoke()
         }
     }
 
@@ -2820,7 +3177,8 @@ class MediaCacheSession(
                     null
                 }
                 val (slice, prio, token) = claimed ?: break
-                runRangeSlice(slice, prio, sliceToken = token, removeOnExit = true)
+                val continueWindow = runRangeSlice(slice, prio, sliceToken = token, removeOnExit = true)
+                if (!continueWindow) break
                 val head = synchronized(lock) { if (activeReaderCount > 0) playheadOffset else -1L }
                 if (head >= 0L) {
                     scheduleSlidingWindowIfNeeded(head, null)
@@ -2852,9 +3210,11 @@ class MediaCacheSession(
         sliceToken: Long,
         removeOnExit: Boolean,
         ownerKeyOverride: String? = null
-    ) {
+    ): Boolean {
         val buf = ByteArray(131_072)
         val sliceDeadlineMs = System.currentTimeMillis() + RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
+        var sliceFailed = false
+        var hitTerminalError = false
         try {
             var cursor = slice.start
             val targetEndExclusive = slice.endExclusive
@@ -2865,10 +3225,10 @@ class MediaCacheSession(
                 val skipAvail: Long? = synchronized(lock) {
                     if (isRevoked || isPromoted) null else availableBytesLocked(cursor)
                 }
-                if (skipAvail == null) return
+                if (skipAvail == null) return true
                 if (skipAvail > 0L) {
                     cursor = minOf(targetEndExclusive, cursor + skipAvail)
-                    if (cursor >= targetEndExclusive) return
+                    if (cursor >= targetEndExclusive) return true
                 }
 
                 val knownTotal = synchronized(lock) { totalSize }
@@ -2877,7 +3237,7 @@ class MediaCacheSession(
                 } else {
                     targetEndExclusive - 1L
                 }
-                if (cursor > endInclusive) return
+                if (cursor > endInclusive) return true
                 val rangeSpec = ParsedByteRange(cursor, endInclusive).headerValue
 
                 try {
@@ -2896,9 +3256,11 @@ class MediaCacheSession(
                                 val expectedFullLen = opened.headers["content-length"]?.trim()?.toLongOrNull()?.takeIf { it >= 0L }
                                     ?: opened.totalSize
                                 val streamEpoch = applyUpstreamMetadata(
-                                    newTotal = opened.totalSize,
+                                    newTotal = expectedFullLen,
                                     newSupportsRange = false,
-                                    incomingValidator = opened.validator
+                                    incomingValidator = opened.validator,
+                                    forceDisableRange = true,
+                                    requireConfirmedSameVersion = true
                                 )
                                 var seqOff = 0L
                                 var stoppedEarly = false
@@ -2958,12 +3320,7 @@ class MediaCacheSession(
                                 readThisOpen += n.toLong()
                                 attempt = 0
                                 synchronized(lock) {
-                                    val curErr = scopedWorkerError
-                                    if (curErr != null && curErr.epoch == streamEpoch &&
-                                        curErr.range != null && curErr.range.start < cursor && curErr.range.endExclusive > slice.start
-                                    ) {
-                                        scopedWorkerError = null
-                                    }
+                                    clearScopedErrorsOverlappingLocked(streamEpoch, slice.start, cursor)
                                 }
                             }
                             currentCoroutineContext().ensureActive()
@@ -2973,7 +3330,7 @@ class MediaCacheSession(
                             }
                             false
                         }
-                        if (finishedSlice) return
+                        if (finishedSlice) return true
                     } finally {
                         heldPermit?.let { limiter.release(it) }
                     }
@@ -3000,23 +3357,41 @@ class MediaCacheSession(
                 } catch (stale: StaleStorageEpochException) {
                     epochResetCount += 1
                     if (epochResetCount > 4) {
+                        sliceFailed = true
                         synchronized(lock) {
-                            scopedWorkerError = ScopedWorkerError(stale, slice, storageEpoch)
+                            recordScopedWorkerErrorLocked(stale, slice, storageEpoch)
                             lock.notifyAll()
                         }
-                        return
+                        return true
                     }
                     cursor = slice.start
                     continue
                 } catch (err: Throwable) {
+                    val isTerminal = RecoveryRetryPolicy.isTerminalNonRetryableError(err)
                     attempt += 1
                     val remMs = sliceDeadlineMs - System.currentTimeMillis()
-                    if (attempt > 4 || remMs <= 0L) {
+                    if (isTerminal || attempt > 4 || remMs <= 0L) {
+                        sliceFailed = true
+                        if (isTerminal) {
+                            hitTerminalError = true
+                            CloudTuneDiagLog.record(
+                                level = CloudTuneDiagLog.Level.WARN,
+                                stage = "cache",
+                                httpStatus = CloudTuneDiagLog.extractHttpStatus(err),
+                                reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
+                                fileExt = CloudTuneDiagLog.safeFileExt(fileName)
+                            )
+                        }
                         synchronized(lock) {
-                            scopedWorkerError = ScopedWorkerError(err, slice, storageEpoch)
+                            if (isTerminal) {
+                                pendingWindowSlices.clear()
+                                lastScheduledWindowCursor = -1L
+                                lastScheduledWindowEnd = 0L
+                            }
+                            recordScopedWorkerErrorLocked(err, slice, storageEpoch)
                             lock.notifyAll()
                         }
-                        return
+                        return !hitTerminalError
                     }
                     if (attempt == 2 && urlRefresher != null) {
                         val staleUrl = synchronized(lock) { remoteUrl }
@@ -3031,6 +3406,7 @@ class MediaCacheSession(
                     delay(waitMs)
                 }
             }
+            return true
         } finally {
             if (removeOnExit) {
                 val waitersToFail = ArrayList<Pair<CoroutineWaiter, Throwable>>()
@@ -3042,7 +3418,7 @@ class MediaCacheSession(
                     if (inFlightSliceTokens[slice] != sliceToken) return@synchronized
                     inFlightSliceTokens.remove(slice)
                     inFlightSlices.remove(slice)
-                    if (priority == TransferPriority.URGENT_PLAYBACK &&
+                    if (!sliceFailed && priority == TransferPriority.URGENT_PLAYBACK &&
                         !isRevoked && !isPromoted && supportsRange == true && (activeReaderCount > 0 || isPrefetching)
                     ) {
                         headForWindowRefill = playheadOffset
@@ -3190,18 +3566,38 @@ class MediaCacheSession(
                             return@useWithCancelAbort
                         }
                         if (opened.statusCode !in 200..299) {
-                            throw IOException("顺序回退流失败 (HTTP ${opened.statusCode})")
+                            throw CloudTuneException("顺序回退流失败 (HTTP ${opened.statusCode})", httpStatusCode = opened.statusCode)
                         }
                         val expectedFullLen = opened.headers["content-length"]?.trim()?.toLongOrNull()?.takeIf { it >= 0L }
                             ?: opened.totalSize
                         val streamEpoch = applyUpstreamMetadata(
-                            newTotal = opened.totalSize,
-                            newSupportsRange = opened.supportsRange,
-                            incomingValidator = opened.validator
+                            newTotal = expectedFullLen,
+                            newSupportsRange = false,
+                            incomingValidator = opened.validator,
+                            forceDisableRange = true,
+                            requireConfirmedSameVersion = true
                         )
                         var seqCursor = 0L
                         var stoppedEarly = false
                         while (!isSessionRevoked && !abortedFlag.get() && currentCoroutineContext().isActive) {
+                            val pauseSignal: CompletableDeferred<Unit>? = synchronized(lock) {
+                                if (!isRevoked &&
+                                    isOversizedBlockPool &&
+                                    activeReaderCount <= 0 &&
+                                    !isPrefetching &&
+                                    sequentialIdleGraceJob != null
+                                ) {
+                                    sequentialGraceResumeSignal ?: CompletableDeferred<Unit>().also {
+                                        sequentialGraceResumeSignal = it
+                                    }
+                                } else {
+                                    null
+                                }
+                            }
+                            if (pauseSignal != null) {
+                                pauseSignal.await()
+                                continue
+                            }
                             val n = opened.bodyStream.read(buf)
                             if (isSessionRevoked || abortedFlag.get() || !currentCoroutineContext().isActive) {
                                 stoppedEarly = true
@@ -3237,16 +3633,17 @@ class MediaCacheSession(
                         delay(waitMs)
                         continue
                     }
-                    throw IOException("顺序回退流失败 (HTTP $statusCodeToFail)")
+                    throw CloudTuneException("顺序回退流失败 (HTTP $statusCodeToFail)", httpStatusCode = statusCodeToFail)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (_: StaleStorageEpochException) {
                     return
                 } catch (t: Throwable) {
                     heldPermit?.let { limiter.release(it); heldPermit = null }
+                    val isTerminal = RecoveryRetryPolicy.isTerminalNonRetryableError(t)
                     attempt += 1
                     val remMs = deadlineMs - System.currentTimeMillis()
-                    val waitMs = if (attempt <= 3) {
+                    val waitMs = if (!isTerminal && attempt <= 3) {
                         RecoveryRetryPolicy.backoffDelayMillis(
                             attempt = attempt,
                             baseMs = 100L,
@@ -3262,8 +3659,17 @@ class MediaCacheSession(
                         delay(waitMs)
                         continue
                     }
+                    if (isTerminal) {
+                        CloudTuneDiagLog.record(
+                            level = CloudTuneDiagLog.Level.WARN,
+                            stage = "cache",
+                            httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
+                            reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                            fileExt = CloudTuneDiagLog.safeFileExt(fileName)
+                        )
+                    }
                     synchronized(lock) {
-                        scopedWorkerError = ScopedWorkerError(t, null, storageEpoch)
+                        recordScopedWorkerErrorLocked(t, null, storageEpoch)
                         lock.notifyAll()
                     }
                     return
@@ -3273,22 +3679,51 @@ class MediaCacheSession(
             }
         } finally {
             var waitersToFail: List<CoroutineWaiter> = emptyList()
+            var waitersToWake: List<CoroutineWaiter> = emptyList()
             val idleToWake = ArrayList<CompletableDeferred<Unit>>()
             var failErr: Throwable? = null
+            var graceJobToCancel: Job? = null
+            var idleClearStatus = false
+            var idleDeactivateSeq: Long? = null
+            var idleAllocated: Long? = null
+            var idleOversized = false
             synchronized(lock) {
                 if (sequentialFallbackToken == fallbackToken) {
                     sequentialFallbackToken = 0L
                     sequentialFallbackJob = null
+                    sequentialGraceResumeSignal?.complete(Unit)
+                    sequentialGraceResumeSignal = null
                     idleToWake.addAll(drainIdleWaitersLocked())
-                    val curErr = scopedWorkerError
-                    if (curErr != null && curErr.epoch == storageEpoch && curErr.range == null) {
+                    val curErr = scopedWorkerErrors.lastOrNull { it.epoch == storageEpoch && it.range == null }
+                    if (curErr != null) {
                         failErr = curErr.error
                         waitersToFail = coroutineWaiters.values.toList()
                         coroutineWaiters.clear()
+                    } else if (coroutineWaiters.isNotEmpty()) {
+                        waitersToWake = coroutineWaiters.values.toList()
+                        coroutineWaiters.clear()
+                    }
+                    if (!isRevoked && activeReaderCount == 0 && !isPrefetching && inFlightSlices.isEmpty() && activeWindowWorkers.isEmpty()) {
+                        sequentialIdleGraceJob?.let {
+                            graceJobToCancel = it
+                            sequentialIdleGraceJob = null
+                        }
+                        if (didPublishRunningStatus) {
+                            didPublishRunningStatus = false
+                            idleClearStatus = true
+                        }
+                        if (!isPromoted) {
+                            val seq = nextTransitionSeq()
+                            activityTransitionSeq = seq
+                            idleDeactivateSeq = seq
+                            idleAllocated = intervals.totalCoveredBytes
+                            idleOversized = isOversizedBlockPool
+                        }
                     }
                     lock.notifyAll()
                 }
             }
+            graceJobToCancel?.cancel()
             for (w in idleToWake) w.complete(Unit)
             val errObj = failErr
             if (errObj != null) {
@@ -3296,6 +3731,27 @@ class MediaCacheSession(
                 for (w in waitersToFail) {
                     w.cont.resumeWithException(ioErr)
                 }
+            } else {
+                for (w in waitersToWake) {
+                    w.cont.resume(Unit)
+                }
+            }
+            val deactSeq = idleDeactivateSeq
+            if (deactSeq != null) {
+                limiter.clearPromotedOwner(ownerKey(), deactSeq)
+                limiter.clearPromotedOwner(tailOwnerKey(), deactSeq)
+                if (idleOversized) {
+                    for (j in purgeOversizedPoolIfIdleOrRevoked()) {
+                        j.cancel()
+                    }
+                    cacheManager.markSessionInactive(trackId, 0L, deactSeq, sessionId = sessionId)
+                } else {
+                    persistMetadataIfNeeded(force = true)
+                    cacheManager.markSessionInactive(trackId, idleAllocated, deactSeq, sessionId = sessionId)
+                }
+            }
+            if (idleClearStatus) {
+                onStatusUpdate?.invoke("stream:$trackId", accountHash, null)
             }
         }
     }
@@ -3319,6 +3775,9 @@ class MediaCacheSession(
 
             if (RecoveryRetryPolicy.shouldTriggerUrlRefresh(initial.statusCode) && urlRefresher != null) {
                 val failedUrl = currentUrl
+                synchronized(lock) {
+                    lastFailedUpstreamUrlValue = failedUrl
+                }
                 initial.abortImmediately()
                 // Release permit BEFORE awaiting single-flight URL refresh to prevent multi-slice deadlock!
                 localPermit?.let { limiter.release(it) }
@@ -3331,36 +3790,51 @@ class MediaCacheSession(
                 onPermitChanged(g2)
                 val reopened = opener.openWithCancelAbort(refreshed, rangeHeader)
                 val finalUrl = reopened.finalUrl
-                if (reopened.statusCode in 200..299 && !finalUrl.isNullOrEmpty() && finalUrl != currentUrl) {
+                if (reopened.statusCode in 200..299) {
                     var updatedEdge = false
                     synchronized(lock) {
-                        if (!isRevoked && remoteUrl == currentUrl) {
+                        lastFailedUpstreamUrlValue = null
+                        if (!isRevoked && !finalUrl.isNullOrEmpty() && finalUrl != currentUrl && remoteUrl == currentUrl) {
                             remoteUrl = finalUrl
                             updatedEdge = true
                         }
                     }
-                    if (updatedEdge) {
+                    if (updatedEdge && !finalUrl.isNullOrEmpty()) {
                         onEdgeUrlResolved?.invoke(trackId, finalUrl)
+                    }
+                } else {
+                    synchronized(lock) {
+                        lastFailedUpstreamUrlValue = currentUrl
                     }
                 }
                 return reopened
             }
 
             val finalUrl = initial.finalUrl
-            if (initial.statusCode in 200..299 && !finalUrl.isNullOrEmpty() && finalUrl != currentUrl) {
+            if (initial.statusCode in 200..299) {
                 var updatedEdge = false
                 synchronized(lock) {
-                    if (!isRevoked && remoteUrl == currentUrl) {
+                    lastFailedUpstreamUrlValue = null
+                    if (!isRevoked && !finalUrl.isNullOrEmpty() && finalUrl != currentUrl && remoteUrl == currentUrl) {
                         remoteUrl = finalUrl
                         updatedEdge = true
                     }
                 }
-                if (updatedEdge) {
+                if (updatedEdge && !finalUrl.isNullOrEmpty()) {
                     onEdgeUrlResolved?.invoke(trackId, finalUrl)
+                }
+            } else {
+                synchronized(lock) {
+                    lastFailedUpstreamUrlValue = currentUrl
                 }
             }
             return initial
         } catch (t: Throwable) {
+            if (t !is CancellationException) {
+                synchronized(lock) {
+                    lastFailedUpstreamUrlValue = currentUrl
+                }
+            }
             localPermit?.let {
                 limiter.release(it)
                 localPermit = null
@@ -3454,6 +3928,9 @@ class MediaCacheSession(
         const val OVERSIZED_MAX_RESIDENT_BLOCKS = 8
         const val MAX_OPEN_OVERSIZED_CHANNELS = 8
         const val DEFAULT_OVERSIZED_IDLE_GRACE_MS = 5_000L
+        const val DEFAULT_SEQUENTIAL_IDLE_GRACE_MS = 2_000L
+        private const val MAX_SCOPED_WORKER_ERRORS = 8
+        private const val MAX_ZERO_READ_RECOVERIES = 2
         const val SIDECAR_FLUSH_MIN_BYTES = 1_572_864L
         const val SIDECAR_FLUSH_MIN_INTERVAL_NS = 2_500_000_000L
         const val WINDOW_RESCHEDULE_STRIDE_BYTES = 1_048_576L

@@ -27,6 +27,7 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.compositionContext
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -1423,6 +1424,340 @@ class CloudTuneSnapshotTest {
             )
         } finally {
             wideController.pause().stop().destroy()
+        }
+    }
+
+    private fun clickSemanticsNode(node: SemanticsNode): Boolean {
+        var cur: SemanticsNode? = node
+        while (cur != null) {
+            val action = cur.config.getOrNull(SemanticsActions.OnClick)?.action
+            if (action != null) {
+                return action.invoke()
+            }
+            cur = cur.parent
+        }
+        return false
+    }
+
+    private fun measureLayoutAndIdle(decor: View, widthPx: Int, heightPx: Int) {
+        repeat(4) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            decor.measure(
+                View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+            )
+            decor.layout(0, 0, widthPx, heightPx)
+        }
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-xxhdpi")
+    fun verifyAboutDiagnosticsUpdateLoginFooterAndNowPlayingRetrySnapshots() {
+        val fixture = locateFixture()
+        val writeSnapshots = System.getenv("CLOUDTUNE_RENDER_SNAPSHOTS") == "1"
+        val phoneWidth = 1080
+        val phoneHeight = 2400
+
+        // Seed representative sanitized diagnostic entries
+        com.gosu.cloudtune.core.CloudTuneDiagLog.clear()
+        com.gosu.cloudtune.core.CloudTuneDiagLog.record(
+            level = com.gosu.cloudtune.core.CloudTuneDiagLog.Level.INFO,
+            stage = "network",
+            reasonCode = "HANDOFF",
+            networkEpoch = 2L,
+            transport = "cellular"
+        )
+        com.gosu.cloudtune.core.CloudTuneDiagLog.record(
+            level = com.gosu.cloudtune.core.CloudTuneDiagLog.Level.WARN,
+            stage = "upstream",
+            urlForHost = "https://cdn-edge01.cloud.189.cn/download/secret.flac?sig=xyz%2B1",
+            redirectCount = 1,
+            httpStatus = 403,
+            reasonCode = "HTTP_403"
+        )
+        com.gosu.cloudtune.core.CloudTuneDiagLog.record(
+            level = com.gosu.cloudtune.core.CloudTuneDiagLog.Level.ERROR,
+            stage = "playback",
+            httpStatus = 503,
+            errorCodeName = "ERROR_CODE_IO_UNSPECIFIED",
+            reasonCode = "HTTP_503",
+            attempt = 1,
+            networkEpoch = 2L,
+            transport = "cellular",
+            fileExt = ".flac"
+        )
+
+        for ((themeName, themeMode, expectDark) in listOf(
+            Triple("light", AppearanceMode.LIGHT, false),
+            Triple("dark", AppearanceMode.DARK, true)
+        )) {
+            val phoneDir = File("build/outputs/snapshots/phone/$themeName").apply { mkdirs() }
+
+            // === 1) Settings scrolled to 关于与诊断 + UpdateAvailable/UpToDate/Failed + DiagnosticLogDialog ===
+            val settingsController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            val settingsClock = BroadcastFrameClock()
+            val settingsScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + settingsClock)
+            val settingsRecomposer = Recomposer(settingsScope.coroutineContext)
+            settingsScope.launch { settingsRecomposer.runRecomposeAndApplyChanges() }
+            try {
+                ShadowDialog.reset()
+                val activity = settingsController.get()
+                val decor = activity.window.decorView
+                decor.compositionContext = settingsRecomposer
+                val rt = CloudTuneAppRuntime.fixture(SnapshotScene.SETTINGS, fixture, appearanceMode = themeMode)
+                rt.refreshDiagLogs()
+                assertTrue("appVersionName must be populated from BuildConfig", rt.appVersionName.isNotBlank())
+                assertTrue("appVersionCode must be > 0", rt.appVersionCode > 0)
+                rt.updateCheckState = com.gosu.cloudtune.core.UpdateCheckState.UpdateAvailable(
+                    currentVersion = rt.appVersionName,
+                    latestVersion = "1.6.0",
+                    releasePageUrl = "https://github.com/lich13/cloudtune/releases/tag/v1.6.0",
+                    downloadUrl = "https://github.com/lich13/cloudtune/releases/download/v1.6.0/CloudTune_1.6.0_arm64-v8a.apk",
+                    apkAssetName = "CloudTune_1.6.0_arm64-v8a.apk",
+                    apkSizeBytes = 15_400_000L
+                )
+                val vm = CloudTuneViewModel(runtime = rt)
+                activity.setContent { CloudTuneRootApp(viewModel = vm) }
+                var frameNanos = 1_000_000_000L
+                fun pumpSettings(targetView: View, frames: Int = 4) {
+                    repeat(frames) {
+                        Snapshot.sendApplyNotifications()
+                        settingsClock.sendFrame(frameNanos)
+                        frameNanos += 16_000_000L
+                        Shadows.shadowOf(Looper.getMainLooper()).idle()
+                        targetView.measure(
+                            View.MeasureSpec.makeMeasureSpec(phoneWidth, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(phoneHeight, View.MeasureSpec.EXACTLY)
+                        )
+                        targetView.layout(0, 0, phoneWidth, phoneHeight)
+                    }
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+                }
+                pumpSettings(decor, 4)
+
+                // Deterministically scroll Settings LazyColumn to bottom item (关于与诊断)
+                val scrollNode = findSemanticsNodes(decor).firstOrNull {
+                    it.config.getOrNull(SemanticsActions.ScrollToIndex) != null
+                }
+                assertNotNull("Settings LazyColumn must expose ScrollToIndex", scrollNode)
+                scrollNode!!.config.getOrNull(SemanticsActions.ScrollToIndex)!!.action!!.invoke(4)
+                pumpSettings(decor, 6)
+
+                val nodes = findSemanticsNodes(decor)
+                assertNotNull(
+                    "关于与诊断 heading must be visible; visible=${nodes.flatMap { it.allTexts() }}",
+                    findNodeByExactText(nodes, "关于与诊断")
+                )
+                assertNotNull(
+                    "Version line must match BuildConfig",
+                    findNodeByExactText(nodes, "版本：v${rt.appVersionName} (${rt.appVersionCode})")
+                )
+                assertNotNull("检查更新 button must be visible", findNodeByExactText(nodes, "检查更新"))
+                val viewLogsBtn = findNodeByExactText(nodes, "查看日志")
+                assertNotNull("查看日志 button must be visible", viewLogsBtn)
+                assertNotNull("前往下载 button must be visible in UpdateAvailable", findNodeByExactText(nodes, "前往下载"))
+                assertNotNull("打开 Releases 页面 button must be visible", findNodeByExactText(nodes, "打开 Releases 页面"))
+
+                val settingsBmp = Bitmap.createBitmap(phoneWidth, phoneHeight, Bitmap.Config.ARGB_8888)
+                decor.draw(Canvas(settingsBmp))
+                if (writeSnapshots) {
+                    FileOutputStream(File(phoneDir, "13-settings-about-diagnostics.png")).use {
+                        settingsBmp.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                }
+                assertBitmapContrastAndLuminance(settingsBmp, "settings-about-$themeName", expectDark)
+                settingsBmp.recycle()
+
+                // Verify UpToDate and Failed states render cleanly
+                rt.updateCheckState = com.gosu.cloudtune.core.UpdateCheckState.UpToDate(
+                    currentVersion = rt.appVersionName,
+                    latestVersion = rt.appVersionName,
+                    releasePageUrl = com.gosu.cloudtune.core.AppUpdateChecker.RELEASES_FALLBACK_URL
+                )
+                pumpSettings(decor, 4)
+                assertNotNull(
+                    "UpToDate status text must render",
+                    findNodeByExactText(findSemanticsNodes(decor), "已是最新版本 (v${rt.appVersionName})")
+                )
+
+                rt.updateCheckState = com.gosu.cloudtune.core.UpdateCheckState.Failed(
+                    reasonCode = "HTTP_403",
+                    userMessage = "GitHub 请求受限 (HTTP 403)，请稍后再试或直接打开 Releases 页面"
+                )
+                pumpSettings(decor, 4)
+                assertTrue(
+                    "Failed status text must render",
+                    findSemanticsNodes(decor).any { n -> n.allTexts().any { it.contains("HTTP 403") } }
+                )
+
+                // Open DiagnosticLogDialog via clicking 查看日志
+                val liveViewLogsBtn = findNodeByExactText(findSemanticsNodes(decor), "查看日志")
+                assertNotNull("查看日志 must still be visible", liveViewLogsBtn)
+                assertTrue("查看日志 must be clickable", clickSemanticsNode(liveViewLogsBtn!!))
+                pumpSettings(decor, 4)
+                val diagDialog = ShadowDialog.getLatestDialog()
+                assertNotNull("DiagnosticLogDialog must open when tapping 查看日志", diagDialog)
+                val dialogDecor = diagDialog!!.window!!.decorView
+                pumpSettings(dialogDecor, 4)
+
+                val dialogNodes = findSemanticsNodes(dialogDecor)
+                assertNotNull("Dialog title with count must render", findNodeByExactText(dialogNodes, "诊断日志 (3)"))
+                val copyBtn = findNodeByExactText(dialogNodes, "复制日志")
+                val shareBtn = findNodeByExactText(dialogNodes, "分享")
+                val clearBtn = findNodeByExactText(dialogNodes, "清空")
+                assertNotNull("复制日志 button must render", copyBtn)
+                assertNotNull("分享 button must render", shareBtn)
+                assertNotNull("清空 button must render", clearBtn)
+                assertTrue(
+                    "Dialog must render sanitized monospace entries",
+                    dialogNodes.any { n -> n.allTexts().any { it.contains("stage=upstream") && it.contains("http=403") } }
+                )
+
+                val dialogBmp = Bitmap.createBitmap(phoneWidth, phoneHeight, Bitmap.Config.ARGB_8888)
+                val dialogCanvas = Canvas(dialogBmp)
+                decor.draw(dialogCanvas)
+                dialogCanvas.drawColor(android.graphics.Color.argb(if (expectDark) 140 else 52, 0, 0, 0))
+                dialogDecor.draw(dialogCanvas)
+                if (writeSnapshots) {
+                    FileOutputStream(File(phoneDir, "14-diag-log-dialog.png")).use {
+                        dialogBmp.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                }
+                assertBitmapContrastAndLuminance(dialogBmp, "diag-dialog-$themeName", expectDark, minEdges = 120)
+                dialogBmp.recycle()
+
+                assertTrue("复制日志 must be clickable", clickSemanticsNode(copyBtn!!))
+                pumpSettings(dialogDecor, 4)
+                assertNotNull(
+                    "Copy feedback must appear",
+                    findNodeByExactText(findSemanticsNodes(dialogDecor), "已复制脱敏诊断日志到剪贴板")
+                )
+            } finally {
+                settingsRecomposer.cancel()
+                settingsScope.cancel()
+                settingsController.pause().stop().destroy()
+            }
+
+            // === 2) Login screen footer entry (vX.Y.Z · 诊断日志 · 检查更新) ===
+            val loginController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            try {
+                val activity = loginController.get()
+                val rt = CloudTuneAppRuntime.fixture(SnapshotScene.AUTH_IDLE, fixture, appearanceMode = themeMode)
+                rt.refreshDiagLogs()
+                rt.updateCheckState = com.gosu.cloudtune.core.UpdateCheckState.UpdateAvailable(
+                    currentVersion = rt.appVersionName,
+                    latestVersion = "1.6.0",
+                    releasePageUrl = "https://github.com/lich13/cloudtune/releases/tag/v1.6.0",
+                    downloadUrl = "https://github.com/lich13/cloudtune/releases/download/v1.6.0/CloudTune_1.6.0_arm64-v8a.apk",
+                    apkAssetName = "CloudTune_1.6.0_arm64-v8a.apk",
+                    apkSizeBytes = 15_400_000L
+                )
+                val vm = CloudTuneViewModel(runtime = rt)
+                activity.setContent { CloudTuneRootApp(viewModel = vm) }
+                val decor = activity.window.decorView
+                measureLayoutAndIdle(decor, phoneWidth, phoneHeight)
+
+                val loginNodes = findSemanticsNodes(decor)
+                assertNotNull("Login footer must display version", findNodeByExactText(loginNodes, "v${rt.appVersionName}"))
+                assertNotNull("Login footer must display 诊断日志 (3)", findNodeByExactText(loginNodes, "诊断日志 (3)"))
+                assertNotNull("Login footer must display 检查更新", findNodeByExactText(loginNodes, "检查更新"))
+                assertNotNull("Login screen must show 前往下载 when UpdateAvailable", findNodeByExactText(loginNodes, "前往下载"))
+
+                val loginBmp = Bitmap.createBitmap(phoneWidth, phoneHeight, Bitmap.Config.ARGB_8888)
+                decor.draw(Canvas(loginBmp))
+                if (writeSnapshots) {
+                    FileOutputStream(File(phoneDir, "15-login-about-update.png")).use {
+                        loginBmp.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                }
+                assertBitmapContrastAndLuminance(loginBmp, "login-about-$themeName", expectDark)
+                loginBmp.recycle()
+            } finally {
+                loginController.pause().stop().destroy()
+            }
+
+            // === 3) NowPlayingFullSheetContent + TabletNowPlayingQueuePane in BUFFERING_RETRY with StatusNoticeBanner ===
+            val retryBannerText = "播放波动，正在重试《Waltz for Debby》[HTTP 503]"
+            val npController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            try {
+                val activity = npController.get()
+                val rt = CloudTuneAppRuntime.fixture(SnapshotScene.MUSIC, fixture, appearanceMode = themeMode)
+                rt.recoveryState = com.gosu.cloudtune.core.PlaybackRecoveryState.BUFFERING_RETRY
+                rt.isPlaying = false
+                rt.setStatus(retryBannerText, StatusKind.INFO)
+                activity.setContent {
+                    CloudTuneTheme(darkTheme = expectDark, dynamicColor = false) {
+                        NowPlayingFullSheetContent(runtime = rt, applySystemInsets = false, onCollapse = {})
+                    }
+                }
+                val decor = activity.window.decorView
+                measureLayoutAndIdle(decor, phoneWidth, phoneHeight)
+
+                val npNodes = findSemanticsNodes(decor)
+                assertNotNull(
+                    "NowPlayingFullSheetContent must render StatusNoticeBanner in BUFFERING_RETRY",
+                    findNodeByExactText(npNodes, retryBannerText)
+                )
+                val npBmp = Bitmap.createBitmap(phoneWidth, phoneHeight, Bitmap.Config.ARGB_8888)
+                decor.draw(Canvas(npBmp))
+                if (writeSnapshots) {
+                    FileOutputStream(File(phoneDir, "16-now-playing-retry.png")).use {
+                        npBmp.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                }
+                assertBitmapContrastAndLuminance(npBmp, "now-playing-retry-$themeName", expectDark)
+                npBmp.recycle()
+            } finally {
+                npController.pause().stop().destroy()
+            }
+        }
+        com.gosu.cloudtune.core.CloudTuneDiagLog.clear()
+    }
+
+    @Test
+    @Config(qualifiers = "w1024dp-h768dp-mdpi")
+    fun verifyTabletNowPlayingRetrySnapshots() {
+        val fixture = locateFixture()
+        val writeSnapshots = System.getenv("CLOUDTUNE_RENDER_SNAPSHOTS") == "1"
+        val tabletWidth = 1024
+        val tabletHeight = 768
+        val retryBannerText = "播放波动，正在重试《Waltz for Debby》[HTTP 503]"
+
+        for ((themeName, themeMode, expectDark) in listOf(
+            Triple("light", AppearanceMode.LIGHT, false),
+            Triple("dark", AppearanceMode.DARK, true)
+        )) {
+            val tabletDir = File("build/outputs/snapshots/tablet/$themeName").apply { mkdirs() }
+            val tabController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            try {
+                val activity = tabController.get()
+                val rt = CloudTuneAppRuntime.fixture(SnapshotScene.MUSIC, fixture, appearanceMode = themeMode)
+                rt.recoveryState = com.gosu.cloudtune.core.PlaybackRecoveryState.BUFFERING_RETRY
+                rt.isPlaying = false
+                rt.setStatus(retryBannerText, StatusKind.INFO)
+                val vm = CloudTuneViewModel(runtime = rt)
+                activity.setContent { CloudTuneRootApp(viewModel = vm) }
+                val decor = activity.window.decorView
+                measureLayoutAndIdle(decor, tabletWidth, tabletHeight)
+
+                val tabNodes = findSemanticsNodes(decor)
+                assertTrue(
+                    "TabletNowPlayingQueuePane must render StatusNoticeBanner in BUFFERING_RETRY",
+                    tabNodes.count { n -> n.allTexts().any { it == retryBannerText } } >= 1
+                )
+                val tabBmp = Bitmap.createBitmap(tabletWidth, tabletHeight, Bitmap.Config.ARGB_8888)
+                decor.draw(Canvas(tabBmp))
+                if (writeSnapshots) {
+                    FileOutputStream(File(tabletDir, "16-tablet-now-playing-retry.png")).use {
+                        tabBmp.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                }
+                assertBitmapContrastAndLuminance(tabBmp, "tablet-now-playing-retry-$themeName", expectDark)
+                tabBmp.recycle()
+            } finally {
+                tabController.pause().stop().destroy()
+            }
         }
     }
 }

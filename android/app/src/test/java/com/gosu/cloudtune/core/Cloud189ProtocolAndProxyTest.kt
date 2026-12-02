@@ -22,6 +22,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -876,4 +877,425 @@ class Cloud189ProtocolAndProxyTest {
         }
     }
 
+    @Test
+    fun verifyNormalizeMediaStreamUrlExpirationBoundsOkHttpFailoverAndExternalProxyParity(): Unit = runBlocking {
+        // 1) normalizeMediaStreamUrl preserves %XX percent-encoding (no %25 double-escaping), upgrades non-loopback http://
+        val signedHttp = "http://cdn.cloud.189.cn/music/%E4%B8%AD%E6%96%87%20Track.flac?Signature=abc%2Bdef%3Dghi%2Fjkl&amp;Expires=1893456000"
+        val upgraded = Cloud189Protocol.normalizeMediaStreamUrl(signedHttp)
+        assertEquals(
+            "https://cdn.cloud.189.cn/music/%E4%B8%AD%E6%96%87%20Track.flac?Signature=abc%2Bdef%3Dghi%2Fjkl&Expires=1893456000",
+            upgraded
+        )
+        assertFalse("Must NEVER double-escape % into %25", upgraded.contains("%25"))
+
+        val explicitPort80 = Cloud189Protocol.normalizeMediaStreamUrl("http://cdn.cloud.189.cn:80/a%20b.flac?sig=x%2By%3Dz")
+        assertEquals("https://cdn.cloud.189.cn/a%20b.flac?sig=x%2By%3Dz", explicitPort80)
+
+        val customPort8080 = Cloud189Protocol.normalizeMediaStreamUrl("http://cdn.cloud.189.cn:8080/a%20b.flac?sig=x%2By%3Dz")
+        assertEquals("https://cdn.cloud.189.cn:8080/a%20b.flac?sig=x%2By%3Dz", customPort8080)
+
+        val unescapedChars = Cloud189Protocol.normalizeMediaStreamUrl("http://cdn.cloud.189.cn/Live [2026] Set.flac?sig=a%2Bb%3Dc")
+        assertTrue("Unescaped brackets/spaces must still upgrade to https://", unescapedChars.startsWith("https://cdn.cloud.189.cn/"))
+        assertTrue("Query %2B/%3D signature must stay untouched", unescapedChars.contains("sig=a%2Bb%3Dc"))
+        assertFalse("Must never contain %25", unescapedChars.contains("%25"))
+
+        val loopbackHttp = "http://127.0.0.1:18080/stream/tok/a%20b.flac?sig=a%2Bb"
+        assertEquals(loopbackHttp, Cloud189Protocol.normalizeMediaStreamUrl(loopbackHttp))
+        val localhostHttp = "http://localhost:8080/stream/tok/a.flac"
+        assertEquals(localhostHttp, Cloud189Protocol.normalizeMediaStreamUrl(localhostHttp))
+
+        // 2) parseLinkExpirationEpochMillis rejects relative TTLs (< 946_684_800L) and accepts epoch >= 946_684_800L
+        assertNull(Cloud189Protocol.parseLinkExpirationEpochMillis("https://cdn.example.invalid/a.flac?expires=3600"))
+        assertNull(Cloud189Protocol.parseLinkExpirationEpochMillis("https://cdn.example.invalid/a.flac?expire=946684799"))
+        assertEquals(
+            946_684_800_000L - 60_000L,
+            Cloud189Protocol.parseLinkExpirationEpochMillis("https://cdn.example.invalid/a.flac?expires=946684800", 60_000L)
+        )
+
+        // 3) OkHttpUpstreamStreamOpener: http -> http 302 & 307 redirects preserve %XX signatures and Range header
+        val capturedPaths = Collections.synchronizedList(mutableListOf<String>())
+        val capturedRanges = Collections.synchronizedList(mutableListOf<String?>())
+        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { redirectSrv ->
+            val srvThread = Thread {
+                while (!redirectSrv.isClosed) {
+                    val sock = runCatching { redirectSrv.accept() }.getOrNull() ?: break
+                    runCatching {
+                        sock.use { s ->
+                            val r = s.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                            val reqLine = r.readLine() ?: return@use
+                            val path = reqLine.split(' ').getOrNull(1).orEmpty()
+                            var rangeHdr: String? = null
+                            while (true) {
+                                val line = r.readLine() ?: break
+                                if (line.isEmpty()) break
+                                if (line.lowercase(java.util.Locale.US).startsWith("range:")) {
+                                    rangeHdr = line.substringAfter(':').trim()
+                                }
+                            }
+                            capturedPaths += path
+                            capturedRanges += rangeHdr
+                            val out = s.getOutputStream()
+                            when {
+                                path.startsWith("/hop1") -> {
+                                    val loc = "/hop2/%E4%B8%AD%E6%96%87.flac?sig=a%2Bb%3Dc%2Fd"
+                                    out.write("HTTP/1.1 302 Found\r\nLocation: $loc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                                }
+                                path.startsWith("/hop2") -> {
+                                    val loc = "http://127.0.0.1:${redirectSrv.localPort}/final/%E6%AD%8C.flac?sig=x%2By%3Dz%2Fw"
+                                    out.write("HTTP/1.1 307 Temporary Redirect\r\nLocation: $loc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                                }
+                                else -> {
+                                    val body = "0123456789ABCDEF".toByteArray(Charsets.US_ASCII)
+                                    out.write(
+                                        ("HTTP/1.1 206 Partial Content\r\n" +
+                                            "Content-Range: bytes 0-15/16\r\n" +
+                                            "Content-Length: ${body.size}\r\n" +
+                                            "Connection: close\r\n\r\n").toByteArray()
+                                    )
+                                    out.write(body)
+                                }
+                            }
+                            out.flush()
+                        }
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val opener = OkHttpUpstreamStreamOpener()
+            val opened = opener.open(
+                "http://127.0.0.1:${redirectSrv.localPort}/hop1?sig=init%2B1%3D2",
+                "bytes=0-15"
+            )
+            val data = opened.useWithCancelAbort { opened.bodyStream.readBytes() }
+            assertEquals("0123456789ABCDEF", data.toString(Charsets.US_ASCII))
+            assertEquals(3, capturedPaths.size)
+            assertEquals("/hop1?sig=init%2B1%3D2", capturedPaths[0])
+            assertEquals("/hop2/%E4%B8%AD%E6%96%87.flac?sig=a%2Bb%3Dc%2Fd", capturedPaths[1])
+            assertEquals("/final/%E6%AD%8C.flac?sig=x%2By%3Dz%2Fw", capturedPaths[2])
+            assertEquals(listOf("bytes=0-15", "bytes=0-15", "bytes=0-15"), capturedRanges.toList())
+            assertFalse(capturedPaths.any { it.contains("%25") })
+            srvThread.interrupt()
+        }
+
+        // 4) Stale server-closed keep-alive socket recovers automatically on GET for mediaClient & OkHttpCloudTransport,
+        //    while POST does NOT duplicate after bytes are transmitted, and same-origin 307/308 POST forwards body cleanly
+        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { kaSrv ->
+            val acceptCount = AtomicInteger(0)
+            val getCount = AtomicInteger(0)
+            val postCount = AtomicInteger(0)
+            val redirect307PostBody = AtomicReference<String?>(null)
+            val srvThread = Thread {
+                while (!kaSrv.isClosed) {
+                    val sock = runCatching { kaSrv.accept() }.getOrNull() ?: break
+                    val connNum = acceptCount.incrementAndGet()
+                    Thread {
+                        runCatching {
+                            sock.use { s ->
+                                val input = s.getInputStream()
+                                val out = s.getOutputStream()
+                                val reqLine = readAsciiLine(input) ?: return@use
+                                val parts = reqLine.split(' ')
+                                val method = parts.getOrNull(0).orEmpty()
+                                val path = parts.getOrNull(1).orEmpty()
+                                var contentLen = 0
+                                while (true) {
+                                    val h = readAsciiLine(input) ?: break
+                                    if (h.isEmpty()) break
+                                    if (h.lowercase(java.util.Locale.US).startsWith("content-length:")) {
+                                        contentLen = h.substringAfter(':').trim().toIntOrNull() ?: 0
+                                    }
+                                }
+                                val bodyBytes = if (contentLen > 0) ByteArray(contentLen).also { buf ->
+                                    var off = 0
+                                    while (off < contentLen) {
+                                        val n = input.read(buf, off, contentLen - off)
+                                        if (n <= 0) break
+                                        off += n
+                                    }
+                                } else ByteArray(0)
+
+                                when {
+                                    path == "/stale-ka-get" -> {
+                                        val c = getCount.incrementAndGet()
+                                        out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok".toByteArray())
+                                        out.flush()
+                                        if (c == 1) {
+                                            // Immediately close keep-alive socket after response so next pooled reuse sees stale EOF!
+                                            Thread.sleep(30L)
+                                        }
+                                    }
+                                    path == "/post-drop" -> {
+                                        postCount.incrementAndGet()
+                                        // Drop connection AFTER reading POST bytes -> retryOnConnectionFailure(false) MUST NOT duplicate POST!
+                                    }
+                                    path == "/post-307" -> {
+                                        out.write("HTTP/1.1 307 Temporary Redirect\r\nLocation: /post-307-target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                                        out.flush()
+                                    }
+                                    path == "/post-307-target" -> {
+                                        redirect307PostBody.set("$method:${bodyBytes.toString(Charsets.UTF_8)}")
+                                        out.write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone".toByteArray())
+                                        out.flush()
+                                    }
+                                }
+                            }
+                        }
+                    }.apply { isDaemon = true; start() }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val isolatedPool = okhttp3.ConnectionPool(4, 25L, java.util.concurrent.TimeUnit.SECONDS)
+            val testMediaClient = CloudTuneHttp.mediaClient.newBuilder().connectionPool(isolatedPool).build()
+            val mediaOpener = OkHttpUpstreamStreamOpener(client = testMediaClient, evictPoolOnClose = true)
+            val kaUrl = "http://127.0.0.1:${kaSrv.localPort}/stale-ka-get"
+            val r1 = mediaOpener.open(kaUrl, null)
+            assertEquals("ok", r1.useWithCancelAbort { r1.bodyStream.readBytes().toString(Charsets.US_ASCII) })
+            delay(80L) // Let server close idle keep-alive socket
+            val r2 = mediaOpener.open(kaUrl, null)
+            assertEquals("ok", r2.useWithCancelAbort { r2.bodyStream.readBytes().toString(Charsets.US_ASCII) })
+            assertEquals(2, getCount.get())
+            mediaOpener.close()
+
+            val transport = OkHttpCloudTransport()
+            // POST failure after bytes transmitted MUST NOT retry / duplicate POST
+            var postFailed = false
+            try {
+                transport.send(
+                    url = "http://127.0.0.1:${kaSrv.localPort}/post-drop",
+                    method = "POST",
+                    formBody = listOf("action" to "commit")
+                )
+            } catch (_: IOException) {
+                postFailed = true
+            }
+            assertTrue("Dropped POST must fail instead of silently duplicating", postFailed)
+            assertEquals("Non-idempotent POST must be sent exactly once", 1, postCount.get())
+
+            // Same-origin 307 POST preserves method and body explicitly
+            val resp307 = transport.send(
+                url = "http://127.0.0.1:${kaSrv.localPort}/post-307",
+                method = "POST",
+                formBody = listOf("k" to "v1")
+            )
+            assertEquals(200, resp307.statusCode)
+            assertEquals("done", resp307.text)
+            assertEquals("POST:k=v1", redirect307PostBody.get())
+            srvThread.interrupt()
+        }
+
+        // 5) External HTTP proxy Path 3 / Path 4 / ranged HEAD parity tests (independent of in-process audio tests)
+        val tempRoot = Files.createTempDirectory("cloudtune-ext-proxy-parity").toFile()
+        try {
+            val cm = CacheManager(File(tempRoot, "cache"))
+            val limiter = GlobalTransferLimiter(4)
+            val smallPayload = ByteArray(10_000) { ((it * 17 + 3) and 0xFF).toByte() }
+            val large200Payload = ByteArray(MediaCacheSession.MULTI_CONNECTION_THRESHOLD_BYTES.toInt() + 16_384) {
+                ((it * 13 + 5) and 0xFF).toByte()
+            }
+
+            LocalStreamServer(
+                limiter = limiter,
+                opener = { url, rangeHeader ->
+                    when {
+                        url.contains("ranged-head") -> {
+                            val parsed = RangeHeaderValidator.parseRequestRange(rangeHeader)
+                            val resolved = parsed?.resolve(smallPayload.size.toLong())
+                            if (parsed != null && resolved == null) {
+                                OpenedUpstreamStream(
+                                    statusCode = 416,
+                                    headers = mapOf("content-range" to "bytes */${smallPayload.size}", "content-length" to "0"),
+                                    bodyStream = ByteArrayInputStream(ByteArray(0))
+                                )
+                            } else {
+                                val (s, e) = resolved ?: (0L to (smallPayload.size - 1L))
+                                val slice = smallPayload.copyOfRange(s.toInt(), e.toInt() + 1)
+                                OpenedUpstreamStream(
+                                    statusCode = 206,
+                                    headers = mapOf(
+                                        "content-range" to "bytes $s-$e/${smallPayload.size}",
+                                        "content-length" to slice.size.toString(),
+                                        "accept-ranges" to "bytes"
+                                    ),
+                                    bodyStream = ByteArrayInputStream(slice),
+                                    totalSize = smallPayload.size.toLong(),
+                                    supportsRange = true
+                                )
+                            }
+                        }
+                        url.contains("large-200-only") -> {
+                            // Upstream ignores Range header and ALWAYS replies 200 OK with full Content-Length
+                            OpenedUpstreamStream(
+                                statusCode = 200,
+                                headers = mapOf("content-length" to large200Payload.size.toString()),
+                                bodyStream = ByteArrayInputStream(large200Payload),
+                                totalSize = null,
+                                supportsRange = false
+                            )
+                        }
+                        else -> {
+                            // Unknown-length 200-only stream
+                            OpenedUpstreamStream(
+                                statusCode = 200,
+                                headers = emptyMap(),
+                                bodyStream = ByteArrayInputStream(large200Payload.copyOf(65_536)),
+                                totalSize = null,
+                                supportsRange = false
+                            )
+                        }
+                    }
+                }
+            ).use { server ->
+                // 5a) Path 4 ranged HEAD returns 206 + Content-Range + slice Content-Length, and 416 on OOB HEAD
+                val headUrl = server.registerSource(
+                    StreamSourceRegistration(
+                        accountHash = "acctParity",
+                        trackId = "trk-head",
+                        remoteUrl = "https://cdn.example.invalid/ranged-head.flac",
+                        cacheDestination = cm.cacheFile("trk-head", "ranged-head.flac"),
+                        expectedSize = smallPayload.size.toLong(),
+                        fileName = "ranged-head.flac",
+                        cacheLimitBytes = 64L * 1024L * 1024L
+                    ),
+                    cm
+                )
+                val rangedHeadConn = (URL(headUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "HEAD"
+                    setRequestProperty("Range", "bytes=100-199")
+                }
+                assertEquals(206, rangedHeadConn.responseCode)
+                assertEquals("bytes 100-199/10000", rangedHeadConn.getHeaderField("Content-Range"))
+                assertEquals("100", rangedHeadConn.getHeaderField("Content-Length"))
+
+                val oobHeadConn = (URL(headUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "HEAD"
+                    setRequestProperty("Range", "bytes=20000-20099")
+                }
+                assertEquals(416, oobHeadConn.responseCode)
+
+                // 5b) Path 3 handles >= 4 MiB 200-only upstream with non-zero Range (skip-from-0 via MediaCacheSession, NOT 502!)
+                val large200Url = server.registerSource(
+                    StreamSourceRegistration(
+                        accountHash = "acctParity",
+                        trackId = "trk-large-200",
+                        remoteUrl = "https://cdn.example.invalid/large-200-only.flac",
+                        cacheDestination = cm.cacheFile("trk-large-200", "large-200-only.flac"),
+                        expectedSize = large200Payload.size.toLong(),
+                        fileName = "large-200-only.flac",
+                        cacheLimitBytes = 64L * 1024L * 1024L
+                    ),
+                    cm
+                )
+                val seek200Conn = (URL(large200Url).openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("Range", "bytes=4096-8191")
+                }
+                assertEquals(206, seek200Conn.responseCode)
+                assertEquals("bytes 4096-8191/${large200Payload.size}", seek200Conn.getHeaderField("Content-Range"))
+                val sliceRead = seek200Conn.inputStream.use { it.readBytes() }
+                assertArrayEquals(large200Payload.copyOfRange(4096, 8192), sliceRead)
+
+                // 5c) Path 3 handles unknown-length 200-only asset sequentially without falling back to 502
+                val unk200Url = server.registerSource(
+                    StreamSourceRegistration(
+                        accountHash = "acctParity",
+                        trackId = "trk-unk-200",
+                        remoteUrl = "https://cdn.example.invalid/unknown-200-only.flac",
+                        cacheDestination = cm.cacheFile("trk-unk-200", "unknown-200-only.flac"),
+                        expectedSize = MediaCacheSession.MULTI_CONNECTION_THRESHOLD_BYTES,
+                        fileName = "unknown-200-only.flac",
+                        cacheLimitBytes = 64L * 1024L * 1024L
+                    ),
+                    cm
+                )
+                val unkConn = URL(unk200Url).openConnection() as HttpURLConnection
+                assertEquals(200, unkConn.responseCode)
+                val unkBytes = unkConn.inputStream.use { it.readBytes() }
+                assertArrayEquals(large200Payload.copyOf(65_536), unkBytes)
+
+                // 5d) Path 3 unknown-length 200 OK with a client Range header MUST still transmit from offset 0 (RFC 9110)
+                val unkRangedConn = (URL(unk200Url).openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("Range", "bytes=1000-1999")
+                }
+                assertEquals(200, unkRangedConn.responseCode)
+                val unkRangedBytes = unkRangedConn.inputStream.use { it.readBytes() }
+                assertArrayEquals(
+                    "200 OK unknown-length response MUST start at byte 0 rather than reqStart",
+                    large200Payload.copyOf(65_536),
+                    unkRangedBytes
+                )
+            }
+
+            // 6) OkHttpCloudTransport follows lenient Location containing raw brackets `[ ]` without URI failure
+            ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { apiServer ->
+                val bracketThread = Thread {
+                    while (!apiServer.isClosed) {
+                        val sock = runCatching { apiServer.accept() }.getOrNull() ?: break
+                        runCatching {
+                            sock.use { s ->
+                                val reqLine = readAsciiLine(s.getInputStream()).orEmpty()
+                                while (true) {
+                                    val l = readAsciiLine(s.getInputStream()) ?: break
+                                    if (l.isEmpty()) break
+                                }
+                                val resp = if (reqLine.startsWith("GET /start-bracket ")) {
+                                    "HTTP/1.1 302 Found\r\nLocation: /api/v1/[bracket]/target?ok=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                } else {
+                                    val body = "{\"res_code\":0}"
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                                }
+                                s.getOutputStream().write(resp.toByteArray(Charsets.ISO_8859_1))
+                                s.getOutputStream().flush()
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+
+                val transport = OkHttpCloudTransport(CloudTuneHttp.apiClient)
+                val resp = transport.send(
+                    url = "http://127.0.0.1:${apiServer.localPort}/start-bracket",
+                    method = "GET"
+                )
+                assertEquals(200, resp.statusCode)
+                assertEquals("{\"res_code\":0}", resp.text)
+            }
+
+            // 7) Cloud189Client signed GET preserves httpStatusCode when 403/404 response carries JSON error body
+            val fake403Transport = ScriptedHttpTransport { url, _, _, _, _ ->
+                if (url.contains("getSessionForPC.action")) {
+                    CloudHttpResponse(
+                        statusCode = 200,
+                        headers = emptyMap(),
+                        body = """{"res_code":0,"loginName":"user@example.invalid","sessionKey":"sk","sessionSecret":"ss"}""".toByteArray(Charsets.UTF_8)
+                    )
+                } else {
+                    CloudHttpResponse(
+                        statusCode = 403,
+                        headers = mapOf("content-type" to "application/json"),
+                        body = """{"res_code":"FileForbidden","res_message":"无权访问该文件"}""".toByteArray(Charsets.UTF_8)
+                    )
+                }
+            }
+            val fakeClient = Cloud189Client(transport = fake403Transport)
+            fakeClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=f403")
+            val err403 = runCatching { fakeClient.resolveDownloadUrl("file-403") }.exceptionOrNull()
+            assertTrue("Expected CloudTuneException, got $err403", err403 is CloudTuneException)
+            assertEquals(
+                "Non-2xx JSON business error MUST preserve httpStatusCode=403",
+                403,
+                (err403 as CloudTuneException).httpStatusCode
+            )
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    private fun readAsciiLine(input: InputStream): String? {
+        val sb = StringBuilder()
+        while (true) {
+            val b = input.read()
+            if (b < 0) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\n'.code) break
+            if (b != '\r'.code) sb.append(b.toChar())
+        }
+        return sb.toString()
+    }
 }

@@ -1,6 +1,7 @@
 package com.gosu.cloudtune.core
 
 import java.io.File
+import java.util.UUID
 import org.json.JSONObject
 
 data class CacheEntry(
@@ -21,7 +22,9 @@ class CacheManager(
         var lastAccessedMs: Long,
         var isActive: Boolean,
         var countsTowardQuota: Boolean,
-        var transitionSeq: Long = 0L
+        var transitionSeq: Long = 0L,
+        var ownerSessionId: UUID? = null,
+        var quotaReserveSeq: Long = 0L
     )
 
     val sessionsRootDir: File = File(cacheDir, SESSIONS_DIR_NAME)
@@ -215,25 +218,56 @@ class CacheManager(
     fun markSessionActive(
         trackId: String,
         countsTowardQuota: Boolean,
-        transitionSeq: Long? = null
+        transitionSeq: Long? = null,
+        sessionId: UUID? = null,
+        allowClaimOwnership: Boolean = true,
+        ensureDirCreated: Boolean = false,
+        isCallerStillValid: (() -> Boolean)? = null
     ): File = synchronized(lock) {
         val dirName = sessionDirName(trackId)
+        val dirFile = File(sessionsRootDir, dirName)
+        if (isCallerStillValid != null && !isCallerStillValid()) {
+            return@synchronized dirFile
+        }
         val now = clockMs()
         val existing = sessionLedger[trackId]
         if (existing != null) {
-            if (transitionSeq != null && transitionSeq < existing.transitionSeq) {
-                return@synchronized File(sessionsRootDir, existing.dirName)
-            }
-            if (existing.countsTowardQuota && !countsTowardQuota) {
-                sessionQuotaBytes = (sessionQuotaBytes - existing.allocatedBytes).coerceAtLeast(0L)
-            } else if (!existing.countsTowardQuota && countsTowardQuota) {
-                sessionQuotaBytes += existing.allocatedBytes
-            }
-            existing.isActive = true
-            existing.countsTowardQuota = countsTowardQuota
-            existing.lastAccessedMs = now
-            if (transitionSeq != null) {
-                existing.transitionSeq = transitionSeq
+            val differentOwner = sessionId != null &&
+                existing.ownerSessionId != null &&
+                existing.ownerSessionId != sessionId
+            if (differentOwner) {
+                if (!allowClaimOwnership) {
+                    return@synchronized File(sessionsRootDir, existing.dirName)
+                }
+                if (existing.countsTowardQuota && !countsTowardQuota) {
+                    sessionQuotaBytes = (sessionQuotaBytes - existing.allocatedBytes).coerceAtLeast(0L)
+                } else if (!existing.countsTowardQuota && countsTowardQuota) {
+                    sessionQuotaBytes += existing.allocatedBytes
+                }
+                existing.ownerSessionId = sessionId
+                existing.isActive = true
+                existing.countsTowardQuota = countsTowardQuota
+                existing.lastAccessedMs = now
+                existing.transitionSeq = transitionSeq ?: 0L
+                existing.quotaReserveSeq = 0L
+            } else {
+                if (transitionSeq != null && transitionSeq < existing.transitionSeq) {
+                    return@synchronized File(sessionsRootDir, existing.dirName)
+                }
+                if (existing.countsTowardQuota && !countsTowardQuota) {
+                    sessionQuotaBytes = (sessionQuotaBytes - existing.allocatedBytes).coerceAtLeast(0L)
+                } else if (!existing.countsTowardQuota && countsTowardQuota) {
+                    sessionQuotaBytes += existing.allocatedBytes
+                }
+                if (sessionId != null) {
+                    existing.ownerSessionId = sessionId
+                }
+                existing.isActive = true
+                existing.countsTowardQuota = countsTowardQuota
+                existing.lastAccessedMs = now
+                if (transitionSeq != null) {
+                    existing.transitionSeq = transitionSeq
+                }
             }
         } else {
             sessionLedger[trackId] = SessionLedgerEntry(
@@ -242,22 +276,30 @@ class CacheManager(
                 lastAccessedMs = now,
                 isActive = true,
                 countsTowardQuota = countsTowardQuota,
-                transitionSeq = transitionSeq ?: 0L
+                transitionSeq = transitionSeq ?: 0L,
+                ownerSessionId = sessionId
             )
         }
-        File(sessionsRootDir, dirName)
+        if (ensureDirCreated) {
+            dirFile.mkdirs()
+        }
+        dirFile
     }
 
     fun markSessionInactive(
         trackId: String,
         allocatedBytes: Long? = null,
-        transitionSeq: Long? = null
+        transitionSeq: Long? = null,
+        sessionId: UUID? = null
     ) = synchronized(lock) {
         val existing = sessionLedger[trackId]
         if (existing == null) {
-            if (allocatedBytes == 0L) {
+            if (allocatedBytes == 0L && sessionId == null) {
                 File(sessionsRootDir, sessionDirName(trackId)).deleteRecursively()
             }
+            return@synchronized
+        }
+        if (sessionId != null && existing.ownerSessionId != null && existing.ownerSessionId != sessionId) {
             return@synchronized
         }
         if (transitionSeq != null && transitionSeq < existing.transitionSeq) {
@@ -285,9 +327,13 @@ class CacheManager(
     internal fun markSessionInactiveInMemoryImmediate(
         trackId: String,
         allocatedBytes: Long? = null,
-        transitionSeq: Long? = null
+        transitionSeq: Long? = null,
+        sessionId: UUID? = null
     ) = synchronized(lock) {
         val existing = sessionLedger[trackId] ?: return@synchronized
+        if (sessionId != null && existing.ownerSessionId != null && existing.ownerSessionId != sessionId) {
+            return@synchronized
+        }
         if (transitionSeq != null && transitionSeq < existing.transitionSeq) {
             return@synchronized
         }
@@ -314,22 +360,43 @@ class CacheManager(
         sessionLedger[trackId]?.isActive == true
     }
 
+    internal fun activeSessionOwnerIdForTest(trackId: String): UUID? = synchronized(lock) {
+        sessionLedger[trackId]?.takeIf { it.isActive }?.ownerSessionId
+    }
+
     fun reserveSessionBytes(
         trackId: String,
         allocatedBytes: Long,
         limitBytes: Long,
-        countsTowardQuota: Boolean
+        countsTowardQuota: Boolean,
+        sessionId: UUID? = null,
+        transitionSeq: Long? = null,
+        quotaSeq: Long? = null
     ): Long = synchronized(lock) {
         val safeAlloc = allocatedBytes.coerceAtLeast(0L)
         val now = clockMs()
         val existing = sessionLedger[trackId]
+        if (sessionId != null) {
+            if (existing == null || !existing.isActive || existing.ownerSessionId != sessionId) {
+                return@synchronized totalBytes + sessionQuotaBytes
+            }
+            if (transitionSeq != null && transitionSeq < existing.transitionSeq) {
+                return@synchronized totalBytes + sessionQuotaBytes
+            }
+        }
         if (existing != null) {
+            if (quotaSeq != null && quotaSeq < existing.quotaReserveSeq) {
+                return@synchronized totalBytes + sessionQuotaBytes
+            }
             if (existing.countsTowardQuota) {
                 sessionQuotaBytes = (sessionQuotaBytes - existing.allocatedBytes).coerceAtLeast(0L)
             }
             existing.allocatedBytes = safeAlloc
             existing.countsTowardQuota = countsTowardQuota
             existing.lastAccessedMs = now
+            if (quotaSeq != null) {
+                existing.quotaReserveSeq = quotaSeq
+            }
             if (countsTowardQuota) {
                 sessionQuotaBytes += safeAlloc
             }
@@ -339,7 +406,8 @@ class CacheManager(
                 allocatedBytes = safeAlloc,
                 lastAccessedMs = now,
                 isActive = true,
-                countsTowardQuota = countsTowardQuota
+                countsTowardQuota = countsTowardQuota,
+                quotaReserveSeq = quotaSeq ?: 0L
             )
             if (countsTowardQuota) {
                 sessionQuotaBytes += safeAlloc
@@ -356,9 +424,13 @@ class CacheManager(
         trackId: String,
         countsTowardQuota: Boolean,
         limitBytes: Long,
-        transitionSeq: Long
+        transitionSeq: Long,
+        sessionId: UUID? = null
     ) = synchronized(lock) {
         val existing = sessionLedger[trackId] ?: return@synchronized
+        if (sessionId != null && existing.ownerSessionId != null && existing.ownerSessionId != sessionId) {
+            return@synchronized
+        }
         if (transitionSeq < existing.transitionSeq) return@synchronized
         if (existing.countsTowardQuota) {
             sessionQuotaBytes = (sessionQuotaBytes - existing.allocatedBytes).coerceAtLeast(0L)
@@ -367,6 +439,7 @@ class CacheManager(
         existing.countsTowardQuota = countsTowardQuota
         existing.lastAccessedMs = clockMs()
         existing.transitionSeq = transitionSeq
+        existing.quotaReserveSeq = 0L
         if (!existing.isActive && !countsTowardQuota) {
             sessionLedger.remove(trackId)
             File(sessionsRootDir, existing.dirName).deleteRecursively()

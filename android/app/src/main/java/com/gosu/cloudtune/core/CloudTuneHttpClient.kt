@@ -29,7 +29,7 @@ object CloudTuneHttp {
     private val networkEpochCounter = AtomicLong(1L)
     private val activeCalls = ConcurrentHashMap<Call, Long>()
 
-    val sharedConnectionPool: ConnectionPool = ConnectionPool(12, 60L, TimeUnit.SECONDS)
+    val sharedConnectionPool: ConnectionPool = ConnectionPool(12, 25L, TimeUnit.SECONDS)
 
     private val sharedDispatcher: Dispatcher = Dispatcher().apply {
         maxRequests = 96
@@ -49,10 +49,24 @@ object CloudTuneHttp {
 
     val apiClient: OkHttpClient = baseClient
 
+    val retryableGetClient: OkHttpClient = baseClient.newBuilder()
+        .retryOnConnectionFailure(true)
+        .build()
+
     val mediaClient: OkHttpClient = baseClient.newBuilder()
+        .retryOnConnectionFailure(true)
         .connectTimeout(20L, TimeUnit.SECONDS)
         .readTimeout(25L, TimeUnit.SECONDS)
         .writeTimeout(25L, TimeUnit.SECONDS)
+        .build()
+
+    val updateCheckClient: OkHttpClient = baseClient.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(true)
+        .connectTimeout(10L, TimeUnit.SECONDS)
+        .readTimeout(15L, TimeUnit.SECONDS)
+        .writeTimeout(15L, TimeUnit.SECONDS)
         .build()
 
     val currentNetworkEpoch: Long
@@ -70,6 +84,16 @@ object CloudTuneHttp {
 
     internal fun unregisterActiveCall(call: Call) {
         activeCalls.remove(call)
+    }
+
+    /**
+     * Atomically increments the global monotonic network epoch, cancels all active calls started
+     * on older epochs, and evicts idle pooled connections bound to the previous interface.
+     */
+    fun advanceNetworkEpoch(): Long {
+        val nextEpoch = networkEpochCounter.incrementAndGet()
+        cancelCallsOlderThan(nextEpoch)
+        return nextEpoch
     }
 
     /**

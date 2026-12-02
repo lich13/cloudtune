@@ -70,6 +70,7 @@ import com.gosu.cloudtune.core.BreadcrumbItem
 import com.gosu.cloudtune.core.Cloud189Protocol
 import com.gosu.cloudtune.core.CloudTuneFormatters
 import com.gosu.cloudtune.core.LoopMode
+import com.gosu.cloudtune.core.PlaybackRecoveryState
 import com.gosu.cloudtune.core.TrackSummary
 
 internal val ShapeRounded6 = RoundedCornerShape(6.dp)
@@ -479,7 +480,10 @@ internal fun PlaybackTransportControlsBar(
 ) {
     val colors = LocalCloudTuneColors.current
     val canPlayPause = runtime.canTogglePlayback
-    val showBuffering = runtime.isBuffering || runtime.loadingTrackId != null
+    val showBuffering = runtime.isBuffering ||
+        runtime.loadingTrackId != null ||
+        runtime.recoveryState == PlaybackRecoveryState.BUFFERING_RETRY ||
+        runtime.recoveryState == PlaybackRecoveryState.RECOVERING_POSITION
     val loopContentDesc = when (runtime.loopMode) {
         LoopMode.OFF -> "不循环"
         LoopMode.ALL -> "列表循环"

@@ -407,6 +407,32 @@ class DisjointByteIntervals(initial: List<ByteInterval> = emptyList()) {
         if (cachedTotalCoveredBytes < 0L) cachedTotalCoveredBytes = 0L
     }
 
+    fun removeRange(start: Long, endExclusive: Long) {
+        if (endExclusive <= start || spans.isEmpty()) return
+        val rebuilt = ArrayList<ByteInterval>(spans.size + 1)
+        var newTotal = 0L
+        for (span in spans) {
+            if (span.endExclusive <= start || span.start >= endExclusive) {
+                rebuilt.add(span)
+                newTotal += span.length
+            } else {
+                if (span.start < start) {
+                    val left = ByteInterval(span.start, start)
+                    rebuilt.add(left)
+                    newTotal += left.length
+                }
+                if (span.endExclusive > endExclusive) {
+                    val right = ByteInterval(endExclusive, span.endExclusive)
+                    rebuilt.add(right)
+                    newTotal += right.length
+                }
+            }
+        }
+        spans.clear()
+        spans.addAll(rebuilt)
+        cachedTotalCoveredBytes = newTotal.coerceAtLeast(0L)
+    }
+
     fun contiguousAvailableFrom(offset: Long): Long {
         if (offset < 0L) return 0L
         var low = 0
@@ -573,7 +599,7 @@ object RangeHeaderValidator {
     ) {
         if (expectedStartOffset == 0L) {
             if (statusCode != 200 && statusCode != 206) {
-                throw CloudTuneException("上游流响应状态异常 (HTTP $statusCode)")
+                throw CloudTuneException("上游流响应状态异常 (HTTP $statusCode)", httpStatusCode = statusCode)
             }
             val rawCr = contentRangeHeader?.trim().orEmpty()
             if (statusCode == 206 && rawCr.isNotEmpty()) {
@@ -585,7 +611,7 @@ object RangeHeaderValidator {
             return
         }
         if (statusCode != 206) {
-            throw CloudTuneException("断点续传要求 HTTP 206，但上游返回 $statusCode，已中止以防缓存错位拼接")
+            throw CloudTuneException("断点续传要求 HTTP 206，但上游返回 $statusCode，已中止以防缓存错位拼接", httpStatusCode = statusCode)
         }
         val cr = parseContentRange(contentRangeHeader)
         if (cr == null || cr.start != expectedStartOffset) {
@@ -602,7 +628,7 @@ object RangeHeaderValidator {
             throw CloudTuneException("无效的后缀 Range 长度: $suffixLength")
         }
         if (statusCode != 206) {
-            throw CloudTuneException("后缀 Range 请求要求 HTTP 206，但上游返回 $statusCode")
+            throw CloudTuneException("后缀 Range 请求要求 HTTP 206，但上游返回 $statusCode", httpStatusCode = statusCode)
         }
         val cr = parseContentRange(contentRangeHeader)
             ?: throw CloudTuneException("上游缺少有效的 Content-Range 响应头")
@@ -649,9 +675,27 @@ object RecoveryRetryPolicy {
     const val MAX_ONLINE_BACKOFF_ATTEMPTS: Int = 12
     val URL_REFRESH_TRIGGER_STATUS_CODES: Set<Int> = setOf(401, 403, 404, 410, 502, 503, 504)
     val RETRYABLE_TRANSIENT_STATUS_CODES: Set<Int> = setOf(408, 429, 500, 502, 503, 504)
+    val NON_RETRYABLE_TERMINAL_HTTP_STATUS_CODES: Set<Int> = setOf(400, 401, 403, 404, 410, 416)
 
     fun shouldTriggerUrlRefresh(statusCode: Int): Boolean =
         statusCode in URL_REFRESH_TRIGGER_STATUS_CODES
+
+    fun isTerminalNonRetryableError(err: Throwable?): Boolean {
+        var cur: Throwable? = err
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is CloudTuneException) {
+                if (cur.isSessionExpired) return true
+                val code = cur.httpStatusCode
+                if (code != null && code in NON_RETRYABLE_TERMINAL_HTTP_STATUS_CODES) return true
+            }
+            if (cur is java.net.UnknownServiceException) return true
+            if (cur is java.io.FileNotFoundException) return true
+            cur = cur.cause
+            depth += 1
+        }
+        return false
+    }
 
     fun parseRetryAfterMillis(headers: Map<String, String>, maxCapMs: Long = 10_000L): Long? {
         val raw = Cloud189Protocol.headerValue(headers, "retry-after") ?: return null

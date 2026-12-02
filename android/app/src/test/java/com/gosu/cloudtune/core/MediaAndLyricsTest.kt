@@ -1182,4 +1182,528 @@ class MediaAndLyricsTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun verifyNetworkMonitorRealCallbacksAndMonotonicEpochAdvance() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val cm = ctx.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        val shadowCm = org.robolectric.Shadows.shadowOf(cm)
+
+        val net1 = org.robolectric.shadows.ShadowNetwork.newInstance(1001)
+        val net2 = org.robolectric.shadows.ShadowNetwork.newInstance(2002)
+        val net3 = org.robolectric.shadows.ShadowNetwork.newInstance(3003)
+
+        val wifiCaps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance().apply {
+            org.robolectric.Shadows.shadowOf(this).addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            org.robolectric.Shadows.shadowOf(this).addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+        }
+        val vpnCaps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance().apply {
+            org.robolectric.Shadows.shadowOf(this).addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            org.robolectric.Shadows.shadowOf(this).addTransportType(android.net.NetworkCapabilities.TRANSPORT_VPN)
+        }
+        val cellCaps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance().apply {
+            org.robolectric.Shadows.shadowOf(this).addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            org.robolectric.Shadows.shadowOf(this).addTransportType(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
+        }
+
+        // Cold-start with activeNetwork != null and caps == null -> NO spurious epoch bump when initial callbacks arrive!
+        shadowCm.setDefaultNetworkActive(true)
+        shadowCm.setNetworkCapabilities(net1, null)
+        // Use reflection/Robolectric shadow activeNetwork if available; drive real registered NetworkCallback directly!
+        val monitor = CloudTuneNetworkMonitor(ctx)
+        val events = Collections.synchronizedList(mutableListOf<Pair<CloudTuneNetworkMonitor.Snapshot, Boolean>>())
+        monitor.addListener { snap, adv -> events += (snap to adv) }
+        monitor.start()
+        try {
+            val cb = requireNotNull(monitor.registeredCallbackForTest) { "Expected registered NetworkCallback" }
+            val epochAfterStart = monitor.networkEpoch
+            val httpEpochBefore = CloudTuneHttp.currentNetworkEpoch
+
+            // 1) Initial onAvailable(net1) + onCapabilitiesChanged(net1, wifiCaps)
+            cb.onAvailable(net1)
+            cb.onCapabilitiesChanged(net1, wifiCaps)
+            val epochAfterWifi = monitor.networkEpoch
+            assertTrue("Online state after Wi-Fi capabilities", monitor.isOnline)
+            assertEquals("wifi", monitor.snapshot.transportKey)
+
+            // 2) Same-handle VPN onCapabilitiesChanged(net1, vpnCaps) MUST NOT bump networkEpoch!
+            cb.onCapabilitiesChanged(net1, vpnCaps)
+            assertEquals(
+                "Same-handle VPN capability change MUST NOT advance networkEpoch",
+                epochAfterWifi,
+                monitor.networkEpoch
+            )
+            assertEquals("vpn", monitor.snapshot.transportKey)
+
+            // 3) Genuine Wi-Fi (net1) -> 5G (net2) switch advances epoch ONCE and advances CloudTuneHttp monotonically
+            cb.onAvailable(net2)
+            assertEquals("Interface handoff net1->net2 must advance epoch by 1", epochAfterWifi + 1L, monitor.networkEpoch)
+            assertTrue(
+                "CloudTuneHttp monotonic epoch must advance on handoff",
+                CloudTuneHttp.currentNetworkEpoch > httpEpochBefore
+            )
+            cb.onCapabilitiesChanged(net2, cellCaps)
+            assertEquals("Classifying new handle net2 transport must not double-bump epoch", epochAfterWifi + 1L, monitor.networkEpoch)
+            assertEquals("cellular", monitor.snapshot.transportKey)
+
+            // 4) Stale onLost(net1) after switching to net2 MUST be ignored (stays online on net2!)
+            cb.onLost(net1)
+            assertTrue("Stale onLost(net1) after switching to net2 must NOT mark offline", monitor.isOnline)
+            assertEquals("cellular", monitor.snapshot.transportKey)
+            assertEquals(epochAfterWifi + 1L, monitor.networkEpoch)
+
+            // 5) Genuine onLost(net2) marks offline, then onAvailable(net3) reconnects and advances epoch
+            cb.onLost(net2)
+            assertFalse("Losing active handle net2 must mark offline", monitor.isOnline)
+            assertEquals("offline", monitor.snapshot.transportKey)
+            val httpEpochBeforeReconnect = CloudTuneHttp.currentNetworkEpoch
+            cb.onAvailable(net3)
+            assertTrue("Reconnect on net3 must mark online", monitor.isOnline)
+            assertEquals(epochAfterWifi + 2L, monitor.networkEpoch)
+            assertTrue(CloudTuneHttp.currentNetworkEpoch > httpEpochBeforeReconnect)
+
+            // 6) Post-stop() late callbacks MUST be ignored completely!
+            val epochBeforeStop = monitor.networkEpoch
+            val httpEpochBeforeStop = CloudTuneHttp.currentNetworkEpoch
+            val eventsBeforeStop = events.size
+            monitor.stop()
+            cb.onLost(net3)
+            cb.onAvailable(net1)
+            cb.onCapabilitiesChanged(net1, wifiCaps)
+            assertEquals("Post-stop late callbacks must not bump monitor epoch", epochBeforeStop, monitor.networkEpoch)
+            assertEquals("Post-stop late callbacks must not bump CloudTuneHttp epoch", httpEpochBeforeStop, CloudTuneHttp.currentNetworkEpoch)
+            assertEquals("Post-stop late callbacks must not notify listeners", eventsBeforeStop, events.size)
+            assertTrue("Start epoch baseline sanity", epochAfterStart >= 1L)
+        } finally {
+            monitor.stop()
+        }
+
+        // 7) Second independent monitor still monotonically advances CloudTuneHttp.currentNetworkEpoch
+        val beforeSecond = CloudTuneHttp.currentNetworkEpoch
+        val monitor2 = CloudTuneNetworkMonitor(null)
+        monitor2.simulateNetworkTransitionForTest(online = true, transportKey = "wifi", networkHandle = 1L)
+        monitor2.simulateNetworkTransitionForTest(online = true, transportKey = "cellular", networkHandle = 2L)
+        assertTrue(
+            "CloudTuneHttp.advanceNetworkEpoch() must be globally monotonic across monitors",
+            CloudTuneHttp.currentNetworkEpoch > beforeSecond
+        )
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    @Test
+    fun verifyLoadErrorPolicyAndPlaybackRecoveryP1P2P3P4Invariants() = kotlinx.coroutines.runBlocking {
+        // === 1) CloudTuneLoadErrorHandlingPolicy fail-fast & MAX_LOAD_RETRIES == 1 ===
+        val policy = com.gosu.cloudtune.media.CloudTuneLoadErrorHandlingPolicy()
+        assertEquals(1, policy.getMinimumLoadableRetryCount(androidx.media3.common.C.DATA_TYPE_MEDIA))
+        val streamUri = android.net.Uri.parse("cloudtune://stream/h/t/a.flac")
+        @Suppress("DEPRECATION")
+        val dummyLoadEvent = androidx.media3.exoplayer.source.LoadEventInfo(
+            1L,
+            androidx.media3.datasource.DataSpec(streamUri),
+            streamUri,
+            emptyMap(),
+            0L,
+            0L,
+            0L
+        )
+        val dummyMediaLoad = androidx.media3.exoplayer.source.MediaLoadData(androidx.media3.common.C.DATA_TYPE_MEDIA)
+        fun retryDelay(err: java.io.IOException, count: Int = 1): Long =
+            policy.getRetryDelayMsFor(
+                androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo(dummyLoadEvent, dummyMediaLoad, err, count)
+            )
+
+        assertEquals(
+            androidx.media3.common.C.TIME_UNSET,
+            retryDelay(androidx.media3.exoplayer.upstream.Loader.UnexpectedLoaderException(RuntimeException("boom")))
+        )
+        assertEquals(
+            androidx.media3.common.C.TIME_UNSET,
+            retryDelay(
+                androidx.media3.datasource.HttpDataSource.CleartextNotPermittedException(
+                    java.io.IOException("cleartext"),
+                    androidx.media3.datasource.DataSpec(android.net.Uri.parse("http://cdn.example.invalid/a.flac"))
+                )
+            )
+        )
+        assertEquals(
+            androidx.media3.common.C.TIME_UNSET,
+            retryDelay(java.io.IOException("wrapped", java.net.UnknownServiceException("CLEARTEXT not permitted")))
+        )
+        assertEquals(
+            androidx.media3.common.C.TIME_UNSET,
+            retryDelay(java.io.FileNotFoundException("missing"))
+        )
+        assertEquals(
+            androidx.media3.common.C.TIME_UNSET,
+            retryDelay(androidx.media3.common.ParserException.createForMalformedContainer("bad", null))
+        )
+        assertEquals(
+            androidx.media3.common.C.TIME_UNSET,
+            retryDelay(java.io.IOException("wrapped", CloudTuneException("expired", isSessionExpired = true)))
+        )
+        assertEquals(
+            androidx.media3.common.C.TIME_UNSET,
+            retryDelay(java.io.IOException("wrapped", CloudTuneException("forbidden", httpStatusCode = 403)))
+        )
+        assertTrue("First transient IO error may retry once", retryDelay(java.io.IOException("transient reset"), count = 1) != androidx.media3.common.C.TIME_UNSET)
+        assertEquals("Second transient IO error exceeds MAX_LOAD_RETRIES=1", androidx.media3.common.C.TIME_UNSET, retryDelay(java.io.IOException("transient reset"), count = 2))
+
+        val tempDir = Files.createTempDirectory("cloudtune-p1-p4").toFile()
+        try {
+            val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+            val urlFetchCount = AtomicInteger(0)
+            val transport = ScriptedHttpTransport { url, _, _, _, _ ->
+                when {
+                    url.contains("getSessionForPC.action") ->
+                        CloudHttpResponse(200, emptyMap(), """{"res_code":0,"loginName":"p14@example.invalid","sessionKey":"sk","sessionSecret":"ss"}""".toByteArray())
+                    url.contains("getFileDownloadUrl.action") -> {
+                        val n = urlFetchCount.incrementAndGet()
+                        CloudHttpResponse(
+                            200,
+                            emptyMap(),
+                            """{"res_code":0,"fileDownloadUrl":"https://cdn$n.example.invalid/song.flac?expires=2100000000"}""".toByteArray()
+                        )
+                    }
+                    else -> CloudHttpResponse(200, emptyMap(), "{}".toByteArray())
+                }
+            }
+            val cloudClient = Cloud189Client(transport)
+            cloudClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=p14")
+
+            val rt = com.gosu.cloudtune.ui.CloudTuneAppRuntime(
+                appContext = ctx,
+                cloudClient = cloudClient,
+                accountStore = com.gosu.cloudtune.data.AccountStore(tempDir),
+                credentialStore = null,
+                enableLiveLoops = true,
+                dispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+                ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined
+            )
+            rt.retryBaseDelayMs = 10L
+            rt.allowIndefiniteOnlineBackoff = false
+            rt.activateAccount("p14@example.invalid", "P14 User")
+
+            val baseExo = androidx.media3.exoplayer.ExoPlayer.Builder(ctx).build()
+            val controllerListeners = java.util.concurrent.CopyOnWriteArrayList<androidx.media3.common.Player.Listener>()
+            val rawListeners = java.util.concurrent.CopyOnWriteArrayList<androidx.media3.common.Player.Listener>()
+            var fakeItem: androidx.media3.common.MediaItem? = null
+            var fakeError: androidx.media3.common.PlaybackException? = null
+            var fakeIsPlaying = false
+            var fakeState = androidx.media3.common.Player.STATE_IDLE
+            var fakePosMs = 1000L
+            val replacedItems = Collections.synchronizedList(mutableListOf<androidx.media3.common.MediaItem>())
+
+            val fakeController = object : androidx.media3.common.ForwardingPlayer(baseExo) {
+                override fun setMediaItem(mediaItem: androidx.media3.common.MediaItem) { fakeItem = mediaItem }
+                override fun setMediaItem(mediaItem: androidx.media3.common.MediaItem, startPositionMs: Long) { fakeItem = mediaItem }
+                override fun prepare() {}
+                override fun play() {}
+                override fun pause() { fakeIsPlaying = false }
+                override fun getCurrentMediaItem(): androidx.media3.common.MediaItem? = fakeItem
+                override fun getCurrentMediaItemIndex(): Int = if (fakeItem != null) 0 else -1
+                override fun getMediaItemCount(): Int = if (fakeItem != null) 1 else 0
+                override fun getPlayerError(): androidx.media3.common.PlaybackException? = fakeError
+                override fun isPlaying(): Boolean = fakeIsPlaying
+                override fun getPlaybackState(): Int = fakeState
+                override fun getCurrentPosition(): Long = fakePosMs
+                override fun replaceMediaItem(index: Int, mediaItem: androidx.media3.common.MediaItem) {
+                    fakeItem = mediaItem
+                    replacedItems += mediaItem
+                }
+                override fun addListener(listener: androidx.media3.common.Player.Listener) { controllerListeners += listener }
+                override fun removeListener(listener: androidx.media3.common.Player.Listener) { controllerListeners -= listener }
+            }
+
+            val bgThread = android.os.HandlerThread("fake-raw-player-looper").apply { start() }
+            var rawCurrentItem: androidx.media3.common.MediaItem? = null
+            val rawReplacedItems = Collections.synchronizedList(mutableListOf<androidx.media3.common.MediaItem>())
+            val fakeRawPlayer = object : androidx.media3.common.ForwardingPlayer(baseExo) {
+                override fun getApplicationLooper(): android.os.Looper = bgThread.looper
+                override fun getCurrentMediaItem(): androidx.media3.common.MediaItem? = rawCurrentItem
+                override fun getCurrentMediaItemIndex(): Int = if (rawCurrentItem != null) 0 else -1
+                override fun getMediaItemCount(): Int = if (rawCurrentItem != null) 1 else 0
+                override fun replaceMediaItem(index: Int, mediaItem: androidx.media3.common.MediaItem) {
+                    rawCurrentItem = mediaItem
+                    rawReplacedItems += mediaItem
+                }
+                override fun addListener(listener: androidx.media3.common.Player.Listener) { rawListeners += listener }
+                override fun removeListener(listener: androidx.media3.common.Player.Listener) { rawListeners -= listener }
+            }
+
+            try {
+                rt.attachAudioPlayer(fakeController)
+                rt.bindRawServicePlayer(fakeRawPlayer)
+
+                // === P3 (startControllerPlayback): attached controller must NOT prematurely set isPlaying=true ===
+                val track = TrackSummary("trk-p14", "TestSong.flac", "Music", 4_000_000L)
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                assertFalse("Real attached controller must NOT prematurely set isPlaying=true before onIsPlayingChanged(true)", rt.isPlaying)
+                assertEquals(PlaybackRecoveryState.RECOVERING_POSITION, rt.recoveryState)
+                assertEquals(1, urlFetchCount.get())
+
+                // === P1: ExoPlaybackException("Source error") wrapping CloudTuneException(isSessionExpired=true) triggers re-login ===
+                CloudTuneDiagLog.clear()
+                rawCurrentItem = fakeItem
+                val rawAuthExoErr = androidx.media3.exoplayer.ExoPlaybackException.createForSource(
+                    java.io.IOException("probe failed", CloudTuneException("session gone", isSessionExpired = true)),
+                    androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+                )
+                assertEquals("Source error", rawAuthExoErr.message)
+                // Simulate PlaybackService rawPlayer seeing full cause while MediaController IPC receives stripped cause=null!
+                rawListeners.forEach { it.onPlayerError(rawAuthExoErr) }
+                val strippedIpcErr = object : androidx.media3.common.PlaybackException(
+                    rawAuthExoErr.message,
+                    null,
+                    rawAuthExoErr.errorCode,
+                    android.os.Bundle.EMPTY,
+                    rawAuthExoErr.timestampMs
+                ) {}
+                fakeError = strippedIpcErr
+                controllerListeners.forEach { it.onPlayerError(strippedIpcErr) }
+                assertEquals(PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
+                assertEquals("天翼云盘登录会话已失效，请重新登录", rt.statusMessage)
+                assertTrue(
+                    "DiagLog must record SESSION_EXPIRED playback event",
+                    CloudTuneDiagLog.snapshot().any { it.stage == "playback" && it.reasonCode == "SESSION_EXPIRED" }
+                )
+
+                // === P1 + P3: HTTP 403 cause & CLEARTEXT error fail fast immediately with diagnostic banner ===
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                rawCurrentItem = fakeItem
+                val raw403ExoErr = androidx.media3.exoplayer.ExoPlaybackException.createForSource(
+                    java.io.IOException("forbidden", CloudTuneException("HTTP 403", httpStatusCode = 403)),
+                    androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+                )
+                rawListeners.forEach { it.onPlayerError(raw403ExoErr) }
+                fakeError = raw403ExoErr
+                controllerListeners.forEach { it.onPlayerError(raw403ExoErr) }
+                assertEquals(PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
+                assertTrue("Banner must expose [HTTP 403], got=${rt.statusMessage}", rt.statusMessage.orEmpty().contains("[HTTP 403]"))
+
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                rawCurrentItem = fakeItem
+                val cleartextErr = androidx.media3.common.PlaybackException(
+                    "Source error",
+                    null,
+                    androidx.media3.common.PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED
+                )
+                rawListeners.forEach { it.onPlayerError(cleartextErr) }
+                fakeError = cleartextErr
+                controllerListeners.forEach { it.onPlayerError(cleartextErr) }
+                assertEquals(PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
+                assertTrue("Banner must expose [CLEARTEXT], got=${rt.statusMessage}", rt.statusMessage.orEmpty().contains("[CLEARTEXT]"))
+
+                // === P2: Recovery retry refreshes CDN URL + extractor reopen preserves refreshed URL on MediaCacheSession ===
+                val beforeRetryFetches = urlFetchCount.get()
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE, isRecoveryRetry = true)
+                assertEquals(
+                    "Recovery retry MUST rotate/refresh download URL via refreshDownloadUrl",
+                    beforeRetryFetches + 1,
+                    urlFetchCount.get()
+                )
+                // Extractor reopen via obtainAndAttachSessionForLease MUST NOT overwrite a refreshed session remoteUrl
+                val srv = requireNotNull(rt.streamServer)
+                val acctHash = Cloud189Protocol.accountBucketHash("p14@example.invalid")
+                val cm = CacheManager(File(tempDir, "p2-reopen-cache"))
+                val tok = "p2-reopen-tok"
+                val regInitial = StreamSourceRegistration(
+                    token = tok,
+                    accountHash = acctHash,
+                    trackId = "trk-p2-reopen",
+                    remoteUrl = "https://old-cdn.example.invalid/song.flac",
+                    cacheDestination = cm.cacheFile("trk-p2-reopen", "song.flac"),
+                    expectedSize = 4096L,
+                    fileName = "song.flac",
+                    cacheLimitBytes = 32L * 1024 * 1024
+                )
+                srv.registerInProcessSource(regInitial, cm)
+                val leaseA = requireNotNull(srv.acquireInProcessLease(acctHash, tok))
+                val sessA = leaseA.bindAndAttachSession(0L)
+                // Simulate session URL refreshed to fresher URL (e.g. via registerSourceInternal or urlRefresher)
+                sessA.updateRegistration(regInitial.copy(remoteUrl = "https://fresh-cdn.example.invalid/song.flac"), preserveRefreshedUrl = false)
+                assertEquals("https://fresh-cdn.example.invalid/song.flac", sessA.currentRemoteUrl)
+                leaseA.close()
+                // Extractor reopens the SAME token (still carrying original regInitial with old-cdn URL!)
+                val leaseB = requireNotNull(srv.acquireInProcessLease(acctHash, tok))
+                val sessB = leaseB.bindAndAttachSession(512L)
+                assertTrue(sessA === sessB)
+                assertEquals(
+                    "Extractor reopen MUST preserve refreshed session remoteUrl instead of reverting to stale registration URL",
+                    "https://fresh-cdn.example.invalid/song.flac",
+                    sessB.currentRemoteUrl
+                )
+                leaseB.close()
+
+                // === P3: Bounded retry budget across repeated offline/online + transient STATE_READY ===
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                // Simulate transient STATE_READY without playing progress -> MUST NOT reset recoveryAttempts!
+                rt.handlePlaybackError(track, "transient socket", wasLoopback = true, explicitIsDecode = false)
+                assertEquals(1, rt.currentRecoveryAttemptsForTest)
+                fakeState = androidx.media3.common.Player.STATE_READY
+                fakeIsPlaying = false
+                controllerListeners.forEach { it.onPlaybackStateChanged(androidx.media3.common.Player.STATE_READY) }
+                assertEquals("Transient STATE_READY must NOT reset recoveryAttempts", 1, rt.currentRecoveryAttemptsForTest)
+
+                // Exhaust offline/online recovery reset budget (cap = 2 per userPlaySessionId) -> terminates in FAILED_PERMANENT
+                for (cycle in 1..4) {
+                    rt.networkMonitor.simulateNetworkTransitionForTest(online = false, transportKey = "offline", networkHandle = null)
+                    rt.handlePlaybackError(track, "socket drop", wasLoopback = true, explicitIsDecode = false)
+                    if (rt.recoveryState == PlaybackRecoveryState.FAILED_PERMANENT) break
+                    rt.networkMonitor.simulateNetworkTransitionForTest(online = true, transportKey = "wifi", networkHandle = 100L + cycle)
+                    kotlinx.coroutines.delay(30L)
+                }
+                assertEquals(
+                    "Repeated offline/online flaps in same user play session MUST terminate in FAILED_PERMANENT after cap=2 resets",
+                    PlaybackRecoveryState.FAILED_PERMANENT,
+                    rt.recoveryState
+                )
+
+                // === Codex R5: Confirming 500ms+ sustained playback MUST clear recoveryAttempts but MUST NOT reset epochRecoveryResetsForSession cap ===
+                rt.stablePlaybackConfirmWindowMs = 60L
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                assertEquals(0, rt.currentRecoveryAttemptsForTest)
+                for (cycle in 1..4) {
+                    fakeIsPlaying = false
+                    fakeState = androidx.media3.common.Player.STATE_IDLE
+                    rt.networkMonitor.simulateNetworkTransitionForTest(online = false, transportKey = "offline", networkHandle = null)
+                    rt.handlePlaybackError(
+                        track = track,
+                        message = "net drop $cycle",
+                        wasLoopback = true,
+                        explicitIsDecode = false
+                    )
+                    if (rt.recoveryState == PlaybackRecoveryState.FAILED_PERMANENT) break
+                    rt.networkMonitor.simulateNetworkTransitionForTest(online = true, transportKey = "wifi", networkHandle = 200L + cycle)
+                    kotlinx.coroutines.delay(30L)
+                    // Simulate brief sustained playback confirmation (position advances +600ms while playing)
+                    fakePosMs = 1000L * cycle
+                    fakeState = androidx.media3.common.Player.STATE_READY
+                    fakeIsPlaying = true
+                    controllerListeners.forEach { it.onIsPlayingChanged(true) }
+                    fakePosMs += 600L
+                    kotlinx.coroutines.delay(90L)
+                    assertEquals(0, rt.currentRecoveryAttemptsForTest)
+                }
+                assertEquals(
+                    "Session epoch reset cap (2) must not be bypassed by brief playback progress across repeated reconnects",
+                    PlaybackRecoveryState.FAILED_PERMANENT,
+                    rt.recoveryState
+                )
+
+                // === Codex R7: HTTP 401 (non-session-expired CDN) and HTTP 416 fail fast in playback recovery ===
+                for (terminalCode in listOf(401, 416)) {
+                    rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                    rt.handlePlaybackError(
+                        track = track,
+                        message = "Source error",
+                        wasLoopback = true,
+                        explicitIsDecode = false,
+                        httpStatusCode = terminalCode,
+                        reasonCode = "HTTP_$terminalCode"
+                    )
+                    assertEquals(
+                        "HTTP $terminalCode must fail fast to FAILED_PERMANENT instead of looping recovery",
+                        PlaybackRecoveryState.FAILED_PERMANENT,
+                        rt.recoveryState
+                    )
+                }
+
+                // === Codex R12: Login QR start failure records sanitized stage=auth entry in CloudTuneDiagLog ===
+                CloudTuneDiagLog.clear()
+                val failingLoginTransport = ScriptedHttpTransport { _, _, _, _, _ ->
+                    CloudHttpResponse(
+                        statusCode = 503,
+                        headers = emptyMap(),
+                        body = """{"res_code":"ServiceBusy","res_message":"登录服务繁忙"}""".toByteArray(Charsets.UTF_8)
+                    )
+                }
+                val loginRt = com.gosu.cloudtune.ui.CloudTuneAppRuntime(
+                    appContext = ctx,
+                    cloudClient = Cloud189Client(transport = failingLoginTransport),
+                    accountStore = com.gosu.cloudtune.data.AccountStore(File(tempDir, "login-diag-accounts")),
+                    credentialStore = null,
+                    enableLiveLoops = true,
+                    dispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+                    ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined
+                )
+                try {
+                    loginRt.beginQrLogin()
+                    val waitAuthDiag = System.currentTimeMillis() + 3_000L
+                    while (CloudTuneDiagLog.snapshot().none { it.stage == "auth" } && System.currentTimeMillis() < waitAuthDiag) {
+                        kotlinx.coroutines.delay(15L)
+                    }
+                    val authEntry = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "auth" }
+                    assertNotNull("Login failure must record a structured stage=auth diagnostic entry", authEntry)
+                    assertEquals(CloudTuneDiagLog.Level.ERROR, authEntry!!.level)
+                    assertEquals(503, authEntry.httpStatus)
+                } finally {
+                    loginRt.networkMonitor.stop()
+                    loginRt.scope.cancel()
+                }
+
+                // === P4: Async metadata replacement verifies player/track/generation on rawPlayer.applicationLooper ===
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                val genForP4 = rt.currentPlaybackGenerationForTest
+                rawCurrentItem = fakeItem
+                rawReplacedItems.clear()
+                rt.updateCurrentMediaItemMetadataSafely(expectedGen = genForP4, expectedTrackId = track.id) { mb ->
+                    mb.setTitle("Updated Studio Title")
+                }
+                // Wait for bgThread looper to run posted Runnable
+                val looperFlush1 = java.util.concurrent.CountDownLatch(1)
+                android.os.Handler(bgThread.looper).post { looperFlush1.countDown() }
+                assertTrue(looperFlush1.await(5L, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals(1, rawReplacedItems.size)
+                assertEquals("Updated Studio Title", rawReplacedItems.last().mediaMetadata.title?.toString())
+
+                // Now stall bgThread, enqueue metadata update for genForP4, then advance playbackGeneration (replay) BEFORE looper runs -> MUST drop!
+                val blockBg = java.util.concurrent.CountDownLatch(1)
+                val bgEntered = java.util.concurrent.CountDownLatch(1)
+                android.os.Handler(bgThread.looper).post {
+                    bgEntered.countDown()
+                    blockBg.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                assertTrue(bgEntered.await(5L, java.util.concurrent.TimeUnit.SECONDS))
+                rt.updateCurrentMediaItemMetadataSafely(expectedGen = genForP4, expectedTrackId = track.id) { mb ->
+                    mb.setTitle("Stale After Replay")
+                }
+                // Replay advances playbackGeneration before bgThread executes!
+                rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                blockBg.countDown()
+                val looperFlush2 = java.util.concurrent.CountDownLatch(1)
+                android.os.Handler(bgThread.looper).post { looperFlush2.countDown() }
+                assertTrue(looperFlush2.await(5L, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals("Stale metadata update after replay MUST be dropped on looper", 1, rawReplacedItems.size)
+
+                // Also verify service rebind drops queued update for old rawPlayer!
+                val genBeforeRebind = rt.currentPlaybackGenerationForTest
+                rawCurrentItem = fakeItem
+                val blockBg2 = java.util.concurrent.CountDownLatch(1)
+                val bgEntered2 = java.util.concurrent.CountDownLatch(1)
+                android.os.Handler(bgThread.looper).post {
+                    bgEntered2.countDown()
+                    blockBg2.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                assertTrue(bgEntered2.await(5L, java.util.concurrent.TimeUnit.SECONDS))
+                rt.updateCurrentMediaItemMetadataSafely(expectedGen = genBeforeRebind, expectedTrackId = track.id) { mb ->
+                    mb.setTitle("Stale After Rebind")
+                }
+                rt.unbindRawServicePlayer(fakeRawPlayer)
+                blockBg2.countDown()
+                val looperFlush3 = java.util.concurrent.CountDownLatch(1)
+                android.os.Handler(bgThread.looper).post { looperFlush3.countDown() }
+                assertTrue(looperFlush3.await(5L, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals("Stale metadata update after service unbind/rebind MUST be dropped", 1, rawReplacedItems.size)
+            } finally {
+                rt.unbindRawServicePlayer(fakeRawPlayer)
+                rt.streamServer?.close()
+                rt.networkMonitor.stop()
+                rt.scope.cancel()
+                bgThread.quitSafely()
+                baseExo.release()
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

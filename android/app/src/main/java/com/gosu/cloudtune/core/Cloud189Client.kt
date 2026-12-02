@@ -32,6 +32,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -60,7 +62,8 @@ interface CloudHttpTransport {
 }
 
 class OkHttpCloudTransport(
-    private val client: OkHttpClient = CloudTuneHttp.apiClient
+    private val client: OkHttpClient = CloudTuneHttp.apiClient,
+    private val getClient: OkHttpClient = if (client === CloudTuneHttp.apiClient) CloudTuneHttp.retryableGetClient else client
 ) : CloudHttpTransport {
     private val cookieLock = Any()
     private var cookieManager = CookieManager(null, CookiePolicy.ACCEPT_ALL)
@@ -86,7 +89,9 @@ class OkHttpCloudTransport(
             }
         ) { abortedFlag ->
             withContext(Dispatchers.IO) {
-                val initialUri = URI(url)
+                val initialHttpUrl = url.toHttpUrlOrNull()
+                val initialUri = initialHttpUrl?.toUri() ?: URI(url)
+                var currentHttpUrl: HttpUrl? = initialHttpUrl
                 var currentUrl = url
                 var currentMethod = method
                 var currentHeaders = headers.toMap()
@@ -95,12 +100,15 @@ class OkHttpCloudTransport(
 
                 while (redirects < 6) {
                     ensureActive()
-                    val uri = URI(currentUrl)
+                    val uri = currentHttpUrl?.toUri() ?: URI(currentUrl)
                     val allowCookies = Cloud189Protocol.isSameOrigin(initialUri, uri) ||
                         Cloud189Protocol.isTrustedTianyiOrigin(uri)
 
                     val reqBuilder = Request.Builder()
-                        .url(currentUrl)
+                        .apply {
+                            val hUrl = currentHttpUrl
+                            if (hUrl != null) url(hUrl) else url(currentUrl)
+                        }
                         .header("User-Agent", Cloud189Constants.DESKTOP_BROWSER_USER_AGENT)
 
                     if (allowCookies) {
@@ -128,7 +136,10 @@ class OkHttpCloudTransport(
                     }
                     reqBuilder.method(currentMethod, requestBody)
 
-                    val call = client.newCall(reqBuilder.build())
+                    val isIdempotentRead = (currentMethod.equals("GET", ignoreCase = true) ||
+                        currentMethod.equals("HEAD", ignoreCase = true)) && currentBody == null
+                    val effectiveClient = if (isIdempotentRead) getClient else client
+                    val call = effectiveClient.newCall(reqBuilder.build())
                     val callEpoch = CloudTuneHttp.currentNetworkEpoch
                     CloudTuneHttp.registerActiveCall(call, callEpoch)
                     activeCall.set(call)
@@ -154,8 +165,11 @@ class OkHttpCloudTransport(
                             if (status in REDIRECT_STATUS_CODES) {
                                 val location = response.header("Location")
                                 if (!location.isNullOrBlank()) {
+                                    val resolvedHttpUrl = response.request.url.resolve(location)
                                     val nextUri = runCatching { uri.resolve(location) }.getOrNull()
+                                        ?: runCatching { resolvedHttpUrl?.toUri() }.getOrNull()
                                         ?: throw CloudTuneException("重定向地址无效")
+                                    val nextHttpUrl = resolvedHttpUrl ?: nextUri.toString().toHttpUrlOrNull()
                                     val sameOrigin = Cloud189Protocol.isSameOrigin(initialUri, nextUri) &&
                                         Cloud189Protocol.isSameOrigin(uri, nextUri)
                                     if (!sameOrigin) {
@@ -169,7 +183,8 @@ class OkHttpCloudTransport(
                                             it.lowercase(Locale.US) !in SENSITIVE_REDIRECT_HEADERS
                                         }
                                     }
-                                    currentUrl = nextUri.toString()
+                                    currentHttpUrl = nextHttpUrl
+                                    currentUrl = nextHttpUrl?.toString() ?: nextUri.toString()
                                     if (status == 301 || status == 302 || status == 303) {
                                         currentMethod = "GET"
                                         currentBody = null
@@ -698,7 +713,7 @@ class Cloud189Client(
             throw CloudTuneException("登录会话已变更")
         }
         if (initResp.statusCode !in 200..299) {
-            throw CloudTuneException("获取扫码登录页失败 (HTTP ${initResp.statusCode})")
+            throw CloudTuneException("获取扫码登录页失败 (HTTP ${initResp.statusCode})", httpStatusCode = initResp.statusCode)
         }
         val params = Cloud189Protocol.extractLoginParameters(initResp.text)
 
@@ -711,9 +726,12 @@ class Cloud189Client(
             ),
             formBody = listOf("appId" to Cloud189Constants.APP_ID)
         )
-        Cloud189Protocol.extractApiErrorMessage(uuidResp.text)?.let { throw CloudTuneException(it) }
+        val nonSuccessUuidStatus = uuidResp.statusCode.takeIf { it !in 200..299 }
+        Cloud189Protocol.extractApiErrorMessage(uuidResp.text)?.let {
+            throw CloudTuneException(it, httpStatusCode = nonSuccessUuidStatus)
+        }
         if (uuidResp.statusCode !in 200..299) {
-            throw CloudTuneException("二维码初始化失败 (HTTP ${uuidResp.statusCode})")
+            throw CloudTuneException("二维码初始化失败 (HTTP ${uuidResp.statusCode})", httpStatusCode = uuidResp.statusCode)
         }
         val json = JSONObject(uuidResp.text)
         val uuid = Cloud189Protocol.optNonBlank(json, "uuid") ?: throw CloudTuneException("缺少二维码 uuid")
@@ -756,7 +774,7 @@ class Cloud189Client(
             throw CloudTuneException("登录会话已变更")
         }
         if (resp.statusCode !in 200..299) {
-            throw CloudTuneException("二维码轮询请求失败 (HTTP ${resp.statusCode})")
+            throw CloudTuneException("二维码轮询请求失败 (HTTP ${resp.statusCode})", httpStatusCode = resp.statusCode)
         }
         val parsed = Cloud189Protocol.parseQrPollPayload(resp.text, resp.statusCode)
         when (parsed.state) {
@@ -1089,8 +1107,10 @@ class Cloud189Client(
             throw CloudTuneException("登录会话已变更，请重试")
         }
         if (resp.statusCode !in 200..299) {
-            Cloud189Protocol.extractApiErrorMessage(resp.text)?.let { throw CloudTuneException(it) }
-            throw CloudTuneException("会话兑换失败 (HTTP ${resp.statusCode})")
+            Cloud189Protocol.extractApiErrorMessage(resp.text)?.let {
+                throw CloudTuneException(it, httpStatusCode = resp.statusCode)
+            }
+            throw CloudTuneException("会话兑换失败 (HTTP ${resp.statusCode})", httpStatusCode = resp.statusCode)
         }
         val parsed = Cloud189Protocol.parseSessionResponse(
             body = resp.text,
@@ -1218,7 +1238,9 @@ class Cloud189Client(
     ): Cloud189Protocol.ParsedSessionPayload {
         val resp = sendGetSessionByAccessTokenRaw(accessToken = accessToken, appId = appId)
         if (resp.statusCode !in 200..299) {
-            Cloud189Protocol.extractApiErrorMessage(resp.text)?.let { throw CloudTuneException(it) }
+            Cloud189Protocol.extractApiErrorMessage(resp.text)?.let {
+                throw CloudTuneException(it, httpStatusCode = resp.statusCode)
+            }
             throw CloudTuneException("会话刷新失败 (HTTP ${resp.statusCode})", httpStatusCode = resp.statusCode)
         }
         return Cloud189Protocol.parseSessionResponse(
@@ -1283,7 +1305,10 @@ class Cloud189Client(
             isSessionExpired = false,
             httpStatusCode = 429
         )
-        Cloud189Protocol.extractApiErrorMessage(resp.text)?.let { throw CloudTuneException(it) }
+        val nonSuccessRefreshStatus = resp.statusCode.takeIf { it !in 200..299 }
+        Cloud189Protocol.extractApiErrorMessage(resp.text)?.let {
+            throw CloudTuneException(it, httpStatusCode = nonSuccessRefreshStatus)
+        }
         if (resp.statusCode !in 200..299) {
             throw CloudTuneException("刷新登录态失败 (HTTP ${resp.statusCode})", httpStatusCode = resp.statusCode)
         }
@@ -1577,7 +1602,10 @@ class Cloud189Client(
                     continue
                 }
             }
-            Cloud189Protocol.extractApiErrorMessage(body)?.let { throw CloudTuneException(it) }
+            val nonSuccessApiStatus = resp.statusCode.takeIf { it !in 200..299 }
+            Cloud189Protocol.extractApiErrorMessage(body)?.let {
+                throw CloudTuneException(it, httpStatusCode = nonSuccessApiStatus)
+            }
             if (resp.statusCode !in 200..299) {
                 throw CloudTuneException("读取天翼云盘接口失败 (HTTP ${resp.statusCode})", httpStatusCode = resp.statusCode)
             }

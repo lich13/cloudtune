@@ -255,10 +255,25 @@ class OkHttpUpstreamStreamOpener(
                         if (status in REDIRECT_STATUS_CODES) {
                             val location = response.header("Location")?.trim()?.takeIf { it.isNotEmpty() }
                             if (location != null) {
-                                val resolvedTarget = if (currentUri != null) {
-                                    runCatching { currentUri.resolve(location).toString() }.getOrElse { location }
-                                } else {
-                                    URL(URL(currentUrl), location).toString()
+                                val resolvedTarget = response.request.url.resolve(location)?.toString()
+                                    ?: runCatching {
+                                        if (currentUri != null) currentUri.resolve(location).toString()
+                                        else URL(URL(currentUrl), location).toString()
+                                    }.getOrNull()
+                                if (resolvedTarget.isNullOrBlank() ||
+                                    (!resolvedTarget.startsWith("http://", ignoreCase = true) &&
+                                        !resolvedTarget.startsWith("https://", ignoreCase = true))
+                                ) {
+                                    runCatching { response.close() }
+                                    CloudTuneDiagLog.record(
+                                        level = CloudTuneDiagLog.Level.WARN,
+                                        stage = "upstream",
+                                        urlForHost = currentUrl,
+                                        redirectCount = redirects,
+                                        httpStatus = status,
+                                        reasonCode = "INVALID_REDIRECT"
+                                    )
+                                    throw CloudTuneException("媒体流重定向地址无效", httpStatusCode = status)
                                 }
                                 runCatching { response.close() }
                                 activeCall.compareAndSet(call, null)
@@ -267,6 +282,17 @@ class OkHttpUpstreamStreamOpener(
                                 redirects += 1
                                 continue
                             }
+                        }
+
+                        if (status !in 200..299) {
+                            CloudTuneDiagLog.record(
+                                level = CloudTuneDiagLog.Level.WARN,
+                                stage = "upstream",
+                                urlForHost = currentUrl,
+                                redirectCount = redirects,
+                                httpStatus = status,
+                                reasonCode = "HTTP_$status"
+                            )
                         }
 
                         val headers = LinkedHashMap<String, String>(response.headers.size)
@@ -416,9 +442,26 @@ class OkHttpUpstreamStreamOpener(
                         if (abortedFlag.get() || !isActive) {
                             ensureActive()
                         }
+                        if (t !is CancellationException) {
+                            CloudTuneDiagLog.record(
+                                level = CloudTuneDiagLog.Level.WARN,
+                                stage = "upstream",
+                                urlForHost = currentUrl,
+                                redirectCount = redirects,
+                                httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
+                                reasonCode = CloudTuneDiagLog.classifyThrowableReason(t)
+                            )
+                        }
                         throw t
                     }
                 }
+                CloudTuneDiagLog.record(
+                    level = CloudTuneDiagLog.Level.WARN,
+                    stage = "upstream",
+                    urlForHost = currentUrl,
+                    redirectCount = redirects,
+                    reasonCode = "TOO_MANY_REDIRECTS"
+                )
                 throw CloudTuneException("媒体流重定向次数过多")
             }
         }
@@ -457,9 +500,44 @@ class LocalStreamServer(
     ) : AutoCloseable {
         internal val revoked = AtomicBoolean(false)
         private val closed = AtomicBoolean(false)
+        private val revokeLock = Any()
+        private val revokeCallbacks = ArrayList<() -> Unit>()
         @Volatile private var attachedSession: MediaCacheSession? = null
 
         val isRevoked: Boolean get() = revoked.get()
+        val isClosedOrRevoked: Boolean get() = revoked.get() || closed.get()
+
+        internal fun registerRevokeHook(callback: () -> Unit): () -> Unit {
+            val alreadyRevoked = synchronized(revokeLock) {
+                if (revoked.get() || closed.get()) {
+                    true
+                } else {
+                    revokeCallbacks.add(callback)
+                    false
+                }
+            }
+            if (alreadyRevoked) {
+                runCatching { callback() }
+                return {}
+            }
+            return {
+                synchronized(revokeLock) {
+                    revokeCallbacks.remove(callback)
+                }
+            }
+        }
+
+        internal fun markRevokedAndNotify() {
+            val callbacks: List<() -> Unit>
+            synchronized(revokeLock) {
+                if (!revoked.compareAndSet(false, true)) return
+                callbacks = revokeCallbacks.toList()
+                revokeCallbacks.clear()
+            }
+            for (cb in callbacks) {
+                runCatching { cb() }
+            }
+        }
 
         fun bindAndAttachSession(initialOffset: Long): MediaCacheSession {
             if (revoked.get() || closed.get()) {
@@ -478,6 +556,14 @@ class LocalStreamServer(
 
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
+            val callbacks = synchronized(revokeLock) {
+                val list = revokeCallbacks.toList()
+                revokeCallbacks.clear()
+                list
+            }
+            for (cb in callbacks) {
+                runCatching { cb() }
+            }
             val sess = attachedSession
             attachedSession = null
             try {
@@ -654,20 +740,35 @@ class LocalStreamServer(
     }
 
     fun obtainOrCreateSession(reg: StreamSourceRegistration, cacheManager: CacheManager): MediaCacheSession =
-        requireNotNull(acquireOrCreateSessionCore(reg, cacheManager, attachInitialOffset = null, activeGuard = null))
+        requireNotNull(
+            acquireOrCreateSessionCore(
+                reg = reg,
+                cacheManager = cacheManager,
+                attachInitialOffset = null,
+                activeGuard = null,
+                preserveExistingUrl = false
+            )
+        )
 
     private fun obtainOrCreateSessionGuarded(
         reg: StreamSourceRegistration,
         cacheManager: CacheManager,
         activeGuard: (() -> Boolean)?
     ): MediaCacheSession? =
-        acquireOrCreateSessionCore(reg, cacheManager, attachInitialOffset = null, activeGuard = activeGuard)
+        acquireOrCreateSessionCore(
+            reg = reg,
+            cacheManager = cacheManager,
+            attachInitialOffset = null,
+            activeGuard = activeGuard,
+            preserveExistingUrl = true
+        )
 
     private fun acquireOrCreateSessionCore(
         reg: StreamSourceRegistration,
         cacheManager: CacheManager,
         attachInitialOffset: Long?,
-        activeGuard: (() -> Boolean)?
+        activeGuard: (() -> Boolean)?,
+        preserveExistingUrl: Boolean = false
     ): MediaCacheSession? {
         val key = sessionKey(reg.accountHash, reg.trackId)
         while (true) {
@@ -713,7 +814,7 @@ class LocalStreamServer(
             }
             if (!allowedBeforeCreate) return null
             validExisting?.let { existing ->
-                existing.updateRegistration(reg)
+                existing.updateRegistration(reg, preserveRefreshedUrl = preserveExistingUrl)
                 if (attachInitialOffset != null) {
                     existing.attachReader(attachInitialOffset)
                 }
@@ -803,6 +904,11 @@ class LocalStreamServer(
         return sess != null && !sess.isSessionRevoked
     }
 
+    fun lastFailedUpstreamUrlForTrack(accountHash: String, trackId: String): String? {
+        val sess = synchronized(stateLock) { cacheSessionsByKey[sessionKey(accountHash, trackId)] }
+        return sess?.takeIf { !it.isSessionRevoked }?.lastFailedUpstreamUrl
+    }
+
     /**
      * Releases and closes a shared session (e.g. after `DOWNLOAD_FIRST` completes or fails without
      * falling back to streaming) when no proxy source, active lease, active reader, or prefetch references it.
@@ -863,7 +969,8 @@ class LocalStreamServer(
             reg = reg,
             cacheManager = lease.cacheManager,
             attachInitialOffset = initialOffset,
-            activeGuard = { !lease.isRevoked && sources[lease.token]?.first === reg }
+            activeGuard = { !lease.isRevoked && sources[lease.token]?.first === reg },
+            preserveExistingUrl = true
         )
     }
 
@@ -886,7 +993,15 @@ class LocalStreamServer(
             if (found.first.accountHash != accountHash) return@synchronized null
             found
         } ?: return null
-        val mediaSession = obtainOrCreateSession(pair.first, pair.second)
+        val mediaSession = requireNotNull(
+            acquireOrCreateSessionCore(
+                reg = pair.first,
+                cacheManager = pair.second,
+                attachInitialOffset = null,
+                activeGuard = null,
+                preserveExistingUrl = true
+            )
+        )
         return Triple(pair.first, pair.second, mediaSession)
     }
 
@@ -908,6 +1023,7 @@ class LocalStreamServer(
         var existingToUpdate: MediaCacheSession? = null
         val enqueuedRevokes = ArrayList<EnqueuedSessionRevoke>(2)
         val clientSessionsToRevoke = ArrayList<ActiveClientSession>()
+        val leasesToRevoke = ArrayList<InProcessStreamLease>()
         synchronized(stateLock) {
             val prevPair = sources.remove(reg.token)
             if (prevPair != null) {
@@ -923,7 +1039,7 @@ class LocalStreamServer(
                 while (leaseIter.hasNext()) {
                     val entry = leaseIter.next()
                     if (entry.value.token == reg.token) {
-                        entry.value.revoked.set(true)
+                        leasesToRevoke.add(entry.value)
                         leaseIter.remove()
                     }
                 }
@@ -945,13 +1061,16 @@ class LocalStreamServer(
             }
             enqueuedRevokes.addAll(evictInactiveSourcesLocked(preservingToken = reg.token))
         }
+        for (lease in leasesToRevoke) {
+            lease.markRevokedAndNotify()
+        }
         for (cs in clientSessionsToRevoke) {
             cs.revoke()
         }
         for (enqueued in enqueuedRevokes) {
             dispatchEnqueuedSessionRevoke(enqueued)
         }
-        existingToUpdate?.updateRegistration(reg)
+        existingToUpdate?.updateRegistration(reg, preserveRefreshedUrl = false)
     }
 
     private fun evictInactiveSourcesLocked(preservingToken: String? = null): List<EnqueuedSessionRevoke> {
@@ -995,6 +1114,7 @@ class LocalStreamServer(
     fun revokeSource(token: String) {
         val sessionsToRevoke: List<ActiveClientSession>
         var orphanedRevoke: EnqueuedSessionRevoke? = null
+        val leasesToRevoke = ArrayList<InProcessStreamLease>()
         synchronized(stateLock) {
             val removed = sources.remove(token)
             val collected = ArrayList<ActiveClientSession>()
@@ -1010,7 +1130,7 @@ class LocalStreamServer(
             while (leaseIter.hasNext()) {
                 val entry = leaseIter.next()
                 if (entry.value.token == token) {
-                    entry.value.revoked.set(true)
+                    leasesToRevoke.add(entry.value)
                     leaseIter.remove()
                 }
             }
@@ -1022,6 +1142,9 @@ class LocalStreamServer(
                 )
             }
         }
+        for (lease in leasesToRevoke) {
+            lease.markRevokedAndNotify()
+        }
         for (session in sessionsToRevoke) {
             session.revoke()
         }
@@ -1030,6 +1153,7 @@ class LocalStreamServer(
 
     fun revokeAllSources(accountHash: String) {
         val sessionsToRevoke: List<ActiveClientSession>
+        val leasesToRevoke = ArrayList<InProcessStreamLease>()
         val mediaSessionsToRevoke = ArrayList<EnqueuedSessionRevoke>()
         synchronized(stateLock) {
             val sourceIter = sources.entries.iterator()
@@ -1062,11 +1186,14 @@ class LocalStreamServer(
             while (leaseIter.hasNext()) {
                 val entry = leaseIter.next()
                 if (entry.value.accountHash == accountHash) {
-                    entry.value.revoked.set(true)
+                    leasesToRevoke.add(entry.value)
                     leaseIter.remove()
                 }
             }
             sessionsToRevoke = collected
+        }
+        for (lease in leasesToRevoke) {
+            lease.markRevokedAndNotify()
         }
         for (session in sessionsToRevoke) {
             session.revoke()
@@ -1078,6 +1205,7 @@ class LocalStreamServer(
 
     override fun close() {
         val sessionsToRevoke: List<ActiveClientSession>
+        val leasesToRevoke: List<InProcessStreamLease>
         val mediaSessionsToRevoke: List<MediaCacheSession>
         val pendingFutures: List<CompletableFuture<*>>
         synchronized(stateLock) {
@@ -1085,14 +1213,15 @@ class LocalStreamServer(
             sources.clear()
             sessionsToRevoke = activeSessions.values.toList()
             activeSessions.clear()
-            for (lease in activeInProcessLeases.values) {
-                lease.revoked.set(true)
-            }
+            leasesToRevoke = activeInProcessLeases.values.toList()
             activeInProcessLeases.clear()
             mediaSessionsToRevoke = cacheSessionsByKey.values.toList()
             cacheSessionsByKey.clear()
             pendingFutures = pendingSessionFinalizers.values.toList()
             pendingSessionFinalizers.clear()
+        }
+        for (lease in leasesToRevoke) {
+            lease.markRevokedAndNotify()
         }
         for (session in sessionsToRevoke) {
             session.revoke()
@@ -1393,8 +1522,7 @@ class LocalStreamServer(
                 if (!isHead &&
                     requestedRange?.isSuffix != true &&
                     !isTinyProbe &&
-                    (estimatedTotal >= MediaCacheSession.MULTI_CONNECTION_THRESHOLD_BYTES || mediaSession.usesOversizedBlockPool) &&
-                    mediaSession.knownSupportsRange != false
+                    (estimatedTotal >= MediaCacheSession.MULTI_CONNECTION_THRESHOLD_BYTES || mediaSession.usesOversizedBlockPool)
                 ) {
                     val reqStart = requestedRange?.start ?: 0L
                     mediaSession.attachReader(reqStart)
@@ -1404,15 +1532,9 @@ class LocalStreamServer(
                             mediaSession.ensureMetadataProbed(TransferPriority.URGENT_PLAYBACK)
                         }
                         if (session.revoked.get()) return
-                        if (reqStart > 0L && mediaSession.knownSupportsRange == false) {
-                            runCatching {
-                                out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
-                            }
-                            return
-                        }
+                        val mime = Cloud189Protocol.guessMimeType(source.fileName)
                         val totalLen = mediaSession.knownTotalSize
                         if (totalLen != null && totalLen > 0L) {
-                            val mime = Cloud189Protocol.guessMimeType(source.fileName)
                             val sliceStart: Long
                             val sliceEnd: Long
                             val isPartial: Boolean
@@ -1459,13 +1581,45 @@ class LocalStreamServer(
                                 out.write(buf, 0, n)
                                 cursor = nextCursor
                             }
+                            if (sliceStart == 0L && !session.revoked.get()) {
+                                mediaSession.flushPendingEarlyMetadata(forceFinal = cursor > sliceEnd)
+                            }
+                            out.flush()
+                            return
+                        } else {
+                            // Unknown total length (200-only without Content-Length): RFC 9110 requires
+                            // a 200 OK response to transmit the complete representation from byte 0.
+                            val hdr = "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nConnection: close\r\n\r\n"
+                            if (session.revoked.get()) return
+                            val wroteHeaders = runCatching {
+                                out.write(hdr.toByteArray())
+                                out.flush()
+                            }.isSuccess
+                            if (!wroteHeaders || session.revoked.get()) return
+                            headersSent = true
+                            val buf = ByteArray(LOCAL_CACHE_BUFFER_BYTES)
+                            var cursor = 0L
+                            while (!session.revoked.get()) {
+                                val n = mediaSession.readThroughSession(cursor, buf, 0, buf.size, null)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                                cursor += n.toLong()
+                            }
                             out.flush()
                             return
                         }
                     } catch (ce: CancellationException) {
                         throw ce
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
                         if (!headersSent && !session.revoked.get()) {
+                            CloudTuneDiagLog.record(
+                                level = CloudTuneDiagLog.Level.WARN,
+                                stage = "proxy",
+                                hostCategoryOverride = "loopback",
+                                httpStatus = CloudTuneDiagLog.extractHttpStatus(t) ?: 502,
+                                reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                                fileExt = CloudTuneDiagLog.safeFileExt(source.fileName)
+                            )
                             runCatching {
                                 out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                             }
@@ -1477,8 +1631,8 @@ class LocalStreamServer(
                 }
 
                 val upstreamRange = when {
-                    isHead -> "bytes=0-0"
                     requestedRange != null -> requestedRange.headerValue
+                    isHead -> "bytes=0-0"
                     else -> null
                 }
 
@@ -1492,18 +1646,40 @@ class LocalStreamServer(
                         if (session.revoked.get()) return
                         try {
                             // If suffix Range fails before S is resolved, retry bytes=-N (never bytes=0-)
-                            opened = openWithRefreshIfNeeded(source, upstreamRange, heldPermit) { nextPermit ->
+                            val candidate = openWithRefreshIfNeeded(source, upstreamRange, heldPermit) { nextPermit ->
                                 heldPermit = nextPermit
                             }
+                            if (candidate.statusCode >= 500 && initialOpenRetries < MAX_STREAM_RETRIES && !session.revoked.get()) {
+                                candidate.abortImmediately()
+                                initialOpenRetries += 1
+                                val waitMs = RecoveryRetryPolicy.backoffDelayMillis(
+                                    attempt = initialOpenRetries,
+                                    baseMs = 100L,
+                                    maxMs = 1_500L,
+                                    remainingDeadlineMs = 4_000L
+                                ) ?: 100L
+                                delay(waitMs)
+                                continue
+                            }
+                            opened = candidate
                         } catch (ce: CancellationException) {
                             throw ce
-                        } catch (_: Throwable) {
-                            if (requestedRange?.isSuffix == true && !isHead && initialOpenRetries < MAX_STREAM_RETRIES) {
+                        } catch (t: Throwable) {
+                            val retryable = !RecoveryRetryPolicy.isTerminalNonRetryableError(t)
+                            if (requestedRange?.isSuffix == true && !isHead && retryable && initialOpenRetries < MAX_STREAM_RETRIES && !session.revoked.get()) {
                                 initialOpenRetries += 1
                                 delay(50L * initialOpenRetries)
                                 continue
                             }
                             if (!session.revoked.get()) {
+                                CloudTuneDiagLog.record(
+                                    level = CloudTuneDiagLog.Level.WARN,
+                                    stage = "proxy",
+                                    hostCategoryOverride = "loopback",
+                                    httpStatus = CloudTuneDiagLog.extractHttpStatus(t) ?: 502,
+                                    reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                                    fileExt = CloudTuneDiagLog.safeFileExt(source.fileName)
+                                )
                                 runCatching {
                                     out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                                 }
@@ -1516,7 +1692,7 @@ class LocalStreamServer(
                     session.activeUpstream = currentUpstream
                     try {
                         if (session.revoked.get()) return
-                        if (currentUpstream.statusCode == 416 && !isHead) {
+                        if (currentUpstream.statusCode == 416) {
                             val crHdr = currentUpstream.headers["content-range"]?.let { "Content-Range: $it\r\n" }.orEmpty()
                             runCatching {
                                 out.write("HTTP/1.1 416 Range Not Satisfiable\r\n${crHdr}Content-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
@@ -1524,6 +1700,14 @@ class LocalStreamServer(
                             return
                         }
                         if (currentUpstream.statusCode != 200 && currentUpstream.statusCode != 206) {
+                            CloudTuneDiagLog.record(
+                                level = CloudTuneDiagLog.Level.WARN,
+                                stage = "proxy",
+                                hostCategoryOverride = "loopback",
+                                httpStatus = currentUpstream.statusCode,
+                                reasonCode = "UPSTREAM_HTTP_${currentUpstream.statusCode}",
+                                fileExt = CloudTuneDiagLog.safeFileExt(source.fileName)
+                            )
                             runCatching {
                                 out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                             }
@@ -1531,27 +1715,15 @@ class LocalStreamServer(
                         }
 
                         val mime = Cloud189Protocol.guessMimeType(source.fileName)
+                        val clHeader = currentUpstream.headers["content-length"]?.trim()?.toLongOrNull()?.takeIf { it >= 0L }
                         val upstreamFullLength = RangeHeaderValidator.extractFullAssetLength(
                             statusCode = currentUpstream.statusCode,
                             requestHadRange = upstreamRange != null,
                             contentRangeHeader = currentUpstream.headers["content-range"],
                             contentLengthHeader = currentUpstream.headers["content-length"]
-                        )
+                        ) ?: if (currentUpstream.statusCode == 200 && clHeader != null && clHeader > 0L) clHeader else null
                         val headFallbackFullLength = upstreamFullLength ?: source.expectedSize.takeIf { it > 0L }
 
-                        if (isHead) {
-                            if (currentUpstream.statusCode == 206 && currentUpstream.headers["content-length"]?.trim() == "1") {
-                                runCatching { while (currentUpstream.bodyStream.read() >= 0) { /* drain 1-byte probe */ } }
-                            }
-                            mediaSession.applyUpstreamMetadata(upstreamFullLength, currentUpstream.supportsRange, currentUpstream.validator)
-                            val sb = StringBuilder("HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nAccept-Ranges: bytes\r\nConnection: close\r\n")
-                            if (headFallbackFullLength != null) sb.append("Content-Length: $headFallbackFullLength\r\n")
-                            sb.append("\r\n")
-                            runCatching { out.write(sb.toString().toByteArray()) }
-                            return
-                        }
-
-                        val clHeader = currentUpstream.headers["content-length"]?.trim()?.toLongOrNull()?.takeIf { it >= 0L }
                         var resolvedStart: Long
                         var resolvedEnd: Long?
                         var expectedSliceBytes: Long?
@@ -1595,14 +1767,14 @@ class LocalStreamServer(
                                         if (parsedCr != null) {
                                             val clampedEnd = if (requestedRange?.end != null) minOf(parsedCr.end, requestedRange.end) else parsedCr.end
                                             resolvedEnd = clampedEnd
-                                            expectedSliceBytes = clampedEnd - parsedCr.start + 1L
+                                            expectedSliceBytes = if (isHead && requestedRange == null) null else (clampedEnd - parsedCr.start + 1L)
                                         } else {
                                             val clampedLen = if (clHeader != null && requestedRange?.end != null) {
                                                 minOf(clHeader, requestedRange.end + 1L)
                                             } else {
                                                 clHeader
                                             }
-                                            expectedSliceBytes = clampedLen
+                                            expectedSliceBytes = if (isHead && requestedRange == null) null else clampedLen
                                             resolvedEnd = clampedLen?.let { if (it > 0L) it - 1L else null }
                                         }
                                     } else {
@@ -1611,7 +1783,15 @@ class LocalStreamServer(
                                     }
                                 }
                             }
-                        } catch (_: CloudTuneException) {
+                        } catch (ce: CloudTuneException) {
+                            CloudTuneDiagLog.record(
+                                level = CloudTuneDiagLog.Level.WARN,
+                                stage = "proxy",
+                                hostCategoryOverride = "loopback",
+                                httpStatus = ce.httpStatusCode ?: 502,
+                                reasonCode = CloudTuneDiagLog.classifyThrowableReason(ce),
+                                fileExt = CloudTuneDiagLog.safeFileExt(source.fileName)
+                            )
                             runCatching {
                                 out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                             }
@@ -1620,10 +1800,12 @@ class LocalStreamServer(
 
                         val initialValidator = currentUpstream.validator
                         var establishedFullLength = upstreamFullLength
+                        val is200IgnoringRange = currentUpstream.statusCode == 200 && upstreamRange != null
                         var directEpoch = mediaSession.applyUpstreamMetadata(
-                            upstreamFullLength,
-                            currentUpstream.supportsRange,
-                            currentUpstream.validator
+                            newTotal = upstreamFullLength,
+                            newSupportsRange = if (is200IgnoringRange) false else currentUpstream.supportsRange,
+                            incomingValidator = currentUpstream.validator,
+                            forceDisableRange = is200IgnoringRange
                         )
 
                         val formattedContentRange: String? = if (currentUpstream.statusCode == 206) {
@@ -1634,6 +1816,26 @@ class LocalStreamServer(
                                 currentUpstream.headers["content-range"]
                             }
                         } else null
+
+                        if (isHead) {
+                            if (currentUpstream.statusCode == 206 && currentUpstream.headers["content-length"]?.trim() == "1") {
+                                runCatching { while (currentUpstream.bodyStream.read() >= 0) { /* drain 1-byte probe */ } }
+                            }
+                            if (requestedRange == null) {
+                                val sb = StringBuilder("HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nAccept-Ranges: bytes\r\nConnection: close\r\n")
+                                if (headFallbackFullLength != null) sb.append("Content-Length: $headFallbackFullLength\r\n")
+                                sb.append("\r\n")
+                                runCatching { out.write(sb.toString().toByteArray()) }
+                                return
+                            }
+                            val headStatus = if (currentUpstream.statusCode == 206) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
+                            val sb = StringBuilder("$headStatus\r\nContent-Type: $mime\r\nAccept-Ranges: bytes\r\nConnection: close\r\n")
+                            if (expectedSliceBytes != null) sb.append("Content-Length: $expectedSliceBytes\r\n")
+                            formattedContentRange?.let { sb.append("Content-Range: $it\r\n") }
+                            sb.append("\r\n")
+                            runCatching { out.write(sb.toString().toByteArray()) }
+                            return
+                        }
 
                         val statusLine = if (currentUpstream.statusCode == 206) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
                         val headerBuf = StringBuilder("$statusLine\r\nContent-Type: $mime\r\nAccept-Ranges: bytes\r\nConnection: close\r\n")

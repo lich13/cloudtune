@@ -26,11 +26,13 @@ import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.FileDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.Loader
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -39,6 +41,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.gosu.cloudtune.MainActivity
 import com.gosu.cloudtune.R
 import com.gosu.cloudtune.core.Cloud189Protocol
+import com.gosu.cloudtune.core.CloudTuneException
 import com.gosu.cloudtune.core.LocalStreamServer
 import com.gosu.cloudtune.core.MediaCacheSession
 import com.gosu.cloudtune.core.RecoveryRetryPolicy
@@ -48,6 +51,7 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.net.UnknownServiceException
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -1352,9 +1356,11 @@ class CloudTuneCacheDataSource(
     private var localFileRaf: RandomAccessFile? = null
     private var cursorOffset: Long = 0L
     private var endOffsetExclusive: Long? = null
+    private var deliveredStorageEpoch: Long? = null
     private var opened: Boolean = false
 
     override fun open(dataSpec: DataSpec): Long {
+        deliveredStorageEpoch = null
         transferInitializing(dataSpec)
         val uri = dataSpec.uri
         if (uri.scheme != "cloudtune" || uri.host != "stream") {
@@ -1383,7 +1389,7 @@ class CloudTuneCacheDataSource(
                     runCatching { raf.close() }
                     throw if (t is IOException) t else IOException(t.message ?: "读取本地缓存长度失败", t)
                 }
-                if (lease.isRevoked) {
+                if (lease.isClosedOrRevoked) {
                     runCatching { raf.close() }
                     throw IOException("媒体流令牌已失效")
                 }
@@ -1417,9 +1423,12 @@ class CloudTuneCacheDataSource(
             val session = lease.bindAndAttachSession(dataSpec.position)
             activeSession = session
             if (session.knownTotalSize == null || session.knownSupportsRange == null) {
-                session.ensureMetadataProbedBlocking()
+                session.ensureMetadataProbedBlocking(
+                    isLeaseRevoked = { lease.isClosedOrRevoked },
+                    registerCancelHook = { cb -> lease.registerRevokeHook(cb) }
+                )
             }
-            if (lease.isRevoked || session.isSessionRevoked) {
+            if (lease.isClosedOrRevoked || session.isSessionRevoked) {
                 throw IOException("媒体流令牌已失效")
             }
             val total = session.knownTotalSize
@@ -1455,6 +1464,7 @@ class CloudTuneCacheDataSource(
             currentUri = null
             activeSession = null
             activeLease = null
+            deliveredStorageEpoch = null
             runCatching { localFileRaf?.close() }
             localFileRaf = null
             runCatching { lease.close() }
@@ -1465,7 +1475,7 @@ class CloudTuneCacheDataSource(
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         val lease = activeLease
-        if (lease != null && lease.isRevoked) {
+        if (lease != null && lease.isClosedOrRevoked) {
             throw IOException("媒体流令牌已失效")
         }
         val endExcl = endOffsetExclusive
@@ -1488,7 +1498,17 @@ class CloudTuneCacheDataSource(
         }
 
         val session = activeSession ?: throw IOException("流会话未打开")
-        val n = session.readThroughSessionBlocking(cursorOffset, buffer, offset, maxToRead, endExcl)
+        val n = session.readThroughSessionBlocking(
+            offset = cursorOffset,
+            dest = buffer,
+            destOffset = offset,
+            maxLength = maxToRead,
+            windowCapEnd = endExcl,
+            isLeaseRevoked = lease?.let { l -> { l.isClosedOrRevoked } },
+            registerCancelHook = lease?.let { l -> { cb -> l.registerRevokeHook(cb) } },
+            expectedDeliveredEpoch = deliveredStorageEpoch,
+            onEpochObserved = { ep -> if (deliveredStorageEpoch == null) deliveredStorageEpoch = ep }
+        )
         if (n < 0) return C.RESULT_END_OF_INPUT
         cursorOffset += n.toLong()
         bytesTransferred(n)
@@ -1502,6 +1522,7 @@ class CloudTuneCacheDataSource(
         val raf = localFileRaf
         localFileRaf = null
         activeSession = null
+        deliveredStorageEpoch = null
         val lease = activeLease
         activeLease = null
         try {
@@ -1568,11 +1589,28 @@ class CloudTuneMediaDataSourceFactory(
 class CloudTuneLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
         val err = loadErrorInfo.exception
-        if (err is ParserException || err is FileNotFoundException) {
-            return C.TIME_UNSET
-        }
-        if (err is DataSourceException && err.reason == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE) {
-            return C.TIME_UNSET
+        var cur: Throwable? = err
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is Loader.UnexpectedLoaderException ||
+                cur is HttpDataSource.CleartextNotPermittedException ||
+                cur is UnknownServiceException ||
+                cur is FileNotFoundException ||
+                cur is ParserException
+            ) {
+                return C.TIME_UNSET
+            }
+            if (cur is DataSourceException && cur.reason == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE) {
+                return C.TIME_UNSET
+            }
+            if (cur is CloudTuneException) {
+                val status = cur.httpStatusCode
+                if (cur.isSessionExpired || (status != null && status in RecoveryRetryPolicy.NON_RETRYABLE_TERMINAL_HTTP_STATUS_CODES)) {
+                    return C.TIME_UNSET
+                }
+            }
+            cur = cur.cause
+            depth += 1
         }
         val msg = err.message.orEmpty()
         if (msg.contains("已失效") || msg.contains("已取消") || msg.contains("已切换账号")) {
@@ -1594,7 +1632,7 @@ class CloudTuneLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
     override fun getMinimumLoadableRetryCount(dataType: Int): Int = MAX_LOAD_RETRIES
 
     companion object {
-        private const val MAX_LOAD_RETRIES = 4
+        private const val MAX_LOAD_RETRIES = 1
     }
 }
 

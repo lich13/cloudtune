@@ -12,6 +12,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 
 class CloudTuneException(
@@ -436,17 +437,43 @@ object Cloud189Protocol {
         return cleaned == "127.0.0.1" || cleaned == "localhost" || cleaned == "::1"
     }
 
+    private const val MIN_VALID_EXPIRATION_EPOCH_SECONDS: Long = 946_684_800L
+
     fun normalizeMediaStreamUrl(rawUrl: String): String {
         val cleaned = rawUrl.trim().replace("&amp;", "&")
         if (cleaned.isEmpty()) return cleaned
-        val uri = runCatching { URI(cleaned) }.getOrNull() ?: return cleaned
-        val scheme = uri.scheme?.lowercase(Locale.US) ?: return cleaned
-        if (scheme == "http" && !isLoopbackHost(uri.host)) {
-            val port = if (uri.port == 80) -1 else uri.port
-            return runCatching {
-                URI("https", uri.userInfo, uri.host, port, uri.rawPath, uri.rawQuery, uri.rawFragment).toASCIIString()
-            }.getOrElse {
-                "https://" + cleaned.removePrefix("http://").removePrefix("HTTP://")
+        val httpUrl = cleaned.toHttpUrlOrNull()
+        if (httpUrl != null) {
+            if (httpUrl.scheme == "http" && !isLoopbackHost(httpUrl.host)) {
+                val builder = httpUrl.newBuilder().scheme("https")
+                if (httpUrl.port == 80) {
+                    builder.port(443)
+                }
+                return builder.build().toString()
+            }
+            return cleaned
+        }
+        if (cleaned.regionMatches(0, "http://", 0, 7, ignoreCase = true)) {
+            val rest = cleaned.substring(7)
+            val pathIdx = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+            val authority = if (pathIdx >= 0) rest.substring(0, pathIdx) else rest
+            val suffix = if (pathIdx >= 0) rest.substring(pathIdx) else ""
+            val hostPort = authority.substringAfterLast('@')
+            val hostOnly = if (hostPort.startsWith("[")) {
+                hostPort.substringBefore(']', "").trimStart('[')
+            } else {
+                hostPort.substringBefore(':')
+            }
+            if (!isLoopbackHost(hostOnly)) {
+                val normalizedAuthority = if (
+                    (!hostPort.startsWith("[") && hostPort.endsWith(":80")) ||
+                    hostPort.endsWith("]:80")
+                ) {
+                    authority.removeSuffix(":80")
+                } else {
+                    authority
+                }
+                return "https://$normalizedAuthority$suffix"
             }
         }
         return cleaned
@@ -473,7 +500,7 @@ object Cloud189Protocol {
 
             if (key == "expire" || key == "expires" || key == "expired") {
                 val value = rawVal.toLongOrNull()
-                if (value != null && value > 0L) {
+                if (value != null && value >= MIN_VALID_EXPIRATION_EPOCH_SECONDS) {
                     val millis = if (value > 1_000_000_000_000L) value else value * 1000L
                     return millis - safetyMarginMillis
                 }

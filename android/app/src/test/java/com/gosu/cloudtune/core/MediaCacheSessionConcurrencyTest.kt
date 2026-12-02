@@ -2339,4 +2339,925 @@ class MediaCacheSessionConcurrencyTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun verifyS2S3S4S5S7S8CacheSessionHardeningInvariants() = runBlocking {
+        val tempDir = Files.createTempDirectory("cloudtune-s2-s8").toFile()
+        try {
+            val cm = CacheManager(File(tempDir, "cache"))
+            val limiter = GlobalTransferLimiter(maxPermits = 8)
+
+            // === S2: 403/404 terminal fail-fast on probe, range slice, and sequential paths (blocking & coroutine readers) ===
+            run {
+                // S2a) Probe 403 fail-fast (initial + 1 URL refresh = 2 opens, NOT 4x retries!)
+                val probeOpens = AtomicInteger(0)
+                val probeRefreshes = AtomicInteger(0)
+                val s2Probe = MediaCacheSession(
+                    StreamSourceRegistration(
+                        accountHash = "acctS2",
+                        trackId = "s2-probe-403",
+                        remoteUrl = "https://cdn.example.invalid/s2a.flac",
+                        cacheDestination = cm.cacheFile("s2-probe-403", "s2a.flac"),
+                        expectedSize = 1024L,
+                        fileName = "s2a.flac",
+                        cacheLimitBytes = 32L * 1024 * 1024,
+                        cacheThreads = 1
+                    ),
+                    cm,
+                    limiter,
+                    opener = { _, _ ->
+                        probeOpens.incrementAndGet()
+                        OpenedUpstreamStream(403, emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                    },
+                    urlRefresher = { _, _ ->
+                        val n = probeRefreshes.incrementAndGet()
+                        "https://cdn.example.invalid/s2a-refreshed-$n.flac"
+                    }
+                )
+                try {
+                    val err = runCatching { s2Probe.ensureMetadataProbed() }.exceptionOrNull()
+                    assertNotNull("Expected terminal 403 failure on probe", err)
+                    assertEquals(403, CloudTuneDiagLog.extractHttpStatus(err))
+                    assertEquals("Probe 403 must fail fast after initial + 1 refresh", 2, probeOpens.get())
+                    assertEquals(1, probeRefreshes.get())
+                } finally {
+                    s2Probe.revokeAndCancelAll()
+                }
+
+                // S2b) Range slice 404 fail-fast on BOTH coroutine and blocking readers
+                val sliceOpens = AtomicInteger(0)
+                val s2Slice = MediaCacheSession(
+                    StreamSourceRegistration(
+                        accountHash = "acctS2",
+                        trackId = "s2-slice-404",
+                        remoteUrl = "https://cdn.example.invalid/s2b.flac",
+                        cacheDestination = cm.cacheFile("s2-slice-404", "s2b.flac"),
+                        expectedSize = 2_000_000L,
+                        fileName = "s2b.flac",
+                        cacheLimitBytes = 32L * 1024 * 1024,
+                        cacheThreads = 1
+                    ),
+                    cm,
+                    limiter,
+                    opener = { _, rangeHdr ->
+                        if (rangeHdr == "bytes=0-0") {
+                            OpenedUpstreamStream(
+                                206,
+                                mapOf("content-range" to "bytes 0-0/2000000", "content-length" to "1"),
+                                ByteArrayInputStream(byteArrayOf(0x11)),
+                                totalSize = 2_000_000L,
+                                supportsRange = true
+                            )
+                        } else {
+                            sliceOpens.incrementAndGet()
+                            OpenedUpstreamStream(404, emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                        }
+                    }
+                )
+                try {
+                    s2Slice.attachReader(0L)
+                    s2Slice.ensureMetadataProbed()
+                    val buf = ByteArray(1024)
+                    val corErr = runCatching { s2Slice.readThroughSession(500_000L, buf, 0, buf.size) }.exceptionOrNull()
+                    assertNotNull("Coroutine reader must fail fast on 404 slice", corErr)
+                    assertEquals(404, CloudTuneDiagLog.extractHttpStatus(corErr))
+                    assertEquals("Range slice 404 must not retry 4x", 1, sliceOpens.get())
+
+                    val blkErr = runCatching { s2Slice.readThroughSessionBlocking(1_200_000L, buf, 0, buf.size) }.exceptionOrNull()
+                    assertNotNull("Blocking reader must fail fast on 404 slice", blkErr)
+                    assertEquals(404, CloudTuneDiagLog.extractHttpStatus(blkErr))
+                    assertEquals("Blocking range slice 404 must not retry 4x", 2, sliceOpens.get())
+                    s2Slice.detachReader()
+                } finally {
+                    s2Slice.revokeAndCancelAll()
+                }
+
+                // S2c) Sequential fallback 403 fail-fast preserves httpStatusCode (CloudTuneException, not bare IOException)
+                val seqOpens = AtomicInteger(0)
+                val s2Seq = MediaCacheSession(
+                    StreamSourceRegistration(
+                        accountHash = "acctS2",
+                        trackId = "s2-seq-403",
+                        remoteUrl = "https://cdn.example.invalid/s2c.flac",
+                        cacheDestination = cm.cacheFile("s2-seq-403", "s2c.flac"),
+                        expectedSize = 1024L,
+                        fileName = "s2c.flac",
+                        cacheLimitBytes = 32L * 1024 * 1024,
+                        cacheThreads = 1
+                    ),
+                    cm,
+                    limiter,
+                    opener = { _, _ ->
+                        seqOpens.incrementAndGet()
+                        OpenedUpstreamStream(403, emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                    }
+                )
+                try {
+                    s2Seq.applyUpstreamMetadata(1024L, false, null, forceDisableRange = true)
+                    s2Seq.attachReader(0L)
+                    val buf = ByteArray(64)
+                    val seqErr = runCatching { s2Seq.readThroughSession(0L, buf, 0, buf.size) }.exceptionOrNull()
+                    assertNotNull("Sequential fallback must propagate 403 promptly", seqErr)
+                    assertEquals(403, CloudTuneDiagLog.extractHttpStatus(seqErr))
+                    assertEquals("Sequential 403 must fail fast without 3x retries", 1, seqOpens.get())
+                    s2Seq.detachReader()
+                } finally {
+                    s2Seq.revokeAndCancelAll()
+                }
+            }
+
+            // === S3: Playhead error preserved when concurrent background window workers fail at later offsets ===
+            run {
+                val totalLen = 10L * 1024L * 1024L
+                val windowFailedLatch = java.util.concurrent.CountDownLatch(1)
+                val s3Sess = MediaCacheSession(
+                    StreamSourceRegistration(
+                        accountHash = "acctS3",
+                        trackId = "s3-playhead",
+                        remoteUrl = "https://cdn.example.invalid/s3.flac",
+                        cacheDestination = cm.cacheFile("s3-playhead", "s3.flac"),
+                        expectedSize = totalLen,
+                        fileName = "s3.flac",
+                        cacheLimitBytes = 64L * 1024 * 1024,
+                        cacheThreads = 3
+                    ),
+                    cm,
+                    limiter,
+                    opener = { _, rangeHdr ->
+                        val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                        val start = parsed?.start ?: 0L
+                        when {
+                            rangeHdr == "bytes=0-0" -> OpenedUpstreamStream(
+                                206,
+                                mapOf("content-range" to "bytes 0-0/$totalLen", "content-length" to "1"),
+                                ByteArrayInputStream(byteArrayOf(0x01)),
+                                totalSize = totalLen,
+                                supportsRange = true
+                            )
+                            start < 1_048_576L -> {
+                                // Urgent playhead slice fails with 403
+                                OpenedUpstreamStream(403, emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                            }
+                            else -> {
+                                // Later window slices fail with 404 after urgent fails
+                                Thread.sleep(20L)
+                                windowFailedLatch.countDown()
+                                OpenedUpstreamStream(404, emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                            }
+                        }
+                    }
+                )
+                try {
+                    s3Sess.attachReader(512L)
+                    s3Sess.ensureMetadataProbed()
+                    val buf = ByteArray(256)
+                    val playheadErr = runCatching { s3Sess.readThroughSession(512L, buf, 0, buf.size) }.exceptionOrNull()
+                    assertNotNull("Playhead error must be preserved and reported to reader", playheadErr)
+                    assertEquals(403, CloudTuneDiagLog.extractHttpStatus(playheadErr))
+                    s3Sess.detachReader()
+                } finally {
+                    s3Sess.revokeAndCancelAll()
+                }
+            }
+
+            // === S4: 200 OK on bytes=0-0 probe sets supportsRange=false (forceDisableRange=true) & accepts Content-Length ===
+            run {
+                val s4Sess = MediaCacheSession(
+                    StreamSourceRegistration(
+                        accountHash = "acctS4",
+                        trackId = "s4-200-probe",
+                        remoteUrl = "https://cdn.example.invalid/s4.flac",
+                        cacheDestination = cm.cacheFile("s4-200-probe", "s4.flac"),
+                        expectedSize = 0L,
+                        fileName = "s4.flac",
+                        cacheLimitBytes = 32L * 1024 * 1024,
+                        cacheThreads = 2
+                    ),
+                    cm,
+                    limiter,
+                    opener = { _, _ ->
+                        // Upstream replies 200 OK with Accept-Ranges: bytes (lying) and Content-Length=123456
+                        OpenedUpstreamStream(
+                            statusCode = 200,
+                            headers = mapOf("content-length" to "123456", "accept-ranges" to "bytes"),
+                            bodyStream = ByteArrayInputStream(ByteArray(123_456) { 0x22 }),
+                            totalSize = null,
+                            supportsRange = true
+                        )
+                    }
+                )
+                try {
+                    s4Sess.ensureMetadataProbed()
+                    assertEquals(123_456L, s4Sess.knownTotalSize)
+                    assertEquals(false, s4Sess.knownSupportsRange)
+                } finally {
+                    s4Sess.revokeAndCancelAll()
+                }
+            }
+
+            // === S5: Weak-ETag immediate close/reopen reuses live GET stream; two weak-ETag GETs with different bytes never mix ===
+            run {
+                val weakGets = AtomicInteger(0)
+                val weakTotal = 65_536L
+                val holdSecondHalf = CompletableDeferred<Unit>()
+                val weakReopenSess = MediaCacheSession(
+                    StreamSourceRegistration(
+                        accountHash = "acctS5",
+                        trackId = "s5-weak-reuse",
+                        remoteUrl = "https://cdn.example.invalid/s5.flac",
+                        cacheDestination = cm.cacheFile("s5-weak-reuse", "s5.flac"),
+                        expectedSize = weakTotal,
+                        fileName = "s5.flac",
+                        cacheLimitBytes = 32L * 1024 * 1024,
+                        cacheThreads = 1
+                    ),
+                    cm,
+                    limiter,
+                    opener = { _, rangeHdr ->
+                        if (rangeHdr == "bytes=0-0") {
+                            OpenedUpstreamStream(
+                                206,
+                                mapOf("content-range" to "bytes 0-0/$weakTotal", "content-length" to "1", "etag" to "W/\"weak-v1\""),
+                                ByteArrayInputStream(byteArrayOf(0x41)),
+                                totalSize = weakTotal,
+                                supportsRange = true,
+                                validator = AssetVersionValidator(etag = "W/\"weak-v1\"")
+                            )
+                        } else {
+                            val n = weakGets.incrementAndGet()
+                            val fill = if (n == 1) 0x41.toByte() else 0x42.toByte()
+                            OpenedUpstreamStream(
+                                200,
+                                mapOf("content-length" to weakTotal.toString(), "etag" to "W/\"weak-v1\""),
+                                object : InputStream() {
+                                    private var pos = 0
+                                    override fun read(): Int {
+                                        val b = ByteArray(1)
+                                        val r = read(b, 0, 1)
+                                        return if (r == 1) (b[0].toInt() and 0xFF) else -1
+                                    }
+                                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                        if (pos >= weakTotal.toInt()) return -1
+                                        if (pos >= 16_384 && !holdSecondHalf.isCompleted) {
+                                            runBlocking { holdSecondHalf.await() }
+                                        }
+                                        val cap = if (pos < 16_384) 16_384 - pos else weakTotal.toInt() - pos
+                                        val take = minOf(len, cap)
+                                        java.util.Arrays.fill(b, off, off + take, fill)
+                                        pos += take
+                                        return take
+                                    }
+                                },
+                                totalSize = weakTotal,
+                                supportsRange = false,
+                                validator = AssetVersionValidator(etag = "W/\"weak-v1\"")
+                            )
+                        }
+                    },
+                    sequentialIdleGraceMs = 1_500L
+                )
+                try {
+                    weakReopenSess.attachReader(0L)
+                    weakReopenSess.ensureMetadataProbed()
+                    assertEquals(false, weakReopenSess.knownSupportsRange)
+                    val b1 = ByteArray(4096)
+                    assertTrue(weakReopenSess.readThroughSession(0L, b1, 0, b1.size) > 0)
+                    // Extractor immediately closes & reopens -> MUST reuse the exact same live sequential GET (still 1 GET!)
+                    weakReopenSess.detachReader()
+                    delay(40L)
+                    weakReopenSess.attachReader(4096L)
+                    holdSecondHalf.complete(Unit)
+                    val b2 = ByteArray(4096)
+                    val n2 = weakReopenSess.readThroughSession(32_768L, b2, 0, b2.size)
+                    assertTrue(n2 > 0)
+                    assertEquals("Immediate reopen within grace window must reuse single live GET", 1, weakGets.get())
+                    assertEquals(0x41.toByte(), b2[0])
+                    weakReopenSess.detachReader()
+                } finally {
+                    holdSecondHalf.complete(Unit)
+                    weakReopenSess.revokeAndCancelAll()
+                }
+
+                // Second weak-ETag check: if a new GET occurs with mutated bytes under same W/"weak-v1", epoch MUST reset (zero mixing!)
+                val mixGets = AtomicInteger(0)
+                val weakMixSess = MediaCacheSession(
+                    StreamSourceRegistration(
+                        accountHash = "acctS5",
+                        trackId = "s5-weak-nomix",
+                        remoteUrl = "https://cdn.example.invalid/s5m.flac",
+                        cacheDestination = cm.cacheFile("s5-weak-nomix", "s5m.flac"),
+                        expectedSize = 32_768L,
+                        fileName = "s5m.flac",
+                        cacheLimitBytes = 32L * 1024 * 1024,
+                        cacheThreads = 1
+                    ),
+                    cm,
+                    limiter,
+                    opener = { _, _ ->
+                        val g = mixGets.incrementAndGet()
+                        if (g == 1) {
+                            // First GET delivers 8 KiB of 0xAA then fails mid-stream
+                            OpenedUpstreamStream(
+                                200,
+                                mapOf("content-length" to "32768", "etag" to "W/\"same\""),
+                                object : InputStream() {
+                                    private var sent = 0
+                                    override fun read(): Int {
+                                        if (sent >= 8192) throw IOException("mid-stream drop")
+                                        sent++
+                                        return 0xAA
+                                    }
+                                },
+                                totalSize = 32_768L,
+                                supportsRange = false,
+                                validator = AssetVersionValidator(etag = "W/\"same\"")
+                            )
+                        } else {
+                            // Second GET has SAME weak ETag and SAME length, but ALL 0xBB bytes
+                            OpenedUpstreamStream(
+                                200,
+                                mapOf("content-length" to "32768", "etag" to "W/\"same\""),
+                                ByteArrayInputStream(ByteArray(32_768) { 0xBB.toByte() }),
+                                totalSize = 32_768L,
+                                supportsRange = false,
+                                validator = AssetVersionValidator(etag = "W/\"same\"")
+                            )
+                        }
+                    },
+                    sequentialIdleGraceMs = 0L
+                )
+                try {
+                    weakMixSess.applyUpstreamMetadata(32_768L, false, AssetVersionValidator(etag = "W/\"same\""), forceDisableRange = true)
+                    weakMixSess.attachReader(0L)
+                    val tailBuf = ByteArray(4096)
+                    val nTail = weakMixSess.readThroughSession(28_672L, tailBuf, 0, tailBuf.size)
+                    assertTrue(nTail > 0)
+                    assertTrue("New weak-ETag GET must have reset epoch and populated 0xBB", tailBuf.take(nTail).all { it == 0xBB.toByte() })
+                    val headAfter = ByteArray(4096)
+                    val nHead = weakMixSess.readThroughSession(0L, headAfter, 0, headAfter.size)
+                    assertTrue(nHead > 0)
+                    assertTrue("Head bytes MUST also be 0xBB (never mixed 0xAA + 0xBB!)", headAfter.take(nHead).all { it == 0xBB.toByte() })
+                    weakMixSess.detachReader()
+                } finally {
+                    weakMixSess.revokeAndCancelAll()
+                }
+            }
+
+            // === S7: Stale session attachReader / reserveSessionBytes racing newer session for same trackId ===
+            run {
+                val s7Cm = CacheManager(File(tempDir, "s7-cache"))
+                val idA = java.util.UUID.randomUUID()
+                val idB = java.util.UUID.randomUUID()
+                val dirA = s7Cm.markSessionActive("trk-race", countsTowardQuota = true, transitionSeq = 1L, sessionId = idA, allowClaimOwnership = true, ensureDirCreated = true)
+                assertEquals(idA, s7Cm.activeSessionOwnerIdForTest("trk-race"))
+                s7Cm.markSessionInactive("trk-race", allocatedBytes = 0L, transitionSeq = 2L, sessionId = idA)
+
+                // Session B takes ownership of trk-race
+                val dirB = s7Cm.markSessionActive("trk-race", countsTowardQuota = true, transitionSeq = 1L, sessionId = idB, allowClaimOwnership = true, ensureDirCreated = true)
+                assertEquals(dirA, dirB)
+                assertEquals(idB, s7Cm.activeSessionOwnerIdForTest("trk-race"))
+                s7Cm.reserveSessionBytes("trk-race", 1_048_576L, 32L * 1024 * 1024, countsTowardQuota = true, sessionId = idB, transitionSeq = 1L)
+                assertEquals(1_048_576L, s7Cm.usageBytes())
+
+                // Stale Session A attempts reactivation (allowClaimOwnership=false) and stale reserveSessionBytes / markSessionInactive
+                s7Cm.markSessionActive("trk-race", countsTowardQuota = false, transitionSeq = 99L, sessionId = idA, allowClaimOwnership = false, ensureDirCreated = true)
+                assertEquals("Stale Session A MUST NOT steal ledger ownership from Session B", idB, s7Cm.activeSessionOwnerIdForTest("trk-race"))
+                s7Cm.reserveSessionBytes("trk-race", 99_999L, 32L * 1024 * 1024, countsTowardQuota = true, sessionId = idA, transitionSeq = 99L)
+                assertEquals("Stale Session A MUST NOT overwrite Session B quota reservation", 1_048_576L, s7Cm.usageBytes())
+                s7Cm.markSessionInactive("trk-race", allocatedBytes = 0L, transitionSeq = 99L, sessionId = idA)
+                assertTrue("Stale Session A MUST NOT deactivate Session B", s7Cm.isSessionActive("trk-race"))
+                assertEquals(1_048_576L, s7Cm.usageBytes())
+
+                // Revoked session A with isCallerStillValid={false} MUST NOT recreate deleted dir when ledger is empty
+                s7Cm.markSessionInactive("trk-race", allocatedBytes = 0L, transitionSeq = 2L, sessionId = idB)
+                val idC = java.util.UUID.randomUUID()
+                val ghostDir = s7Cm.sessionDir("trk-ghost")
+                assertFalse(ghostDir.exists())
+                s7Cm.markSessionActive(
+                    trackId = "trk-ghost",
+                    countsTowardQuota = false,
+                    transitionSeq = 1L,
+                    sessionId = idC,
+                    allowClaimOwnership = false,
+                    ensureDirCreated = true,
+                    isCallerStillValid = { false }
+                )
+                assertFalse("Revoked caller MUST NOT create sessionDir on disk", ghostDir.exists())
+                assertFalse("Revoked caller MUST NOT reactivate ledger entry", s7Cm.isSessionActive("trk-ghost"))
+            }
+
+            // === S8: Truncated 0-byte read recovers without busy-looping + single lease revocation wakes blocked probe ===
+            run {
+                // S8a) Truncated payload file triggers recovery re-fetch (instead of premature -1 EOF or infinite busy-loop)
+                val fullData = ByteArray(500_000) { ((it * 7 + 3) and 0xFF).toByte() }
+                val s8Opens = AtomicInteger(0)
+                val firstSliceClosed = java.util.concurrent.CountDownLatch(1)
+                val s8Sess = MediaCacheSession(
+                    StreamSourceRegistration(
+                        accountHash = "acctS8",
+                        trackId = "s8-trunc",
+                        remoteUrl = "https://cdn.example.invalid/s8.flac",
+                        cacheDestination = cm.cacheFile("s8-trunc", "s8.flac"),
+                        expectedSize = fullData.size.toLong(),
+                        fileName = "s8.flac",
+                        cacheLimitBytes = 32L * 1024 * 1024,
+                        cacheThreads = 1
+                    ),
+                    cm,
+                    limiter,
+                    opener = { _, rangeHdr ->
+                        val openNum = s8Opens.incrementAndGet()
+                        val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                        val resolved = parsed?.resolve(fullData.size.toLong()) ?: (0L to (fullData.size - 1L))
+                        val slice = fullData.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                        val bodyStream: java.io.InputStream = if (openNum == 2) {
+                            object : java.io.FilterInputStream(ByteArrayInputStream(slice)) {
+                                override fun close() {
+                                    super.close()
+                                    firstSliceClosed.countDown()
+                                }
+                            }
+                        } else {
+                            ByteArrayInputStream(slice)
+                        }
+                        OpenedUpstreamStream(
+                            206,
+                            mapOf(
+                                "content-range" to "bytes ${resolved.first}-${resolved.second}/${fullData.size}",
+                                "content-length" to slice.size.toString()
+                            ),
+                            bodyStream,
+                            totalSize = fullData.size.toLong(),
+                            supportsRange = true
+                        )
+                    }
+                )
+                try {
+                    s8Sess.attachReader(4096L)
+                    s8Sess.ensureMetadataProbed()
+                    val firstChunk = ByteArray(4096)
+                    val firstRead = s8Sess.readThroughSession(4096L, firstChunk, 0, 4096)
+                    assertTrue("Initial cached slice read must return > 0 bytes", firstRead > 0)
+                    org.junit.Assert.assertArrayEquals(fullData.copyOfRange(4096, 4096 + firstRead), firstChunk.copyOf(firstRead))
+                    assertTrue(
+                        "Initial slice must complete before truncating payload.part",
+                        firstSliceClosed.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    )
+                    // Wait briefly for in-flight chunk write to finish committing intervals
+                    val deadlineWait = System.currentTimeMillis() + 3_000L
+                    while (!s8Sess.hasCachedSpan(4096L, fullData.size.toLong()) && System.currentTimeMillis() < deadlineWait) {
+                        delay(10)
+                    }
+                    assertTrue("Interval [4096, fullData.size) must be covered prior to truncation", s8Sess.hasCachedSpan(4096L, fullData.size.toLong()))
+                    val opensBeforeTruncate = s8Opens.get()
+                    // Externally truncate payload.part to 0 bytes while intervals still claim [4096, 500000) is covered!
+                    val payloadPart = File(cm.sessionDir("s8-trunc"), "payload.part")
+                    assertTrue("payload.part must still exist (not yet promoted)", payloadPart.isFile)
+                    java.io.RandomAccessFile(payloadPart, "rw").use { it.setLength(0L) }
+                    val recovered = ByteArray(4096)
+                    val nRec = s8Sess.readThroughSession(8192L, recovered, 0, 4096)
+                    assertTrue("Truncated 0-byte read must drop contradictory interval and re-fetch", nRec > 0)
+                    org.junit.Assert.assertArrayEquals(fullData.copyOfRange(8192, 8192 + nRec), recovered.copyOf(nRec))
+                    assertTrue("Recovery must have triggered an upstream re-fetch", s8Opens.get() > opensBeforeTruncate)
+                    s8Sess.detachReader()
+                } finally {
+                    s8Sess.revokeAndCancelAll()
+                }
+
+                // S8b) Revoking 1 of 2 InProcessStreamLeases wakes the revoked lease's blocked probe immediately without disturbing lease 2!
+                val probeGate = CompletableDeferred<Unit>()
+                val probeEntered = java.util.concurrent.CountDownLatch(1)
+                val data2 = ByteArray(4096) { 0x5E }
+                LocalStreamServer(
+                    limiter = limiter,
+                    opener = { _, rangeHdr ->
+                        probeEntered.countDown()
+                        probeGate.await()
+                        val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
+                        val resolved = parsed?.resolve(data2.size.toLong()) ?: (0L to (data2.size - 1L))
+                        val slice = data2.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                        OpenedUpstreamStream(
+                            206,
+                            mapOf(
+                                "content-range" to "bytes ${resolved.first}-${resolved.second}/${data2.size}",
+                                "content-length" to slice.size.toString()
+                            ),
+                            ByteArrayInputStream(slice),
+                            totalSize = data2.size.toLong(),
+                            supportsRange = true
+                        )
+                    }
+                ).use { srv ->
+                    val reg1 = StreamSourceRegistration(
+                        token = "lease-tok-1",
+                        accountHash = "acctS8L",
+                        trackId = "s8-lease-trk",
+                        remoteUrl = "https://cdn.example.invalid/s8l.flac",
+                        cacheDestination = cm.cacheFile("s8-lease-trk", "s8l.flac"),
+                        expectedSize = data2.size.toLong(),
+                        fileName = "s8l.flac",
+                        cacheLimitBytes = 32L * 1024 * 1024
+                    )
+                    val reg2 = reg1.copy(token = "lease-tok-2")
+                    srv.registerInProcessSource(reg1, cm)
+                    srv.registerInProcessSource(reg2, cm)
+                    val lease1 = requireNotNull(srv.acquireInProcessLease("acctS8L", "lease-tok-1"))
+                    val lease2 = requireNotNull(srv.acquireInProcessLease("acctS8L", "lease-tok-2"))
+                    val sess1 = lease1.bindAndAttachSession(0L)
+                    val sess2 = lease2.bindAndAttachSession(0L)
+                    assertTrue("Both leases share the same MediaCacheSession", sess1 === sess2)
+
+                    val lease1WokeMs = AtomicLong(-1L)
+                    val lease1Err = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+                    val t1 = Thread {
+                        val t0 = System.nanoTime()
+                        try {
+                            sess1.ensureMetadataProbedBlocking(
+                                isLeaseRevoked = { lease1.isRevoked },
+                                registerCancelHook = { cb -> lease1.registerRevokeHook(cb) }
+                            )
+                        } catch (t: Throwable) {
+                            lease1Err.set(t)
+                        } finally {
+                            lease1WokeMs.set((System.nanoTime() - t0) / 1_000_000L)
+                        }
+                    }.apply { isDaemon = true; start() }
+
+                    assertTrue("Lease 1 must enter probe", probeEntered.await(5L, java.util.concurrent.TimeUnit.SECONDS))
+                    val revokeT0 = System.nanoTime()
+                    srv.revokeSource("lease-tok-1")
+                    t1.join(3_000L)
+                    val wakeElapsed = (System.nanoTime() - revokeT0) / 1_000_000L
+                    assertFalse("Revoked lease 1 thread must exit promptly", t1.isAlive)
+                    assertTrue("Revoking lease 1 must wake its blocked probe fast (< 1500ms), got ${wakeElapsed}ms", wakeElapsed < 1500L)
+                    assertNotNull("Revoked lease 1 must throw InterruptedIOException", lease1Err.get())
+                    assertFalse("Shared MediaCacheSession MUST NOT be revoked while lease 2 is active", sess2.isSessionRevoked)
+
+                    // Lease 2 continues cleanly once probe gate opens
+                    probeGate.complete(Unit)
+                    sess2.ensureMetadataProbedBlocking(
+                        isLeaseRevoked = { lease2.isRevoked },
+                        registerCancelHook = { cb -> lease2.registerRevokeHook(cb) }
+                    )
+                    val buf2 = ByteArray(1024)
+                    var totalRead = 0
+                    while (totalRead < buf2.size) {
+                        val n = sess2.readThroughSessionBlocking(
+                            totalRead.toLong(), buf2, totalRead, buf2.size - totalRead,
+                            isLeaseRevoked = { lease2.isRevoked },
+                            registerCancelHook = { cb -> lease2.registerRevokeHook(cb) }
+                        )
+                        assertTrue("Lease 2 blocking read must not hit premature EOF", n > 0)
+                        totalRead += n
+                    }
+                    assertEquals(1024, totalRead)
+                    assertEquals(0x5E.toByte(), buf2[0])
+                    assertEquals(0x5E.toByte(), buf2[1023])
+                    lease1.close()
+                    lease2.close()
+                }
+            }
+
+            // === Codex Review Hardening Regressions ===
+            // R1) Old unvalidated tail intervals + new same-length weak-ETag / 200 sequential response MUST reset before promotion
+            run {
+                val r1Cm = CacheManager(File(tempDir, "r1-cache"))
+                val totalLen = 65_536
+                val oldTail = ByteArray(totalLen) { 0xAA.toByte() }
+                val newFull = ByteArray(totalLen) { 0xCC.toByte() }
+                val dest = r1Cm.cacheFile("r1-unval", "r1.flac")
+                val r1Calls = AtomicInteger(0)
+                val r1Sess = MediaCacheSession(
+                    StreamSourceRegistration(
+                        accountHash = "acctR1",
+                        trackId = "r1-unval",
+                        remoteUrl = "https://cdn.example.invalid/r1.flac",
+                        cacheDestination = dest,
+                        expectedSize = totalLen.toLong(),
+                        fileName = "r1.flac",
+                        cacheLimitBytes = 32L * 1024 * 1024,
+                        cacheThreads = 1
+                    ),
+                    r1Cm,
+                    limiter,
+                    opener = { _, rangeHdr ->
+                        val c = r1Calls.incrementAndGet()
+                        if (c == 1 && rangeHdr != null) {
+                            // Unvalidated tail slice with NO validator
+                            OpenedUpstreamStream(
+                                206,
+                                mapOf("content-range" to "bytes 32768-65535/$totalLen", "content-length" to "32768"),
+                                ByteArrayInputStream(oldTail.copyOfRange(32_768, totalLen)),
+                                totalSize = totalLen.toLong(),
+                                supportsRange = true,
+                                validator = null
+                            )
+                        } else {
+                            // New same-length 200 response carrying weak ETag and 0xCC bytes
+                            OpenedUpstreamStream(
+                                200,
+                                mapOf("content-length" to totalLen.toString(), "etag" to "W/\"v2\""),
+                                ByteArrayInputStream(newFull),
+                                totalSize = totalLen.toLong(),
+                                supportsRange = false,
+                                validator = AssetVersionValidator(etag = "W/\"v2\"")
+                            )
+                        }
+                    },
+                    sequentialIdleGraceMs = 0L
+                )
+                try {
+                    // Populate unvalidated tail [32768, 65536) with 0xAA
+                    val ep0 = r1Sess.applyUpstreamMetadata(totalLen.toLong(), true, null)
+                    r1Sess.recordDirectStreamChunk(oldTail, 32_768, 32_768, 32_768L, ep0)
+                    assertTrue(r1Sess.hasCachedSpan(32_768L, totalLen.toLong()))
+
+                    // Trigger weak-ETag 200 sequential stream -> MUST reset old unvalidated tail and promote pure 0xCC
+                    r1Sess.applyUpstreamMetadata(totalLen.toLong(), false, AssetVersionValidator(etag = "W/\"v2\""), forceDisableRange = true)
+                    r1Sess.attachReader(0L)
+                    val out = ByteArray(totalLen)
+                    var off = 0
+                    while (off < totalLen) {
+                        val n = r1Sess.readThroughSession(off.toLong(), out, off, totalLen - off)
+                        assertTrue("Sequential read must make progress", n > 0)
+                        off += n
+                    }
+                    org.junit.Assert.assertArrayEquals("Streamed bytes MUST be 100% 0xCC (zero old 0xAA tail mixed!)", newFull, out)
+                    val waitPromote = System.currentTimeMillis() + 3_000L
+                    while (!dest.isFile && System.currentTimeMillis() < waitPromote) {
+                        delay(15)
+                    }
+                    assertTrue("Completed sequential payload should promote to permanent cache", dest.isFile)
+                    org.junit.Assert.assertArrayEquals("Promoted cache file MUST be 100% 0xCC", newFull, dest.readBytes())
+                    r1Sess.detachReader()
+                } finally {
+                    r1Sess.revokeAndCancelAll()
+                }
+            }
+
+            // R2) Weak-ETag bytes=0-0 probe does NOT expose probe byte 0; mid-stream epoch change fails blocking reader
+            run {
+                val r2Cm = CacheManager(File(tempDir, "r2-cache"))
+                val totalLen = 8192
+                val v2Data = ByteArray(totalLen) { 0xBB.toByte() }
+                val r2Sess = MediaCacheSession(
+                    StreamSourceRegistration(
+                        accountHash = "acctR2",
+                        trackId = "r2-weak-probe",
+                        remoteUrl = "https://cdn.example.invalid/r2.flac",
+                        cacheDestination = r2Cm.cacheFile("r2-weak-probe", "r2.flac"),
+                        expectedSize = totalLen.toLong(),
+                        fileName = "r2.flac",
+                        cacheLimitBytes = 32L * 1024 * 1024,
+                        cacheThreads = 1
+                    ),
+                    r2Cm,
+                    limiter,
+                    opener = { _, rangeHdr ->
+                        if (rangeHdr == "bytes=0-0") {
+                            OpenedUpstreamStream(
+                                206,
+                                mapOf("content-range" to "bytes 0-0/$totalLen", "content-length" to "1", "etag" to "W/\"weak\""),
+                                ByteArrayInputStream(byteArrayOf(0xAA.toByte())),
+                                totalSize = totalLen.toLong(),
+                                supportsRange = true,
+                                validator = AssetVersionValidator(etag = "W/\"weak\"")
+                            )
+                        } else {
+                            OpenedUpstreamStream(
+                                200,
+                                mapOf("content-length" to totalLen.toString(), "etag" to "W/\"weak\""),
+                                ByteArrayInputStream(v2Data),
+                                totalSize = totalLen.toLong(),
+                                supportsRange = false,
+                                validator = AssetVersionValidator(etag = "W/\"weak\"")
+                            )
+                        }
+                    },
+                    sequentialIdleGraceMs = 0L
+                )
+                try {
+                    r2Sess.attachReader(0L)
+                    r2Sess.ensureMetadataProbed()
+                    assertFalse("Weak-ETag probe MUST NOT cache byte 0 before sequential GET", r2Sess.hasCachedSpan(0L, 1L))
+                    var observedEpoch: Long? = null
+                    val buf = ByteArray(totalLen)
+                    var readOff = 0
+                    while (readOff < 1024) {
+                        val n = r2Sess.readThroughSessionBlocking(
+                            offset = readOff.toLong(),
+                            dest = buf,
+                            destOffset = readOff,
+                            maxLength = 1024 - readOff,
+                            expectedDeliveredEpoch = observedEpoch,
+                            onEpochObserved = { ep -> if (observedEpoch == null) observedEpoch = ep }
+                        )
+                        assertTrue(n > 0)
+                        readOff += n
+                    }
+                    assertEquals("Byte 0 MUST come from live sequential stream (0xBB), NOT probe (0xAA)", 0xBB.toByte(), buf[0])
+                    assertNotNull(observedEpoch)
+                    // Mid-stream epoch switch MUST cause next blocking read with old expectedDeliveredEpoch to throw IOException
+                    r2Sess.applyUpstreamMetadata(totalLen.toLong(), false, AssetVersionValidator(etag = "\"new-strong\""), forceDisableRange = true)
+                    val epochErr = runCatching {
+                        r2Sess.readThroughSessionBlocking(
+                            offset = readOff.toLong(),
+                            dest = buf,
+                            destOffset = readOff,
+                            maxLength = 256,
+                            expectedDeliveredEpoch = observedEpoch
+                        )
+                    }.exceptionOrNull()
+                    assertTrue("Mid-stream version/epoch change MUST fail active reader so DataSource reopens, got $epochErr", epochErr is java.io.IOException)
+                    r2Sess.detachReader()
+                } finally {
+                    r2Sess.revokeAndCancelAll()
+                }
+            }
+
+            // R3) Oversized sequential stream pauses cleanly during grace window without dropping chunks or leaving holes
+            run {
+                val r3Cm = CacheManager(File(tempDir, "r3-cache"))
+                val totalLen = 2 * 1024 * 1024 // 2 MiB > 1 MiB cacheLimit -> oversized block pool
+                val videoData = ByteArray(totalLen) { ((it * 13 + 5) and 0xFF).toByte() }
+                val firstChunkDelivered = java.util.concurrent.CountDownLatch(1)
+                val openCount = AtomicInteger(0)
+                val r3Sess = MediaCacheSession(
+                    StreamSourceRegistration(
+                        accountHash = "acctR3",
+                        trackId = "r3-oversized-grace",
+                        remoteUrl = "https://cdn.example.invalid/r3.mp4",
+                        cacheDestination = r3Cm.cacheFile("r3-oversized-grace", "r3.mp4"),
+                        expectedSize = totalLen.toLong(),
+                        fileName = "r3.mp4",
+                        cacheLimitBytes = 1024L * 1024L,
+                        cacheThreads = 1
+                    ),
+                    r3Cm,
+                    limiter,
+                    opener = { _, _ ->
+                        openCount.incrementAndGet()
+                        val slowStream = object : java.io.InputStream() {
+                            private var pos = 0
+                            override fun read(): Int {
+                                val b = ByteArray(1)
+                                val n = read(b, 0, 1)
+                                return if (n < 0) -1 else (b[0].toInt() and 0xFF)
+                            }
+                            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                if (pos >= videoData.size) return -1
+                                val chunk = minOf(len, 16_384, videoData.size - pos)
+                                System.arraycopy(videoData, pos, b, off, chunk)
+                                pos += chunk
+                                firstChunkDelivered.countDown()
+                                Thread.sleep(5L)
+                                return chunk
+                            }
+                        }
+                        OpenedUpstreamStream(
+                            200,
+                            mapOf("content-length" to totalLen.toString(), "etag" to "W/\"vid\""),
+                            slowStream,
+                            totalSize = totalLen.toLong(),
+                            supportsRange = false,
+                            validator = AssetVersionValidator(etag = "W/\"vid\"")
+                        )
+                    },
+                    sequentialIdleGraceMs = 2_000L
+                )
+                try {
+                    assertTrue(r3Sess.usesOversizedBlockPool)
+                    r3Sess.applyUpstreamMetadata(totalLen.toLong(), false, AssetVersionValidator(etag = "W/\"vid\""), forceDisableRange = true)
+                    r3Sess.attachReader(0L)
+                    val head = ByteArray(16_384)
+                    val nHead = r3Sess.readThroughSession(0L, head, 0, head.size)
+                    assertTrue(nHead > 0)
+                    // Detach last reader during sequential stream (enters grace window) and reopen 120ms later
+                    r3Sess.detachReader()
+                    delay(120L)
+                    r3Sess.attachReader(nHead.toLong())
+                    // Read next 128 KiB continuously -> MUST reuse same stream (openCount == 1) with zero hole!
+                    val contLen = 131_072
+                    val contBuf = ByteArray(contLen)
+                    var got = 0
+                    while (got < contLen) {
+                        val n = r3Sess.readThroughSession(nHead.toLong() + got, contBuf, got, contLen - got)
+                        assertTrue("Reopened oversized stream MUST NOT have missing hole", n > 0)
+                        got += n
+                    }
+                    org.junit.Assert.assertArrayEquals(
+                        videoData.copyOfRange(nHead, nHead + contLen),
+                        contBuf
+                    )
+                    assertEquals("Immediate reopen during grace MUST reuse the single live GET stream", 1, openCount.get())
+                    r3Sess.detachReader()
+                } finally {
+                    r3Sess.revokeAndCancelAll()
+                }
+            }
+
+            // R8) CacheManager.reserveSessionBytes rejects out-of-order older quotaSeq snapshot
+            run {
+                val r8Cm = CacheManager(File(tempDir, "r8-cache"))
+                val sid = java.util.UUID.randomUUID()
+                r8Cm.markSessionActive("trk-qseq", countsTowardQuota = true, transitionSeq = 1L, sessionId = sid)
+                r8Cm.reserveSessionBytes("trk-qseq", 1_048_576L, 32L * 1024 * 1024, countsTowardQuota = true, sessionId = sid, transitionSeq = 1L, quotaSeq = 10L)
+                assertEquals(1_048_576L, r8Cm.usageBytes())
+                // Older snapshot (quotaSeq = 5 < 10) arrives late -> MUST NOT regress usageBytes to 524_288!
+                r8Cm.reserveSessionBytes("trk-qseq", 524_288L, 32L * 1024 * 1024, countsTowardQuota = true, sessionId = sid, transitionSeq = 1L, quotaSeq = 5L)
+                assertEquals("Stale lower quotaSeq snapshot MUST NOT regress CacheManager usage", 1_048_576L, r8Cm.usageBytes())
+                // Explicit quota reset clears quotaReserveSeq and resets usage cleanly
+                r8Cm.syncSessionQuotaReset("trk-qseq", countsTowardQuota = true, limitBytes = 32L * 1024 * 1024, transitionSeq = 2L, sessionId = sid)
+                assertEquals(0L, r8Cm.usageBytes())
+            }
+
+            // R9) Closing 1 of 2 leases wakes its blocked reader immediately (isClosedOrRevoked) while lease 2 keeps session alive
+            run {
+                val holdGate = CompletableDeferred<Unit>()
+                val readEntered = java.util.concurrent.CountDownLatch(1)
+                LocalStreamServer(
+                    limiter = limiter,
+                    opener = { _, rangeHdr ->
+                        if (rangeHdr == "bytes=0-0") {
+                            OpenedUpstreamStream(
+                                206,
+                                mapOf("content-range" to "bytes 0-0/4096", "content-length" to "1"),
+                                ByteArrayInputStream(byteArrayOf(0x42)),
+                                totalSize = 4096L,
+                                supportsRange = true
+                            )
+                        } else {
+                            readEntered.countDown()
+                            holdGate.await()
+                            OpenedUpstreamStream(
+                                206,
+                                mapOf("content-range" to "bytes 1-4095/4096", "content-length" to "4095"),
+                                ByteArrayInputStream(ByteArray(4095) { 0x42 }),
+                                totalSize = 4096L,
+                                supportsRange = true
+                            )
+                        }
+                    }
+                ).use { srv ->
+                    val reg1 = StreamSourceRegistration(
+                        token = "close-tok-1",
+                        accountHash = "acctR9",
+                        trackId = "r9-close-trk",
+                        remoteUrl = "https://cdn.example.invalid/r9.flac",
+                        cacheDestination = cm.cacheFile("r9-close-trk", "r9.flac"),
+                        expectedSize = 4096L,
+                        fileName = "r9.flac",
+                        cacheLimitBytes = 32L * 1024 * 1024
+                    )
+                    val reg2 = reg1.copy(token = "close-tok-2")
+                    srv.registerInProcessSource(reg1, cm)
+                    srv.registerInProcessSource(reg2, cm)
+                    val l1 = requireNotNull(srv.acquireInProcessLease("acctR9", "close-tok-1"))
+                    val l2 = requireNotNull(srv.acquireInProcessLease("acctR9", "close-tok-2"))
+                    val s1 = l1.bindAndAttachSession(0L)
+                    val s2 = l2.bindAndAttachSession(0L)
+                    s1.ensureMetadataProbed()
+
+                    val errRef = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+                    val readerThread = Thread {
+                        try {
+                            val b = ByteArray(1024)
+                            s1.readThroughSessionBlocking(
+                                offset = 1L,
+                                dest = b,
+                                destOffset = 0,
+                                maxLength = b.size,
+                                isLeaseRevoked = { l1.isClosedOrRevoked },
+                                registerCancelHook = { cb -> l1.registerRevokeHook(cb) }
+                            )
+                        } catch (t: Throwable) {
+                            errRef.set(t)
+                        }
+                    }.apply { isDaemon = true; start() }
+
+                    assertTrue(readEntered.await(5L, java.util.concurrent.TimeUnit.SECONDS))
+                    l1.close()
+                    readerThread.join(3_000L)
+                    assertFalse("Closing lease 1 MUST wake its blocked reader immediately", readerThread.isAlive)
+                    assertNotNull("Closed lease 1 MUST fail with InterruptedIOException", errRef.get())
+                    assertFalse("Shared session MUST remain alive for lease 2", s2.isSessionRevoked)
+                    holdGate.complete(Unit)
+                    val b2 = ByteArray(64)
+                    val n2 = s2.readThroughSessionBlocking(
+                        offset = 1L,
+                        dest = b2,
+                        destOffset = 0,
+                        maxLength = b2.size,
+                        isLeaseRevoked = { l2.isClosedOrRevoked },
+                        registerCancelHook = { cb -> l2.registerRevokeHook(cb) }
+                    )
+                    assertTrue(n2 > 0)
+                    assertEquals(0x42.toByte(), b2[0])
+                    l2.close()
+                }
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

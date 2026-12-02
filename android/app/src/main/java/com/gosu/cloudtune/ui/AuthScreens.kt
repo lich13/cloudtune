@@ -193,6 +193,10 @@ internal fun LoginStageScreen(runtime: CloudTuneAppRuntime) {
                     }
                 }
             }
+
+            item(key = "login-about-footer", contentType = "about_footer") {
+                LoginAboutFooter(runtime)
+            }
         }
     }
 }

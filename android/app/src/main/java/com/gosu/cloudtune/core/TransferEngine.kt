@@ -639,7 +639,9 @@ class TransferEngine(
     fun cancelAll(accountId: String) {
         val targetHash = Cloud189Protocol.accountBucketHash(accountId)
         pendingExports.removeIf { it.accountHash == targetHash }
-        for ((id, m) in manifests.entries.toList()) {
+        val manifestIter = manifests.entries.iterator()
+        while (manifestIter.hasNext()) {
+            val (id, m) = manifestIter.next()
             if (m.accountHash == targetHash) {
                 jobs.remove(id)?.cancel()
                 speedCounters.remove(id)
@@ -666,7 +668,9 @@ class TransferEngine(
             statuses.remove(entry.statusId)
             statusAccountHashes.remove(entry.statusId)
         }
-        for ((id, ownerHash) in statusAccountHashes.entries.toList()) {
+        val hashIter = statusAccountHashes.entries.iterator()
+        while (hashIter.hasNext()) {
+            val (id, ownerHash) = hashIter.next()
             if (ownerHash == targetHash) {
                 jobs.remove(id)?.cancel()
                 speedCounters.remove(id)

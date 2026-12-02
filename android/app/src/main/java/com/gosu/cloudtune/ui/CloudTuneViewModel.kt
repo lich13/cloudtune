@@ -533,8 +533,12 @@ class CloudTuneAppRuntime(
     private var hasConfirmedStablePlaybackInGen: Boolean = false
     private var failedControllerDispatchGeneration: Int = -1
     private var activePlaybackJob: Job? = null
+    @Volatile internal var lastPlaybackJob: Job? = null
+        private set
     private var retryRecoveryJob: Job? = null
     private var activeInAppVideoJob: Job? = null
+    @Volatile internal var lastInAppVideoJob: Job? = null
+        private set
     private var scheduledPrefetchJob: Job? = null
     private var activePrefetchJob: Job? = null
     private var sidecarJob: Job? = null
@@ -590,7 +594,9 @@ class CloudTuneAppRuntime(
     @Volatile private var lastRawErrorOrigin: PlaybackEventOrigin? = null
     @Volatile private var lastRawEndedOrigin: PlaybackEventOrigin? = null
     @Volatile private var inAppVideoGeneration: Int = 0
+    @Volatile private var inAppVideoBusyLabel: String? = null
     @Volatile private var externalVideoGeneration: Int = 0
+    @Volatile private var externalVideoBusyLabel: String? = null
     @Volatile private var cloudBrowserGeneration: Int = 0
     @Volatile private var videoBrowserGeneration: Int = 0
     @Volatile private var cloudBrowserIdleGeneration: Int = 0
@@ -1965,7 +1971,14 @@ class CloudTuneAppRuntime(
             }
         }
         inAppVideoGeneration += 1
+        activeInAppVideoJob?.cancel()
+        activeInAppVideoJob = null
+        lastInAppVideoJob = null
+        clearInAppVideoBusyLabelIfOwned()
         externalVideoGeneration += 1
+        lastExternalVideoJob?.cancel()
+        lastExternalVideoJob = null
+        clearExternalVideoBusyLabelIfOwned()
         cloudBrowserGeneration += 1
         videoBrowserGeneration += 1
         cloudBrowserIdleGeneration = cloudBrowserGeneration
@@ -2078,10 +2091,12 @@ class CloudTuneAppRuntime(
         hasConfirmedStablePlaybackInGen = false
         activePlaybackJob?.cancel()
         activePlaybackJob = null
+        lastPlaybackJob = null
         retryRecoveryJob?.cancel()
         retryRecoveryJob = null
         activeInAppVideoJob?.cancel()
         activeInAppVideoJob = null
+        lastInAppVideoJob = null
         scheduledPrefetchJob?.cancel()
         scheduledPrefetchJob = null
         activePrefetchJob?.cancel()
@@ -2095,7 +2110,9 @@ class CloudTuneAppRuntime(
         userPlaySessionId += 1L
         epochRecoveryResetsForSession = 0
         inAppVideoGeneration += 1
+        clearInAppVideoBusyLabelIfOwned()
         externalVideoGeneration += 1
+        clearExternalVideoBusyLabelIfOwned()
         cloudBrowserGeneration += 1
         videoBrowserGeneration += 1
         cloudBrowserIdleGeneration = cloudBrowserGeneration
@@ -2908,6 +2925,9 @@ class CloudTuneAppRuntime(
                     streamServer?.releaseSharedSessionIfUnreferenced(accountHash, track.id, inheritedSharedSession)
                 }
             }
+        }
+        if (gen == playbackGeneration) {
+            lastPlaybackJob = launchedJob
         }
         if (!launchedJob.isCompleted) {
             selfPlaybackJob = launchedJob
@@ -4299,6 +4319,7 @@ class CloudTuneAppRuntime(
                 stablePlaybackConfirmJob = null
                 activePlaybackJob?.cancel()
                 activePlaybackJob = null
+                lastPlaybackJob = null
                 loadingTrackId = null
                 isBuffering = false
                 recoveryState = PlaybackRecoveryState.IDLE
@@ -4306,7 +4327,7 @@ class CloudTuneAppRuntime(
                 persistActiveResumptionPosition(force = true)
             } else {
                 userPausedOrInterrupted = false
-                if (activeVideoUrl != null || videoPlayer != null) {
+                if (activeVideoUrl != null || videoPlayer != null || activeInAppVideoJob != null) {
                     closeVideoPlayer()
                 }
                 isPlaying = true
@@ -4337,6 +4358,7 @@ class CloudTuneAppRuntime(
             stablePlaybackConfirmJob = null
             activePlaybackJob?.cancel()
             activePlaybackJob = null
+            lastPlaybackJob = null
             loadingTrackId = null
             val posBeforePause = controller
                 .takeIf { isPlayerReadyForResumptionSnapshot(it) }
@@ -4349,7 +4371,7 @@ class CloudTuneAppRuntime(
             updateResumePersistenceTicker()
         } else {
             userPausedOrInterrupted = false
-            if (activeVideoUrl != null || videoPlayer != null) {
+            if (activeVideoUrl != null || videoPlayer != null || activeInAppVideoJob != null) {
                 closeVideoPlayer()
             }
             if (!controllerMatchesCurrent) {
@@ -4436,10 +4458,12 @@ class CloudTuneAppRuntime(
         val hadIncompleteAudioPrep = activePlaybackJob != null || retryRecoveryJob != null || loadingTrackId != null
         activePlaybackJob?.cancel()
         activePlaybackJob = null
+        lastPlaybackJob = null
         retryRecoveryJob?.cancel()
         retryRecoveryJob = null
         activeInAppVideoJob?.cancel()
         activeInAppVideoJob = null
+        lastInAppVideoJob = null
         if (hadIncompleteAudioPrep) {
             playbackGeneration += 1
             loadingTrackId = null
@@ -4448,7 +4472,9 @@ class CloudTuneAppRuntime(
             pendingMediaItemPlayWhenReady = false
         }
         inAppVideoGeneration += 1
+        clearInAppVideoBusyLabelIfOwned()
         externalVideoGeneration += 1
+        clearExternalVideoBusyLabelIfOwned()
         sidecarJob?.cancel()
         sidecarJob = null
         lastExternalVideoJob?.cancel()
@@ -4479,7 +4505,11 @@ class CloudTuneAppRuntime(
 
         var selfVideoJob: Job? = null
         val videoJob = scope.launch {
+            if (!isActive || vidGen != inAppVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount) {
+                return@launch
+            }
             val assignedBusy = "准备视频播放 ${video.name}..."
+            inAppVideoBusyLabel = assignedBusy
             busyLabel = assignedBusy
             try {
                 val cm = cacheManager
@@ -4532,16 +4562,25 @@ class CloudTuneAppRuntime(
                 throw ce
             } catch (e: Exception) {
                 if (vidGen == inAppVideoGeneration && isAuthenticated && activeAccountKey == expectedAccount) {
-                    setStatus(e.message, StatusKind.ERROR)
+                    val detail = e.message?.takeIf { it.isNotBlank() } ?: CloudTuneDiagLog.classifyThrowableReason(e)
+                    setStatus(detail, StatusKind.ERROR)
                 }
             } finally {
                 if (selfVideoJob != null && activeInAppVideoJob === selfVideoJob) {
                     activeInAppVideoJob = null
                 }
-                if (busyLabel == assignedBusy) {
-                    busyLabel = null
+                if (vidGen == inAppVideoGeneration) {
+                    if (inAppVideoBusyLabel == assignedBusy) {
+                        inAppVideoBusyLabel = null
+                    }
+                    if (busyLabel == assignedBusy) {
+                        busyLabel = null
+                    }
                 }
             }
+        }
+        if (vidGen == inAppVideoGeneration) {
+            lastInAppVideoJob = videoJob
         }
         if (!videoJob.isCompleted) {
             selfVideoJob = videoJob
@@ -4647,10 +4686,28 @@ class CloudTuneAppRuntime(
         isVideoPlaying = true
     }
 
+    private fun clearInAppVideoBusyLabelIfOwned() {
+        val priorBusy = inAppVideoBusyLabel
+        inAppVideoBusyLabel = null
+        if (priorBusy != null && busyLabel == priorBusy) {
+            busyLabel = null
+        }
+    }
+
+    private fun clearExternalVideoBusyLabelIfOwned() {
+        val priorBusy = externalVideoBusyLabel
+        externalVideoBusyLabel = null
+        if (priorBusy != null && busyLabel == priorBusy) {
+            busyLabel = null
+        }
+    }
+
     fun closeVideoPlayer() {
         inAppVideoGeneration += 1
         activeInAppVideoJob?.cancel()
         activeInAppVideoJob = null
+        lastInAppVideoJob = null
+        clearInAppVideoBusyLabelIfOwned()
         isVideoPlaying = false
         videoWidth = 0
         videoHeight = 0
@@ -4688,13 +4745,20 @@ class CloudTuneAppRuntime(
     fun openVideoExternally(context: Context, video: TrackSummary) {
         if (!isAuthenticated) return
         externalVideoGeneration += 1
+        clearExternalVideoBusyLabelIfOwned()
         val extGen = externalVideoGeneration
         val expectedAccount = activeAccountKey
         val appContextRef = context.applicationContext ?: context
         lastExternalVideoJob?.cancel()
         lastExternalVideoJob = scope.launch {
+            if (!isActive || extGen != externalVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount) {
+                return@launch
+            }
             val assignedBusy = "准备外部播放《${video.name}》..."
+            externalVideoBusyLabel = assignedBusy
             busyLabel = assignedBusy
+            var uncommittedToken: String? = null
+            var uncommittedServer: LocalStreamServer? = null
             try {
                 val capturedCm = cacheManager
                 val cached = withContext(ioDispatcher) {
@@ -4714,7 +4778,6 @@ class CloudTuneAppRuntime(
                 val cm = cacheManager
                 val acct = activeAccountKey
                 val server = streamServer
-                var registeredToken: String? = null
                 val loopbackUrl: String? = if (server != null && cm != null && acct != null && acct == expectedAccount) {
                     val dest = withContext(ioDispatcher) { cm.cacheFile(video.id, video.name) }
                     if (!isActive || extGen != externalVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount || cacheManager !== cm) {
@@ -4730,16 +4793,20 @@ class CloudTuneAppRuntime(
                         cacheLimitBytes = committedSettings.cacheLimitBytes,
                         cacheThreads = committedSettings.cacheThreads
                     )
-                    registeredToken = reg.token
-                    server.registerSource(reg, cacheManager = cm)
+                    uncommittedToken = reg.token
+                    uncommittedServer = server
+                    withContext(ioDispatcher) {
+                        server.registerSource(reg, cacheManager = cm)
+                    }
                 } else null
-                if (!isActive || extGen != externalVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount) {
-                    registeredToken?.let { server?.revokeSource(it) }
+                if (!isActive || extGen != externalVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount || streamServer !== server) {
                     return@launch
                 }
                 val priorExternalToken = activeExternalVideoSourceToken
-                activeExternalVideoSourceToken = registeredToken
-                if (priorExternalToken != null && priorExternalToken != registeredToken) {
+                val committedToken = uncommittedToken
+                activeExternalVideoSourceToken = committedToken
+                uncommittedToken = null
+                if (priorExternalToken != null && priorExternalToken != committedToken) {
                     server?.revokeSource(priorExternalToken)
                 }
                 pendingExternalVideoAction = PendingExternalVideoAction(video, loopbackUrl)
@@ -4747,11 +4814,21 @@ class CloudTuneAppRuntime(
                 throw ce
             } catch (e: Exception) {
                 if (extGen == externalVideoGeneration && isAuthenticated && activeAccountKey == expectedAccount) {
-                    setStatus("准备外部播放失败：${e.message}", StatusKind.ERROR)
+                    val detail = e.message?.takeIf { it.isNotBlank() } ?: CloudTuneDiagLog.classifyThrowableReason(e)
+                    setStatus("准备外部播放失败：$detail", StatusKind.ERROR)
                 }
             } finally {
-                if (busyLabel == assignedBusy) {
-                    busyLabel = null
+                uncommittedToken?.let { token ->
+                    uncommittedToken = null
+                    uncommittedServer?.revokeSource(token)
+                }
+                if (extGen == externalVideoGeneration) {
+                    if (externalVideoBusyLabel == assignedBusy) {
+                        externalVideoBusyLabel = null
+                    }
+                    if (busyLabel == assignedBusy) {
+                        busyLabel = null
+                    }
                 }
             }
         }
@@ -4762,12 +4839,17 @@ class CloudTuneAppRuntime(
         val cm = cacheManager ?: return
         val acct = activeAccountKey ?: return
         externalVideoGeneration += 1
+        clearExternalVideoBusyLabelIfOwned()
         val extGen = externalVideoGeneration
         pendingExternalVideoAction = null
         val appContextRef = context.applicationContext ?: context
         lastExternalVideoJob?.cancel()
         lastExternalVideoJob = scope.launch {
+            if (!isActive || extGen != externalVideoGeneration || !isAuthenticated || activeAccountKey != acct || cacheManager !== cm) {
+                return@launch
+            }
             val assignedBusy = "正在缓存视频《${video.name}》..."
+            externalVideoBusyLabel = assignedBusy
             busyLabel = assignedBusy
             try {
                 if (video.sizeBytes > 0L) {
@@ -4818,11 +4900,17 @@ class CloudTuneAppRuntime(
                 throw ce
             } catch (e: Exception) {
                 if (extGen == externalVideoGeneration && isAuthenticated && activeAccountKey == acct) {
-                    setStatus("缓存视频失败：${e.message}", StatusKind.ERROR)
+                    val detail = e.message?.takeIf { it.isNotBlank() } ?: CloudTuneDiagLog.classifyThrowableReason(e)
+                    setStatus("缓存视频失败：$detail", StatusKind.ERROR)
                 }
             } finally {
-                if (busyLabel == assignedBusy) {
-                    busyLabel = null
+                if (extGen == externalVideoGeneration) {
+                    if (externalVideoBusyLabel == assignedBusy) {
+                        externalVideoBusyLabel = null
+                    }
+                    if (busyLabel == assignedBusy) {
+                        busyLabel = null
+                    }
                 }
             }
         }
@@ -5527,6 +5615,10 @@ class CloudTuneAppRuntime(
                     isPermanentIoError = true
                     controlledReason = "CLEARTEXT"
                 }
+                is android.os.NetworkOnMainThreadException -> {
+                    isPermanentIoError = true
+                    controlledReason = "NETWORK_ON_MAIN"
+                }
                 is UnknownServiceException -> {
                     isPermanentIoError = true
                     if (controlledReason == null) controlledReason = "CLEARTEXT_OR_SERVICE"
@@ -5736,7 +5828,7 @@ class CloudTuneAppRuntime(
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 if (!isCurrentPlaybackMediaItem(controller.currentMediaItem)) return
-                if (playing && (activeVideoUrl != null || videoPlayer != null)) {
+                if (playing && (activeVideoUrl != null || videoPlayer != null || activeInAppVideoJob != null)) {
                     closeVideoPlayer()
                 }
                 isPlaying = playing

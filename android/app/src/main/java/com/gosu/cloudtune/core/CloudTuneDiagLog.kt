@@ -3,6 +3,7 @@ package com.gosu.cloudtune.core
 import android.media.MediaCodec
 import android.media.MediaDrmException
 import android.os.DeadObjectException
+import android.os.NetworkOnMainThreadException
 import android.os.RemoteException
 import android.os.TransactionTooLargeException
 import android.system.ErrnoException
@@ -288,7 +289,8 @@ object CloudTuneDiagLog {
         "android.database.SQLException" to "SQLException",
         "android.app.ForegroundServiceStartNotAllowedException" to "ForegroundServiceStartNotAllowedException",
         "android.app.BackgroundServiceStartNotAllowedException" to "BackgroundServiceStartNotAllowedException",
-        "android.media.MediaCodec\$CryptoException" to "MediaCodecCryptoException"
+        "android.media.MediaCodec\$CryptoException" to "MediaCodecCryptoException",
+        "android.os.NetworkOnMainThreadException" to "NetworkOnMainThreadException"
     )
     private val ALLOWED_EXC_TOKENS: Set<String> = buildSet {
         addAll(STDLIB_EXCEPTION_MAP.values)
@@ -367,6 +369,7 @@ object CloudTuneDiagLog {
         "JSON_PARSE",
         "CRYPTO_ERROR",
         "BINDER_IPC",
+        "NETWORK_ON_MAIN",
         "ENOSPC",
         "ERRNO_OTHER",
         "DECODER_INIT",
@@ -746,6 +749,7 @@ object CloudTuneDiagLog {
             is DeadObjectException -> "DeadObjectException"
             is TransactionTooLargeException -> "TransactionTooLargeException"
             is RemoteException -> "RemoteException"
+            is NetworkOnMainThreadException -> "NetworkOnMainThreadException"
             is MediaCodec.CodecException -> "MediaCodecException"
             is MediaDrmException -> "MediaDrmException"
             else -> {
@@ -855,6 +859,7 @@ object CloudTuneDiagLog {
                 is JSONException -> return "JSON_PARSE"
                 is GeneralSecurityException -> return "CRYPTO_ERROR"
                 is RemoteException -> return "BINDER_IPC"
+                is NetworkOnMainThreadException -> return "NETWORK_ON_MAIN"
                 is IllegalArgumentException -> return "ILLEGAL_ARG"
                 is IllegalStateException -> return "ILLEGAL_STATE"
                 is SecurityException -> return "SECURITY_ERROR"

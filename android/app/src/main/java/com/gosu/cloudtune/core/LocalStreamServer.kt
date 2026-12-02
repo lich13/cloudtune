@@ -615,6 +615,7 @@ class LocalStreamServer(
     )
 
     @Volatile private var lazyServerSocket: ServerSocket? = null
+    @Volatile internal var onLoopbackServerBoundForTest: ((Thread) -> Unit)? = null
     val port: Int
         get() = ensureLoopbackServerStarted()
     internal val isLoopbackServerRunning: Boolean
@@ -654,6 +655,7 @@ class LocalStreamServer(
             lazyServerSocket = created
             created
         }
+        onLoopbackServerBoundForTest?.invoke(Thread.currentThread())
         scope.launch {
             while (isActive && !socketToServe.isClosed) {
                 val client = try {

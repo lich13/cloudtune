@@ -534,6 +534,7 @@ class TransferAndRuntimeLifecycleTest {
             runtime.handlePlaybackError(TrackSummary("t-src", "Network.flac", "CD 1", 1024L), "Source error", wasLoopback = false)
             assertFalse("Source error must not claim codec unsupported: ${runtime.statusMessage}", runtime.statusMessage?.contains("不受系统解码器支持") == true)
             runtime.openVideoInApp(TrackSummary("v-1", "Clip.mp4", "CD 1", 2048L))
+            runtime.lastInAppVideoJob?.join()
 
             // 4) Multi-ViewModel attach/detach ref-counting + ViewModel.onCleared() survival
             val secondaryVm = CloudTuneViewModel(runtime = runtime)
@@ -544,6 +545,7 @@ class TransferAndRuntimeLifecycleTest {
             runtime.tracks = listOf(q1, q2)
             runtime.shuffle = false
             runtime.playTrack(q1)
+            runtime.lastPlaybackJob?.join()
             awaitUntil { runtime.currentTrackId == "q1" }
 
             primaryVm.onCleared()
@@ -554,7 +556,8 @@ class TransferAndRuntimeLifecycleTest {
             assertEquals(404, probeAfterClear.responseCode)
 
             PlaybackSessionBridge.onSkipNext?.invoke()
-            awaitUntil { runtime.currentTrackId == "q2" }
+            runtime.lastPlaybackJob?.join()
+            awaitUntil { runtime.currentTrackId == "q2" && runtime.lastPreparedPlaybackUrl?.startsWith("cloudtune://stream/") == true }
             assertEquals("q2", runtime.currentTrackId)
             assertTrue(
                 "Expected in-process cloudtune stream URI, got ${runtime.lastPreparedPlaybackUrl}",
@@ -649,6 +652,7 @@ class TransferAndRuntimeLifecycleTest {
             val jazzTrack = runtime.cloudBrowser.payload!!.audioFiles.first()
             runtime.updatePlaybackMode(PlaybackMode.STREAM_CACHE)
             runtime.playTrack(jazzTrack)
+            runtime.lastPlaybackJob?.join()
             awaitUntil { runtime.currentTrackId == "cloud-jazz" }
             assertEquals("cloud-jazz", runtime.currentTrack?.id)
             assertNull("Account email must never be used as artist fallback", runtime.nowPlayingArtist)
@@ -665,6 +669,7 @@ class TransferAndRuntimeLifecycleTest {
             runtime.shuffle = false
             runtime.loopMode = LoopMode.OFF
             runtime.playTrack(s2)
+            runtime.lastPlaybackJob?.join()
             awaitUntil { runtime.currentTrackId == "s2" }
             assertFalse("End of queue with LoopMode.OFF must disable skip next", PlaybackSessionBridge.canSkipNext)
             assertTrue("Second item must allow skip previous", PlaybackSessionBridge.canSkipPrevious)
@@ -883,6 +888,7 @@ class TransferAndRuntimeLifecycleTest {
             val songB = TrackSummary("wt-b", "CurrentSongB.flac", "AlbumB", 1024L)
             rt.updatePlaybackMode(PlaybackMode.STREAM_CACHE)
             rt.playTrack(songA)
+            rt.lastPlaybackJob?.join()
             awaitUntil { rt.currentTrackId == "wt-a" }
             rt.cacheUsageBytes = 999_999L
             val missingOrRawFile = File(tempRoot, "wt-a.flac")
@@ -895,6 +901,7 @@ class TransferAndRuntimeLifecycleTest {
             assertEquals("SongA.flac", rt.nowPlayingTitle)
 
             rt.playTrack(songB)
+            rt.lastPlaybackJob?.join()
             awaitUntil { rt.currentTrackId == "wt-b" }
             rt.handleWriteThroughCompleted(
                 accountHash = Cloud189Protocol.accountBucketHash(acctKey),
@@ -918,11 +925,13 @@ class TransferAndRuntimeLifecycleTest {
             assertEquals(listOf("q-cloud", "manual-2"), rt.upNextQueue.map { it.id })
 
             rt.togglePlayback()
+            rt.lastPlaybackJob?.join()
             awaitUntil { rt.currentTrackId == "q-cloud" }
             assertEquals("q-cloud", rt.currentTrack?.id)
             assertEquals(listOf("manual-2"), rt.upNextQueue.map { it.id })
 
             rt.playFromUpcomingQueue(manual2)
+            rt.lastPlaybackJob?.join()
             awaitUntil { rt.currentTrackId == "manual-2" }
             assertEquals("manual-2", rt.currentTrack?.id)
             assertTrue(rt.upNextQueue.isEmpty())

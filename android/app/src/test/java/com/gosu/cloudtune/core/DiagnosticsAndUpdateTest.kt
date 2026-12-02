@@ -621,6 +621,48 @@ class DiagnosticsAndUpdateTest {
         )
         assertEquals("TIMEOUT", CloudTuneDiagLog.classifyThrowableReason(dsTimeout))
 
+        // 9) Regression: NetworkOnMainThreadException classification, allowlist sanitization, and terminal non-retryable policy
+        val nomtDirect = android.os.NetworkOnMainThreadException()
+        val nomtSub = object : android.os.NetworkOnMainThreadException() {}
+        val nomtWrappedIo = IOException("main thread io", nomtDirect)
+        val nomtWrappedExoUnexpected = androidx.media3.exoplayer.ExoPlaybackException.createForUnexpected(
+            nomtDirect,
+            androidx.media3.common.PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK
+        )
+        val nomtWrappedExoSource = androidx.media3.exoplayer.ExoPlaybackException.createForSource(
+            nomtWrappedIo,
+            androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+        )
+        assertEquals("NetworkOnMainThreadException", CloudTuneDiagLog.describeExceptionChain(nomtDirect))
+        assertEquals("NetworkOnMainThreadException", CloudTuneDiagLog.describeExceptionChain(nomtSub))
+        assertEquals("IOException>NetworkOnMainThreadException", CloudTuneDiagLog.describeExceptionChain(nomtWrappedIo))
+        assertEquals("ExoPlaybackException>NetworkOnMainThreadException", CloudTuneDiagLog.describeExceptionChain(nomtWrappedExoUnexpected))
+        assertEquals("ExoPlaybackException>IOException>NetworkOnMainThreadException", CloudTuneDiagLog.describeExceptionChain(nomtWrappedExoSource))
+        assertEquals("NETWORK_ON_MAIN", CloudTuneDiagLog.classifyThrowableReason(nomtDirect))
+        assertEquals("NETWORK_ON_MAIN", CloudTuneDiagLog.classifyThrowableReason(nomtSub))
+        assertEquals("NETWORK_ON_MAIN", CloudTuneDiagLog.classifyThrowableReason(nomtWrappedIo))
+        assertEquals("NETWORK_ON_MAIN", CloudTuneDiagLog.classifyThrowableReason(nomtWrappedExoUnexpected))
+        assertEquals("NETWORK_ON_MAIN", CloudTuneDiagLog.classifyThrowableReason(nomtWrappedExoSource))
+
+        val nomtLogged = CloudTuneDiagLog.record(
+            level = CloudTuneDiagLog.Level.WARN,
+            stage = "api",
+            op = "http_send",
+            urlForHost = Cloud189Constants.API_URL,
+            reasonCode = CloudTuneDiagLog.classifyThrowableReason(nomtDirect),
+            exc = CloudTuneDiagLog.describeExceptionChain(nomtDirect),
+            durMs = 1L
+        )
+        assertEquals("NETWORK_ON_MAIN", nomtLogged.reasonCode)
+        assertEquals("NetworkOnMainThreadException", nomtLogged.exc)
+
+        assertTrue(RecoveryRetryPolicy.isTerminalNonRetryableError(nomtDirect))
+        assertTrue(RecoveryRetryPolicy.isTerminalNonRetryableError(nomtSub))
+        assertTrue(RecoveryRetryPolicy.isTerminalNonRetryableError(nomtWrappedIo))
+        assertTrue(RecoveryRetryPolicy.isTerminalNonRetryableError(nomtWrappedExoUnexpected))
+        assertTrue(RecoveryRetryPolicy.isTerminalNonRetryableError(nomtWrappedExoSource))
+        assertTrue(RecoveryRetryPolicy.isTerminalNonRetryableError(CloudTuneException("main", reasonCode = "NETWORK_ON_MAIN")))
+
         CloudTuneDiagLog.clear()
     }
 }

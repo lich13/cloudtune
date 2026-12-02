@@ -690,7 +690,8 @@ object RecoveryRetryPolicy {
         "INVALID_MEDIA_URL",
         "INVALID_HEADER",
         "REDIRECT_BLOCKED",
-        "SERVER_CLOSED"
+        "SERVER_CLOSED",
+        "NETWORK_ON_MAIN"
     )
 
     fun shouldTriggerUrlRefresh(statusCode: Int): Boolean =
@@ -710,6 +711,7 @@ object RecoveryRetryPolicy {
                 val code = cur.httpStatusCode
                 if (code != null && code in NON_RETRYABLE_TERMINAL_HTTP_STATUS_CODES) return true
             }
+            if (cur is android.os.NetworkOnMainThreadException) return true
             if (cur is java.net.UnknownServiceException) return true
             if (cur is java.io.FileNotFoundException) return true
             if (cur is IllegalArgumentException) return true

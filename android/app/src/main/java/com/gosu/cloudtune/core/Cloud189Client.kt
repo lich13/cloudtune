@@ -9,10 +9,12 @@ import java.util.Collections
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.math.roundToLong
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +22,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -425,45 +428,65 @@ class Cloud189Client(
         }
     }
     private val inFlightLinkResolutions = HashMap<ResolvedLinkKey, InFlightLinkResolution>()
+    @Volatile internal var onBeforeSingleFlightAttachJobForTest: (() -> Unit)? = null
+    @Volatile internal var onBeforeSingleFlightStartForTest: (() -> Unit)? = null
+    @Volatile internal var singleFlightDispatcherForTest: CoroutineDispatcher? = null
+    internal fun cancelSingleFlightChildrenForTest() {
+        singleFlightScope.coroutineContext.cancelChildren()
+    }
+    internal fun inFlightLinkResolutionCountForTest(): Int = synchronized(sessionLock) { inFlightLinkResolutions.size }
 
     val isAuthenticated: Boolean get() = activeSession != null
     val accountName: String? get() = activeSession?.loginName ?: persistedCredential?.accountName
 
-    private fun clearResolvedLinkStateLocked() {
-        for (entry in inFlightLinkResolutions.values) {
-            entry.job?.cancel()
-            entry.deferred.cancel()
-        }
+    private fun clearResolvedLinkStateLocked(): List<InFlightLinkResolution> {
+        val toCancel = inFlightLinkResolutions.values.toList()
         inFlightLinkResolutions.clear()
         resolvedLinks.clear()
+        return toCancel
+    }
+
+    private fun cancelResolvedLinkEntries(entries: List<InFlightLinkResolution>) {
+        for (entry in entries) {
+            entry.deferred.cancel()
+            entry.job?.cancel()
+        }
     }
 
     fun clearSessionImmediate(expectedEpoch: Int? = null) {
+        val linksToCancel: List<InFlightLinkResolution>
+        val renewalToCancel: InFlightRenewal?
         synchronized(sessionLock) {
             if (expectedEpoch != null && expectedEpoch != sessionEpoch) {
                 return
             }
             sessionEpoch += 1
             authCycleId += 1L
-            clearResolvedLinkStateLocked()
-            inFlightRenewal?.deferred?.cancel()
+            linksToCancel = clearResolvedLinkStateLocked()
+            renewalToCancel = inFlightRenewal
             inFlightRenewal = null
             activeSession = null
             persistedCredential = null
             pendingQr = null
             transport.clearCookies()
         }
+        cancelResolvedLinkEntries(linksToCancel)
+        renewalToCancel?.deferred?.cancel()
     }
 
     fun invalidateInFlightAuth() {
+        val linksToCancel: List<InFlightLinkResolution>
+        val renewalToCancel: InFlightRenewal?
         synchronized(sessionLock) {
             sessionEpoch += 1
             authCycleId += 1L
-            clearResolvedLinkStateLocked()
-            inFlightRenewal?.deferred?.cancel()
+            linksToCancel = clearResolvedLinkStateLocked()
+            renewalToCancel = inFlightRenewal
             inFlightRenewal = null
             pendingQr = null
         }
+        cancelResolvedLinkEntries(linksToCancel)
+        renewalToCancel?.deferred?.cancel()
     }
 
     fun importWebCookies(domainUrl: String, cookieHeader: String?) {
@@ -999,8 +1022,31 @@ class Cloud189Client(
         }
     }
 
+    private fun detachSingleFlightWaiter(
+        key: ResolvedLinkKey,
+        entry: InFlightLinkResolution,
+        waiterId: UUID
+    ) {
+        var jobToCancel: Job? = null
+        var cancelDeferred = false
+        synchronized(sessionLock) {
+            if (entry.waiterIds.remove(waiterId) && entry.waiterIds.isEmpty()) {
+                if (inFlightLinkResolutions[key] === entry) {
+                    inFlightLinkResolutions.remove(key)
+                }
+                jobToCancel = entry.job
+                cancelDeferred = true
+            }
+        }
+        if (cancelDeferred) {
+            entry.deferred.cancel()
+        }
+        jobToCancel?.cancel()
+    }
+
     private suspend fun fetchDownloadUrlSingleFlight(key: ResolvedLinkKey): String {
-        currentCoroutineContext().ensureActive()
+        val callerContext = currentCoroutineContext()
+        callerContext.ensureActive()
         val waiterId = UUID.randomUUID()
         val entry: InFlightLinkResolution
         val shouldLaunch: Boolean
@@ -1022,99 +1068,187 @@ class Cloud189Client(
             }
         }
 
-        if (shouldLaunch) {
-            val launchedJob = singleFlightScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                val resolveStartNs = System.nanoTime()
-                try {
-                    // Callers (CloudTuneViewModel / MediaCacheSession / TransferEngine) manage unified recovery deadlines;
-                    // avoid layered retry multiplication on getFileDownloadUrl.action.
-                    val json = signedGetJson(
-                        path = "/getFileDownloadUrl.action",
-                        query = listOf("fileId" to key.fileId, "dt" to "3", "flag" to "1"),
-                        maxTransientRetries = 0
-                    )
-                    val raw = Cloud189Protocol.optNonBlank(json, "fileDownloadUrl")
-                        ?: throw CloudTuneException("没有获取到文件下载地址", reasonCode = "EMPTY_DOWNLOAD_URL")
-                    val normalized = Cloud189Protocol.normalizeMediaStreamUrl(raw)
-                    if (normalized.toHttpUrlOrNull() == null) {
-                        throw CloudTuneException("获取到无效的文件下载地址", reasonCode = "INVALID_MEDIA_URL")
-                    }
-                    synchronized(sessionLock) {
-                        val isOwner = (inFlightLinkResolutions[key] === entry)
-                        if (isOwner) {
-                            inFlightLinkResolutions.remove(key)
-                        }
-                        if (authCycleId != key.authCycleId || activeSession == null) {
-                            throw CloudTuneException("登录会话已变更，请重试", reasonCode = "SESSION_CHANGED")
-                        }
-                        if (isOwner) {
-                            val now = nowEpochMillis()
-                            val expiry = Cloud189Protocol.parseLinkExpirationEpochMillis(normalized)
-                            if (expiry != null && expiry > now) {
-                                resolvedLinks[key] = ResolvedLinkEntry(
-                                    gatewayUrl = normalized,
-                                    edgeUrl = null,
-                                    effectiveExpiresAtMillis = expiry
-                                )
+        // Attach a child Job to observe immediate parent cancellation (Cancelling state) before await().
+        // Only detach when callerContext itself is no longer active (ignore callerJob.cancelChildren() on active caller).
+        val cancelObserver = callerContext[Job]?.let { Job(it) }
+        var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
+        var createdJob: Job? = null
+        var jobStarted = false
+        try {
+            cancelHandle = cancelObserver?.invokeOnCompletion { cause ->
+                if (cause != null && !callerContext.isActive) {
+                    detachSingleFlightWaiter(key, entry, waiterId)
+                }
+            }
+            if (shouldLaunch) {
+                val launchedJob = singleFlightScope.launch(
+                    context = singleFlightDispatcherForTest ?: EmptyCoroutineContext,
+                    start = CoroutineStart.LAZY
+                ) {
+                    val resolveStartNs = System.nanoTime()
+                    try {
+                        synchronized(sessionLock) {
+                            if (inFlightLinkResolutions[key] !== entry ||
+                                entry.waiterIds.isEmpty() ||
+                                authCycleId != key.authCycleId ||
+                                activeSession == null
+                            ) {
+                                throw CancellationException("登录会话已变更")
                             }
                         }
+                        // Callers (CloudTuneViewModel / MediaCacheSession / TransferEngine) manage unified recovery deadlines;
+                        // avoid layered retry multiplication on getFileDownloadUrl.action.
+                        val json = signedGetJson(
+                            path = "/getFileDownloadUrl.action",
+                            query = listOf("fileId" to key.fileId, "dt" to "3", "flag" to "1"),
+                            maxTransientRetries = 0
+                        )
+                        val raw = Cloud189Protocol.optNonBlank(json, "fileDownloadUrl")
+                            ?: throw CloudTuneException("没有获取到文件下载地址", reasonCode = "EMPTY_DOWNLOAD_URL")
+                        val normalized = Cloud189Protocol.normalizeMediaStreamUrl(raw)
+                        if (normalized.toHttpUrlOrNull() == null) {
+                            throw CloudTuneException("获取到无效的文件下载地址", reasonCode = "INVALID_MEDIA_URL")
+                        }
+                        synchronized(sessionLock) {
+                            val isOwner = (inFlightLinkResolutions[key] === entry)
+                            if (isOwner) {
+                                inFlightLinkResolutions.remove(key)
+                            }
+                            if (authCycleId != key.authCycleId || activeSession == null) {
+                                throw CloudTuneException("登录会话已变更，请重试", reasonCode = "SESSION_CHANGED")
+                            }
+                            if (isOwner) {
+                                val now = nowEpochMillis()
+                                val expiry = Cloud189Protocol.parseLinkExpirationEpochMillis(normalized)
+                                if (expiry != null && expiry > now) {
+                                    resolvedLinks[key] = ResolvedLinkEntry(
+                                        gatewayUrl = normalized,
+                                        edgeUrl = null,
+                                        effectiveExpiresAtMillis = expiry
+                                    )
+                                }
+                            }
+                        }
+                        entry.deferred.complete(normalized)
+                    } catch (t: Throwable) {
+                        synchronized(sessionLock) {
+                            if (inFlightLinkResolutions[key] === entry) {
+                                inFlightLinkResolutions.remove(key)
+                            }
+                        }
+                        if (t !is CancellationException) {
+                            val durMs = ((System.nanoTime() - resolveStartNs) / 1_000_000L).coerceAtLeast(0L)
+                            CloudTuneDiagLog.record(
+                                level = CloudTuneDiagLog.Level.WARN,
+                                stage = "api",
+                                op = "url_resolve",
+                                urlForHost = Cloud189Constants.API_URL,
+                                httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
+                                reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                                exc = CloudTuneDiagLog.describeExceptionChain(t),
+                                durMs = durMs
+                            )
+                        }
+                        entry.deferred.completeExceptionally(t)
                     }
-                    entry.deferred.complete(normalized)
-                } catch (t: Throwable) {
+                }
+                createdJob = launchedJob
+                launchedJob.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        synchronized(sessionLock) {
+                            if (inFlightLinkResolutions[key] === entry) {
+                                inFlightLinkResolutions.remove(key)
+                            }
+                        }
+                        if (!entry.deferred.isCompleted) {
+                            entry.deferred.completeExceptionally(cause)
+                        }
+                    }
+                }
+                onBeforeSingleFlightAttachJobForTest?.invoke()
+                val shouldStart: Boolean
+                synchronized(sessionLock) {
+                    entry.job = launchedJob
+                    if (!callerContext.isActive) {
+                        entry.waiterIds.remove(waiterId)
+                    }
+                    shouldStart = inFlightLinkResolutions[key] === entry &&
+                        authCycleId == key.authCycleId &&
+                        activeSession != null &&
+                        entry.waiterIds.isNotEmpty() &&
+                        entry.deferred.isActive
+                    if (!shouldStart && inFlightLinkResolutions[key] === entry) {
+                        inFlightLinkResolutions.remove(key)
+                    }
+                }
+                if (shouldStart) {
+                    onBeforeSingleFlightStartForTest?.invoke()
+                    val stillShouldStart: Boolean
                     synchronized(sessionLock) {
-                        if (inFlightLinkResolutions[key] === entry) {
+                        if (!callerContext.isActive) {
+                            entry.waiterIds.remove(waiterId)
+                        }
+                        stillShouldStart = inFlightLinkResolutions[key] === entry &&
+                            authCycleId == key.authCycleId &&
+                            activeSession != null &&
+                            entry.waiterIds.isNotEmpty() &&
+                            entry.deferred.isActive
+                        if (!stillShouldStart && inFlightLinkResolutions[key] === entry) {
                             inFlightLinkResolutions.remove(key)
                         }
                     }
-                    if (t !is CancellationException) {
-                        val durMs = ((System.nanoTime() - resolveStartNs) / 1_000_000L).coerceAtLeast(0L)
-                        CloudTuneDiagLog.record(
-                            level = CloudTuneDiagLog.Level.WARN,
-                            stage = "api",
-                            op = "url_resolve",
-                            urlForHost = Cloud189Constants.API_URL,
-                            httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
-                            reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
-                            exc = CloudTuneDiagLog.describeExceptionChain(t),
-                            durMs = durMs
-                        )
+                    if (stillShouldStart) {
+                        jobStarted = true
+                        if (!launchedJob.start()) {
+                            synchronized(sessionLock) {
+                                if (inFlightLinkResolutions[key] === entry) {
+                                    inFlightLinkResolutions.remove(key)
+                                }
+                            }
+                            if (!entry.deferred.isCompleted) {
+                                entry.deferred.cancel()
+                            }
+                        }
+                    } else {
+                        entry.deferred.cancel()
+                        launchedJob.cancel()
                     }
-                    entry.deferred.completeExceptionally(t)
+                } else {
+                    entry.deferred.cancel()
+                    launchedJob.cancel()
                 }
             }
-            var cancelImmediately = false
-            synchronized(sessionLock) {
-                entry.job = launchedJob
-                if (entry.waiterIds.isEmpty() && !entry.deferred.isCompleted) {
-                    cancelImmediately = true
-                }
-            }
-            if (cancelImmediately) {
-                launchedJob.cancel()
-            }
-        }
 
-        return try {
-            val resolved = entry.deferred.await()
-            synchronized(sessionLock) {
-                if (authCycleId != key.authCycleId || activeSession == null) {
-                    throw CloudTuneException("登录会话已变更，请重试", reasonCode = "SESSION_CHANGED")
+            return try {
+                val resolved = entry.deferred.await()
+                synchronized(sessionLock) {
+                    if (authCycleId != key.authCycleId || activeSession == null) {
+                        throw CloudTuneException("登录会话已变更，请重试", reasonCode = "SESSION_CHANGED")
+                    }
                 }
+                resolved
+            } catch (ce: CancellationException) {
+                detachSingleFlightWaiter(key, entry, waiterId)
+                callerContext.ensureActive()
+                throw CloudTuneException("登录会话已变更，请重试", isSessionExpired = true)
             }
-            resolved
-        } catch (ce: CancellationException) {
-            var jobToCancel: Job? = null
-            synchronized(sessionLock) {
-                if (entry.waiterIds.remove(waiterId) && entry.waiterIds.isEmpty()) {
+        } finally {
+            if (shouldLaunch && !jobStarted) {
+                val unstarted = createdJob
+                synchronized(sessionLock) {
                     if (inFlightLinkResolutions[key] === entry) {
                         inFlightLinkResolutions.remove(key)
                     }
-                    jobToCancel = entry.job
+                }
+                if (!entry.deferred.isCompleted) {
+                    entry.deferred.cancel()
+                }
+                if (unstarted != null && !unstarted.isCompleted) {
+                    unstarted.cancel()
                 }
             }
-            jobToCancel?.cancel()
-            currentCoroutineContext().ensureActive()
-            throw CloudTuneException("登录会话已变更，请重试", isSessionExpired = true)
+            cancelHandle?.dispose()
+            cancelObserver?.complete()
         }
     }
 
@@ -1665,7 +1799,10 @@ class Cloud189Client(
             } catch (err: Throwable) {
                 transientAttempt += 1
                 val remMs = deadlineMs - System.currentTimeMillis()
-                val waitMs = if (transientAttempt <= maxTransientRetries && err is java.io.IOException) {
+                val waitMs = if (transientAttempt <= maxTransientRetries &&
+                    err is java.io.IOException &&
+                    !RecoveryRetryPolicy.isTerminalNonRetryableError(err)
+                ) {
                     RecoveryRetryPolicy.backoffDelayMillis(
                         attempt = transientAttempt,
                         baseMs = 250L,

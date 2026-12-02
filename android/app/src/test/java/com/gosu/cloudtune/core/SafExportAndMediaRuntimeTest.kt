@@ -35,6 +35,7 @@ import androidx.lifecycle.Lifecycle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import com.gosu.cloudtune.MainActivity
@@ -619,6 +620,7 @@ class SafExportAndMediaRuntimeTest {
             val extJob = runtime.lastExternalVideoJob
             kotlinx.coroutines.withTimeout(15_000L) { videoEntered.await() }
             runtime.playTrack(com.gosu.cloudtune.core.TrackSummary("audio-bg", "AutoAdvance.flac", "Music", mediaBytes.size.toLong()))
+            runtime.lastPlaybackJob?.join()
             assertEquals("audio-bg", runtime.currentTrackId)
             videoRelease.complete(Unit)
             extJob?.join()
@@ -633,6 +635,7 @@ class SafExportAndMediaRuntimeTest {
             val dlExtJob = runtime.lastExternalVideoJob
             kotlinx.coroutines.withTimeout(15_000L) { videoEntered.await() }
             runtime.playTrack(com.gosu.cloudtune.core.TrackSummary("audio-bg-2", "AutoAdvance2.flac", "Music", mediaBytes.size.toLong()))
+            runtime.lastPlaybackJob?.join()
             assertEquals("audio-bg-2", runtime.currentTrackId)
             videoRelease.complete(Unit)
             dlExtJob?.join()
@@ -662,6 +665,7 @@ class SafExportAndMediaRuntimeTest {
             runtime.openVideoInApp(com.gosu.cloudtune.core.TrackSummary("vid-inapp", "InApp.mp4", "Videos", mediaBytes.size.toLong()))
             videoRelease.complete(Unit)
             extJob2?.join()
+            runtime.lastInAppVideoJob?.join()
             assertNull(runtime.pendingExternalVideoAction)
             assertEquals("vid-inapp", runtime.activeVideoTrack?.id)
             runtime.closeVideoPlayer()
@@ -799,6 +803,7 @@ class SafExportAndMediaRuntimeTest {
                 runtime.updatePlaybackMode(com.gosu.cloudtune.core.PlaybackMode.STREAM_CACHE)
                 val folderAudios = runtime.cloudBrowser.payload!!.audioFiles
                 runtime.playTrackFromCloudFolder(folderAudios[0], folderAudios)
+                runtime.lastPlaybackJob?.join()
                 assertEquals("c-a1", runtime.currentTrackId)
                 assertEquals(listOf("c-a2"), runtime.upNextQueue.map { it.id })
 
@@ -808,6 +813,7 @@ class SafExportAndMediaRuntimeTest {
                 runtime.shuffle = false
                 runtime.loopMode = com.gosu.cloudtune.core.LoopMode.OFF
                 runtime.playTrack(folderAudios[0])
+                runtime.lastPlaybackJob?.join()
                 assertEquals("c-a1", runtime.currentTrackId)
                 assertFalse(runtime.canSkipPrevious)
                 assertFalse(com.gosu.cloudtune.media.PlaybackSessionBridge.canSkipPrevious)
@@ -1806,6 +1812,577 @@ class SafExportAndMediaRuntimeTest {
             }
         } finally {
             prefs.edit().clear().apply()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyOpenVideoExternallyRegistersSourceOnIoDispatcherAndGuardsNullErrorMessages(): Unit = kotlinx.coroutines.runBlocking {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
+        val tempRoot = Files.createTempDirectory("cloudtune-ext-video-io-test").toFile()
+        val mainExec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "cloudtune-test-main-thread").apply { isDaemon = true }
+        }
+        val ioExec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "cloudtune-test-io-thread").apply { isDaemon = true }
+        }
+        val mainDispatcher = mainExec.asCoroutineDispatcher()
+        val ioDispatcher = ioExec.asCoroutineDispatcher()
+        try {
+            val mainThread = kotlinx.coroutines.withContext(mainDispatcher) { Thread.currentThread() }
+            val ioThread = kotlinx.coroutines.withContext(ioDispatcher) { Thread.currentThread() }
+            assertTrue("Main and IO test threads must be distinct", mainThread !== ioThread)
+
+            val loopbackBoundThread = java.util.concurrent.atomic.AtomicReference<Thread?>(null)
+
+            val throwNullMessageError = java.util.concurrent.atomic.AtomicBoolean(false)
+            val resolveCalls = java.util.concurrent.atomic.AtomicInteger(0)
+            val transport = object : com.gosu.cloudtune.core.CloudHttpTransport {
+                override suspend fun send(
+                    url: String,
+                    method: String,
+                    headers: Map<String, String>,
+                    formBody: List<Pair<String, String>>?
+                ): com.gosu.cloudtune.core.CloudHttpResponse {
+                    return when {
+                        url.contains("getSessionForPC.action") -> com.gosu.cloudtune.core.CloudHttpResponse(
+                            200,
+                            emptyMap(),
+                            """{"res_code":0,"loginName":"extio@example.invalid","sessionKey":"sk-ext","sessionSecret":"ss-ext"}""".toByteArray()
+                        )
+                        url.contains("getFileDownloadUrl.action") -> {
+                            resolveCalls.incrementAndGet()
+                            if (throwNullMessageError.get()) {
+                                throw android.os.NetworkOnMainThreadException()
+                            }
+                            com.gosu.cloudtune.core.CloudHttpResponse(
+                                200,
+                                emptyMap(),
+                                """{"res_code":0,"fileDownloadUrl":"https://cdn.example.invalid/ext-video.mp4?expires=1893456000"}""".toByteArray()
+                            )
+                        }
+                        else -> com.gosu.cloudtune.core.CloudHttpResponse(200, emptyMap(), "{}".toByteArray())
+                    }
+                }
+
+                override fun importCookieHeader(domainUrl: String, cookieHeader: String?) {}
+                override fun clearCookies() {}
+            }
+
+            val client = com.gosu.cloudtune.core.Cloud189Client(transport)
+            client.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=extio")
+            val runtime = CloudTuneAppRuntime(
+                appContext = activity.applicationContext,
+                cloudClient = client,
+                accountStore = com.gosu.cloudtune.data.AccountStore(tempRoot),
+                credentialStore = null,
+                limiter = com.gosu.cloudtune.core.GlobalTransferLimiter(4),
+                enableLiveLoops = true,
+                dispatcher = mainDispatcher,
+                ioDispatcher = ioDispatcher
+            )
+            try {
+                kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.activateAccount("extio@example.invalid", "Ext IO User")
+                }
+                val server = requireNotNull(runtime.streamServer)
+                server.onLoopbackServerBoundForTest = { t -> loopbackBoundThread.set(t) }
+                assertFalse("Loopback ServerSocket must remain unbound before openVideoExternally", server.isLoopbackServerRunning)
+
+                // 1) openVideoExternally must bind ServerSocket / invoke registerSource on ioDispatcher (NEVER on main thread)
+                val video1 = com.gosu.cloudtune.core.TrackSummary("vid-io-1", "Movie.mp4", "Videos", 8192L)
+                val extJob1 = kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.openVideoExternally(activity, video1)
+                    runtime.lastExternalVideoJob
+                }
+                kotlinx.coroutines.withTimeout(10_000L) { extJob1?.join() }
+                assertTrue("Loopback ServerSocket must have been started inside openVideoExternally", server.isLoopbackServerRunning)
+                val actualBindThread = loopbackBoundThread.get()
+                assertTrue(
+                    "registerSource / ServerSocket bind must execute on ioDispatcher thread (expected=${ioThread.name}, actual=${actualBindThread?.name})",
+                    actualBindThread === ioThread
+                )
+                assertTrue(
+                    "registerSource / ServerSocket bind must NEVER execute on main dispatcher thread",
+                    actualBindThread !== mainThread
+                )
+                val action1 = runtime.pendingExternalVideoAction
+                assertNotNull("Expected pendingExternalVideoAction after openVideoExternally", action1)
+                assertTrue(
+                    "Expected loopback URL from registerSource, got ${action1?.streamUrl}",
+                    action1?.streamUrl?.startsWith("http://127.0.0.1:") == true
+                )
+
+                // 2) Cancellation after withContext(ioDispatcher) { server.registerSource(...) } registers token (before main resumption)
+                //    MUST revoke the uncommitted token so no source leaks in LocalStreamServer
+                val video2 = com.gosu.cloudtune.core.TrackSummary("vid-io-cancel", "CancelRace.mp4", "Videos", 8192L)
+                client.resolveDownloadUrl(video2.id)
+                val postRegisterPaused = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val postRegisterRelease = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val cancelRuntimeRef = java.util.concurrent.atomic.AtomicReference<CloudTuneAppRuntime?>(null)
+                val cancelMainExec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                    Thread(r, "cloudtune-cancel-main-thread").apply { isDaemon = true }
+                }
+                val cancelMainDispatcher = object : kotlinx.coroutines.CoroutineDispatcher() {
+                    override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                        cancelMainExec.execute {
+                            val srvNow = cancelRuntimeRef.get()?.streamServer
+                            if (srvNow != null && srvNow.registeredSourceCount() > 0 && !postRegisterPaused.isCompleted) {
+                                postRegisterPaused.complete(Unit)
+                                kotlinx.coroutines.runBlocking {
+                                    kotlinx.coroutines.withTimeout(5_000L) { postRegisterRelease.await() }
+                                }
+                            }
+                            block.run()
+                        }
+                    }
+                }
+                val cancelRuntime = CloudTuneAppRuntime(
+                    appContext = activity.applicationContext,
+                    cloudClient = client,
+                    accountStore = com.gosu.cloudtune.data.AccountStore(File(tempRoot, "cancel-acct")),
+                    credentialStore = null,
+                    limiter = com.gosu.cloudtune.core.GlobalTransferLimiter(4),
+                    enableLiveLoops = true,
+                    dispatcher = cancelMainDispatcher,
+                    ioDispatcher = ioDispatcher
+                )
+                cancelRuntimeRef.set(cancelRuntime)
+                try {
+                    kotlinx.coroutines.withContext(cancelMainDispatcher) {
+                        cancelRuntime.activateAccount("extio@example.invalid", "Ext IO User")
+                        cancelRuntime.openVideoExternally(activity, video2)
+                    }
+                    kotlinx.coroutines.withTimeout(5_000L) { postRegisterPaused.await() }
+                    val cancelServer = requireNotNull(cancelRuntime.streamServer)
+                    assertEquals(
+                        "Token must already be registered on LocalStreamServer before cancellation fires",
+                        1,
+                        cancelServer.registeredSourceCount()
+                    )
+                    val cancelExtJob = cancelRuntime.lastExternalVideoJob
+                    cancelExtJob?.cancel()
+                    postRegisterRelease.complete(Unit)
+                    kotlinx.coroutines.withTimeout(5_000L) { cancelExtJob?.join() }
+                    assertEquals(
+                        "Cancelled openVideoExternally must revoke uncommitted token registered during withContext(ioDispatcher)",
+                        0,
+                        cancelServer.registeredSourceCount()
+                    )
+                    assertNull(cancelRuntime.pendingExternalVideoAction)
+                } finally {
+                    cancelRuntime.streamServer?.close()
+                    cancelRuntime.networkMonitor.stop()
+                    cancelRuntime.scope.cancel()
+                    cancelMainExec.shutdownNow()
+                }
+
+                // 3) Null e.message (NetworkOnMainThreadException) in openVideoExternally & openVideoInApp falls back to NETWORK_ON_MAIN (never "null")
+                throwNullMessageError.set(true)
+                val videoFailExt = com.gosu.cloudtune.core.TrackSummary("vid-fail-ext", "FailExt.mp4", "Videos", 4096L)
+                val failExtJob = kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.openVideoExternally(activity, videoFailExt)
+                    runtime.lastExternalVideoJob
+                }
+                kotlinx.coroutines.withTimeout(10_000L) { failExtJob?.join() }
+                assertEquals(StatusKind.ERROR, runtime.statusKind)
+                val extStatus = requireNotNull(runtime.statusMessage)
+                assertFalse("openVideoExternally error status must never interpolate 'null': $extStatus", extStatus.contains("null"))
+                assertTrue("openVideoExternally error status must fall back to NETWORK_ON_MAIN: $extStatus", extStatus.contains("NETWORK_ON_MAIN"))
+
+                val videoFailInApp = com.gosu.cloudtune.core.TrackSummary("vid-fail-inapp", "FailInApp.mp4", "Videos", 4096L)
+                val failInAppJob = kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.openVideoInApp(videoFailInApp)
+                    runtime.lastInAppVideoJob
+                }
+                kotlinx.coroutines.withTimeout(10_000L) { failInAppJob?.join() }
+                assertEquals(StatusKind.ERROR, runtime.statusKind)
+                val inAppStatus = requireNotNull(runtime.statusMessage)
+                assertFalse("openVideoInApp error status must never be blank or 'null': $inAppStatus", inAppStatus.isBlank() || inAppStatus.contains("null"))
+                assertEquals("NETWORK_ON_MAIN", inAppStatus)
+
+                // 4) Playback prep encountering NetworkOnMainThreadException fails fast without retrying and logs NETWORK_ON_MAIN / NetworkOnMainThreadException
+                com.gosu.cloudtune.core.CloudTuneDiagLog.clear()
+                resolveCalls.set(0)
+                val audioFailTrack = com.gosu.cloudtune.core.TrackSummary("aud-nomt", "FailMain.m4a", "Music", 4096L)
+                val audioJob = kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.playTrack(audioFailTrack, modeOverride = com.gosu.cloudtune.core.PlaybackMode.STREAM_CACHE)
+                    runtime.lastPlaybackJob
+                }
+                kotlinx.coroutines.withTimeout(10_000L) { audioJob?.join() }
+                assertEquals("NetworkOnMainThreadException must fail fast on attempt 1 without retries", 1, resolveCalls.get())
+                assertEquals(com.gosu.cloudtune.core.PlaybackRecoveryState.FAILED_PERMANENT, runtime.recoveryState)
+                val diagEntries = com.gosu.cloudtune.core.CloudTuneDiagLog.snapshot()
+                assertTrue(
+                    "Prep error must log reasonCode=NETWORK_ON_MAIN exc=NetworkOnMainThreadException",
+                    diagEntries.any { it.stage == "prep" && it.reasonCode == "NETWORK_ON_MAIN" && it.exc == "NetworkOnMainThreadException" }
+                )
+                assertTrue(
+                    "Terminal NetworkOnMainThreadException must record op=retry_stop reasonCode=NETWORK_ON_MAIN",
+                    diagEntries.any { it.stage == "playback" && it.op == "retry_stop" && it.reasonCode == "NETWORK_ON_MAIN" }
+                )
+
+                // 5) ExoPlaybackException wrapping NetworkOnMainThreadException with ERROR_CODE_FAILED_RUNTIME_CHECK
+                //    must classify as NETWORK_ON_MAIN (not generic RUNTIME_CHECK)
+                val exoNomt = androidx.media3.exoplayer.ExoPlaybackException.createForUnexpected(
+                    android.os.NetworkOnMainThreadException(),
+                    androidx.media3.common.PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK
+                )
+                val exoDiag = runtime.extractSanitizedPlaybackDiagnostic(exoNomt)
+                assertTrue(
+                    "extractSanitizedPlaybackDiagnostic must preserve NETWORK_ON_MAIN over generic RUNTIME_CHECK, got: $exoDiag",
+                    exoDiag.contains("NETWORK_ON_MAIN")
+                )
+
+                // 6) Two rapid overlapping openVideoExternally calls for the SAME video:
+                //    Call #1's cancellation must revoke ONLY Call #1's token and MUST NOT clear Call #2's busyLabel or token
+                throwNullMessageError.set(false)
+                val overlapVideo = com.gosu.cloudtune.core.TrackSummary("vid-overlap", "Overlap.mp4", "Videos", 8192L)
+                client.resolveDownloadUrl(overlapVideo.id)
+                val overlapExecMain = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                    Thread(r, "cloudtune-overlap-main").apply { isDaemon = true }
+                }
+                val overlapExecIo = java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
+                    Thread(r, "cloudtune-overlap-io").apply { isDaemon = true }
+                }
+                val call1ResumeQueued = kotlinx.coroutines.CompletableDeferred<Runnable>()
+                val call1JobRef = java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.Job?>(null)
+                val holdCall2 = java.util.concurrent.atomic.AtomicBoolean(false)
+                val call2IoStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val call2IoRelease = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val overlapRuntimeRef = java.util.concurrent.atomic.AtomicReference<CloudTuneAppRuntime?>(null)
+                val overlapMainDispatcher = object : kotlinx.coroutines.CoroutineDispatcher() {
+                    override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                        val srv = overlapRuntimeRef.get()?.streamServer
+                        val targetCall1Job = call1JobRef.get()
+                        if (targetCall1Job != null &&
+                            context[kotlinx.coroutines.Job] === targetCall1Job &&
+                            srv != null &&
+                            srv.registeredSourceCount() > 0 &&
+                            !call1ResumeQueued.isCompleted
+                        ) {
+                            // Capture Call #1's post-registerSource resumption runnable BEFORE it runs on main thread
+                            call1ResumeQueued.complete(block)
+                            return
+                        }
+                        overlapExecMain.execute(block)
+                    }
+                }
+                val overlapIoDispatcher = object : kotlinx.coroutines.CoroutineDispatcher() {
+                    override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                        overlapExecIo.execute {
+                            if (holdCall2.compareAndSet(true, false)) {
+                                call2IoStarted.complete(Unit)
+                                kotlinx.coroutines.runBlocking {
+                                    kotlinx.coroutines.withTimeout(5_000L) { call2IoRelease.await() }
+                                }
+                            }
+                            block.run()
+                        }
+                    }
+                }
+                val overlapRuntime = CloudTuneAppRuntime(
+                    appContext = activity.applicationContext,
+                    cloudClient = client,
+                    accountStore = com.gosu.cloudtune.data.AccountStore(File(tempRoot, "overlap-acct")),
+                    credentialStore = null,
+                    limiter = com.gosu.cloudtune.core.GlobalTransferLimiter(4),
+                    enableLiveLoops = true,
+                    dispatcher = overlapMainDispatcher,
+                    ioDispatcher = overlapIoDispatcher
+                )
+                overlapRuntimeRef.set(overlapRuntime)
+                try {
+                    val call1Job = kotlinx.coroutines.withContext(overlapMainDispatcher) {
+                        overlapRuntime.activateAccount("extio@example.invalid", "Ext IO User")
+                        overlapRuntime.openVideoExternally(activity, overlapVideo)
+                        overlapRuntime.lastExternalVideoJob.also { call1JobRef.set(it) }
+                    }
+                    val heldCall1Resume = kotlinx.coroutines.withTimeout(5_000L) { call1ResumeQueued.await() }
+                    val overlapServer = requireNotNull(overlapRuntime.streamServer)
+                    assertEquals("Call #1 must have registered its token", 1, overlapServer.registeredSourceCount())
+
+                    // Launch Call #2 for the SAME video while Call #1's post-register resumption hasn't run yet
+                    holdCall2.set(true)
+                    val call2Job = kotlinx.coroutines.withContext(overlapMainDispatcher) {
+                        overlapRuntime.openVideoExternally(activity, overlapVideo)
+                        overlapRuntime.lastExternalVideoJob
+                    }
+                    kotlinx.coroutines.withTimeout(5_000L) { call2IoStarted.await() }
+
+                    // Now execute Call #1's held resumption so Call #1 unwinds CancellationException & finally while Call #2 is active
+                    overlapExecMain.execute(heldCall1Resume)
+                    kotlinx.coroutines.withTimeout(5_000L) { call1Job?.join() }
+
+                    val busyWhileCall2Active = kotlinx.coroutines.withContext(overlapMainDispatcher) { overlapRuntime.busyLabel }
+                    assertEquals(
+                        "Cancelled Call #1 finally MUST NOT clobber Call #2's active busyLabel",
+                        "准备外部播放《${overlapVideo.name}》...",
+                        busyWhileCall2Active
+                    )
+                    assertEquals(
+                        "Cancelled Call #1 must revoke its uncommitted token before Call #2 registers",
+                        0,
+                        overlapServer.registeredSourceCount()
+                    )
+
+                    // Now let Call #2 complete cleanly
+                    call2IoRelease.complete(Unit)
+                    kotlinx.coroutines.withTimeout(5_000L) { call2Job?.join() }
+                    assertEquals("Call #2 must leave exactly its own 1 live token registered", 1, overlapServer.registeredSourceCount())
+                    val call2Action = kotlinx.coroutines.withContext(overlapMainDispatcher) { overlapRuntime.pendingExternalVideoAction }
+                    assertNotNull("Call #2 must publish pendingExternalVideoAction", call2Action)
+                    assertEquals(overlapVideo.id, call2Action?.video?.id)
+                    assertNull(
+                        "busyLabel must clear once Call #2 itself completes",
+                        kotlinx.coroutines.withContext(overlapMainDispatcher) { overlapRuntime.busyLabel }
+                    )
+                } finally {
+                    overlapRuntime.streamServer?.close()
+                    overlapRuntime.networkMonitor.stop()
+                    overlapRuntime.scope.cancel()
+                    overlapExecMain.shutdownNow()
+                    overlapExecIo.shutdownNow()
+                }
+            } finally {
+                runtime.streamServer?.close()
+                runtime.networkMonitor.stop()
+                runtime.scope.cancel()
+            }
+        } finally {
+            mainDispatcher.close()
+            ioDispatcher.close()
+            mainExec.shutdownNow()
+            ioExec.shutdownNow()
+            controller.pause().stop().destroy()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyCloseVideoPlayerDuringInAppPrepClearsBusyLabel(): Unit = kotlinx.coroutines.runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-close-video-busy-test").toFile()
+        val mainExec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "cloudtune-video-busy-main").apply { isDaemon = true }
+        }
+        val mainDispatcher = mainExec.asCoroutineDispatcher()
+        try {
+            val resolveEntered = java.util.concurrent.atomic.AtomicReference(kotlinx.coroutines.CompletableDeferred<Unit>())
+            val resolveRelease = java.util.concurrent.atomic.AtomicReference(kotlinx.coroutines.CompletableDeferred<Unit>())
+            val transport = object : com.gosu.cloudtune.core.CloudHttpTransport {
+                override suspend fun send(
+                    url: String,
+                    method: String,
+                    headers: Map<String, String>,
+                    formBody: List<Pair<String, String>>?
+                ): com.gosu.cloudtune.core.CloudHttpResponse {
+                    return when {
+                        url.contains("getSessionForPC.action") -> com.gosu.cloudtune.core.CloudHttpResponse(
+                            200,
+                            emptyMap(),
+                            """{"res_code":0,"loginName":"vidbusy@example.invalid","sessionKey":"sk-vb","sessionSecret":"ss-vb"}""".toByteArray()
+                        )
+                        url.contains("getFileDownloadUrl.action") -> {
+                            resolveEntered.get().complete(Unit)
+                            resolveRelease.get().await()
+                            com.gosu.cloudtune.core.CloudHttpResponse(
+                                200,
+                                emptyMap(),
+                                """{"res_code":0,"fileDownloadUrl":"https://cdn.example.invalid/inapp-busy.mp4?expires=1893456000"}""".toByteArray()
+                            )
+                        }
+                        else -> com.gosu.cloudtune.core.CloudHttpResponse(200, emptyMap(), "{}".toByteArray())
+                    }
+                }
+
+                override fun importCookieHeader(domainUrl: String, cookieHeader: String?) {}
+                override fun clearCookies() {}
+            }
+
+            val client = com.gosu.cloudtune.core.Cloud189Client(transport)
+            client.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=vidbusy")
+            val runtime = CloudTuneAppRuntime(
+                appContext = null,
+                cloudClient = client,
+                accountStore = com.gosu.cloudtune.data.AccountStore(tempRoot),
+                credentialStore = null,
+                limiter = com.gosu.cloudtune.core.GlobalTransferLimiter(4),
+                enableLiveLoops = false,
+                dispatcher = mainDispatcher,
+                ioDispatcher = Dispatchers.IO
+            )
+            try {
+                kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.activateAccount("vidbusy@example.invalid", "Vid Busy User")
+                }
+
+                // 1) Direct closeVideoPlayer() while openVideoInApp is preparing must immediately clear busyLabel
+                val video1 = com.gosu.cloudtune.core.TrackSummary("vid-busy-1", "PrepClose.mp4", "Videos", 8192L)
+                val prepJob1 = kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.openVideoInApp(video1)
+                    runtime.lastInAppVideoJob
+                }
+                kotlinx.coroutines.withTimeout(5_000L) { resolveEntered.get().await() }
+                assertEquals(
+                    "openVideoInApp must publish its preparing busyLabel while resolving URL",
+                    "准备视频播放 ${video1.name}...",
+                    kotlinx.coroutines.withContext(mainDispatcher) { runtime.busyLabel }
+                )
+                kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.closeVideoPlayer()
+                }
+                assertNull(
+                    "closeVideoPlayer() during in-app video prep must immediately clear busyLabel",
+                    kotlinx.coroutines.withContext(mainDispatcher) { runtime.busyLabel }
+                )
+                kotlinx.coroutines.withTimeout(5_000L) { prepJob1?.join() }
+                assertNull(
+                    "busyLabel must stay null after cancelled in-app video prep finishes finally",
+                    kotlinx.coroutines.withContext(mainDispatcher) { runtime.busyLabel }
+                )
+
+                // 2) closeVideoPlayer() must NOT clobber an unrelated busyLabel owned by another operation
+                resolveEntered.set(kotlinx.coroutines.CompletableDeferred())
+                resolveRelease.set(kotlinx.coroutines.CompletableDeferred())
+                val video2 = com.gosu.cloudtune.core.TrackSummary("vid-busy-2", "OtherBusy.mp4", "Videos", 8192L)
+                val prepJob2 = kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.openVideoInApp(video2)
+                    runtime.lastInAppVideoJob
+                }
+                kotlinx.coroutines.withTimeout(5_000L) { resolveEntered.get().await() }
+                kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.busyLabel = "其他操作进行中..."
+                    runtime.closeVideoPlayer()
+                }
+                assertEquals(
+                    "closeVideoPlayer() must not clear an unrelated busyLabel",
+                    "其他操作进行中...",
+                    kotlinx.coroutines.withContext(mainDispatcher) { runtime.busyLabel }
+                )
+                kotlinx.coroutines.withTimeout(5_000L) { prepJob2?.join() }
+                kotlinx.coroutines.withContext(mainDispatcher) { runtime.busyLabel = null }
+
+                // 3) Switching back to audio via togglePlayback() while openVideoInApp is preparing
+                //    cancels in-app video prep and clears busyLabel
+                resolveEntered.set(kotlinx.coroutines.CompletableDeferred())
+                resolveRelease.set(kotlinx.coroutines.CompletableDeferred())
+                val audioTrack = com.gosu.cloudtune.core.TrackSummary("aud-back-1", "Resume.m4a", "Music", 4096L)
+                val video3 = com.gosu.cloudtune.core.TrackSummary("vid-busy-3", "SwitchBack.mp4", "Videos", 8192L)
+                val prepJob3 = kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.activeTrack = audioTrack
+                    runtime.currentTrackId = audioTrack.id
+                    runtime.isPlaying = false
+                    runtime.openVideoInApp(video3)
+                    runtime.lastInAppVideoJob
+                }
+                kotlinx.coroutines.withTimeout(5_000L) { resolveEntered.get().await() }
+                assertEquals(
+                    "准备视频播放 ${video3.name}...",
+                    kotlinx.coroutines.withContext(mainDispatcher) { runtime.busyLabel }
+                )
+                kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.togglePlayback()
+                }
+                assertNull(
+                    "Resuming audio during in-app video prep must clear video busyLabel via closeVideoPlayer()",
+                    kotlinx.coroutines.withContext(mainDispatcher) { runtime.busyLabel }
+                )
+                kotlinx.coroutines.withTimeout(5_000L) { prepJob3?.join() }
+                assertTrue(
+                    "In-app video prep job must be cancelled when audio playback resumes",
+                    prepJob3?.isCancelled == true
+                )
+                assertTrue(kotlinx.coroutines.withContext(mainDispatcher) { runtime.isPlaying })
+
+                // 4) Switching back to audio via playTrack() while openVideoInApp is preparing
+                //    calls closeVideoPlayer() and clears video busyLabel immediately
+                resolveEntered.set(kotlinx.coroutines.CompletableDeferred())
+                resolveRelease.set(kotlinx.coroutines.CompletableDeferred())
+                val video4 = com.gosu.cloudtune.core.TrackSummary("vid-busy-4", "PlayTrackBack.mp4", "Videos", 8192L)
+                val prepJob4 = kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.openVideoInApp(video4)
+                    runtime.lastInAppVideoJob
+                }
+                kotlinx.coroutines.withTimeout(5_000L) { resolveEntered.get().await() }
+                assertEquals(
+                    "准备视频播放 ${video4.name}...",
+                    kotlinx.coroutines.withContext(mainDispatcher) { runtime.busyLabel }
+                )
+                val audioJob4 = kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.playTrack(audioTrack, modeOverride = com.gosu.cloudtune.core.PlaybackMode.STREAM_CACHE)
+                    runtime.lastPlaybackJob
+                }
+                assertNull(
+                    "playTrack() switching back to audio during in-app video prep must clear video busyLabel",
+                    kotlinx.coroutines.withContext(mainDispatcher) { runtime.busyLabel }
+                )
+                audioJob4?.cancel()
+                kotlinx.coroutines.withTimeout(5_000L) { prepJob4?.join() }
+                assertNull(kotlinx.coroutines.withContext(mainDispatcher) { runtime.busyLabel })
+
+                // 5) openVideoInApp -> immediate closeVideoPlayer() BEFORE coroutine starts on queued mainDispatcher,
+                //    plus rapid openVideoInApp(v5a) -> openVideoInApp(v5b) -> closeVideoPlayer() leaves busyLabel clean
+                resolveEntered.set(kotlinx.coroutines.CompletableDeferred())
+                resolveRelease.set(kotlinx.coroutines.CompletableDeferred())
+                val video5a = com.gosu.cloudtune.core.TrackSummary("vid-busy-5a", "QueuedA.mp4", "Videos", 8192L)
+                val video5b = com.gosu.cloudtune.core.TrackSummary("vid-busy-5b", "QueuedB.mp4", "Videos", 8192L)
+                val (job5a, job5b) = kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.openVideoInApp(video5a)
+                    val j1 = runtime.lastInAppVideoJob
+                    runtime.openVideoInApp(video5b)
+                    val j2 = runtime.lastInAppVideoJob
+                    runtime.closeVideoPlayer()
+                    j1 to j2
+                }
+                kotlinx.coroutines.withTimeout(5_000L) {
+                    job5a?.join()
+                    job5b?.join()
+                }
+                assertNull(
+                    "Queued openVideoInApp superseded & closed before first coroutine statement must leave busyLabel null",
+                    kotlinx.coroutines.withContext(mainDispatcher) { runtime.busyLabel }
+                )
+
+                // 6) openVideoExternally preparing -> superseded by openVideoInApp -> immediate closeVideoPlayer()
+                //    before in-app coroutine starts MUST NOT leave external video's busyLabel permanently stuck!
+                resolveEntered.set(kotlinx.coroutines.CompletableDeferred())
+                resolveRelease.set(kotlinx.coroutines.CompletableDeferred())
+                val appCtx = org.robolectric.RuntimeEnvironment.getApplication()
+                val video6Ext = com.gosu.cloudtune.core.TrackSummary("vid-busy-6ext", "ExtPrep.mp4", "Videos", 8192L)
+                val video6InApp = com.gosu.cloudtune.core.TrackSummary("vid-busy-6inapp", "InAppSupersede.mp4", "Videos", 8192L)
+                val extJob6 = kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.openVideoExternally(appCtx, video6Ext)
+                    runtime.lastExternalVideoJob
+                }
+                kotlinx.coroutines.withTimeout(5_000L) { resolveEntered.get().await() }
+                assertEquals(
+                    "准备外部播放《${video6Ext.name}》...",
+                    kotlinx.coroutines.withContext(mainDispatcher) { runtime.busyLabel }
+                )
+                val inAppJob6 = kotlinx.coroutines.withContext(mainDispatcher) {
+                    runtime.openVideoInApp(video6InApp)
+                    val j = runtime.lastInAppVideoJob
+                    runtime.closeVideoPlayer()
+                    j
+                }
+                kotlinx.coroutines.withTimeout(5_000L) {
+                    extJob6?.join()
+                    inAppJob6?.join()
+                }
+                assertNull(
+                    "openVideoInApp + immediate closeVideoPlayer superseding openVideoExternally must clear external busyLabel",
+                    kotlinx.coroutines.withContext(mainDispatcher) { runtime.busyLabel }
+                )
+            } finally {
+                resolveRelease.get().complete(Unit)
+                runtime.streamServer?.close()
+                runtime.networkMonitor.stop()
+                runtime.scope.cancel()
+            }
+        } finally {
+            mainDispatcher.close()
+            mainExec.shutdownNow()
             tempRoot.deleteRecursively()
         }
     }

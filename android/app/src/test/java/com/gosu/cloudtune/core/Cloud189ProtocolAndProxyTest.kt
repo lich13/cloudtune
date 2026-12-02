@@ -23,13 +23,21 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -1706,6 +1714,523 @@ class Cloud189ProtocolAndProxyTest {
             }
         } finally {
             tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifySingleFlightUrlResolveDispatchesOffCallerThreadAndCancelsCleanlyOnPreStartRevoke(): Unit = runBlocking {
+        val callerExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "cloudtune-fake-main-caller").apply { isDaemon = true }
+        }
+        val callerDispatcher = callerExecutor.asCoroutineDispatcher()
+        try {
+            val callerThread = withContext(callerDispatcher) { Thread.currentThread() }
+            val sendCalls = AtomicInteger(0)
+            val observedTransportThreads = Collections.synchronizedList(mutableListOf<Thread>())
+            val observedIoBlockThreads = Collections.synchronizedList(mutableListOf<Thread>())
+
+            val transport = object : CloudHttpTransport {
+                override suspend fun send(
+                    url: String,
+                    method: String,
+                    headers: Map<String, String>,
+                    formBody: List<Pair<String, String>>?
+                ): CloudHttpResponse {
+                    return when {
+                        url.contains("getSessionForPC.action") -> CloudHttpResponse(
+                            200,
+                            emptyMap(),
+                            """{"res_code":0,"loginName":"sf-thread@example.invalid","sessionKey":"sk-sf","sessionSecret":"ss-sf"}""".toByteArray()
+                        )
+                        url.contains("getFileDownloadUrl.action") -> {
+                            sendCalls.incrementAndGet()
+                            observedTransportThreads.add(Thread.currentThread())
+                            withContext(Dispatchers.IO) {
+                                observedIoBlockThreads.add(Thread.currentThread())
+                                CloudHttpResponse(
+                                    200,
+                                    emptyMap(),
+                                    """{"res_code":0,"fileDownloadUrl":"https://cdn.example.invalid/sf.m4a?expires=1893456000"}""".toByteArray()
+                                )
+                            }
+                        }
+                        else -> CloudHttpResponse(200, emptyMap(), "{}".toByteArray())
+                    }
+                }
+
+                override fun importCookieHeader(domainUrl: String, cookieHeader: String?) {}
+                override fun clearCookies() {}
+            }
+
+            // 1) resolveDownloadUrl and refreshDownloadUrl MUST dispatch off the caller thread (even with nested withContext(Dispatchers.IO))
+            val client = Cloud189Client(transport = transport)
+            client.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=sf1")
+            val resolved = withContext(callerDispatcher) {
+                client.resolveDownloadUrl("file-off-main-1")
+            }
+            assertEquals("https://cdn.example.invalid/sf.m4a?expires=1893456000", resolved)
+            assertEquals(1, sendCalls.get())
+            assertTrue("transport.send must execute off caller thread", observedTransportThreads.all { it !== callerThread })
+            assertTrue("nested withContext(Dispatchers.IO) must execute off caller thread", observedIoBlockThreads.all { it !== callerThread })
+
+            observedTransportThreads.clear()
+            observedIoBlockThreads.clear()
+            val refreshed = withContext(callerDispatcher) {
+                client.refreshDownloadUrl("file-off-main-1", failedUrl = resolved)
+            }
+            assertEquals("https://cdn.example.invalid/sf.m4a?expires=1893456000", refreshed)
+            assertEquals(2, sendCalls.get())
+            assertTrue("refreshDownloadUrl transport.send must execute off caller thread", observedTransportThreads.all { it !== callerThread })
+            assertTrue("refreshDownloadUrl nested withContext(Dispatchers.IO) must execute off caller thread", observedIoBlockThreads.all { it !== callerThread })
+            assertEquals(0, client.inFlightLinkResolutionCountForTest())
+
+            // 2) Real OkHttpCloudTransport path: OkHttp interceptor executes off caller thread (no NetworkOnMainThreadException)
+            val okHttpInterceptorThread = AtomicReference<Thread?>(null)
+            val okClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    okHttpInterceptorThread.set(Thread.currentThread())
+                    val req = chain.request()
+                    val bodyJson = if (req.url.encodedPath.contains("getSessionForPC.action")) {
+                        """{"res_code":0,"loginName":"okhttp@example.invalid","sessionKey":"sk-ok","sessionSecret":"ss-ok"}"""
+                    } else {
+                        """{"res_code":0,"fileDownloadUrl":"https://cdn.example.invalid/okhttp-off-main.m4a?expires=1893456000"}"""
+                    }
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(bodyJson.toByteArray(Charsets.UTF_8).toResponseBody(null))
+                        .build()
+                }
+                .build()
+            val realTransportClient = Cloud189Client(transport = OkHttpCloudTransport(client = okClient, getClient = okClient))
+            realTransportClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=ok")
+            okHttpInterceptorThread.set(null)
+            val realResolved = withContext(callerDispatcher) {
+                realTransportClient.resolveDownloadUrl("file-real-okhttp")
+            }
+            assertEquals("https://cdn.example.invalid/okhttp-off-main.m4a?expires=1893456000", realResolved)
+            val actualOkThread = okHttpInterceptorThread.get()
+            assertTrue(
+                "OkHttpCloudTransport.send -> call.execute() must run off caller thread (caller=${callerThread.name}, actual=${actualOkThread?.name})",
+                actualOkThread != null && actualOkThread !== callerThread
+            )
+
+            // 3) Pre-attach logout/revoke race (clearSessionImmediate & invalidateInFlightAuth) must never invoke transport or hang
+            for (useInvalidate in listOf(false, true)) {
+                sendCalls.set(0)
+                val raceClient = Cloud189Client(transport = transport)
+                raceClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=race-pre")
+                raceClient.onBeforeSingleFlightAttachJobForTest = {
+                    raceClient.onBeforeSingleFlightAttachJobForTest = null
+                    if (useInvalidate) raceClient.invalidateInFlightAuth() else raceClient.clearSessionImmediate()
+                }
+                val err = withTimeout(5_000L) {
+                    runCatching {
+                        withContext(callerDispatcher) { raceClient.resolveDownloadUrl("file-pre-attach-$useInvalidate") }
+                    }.exceptionOrNull()
+                }
+                assertTrue("Pre-attach revoke must throw CloudTuneException(isSessionExpired=true), got $err", err is CloudTuneException && err.isSessionExpired)
+                assertEquals("Pre-attach revoke must not invoke transport.send", 0, sendCalls.get())
+                assertEquals(0, raceClient.inFlightLinkResolutionCountForTest())
+            }
+
+            // 4) Post-attach pre-start logout race must cancel lazy job cleanly, never invoke transport, and never hang
+            sendCalls.set(0)
+            val postAttachClient = Cloud189Client(transport = transport)
+            postAttachClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=race-post")
+            postAttachClient.onBeforeSingleFlightStartForTest = {
+                postAttachClient.onBeforeSingleFlightStartForTest = null
+                postAttachClient.clearSessionImmediate()
+            }
+            val postErr = withTimeout(5_000L) {
+                runCatching {
+                    withContext(callerDispatcher) { postAttachClient.resolveDownloadUrl("file-post-attach") }
+                }.exceptionOrNull()
+            }
+            assertTrue("Post-attach pre-start logout must throw CloudTuneException(isSessionExpired=true), got $postErr", postErr is CloudTuneException && postErr.isSessionExpired)
+            assertEquals("Post-attach pre-start logout must not invoke transport.send", 0, sendCalls.get())
+            assertEquals(0, postAttachClient.inFlightLinkResolutionCountForTest())
+
+            // 5) Sole waiter cancellation aborts in-flight job cleanly without leaking map entry; shared waiter survives sibling cancel
+            val entered = CompletableDeferred<Unit>()
+            val jobCancelled = CompletableDeferred<Unit>()
+            val gateTransport = object : CloudHttpTransport {
+                override suspend fun send(
+                    url: String,
+                    method: String,
+                    headers: Map<String, String>,
+                    formBody: List<Pair<String, String>>?
+                ): CloudHttpResponse {
+                    if (url.contains("getSessionForPC.action")) {
+                        return CloudHttpResponse(200, emptyMap(), """{"res_code":0,"loginName":"waiter@example.invalid","sessionKey":"sk-w","sessionSecret":"ss-w"}""".toByteArray())
+                    }
+                    entered.complete(Unit)
+                    try {
+                        delay(30_000L)
+                    } catch (ce: CancellationException) {
+                        jobCancelled.complete(Unit)
+                        throw ce
+                    }
+                    return CloudHttpResponse(200, emptyMap(), """{"res_code":0,"fileDownloadUrl":"https://cdn.example.invalid/never.m4a"}""".toByteArray())
+                }
+
+                override fun importCookieHeader(domainUrl: String, cookieHeader: String?) {}
+                override fun clearCookies() {}
+            }
+            val cancelClient = Cloud189Client(transport = gateTransport)
+            cancelClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=cancel")
+            val soleWaiter = launch(callerDispatcher) {
+                cancelClient.resolveDownloadUrl("file-cancel-sole")
+            }
+            withTimeout(5_000L) { entered.await() }
+            soleWaiter.cancelAndJoin()
+            withTimeout(5_000L) { jobCancelled.await() }
+            assertEquals(0, cancelClient.inFlightLinkResolutionCountForTest())
+
+            // 5b) Shared waiter survives sibling cancellation without aborting in-flight single-flight resolution
+            val sharedEntered = CompletableDeferred<Unit>()
+            val sharedRelease = CompletableDeferred<Unit>()
+            val sharedCalls = AtomicInteger(0)
+            val sharedTransport = object : CloudHttpTransport {
+                override suspend fun send(
+                    url: String,
+                    method: String,
+                    headers: Map<String, String>,
+                    formBody: List<Pair<String, String>>?
+                ): CloudHttpResponse {
+                    if (url.contains("getSessionForPC.action")) {
+                        return CloudHttpResponse(200, emptyMap(), """{"res_code":0,"loginName":"shared@example.invalid","sessionKey":"sk-sh","sessionSecret":"ss-sh"}""".toByteArray())
+                    }
+                    sharedCalls.incrementAndGet()
+                    sharedEntered.complete(Unit)
+                    sharedRelease.await()
+                    return CloudHttpResponse(200, emptyMap(), """{"res_code":0,"fileDownloadUrl":"https://cdn.example.invalid/shared-ok.m4a?expires=1893456000"}""".toByteArray())
+                }
+
+                override fun importCookieHeader(domainUrl: String, cookieHeader: String?) {}
+                override fun clearCookies() {}
+            }
+            val sharedClient = Cloud189Client(transport = sharedTransport)
+            sharedClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=shared")
+            val w1 = async(callerDispatcher) { sharedClient.resolveDownloadUrl("file-shared-1") }
+            withTimeout(5_000L) { sharedEntered.await() }
+            val w2 = async(callerDispatcher) { sharedClient.resolveDownloadUrl("file-shared-1") }
+            // FIFO single-threaded callerDispatcher guarantees w2 has entered entry.deferred.await() before this runs
+            withTimeout(5_000L) {
+                withContext(callerDispatcher) {}
+                w1.cancelAndJoin()
+                sharedRelease.complete(Unit)
+                assertEquals("https://cdn.example.invalid/shared-ok.m4a?expires=1893456000", w2.await())
+            }
+            assertEquals("Shared waiters must coalesce into 1 upstream call", 1, sharedCalls.get())
+            assertEquals(0, sharedClient.inFlightLinkResolutionCountForTest())
+
+            // 6) Post-start pre-entry external scope cancellation (job.start()==true, queued before entering try):
+            //    invokeOnCompletion must complete deferred and evict map entry without invoking transport or hanging!
+            sendCalls.set(0)
+            val queuedRunnable = CompletableDeferred<Runnable>()
+            val preEntryClient = Cloud189Client(transport = transport)
+            preEntryClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=pre-entry")
+            preEntryClient.singleFlightDispatcherForTest = object : kotlinx.coroutines.CoroutineDispatcher() {
+                override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                    queuedRunnable.complete(block)
+                }
+            }
+            val preEntryCall = async(callerDispatcher) {
+                runCatching { preEntryClient.resolveDownloadUrl("file-pre-entry-cancel") }.exceptionOrNull()
+            }
+            val heldBlock = withTimeout(5_000L) { queuedRunnable.await() }
+            preEntryClient.cancelSingleFlightChildrenForTest()
+            // Simulate IO worker picking up the already-cancelled queued runnable before entering try
+            heldBlock.run()
+            val preEntryErr = withTimeout(5_000L) { preEntryCall.await() }
+            assertTrue("Post-start pre-entry cancel must fail with session-expired CloudTuneException, got $preEntryErr", preEntryErr is CloudTuneException && preEntryErr.isSessionExpired)
+            assertEquals("Post-start pre-entry cancel must never invoke transport.send", 0, sendCalls.get())
+            assertEquals(0, preEntryClient.inFlightLinkResolutionCountForTest())
+
+            // 7) Post-start pre-entry non-cancellation dispatch failure (RejectedExecutionException):
+            //    invokeOnCompletion must evict map entry (zero leak!) and wake waiter without hanging!
+            sendCalls.set(0)
+            val rejectClient = Cloud189Client(transport = transport)
+            rejectClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=reject")
+            rejectClient.singleFlightDispatcherForTest = object : kotlinx.coroutines.CoroutineDispatcher() {
+                override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                    throw java.util.concurrent.RejectedExecutionException("simulated pool rejection")
+                }
+            }
+            val rejectErr = withTimeout(5_000L) {
+                runCatching {
+                    withContext(callerDispatcher) { rejectClient.resolveDownloadUrl("file-reject-dispatch") }
+                }.exceptionOrNull()
+            }
+            assertTrue("Dispatch rejection must propagate failure without hanging, got $rejectErr", rejectErr != null)
+            assertEquals(0, sendCalls.get())
+            assertEquals("Dispatch rejection must evict inFlightLinkResolutions entry", 0, rejectClient.inFlightLinkResolutionCountForTest())
+
+            // 8) signedGetJson must fail fast on terminal IOException wrapping NetworkOnMainThreadException (no retries)
+            val nomtApiCalls = AtomicInteger(0)
+            val nomtTransport = object : CloudHttpTransport {
+                override suspend fun send(
+                    url: String,
+                    method: String,
+                    headers: Map<String, String>,
+                    formBody: List<Pair<String, String>>?
+                ): CloudHttpResponse {
+                    if (url.contains("getSessionForPC.action")) {
+                        return CloudHttpResponse(200, emptyMap(), """{"res_code":0,"loginName":"nomt@example.invalid","sessionKey":"sk-n","sessionSecret":"ss-n"}""".toByteArray())
+                    }
+                    nomtApiCalls.incrementAndGet()
+                    throw java.io.IOException("wrapped nomt", android.os.NetworkOnMainThreadException())
+                }
+
+                override fun importCookieHeader(domainUrl: String, cookieHeader: String?) {}
+                override fun clearCookies() {}
+            }
+            val nomtClient = Cloud189Client(transport = nomtTransport)
+            nomtClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=nomt")
+            val nomtErr = runCatching { nomtClient.listRemoteFolder("-11", "root", "") }.exceptionOrNull()
+            assertTrue("Expected wrapped NetworkOnMainThreadException, got $nomtErr", nomtErr is java.io.IOException && nomtErr.cause is android.os.NetworkOnMainThreadException)
+            assertEquals("Terminal wrapped NetworkOnMainThreadException must not be retried by signedGetJson", 1, nomtApiCalls.get())
+
+            // 9) Regression for CME in clearResolvedLinkStateLocked(): TWO concurrent unstarted lazy single-flight resolutions
+            //    for different files while clearSessionImmediate() runs must NEVER throw ConcurrentModificationException and
+            //    must clear activeSession, persistedCredential, cookies, and inFlightLinkResolutions cleanly.
+            val multiLazySendCalls = AtomicInteger(0)
+            val multiLazyClearCookiesCalls = AtomicInteger(0)
+            val multiLazyTransport = object : CloudHttpTransport {
+                override suspend fun send(
+                    url: String,
+                    method: String,
+                    headers: Map<String, String>,
+                    formBody: List<Pair<String, String>>?
+                ): CloudHttpResponse {
+                    if (url.contains("getSessionForPC.action")) {
+                        return CloudHttpResponse(
+                            200,
+                            emptyMap(),
+                            """{"res_code":0,"loginName":"multilazy@example.invalid","sessionKey":"sk-ml","sessionSecret":"ss-ml","accessToken":"at-ml","refreshToken":"rt-ml"}""".toByteArray()
+                        )
+                    }
+                    multiLazySendCalls.incrementAndGet()
+                    return CloudHttpResponse(
+                        200,
+                        emptyMap(),
+                        """{"res_code":0,"fileDownloadUrl":"https://cdn.example.invalid/multilazy.m4a?expires=1893456000"}""".toByteArray()
+                    )
+                }
+
+                override fun importCookieHeader(domainUrl: String, cookieHeader: String?) {}
+                override fun clearCookies() {
+                    multiLazyClearCookiesCalls.incrementAndGet()
+                }
+            }
+            val twoThreadExec = java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
+                Thread(r, "cloudtune-multi-lazy-caller").apply { isDaemon = true }
+            }
+            val twoThreadDispatcher = twoThreadExec.asCoroutineDispatcher()
+            try {
+                val multiLazyClient = Cloud189Client(transport = multiLazyTransport)
+                multiLazyClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=multilazy")
+                assertNotNull("Expected activeSession before clearSessionImmediate", multiLazyClient.activeSession)
+                assertNotNull("Expected persistedCredential before clearSessionImmediate", multiLazyClient.persistedCredential)
+
+                val bothPausedBeforeStart = java.util.concurrent.CountDownLatch(2)
+                val releaseAfterClear = java.util.concurrent.CountDownLatch(1)
+                multiLazyClient.onBeforeSingleFlightStartForTest = {
+                    bothPausedBeforeStart.countDown()
+                    releaseAfterClear.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                val callA = async(twoThreadDispatcher) {
+                    runCatching { multiLazyClient.resolveDownloadUrl("file-multi-lazy-A") }.exceptionOrNull()
+                }
+                val callB = async(twoThreadDispatcher) {
+                    runCatching { multiLazyClient.resolveDownloadUrl("file-multi-lazy-B") }.exceptionOrNull()
+                }
+                assertTrue(
+                    "Both concurrent lazy single-flight resolutions must reach pre-start hook",
+                    bothPausedBeforeStart.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                )
+                assertEquals(2, multiLazyClient.inFlightLinkResolutionCountForTest())
+                try {
+                    // Must NOT throw ConcurrentModificationException when cancelling 2+ unstarted lazy jobs
+                    multiLazyClient.clearSessionImmediate()
+                } finally {
+                    releaseAfterClear.countDown()
+                }
+                assertNull("activeSession must be cleared by clearSessionImmediate()", multiLazyClient.activeSession)
+                assertNull("persistedCredential must be cleared by clearSessionImmediate()", multiLazyClient.persistedCredential)
+                assertFalse("isAuthenticated must be false after clearSessionImmediate()", multiLazyClient.isAuthenticated)
+                assertEquals("transport.clearCookies() must be invoked", 1, multiLazyClearCookiesCalls.get())
+                assertEquals("inFlightLinkResolutions must be empty after clearSessionImmediate()", 0, multiLazyClient.inFlightLinkResolutionCountForTest())
+                val errA = withTimeout(5_000L) { callA.await() }
+                val errB = withTimeout(5_000L) { callB.await() }
+                assertTrue("Call A must fail with session-expired CloudTuneException, got $errA", errA is CloudTuneException && errA.isSessionExpired)
+                assertTrue("Call B must fail with session-expired CloudTuneException, got $errB", errB is CloudTuneException && errB.isSessionExpired)
+                assertEquals("Unstarted lazy jobs cancelled by clearSessionImmediate must not call transport.send", 0, multiLazySendCalls.get())
+
+                // 10) Sole waiter cancelled in pre-start window (after shouldStart=true, before launchedJob.start()):
+                //     immediate cancellation observer must cancel attached lazy job so transport.send is NEVER invoked!
+                sendCalls.set(0)
+                val preStartSoleClient = Cloud189Client(transport = transport)
+                preStartSoleClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=pre-start-sole")
+                val preStartSoleJobRef = AtomicReference<kotlinx.coroutines.Job?>(null)
+                preStartSoleClient.onBeforeSingleFlightStartForTest = {
+                    preStartSoleClient.onBeforeSingleFlightStartForTest = null
+                    preStartSoleJobRef.get()?.cancel()
+                }
+                val preStartSoleJob = launch(callerDispatcher, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    preStartSoleClient.resolveDownloadUrl("file-pre-start-sole-cancel")
+                }
+                preStartSoleJobRef.set(preStartSoleJob)
+                preStartSoleJob.start()
+                withTimeout(5_000L) { preStartSoleJob.join() }
+                assertTrue("Sole waiter cancelled before start() must finish cancelled", preStartSoleJob.isCancelled)
+                assertEquals("Sole waiter cancelled before start() must NEVER invoke transport.send", 0, sendCalls.get())
+                assertEquals(0, preStartSoleClient.inFlightLinkResolutionCountForTest())
+
+                // 10b) Launching waiter cancelled in pre-start window WHILE a coalesced sibling waiter has joined:
+                //      launching waiter cancels cleanly, shared job still starts for sibling waiter (zero hang)!
+                sendCalls.set(0)
+                val preStartSharedClient = Cloud189Client(transport = transport)
+                preStartSharedClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=pre-start-shared")
+                val w1PausedBeforeStart = java.util.concurrent.CountDownLatch(1)
+                val releaseW1BeforeStart = java.util.concurrent.CountDownLatch(1)
+                preStartSharedClient.onBeforeSingleFlightStartForTest = {
+                    preStartSharedClient.onBeforeSingleFlightStartForTest = null
+                    w1PausedBeforeStart.countDown()
+                    releaseW1BeforeStart.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                val preStartW1 = launch(twoThreadDispatcher) {
+                    preStartSharedClient.resolveDownloadUrl("file-pre-start-shared-cancel")
+                }
+                assertTrue(
+                    "Launching waiter w1 must pause in pre-start window",
+                    w1PausedBeforeStart.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                )
+                val preStartW2 = async(callerDispatcher) {
+                    preStartSharedClient.resolveDownloadUrl("file-pre-start-shared-cancel")
+                }
+                // Wait for w2 to join entry.waiterIds and suspend on entry.deferred.await() on single-threaded callerDispatcher
+                withTimeout(5_000L) { withContext(callerDispatcher) {} }
+                preStartW1.cancel()
+                releaseW1BeforeStart.countDown()
+                withTimeout(5_000L) { preStartW1.join() }
+                assertTrue("Launching waiter w1 must finish cancelled", preStartW1.isCancelled)
+                val w2Resolved = withTimeout(5_000L) { preStartW2.await() }
+                assertEquals("https://cdn.example.invalid/sf.m4a?expires=1893456000", w2Resolved)
+                assertEquals("Coalesced sibling waiter must trigger exactly 1 upstream resolve", 1, sendCalls.get())
+                assertEquals(0, preStartSharedClient.inFlightLinkResolutionCountForTest())
+
+                // 9b) invalidateInFlightAuth() with TWO concurrent unstarted lazy single-flight resolutions
+                //     must NEVER throw ConcurrentModificationException and must clear inFlightLinkResolutions cleanly.
+                multiLazySendCalls.set(0)
+                val invClient = Cloud189Client(transport = multiLazyTransport)
+                invClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=invlazy")
+                val invBothPaused = java.util.concurrent.CountDownLatch(2)
+                val invRelease = java.util.concurrent.CountDownLatch(1)
+                invClient.onBeforeSingleFlightStartForTest = {
+                    invBothPaused.countDown()
+                    invRelease.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                val invCallA = async(twoThreadDispatcher) {
+                    runCatching { invClient.resolveDownloadUrl("file-inv-lazy-A") }.exceptionOrNull()
+                }
+                val invCallB = async(twoThreadDispatcher) {
+                    runCatching { invClient.resolveDownloadUrl("file-inv-lazy-B") }.exceptionOrNull()
+                }
+                assertTrue(
+                    "Both concurrent lazy single-flight resolutions must reach pre-start hook for invalidateInFlightAuth",
+                    invBothPaused.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                )
+                assertEquals(2, invClient.inFlightLinkResolutionCountForTest())
+                try {
+                    invClient.invalidateInFlightAuth()
+                } finally {
+                    invRelease.countDown()
+                }
+                assertEquals(0, invClient.inFlightLinkResolutionCountForTest())
+                val invErrA = withTimeout(5_000L) { invCallA.await() }
+                val invErrB = withTimeout(5_000L) { invCallB.await() }
+                assertTrue("invalidateInFlightAuth Call A must fail with session-expired CloudTuneException, got $invErrA", invErrA is CloudTuneException && invErrA.isSessionExpired)
+                assertTrue("invalidateInFlightAuth Call B must fail with session-expired CloudTuneException, got $invErrB", invErrB is CloudTuneException && invErrB.isSessionExpired)
+                assertEquals("invalidateInFlightAuth cancelled lazy jobs must not call transport.send", 0, multiLazySendCalls.get())
+
+                // 10c) Calling callerJob.cancelChildren() while caller coroutine remains active MUST NOT spuriously
+                //      detach/abort single-flight resolution (or throw false SESSION_EXPIRED)!
+                sendCalls.set(0)
+                val cancelChildrenClient = Cloud189Client(transport = transport)
+                cancelChildrenClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=cancel-children")
+                val cancelChildrenResolved = withTimeout(5_000L) {
+                    async(callerDispatcher) {
+                        val selfJob = coroutineContext[kotlinx.coroutines.Job]!!
+                        cancelChildrenClient.onBeforeSingleFlightStartForTest = {
+                            cancelChildrenClient.onBeforeSingleFlightStartForTest = null
+                            kotlinx.coroutines.Job(selfJob) // sibling child
+                            selfJob.cancelChildren()
+                        }
+                        cancelChildrenClient.resolveDownloadUrl("file-cancel-children")
+                    }.await()
+                }
+                assertEquals("https://cdn.example.invalid/sf.m4a?expires=1893456000", cancelChildrenResolved)
+                assertEquals(1, sendCalls.get())
+                assertEquals(0, cancelChildrenClient.inFlightLinkResolutionCountForTest())
+
+                // 10d) Launching waiter cancelled BEFORE entry.job is attached while coalesced sibling has joined:
+                //      shared job must still attach and start for sibling waiter (zero hang)!
+                sendCalls.set(0)
+                val preAttachSharedClient = Cloud189Client(transport = transport)
+                preAttachSharedClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=pre-attach-shared")
+                val w1PausedBeforeAttach = java.util.concurrent.CountDownLatch(1)
+                val releaseW1BeforeAttach = java.util.concurrent.CountDownLatch(1)
+                preAttachSharedClient.onBeforeSingleFlightAttachJobForTest = {
+                    preAttachSharedClient.onBeforeSingleFlightAttachJobForTest = null
+                    w1PausedBeforeAttach.countDown()
+                    releaseW1BeforeAttach.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                val attachW1 = launch(twoThreadDispatcher) {
+                    preAttachSharedClient.resolveDownloadUrl("file-pre-attach-shared")
+                }
+                assertTrue(
+                    "Launching waiter must pause before attaching job",
+                    w1PausedBeforeAttach.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                )
+                val attachW2 = async(callerDispatcher) {
+                    preAttachSharedClient.resolveDownloadUrl("file-pre-attach-shared")
+                }
+                withTimeout(5_000L) { withContext(callerDispatcher) {} }
+                attachW1.cancel()
+                releaseW1BeforeAttach.countDown()
+                withTimeout(5_000L) { attachW1.join() }
+                assertTrue("Pre-attach cancelled launching waiter must finish cancelled", attachW1.isCancelled)
+                assertEquals("https://cdn.example.invalid/sf.m4a?expires=1893456000", withTimeout(5_000L) { attachW2.await() })
+                assertEquals(1, sendCalls.get())
+                assertEquals(0, preAttachSharedClient.inFlightLinkResolutionCountForTest())
+
+                // 10e) Multi-thread concurrent cancel stress on resolveDownloadUrl: zero hangs, zero leaked map entries
+                val stressClient = Cloud189Client(transport = transport)
+                stressClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=stress-cancel")
+                repeat(40) { round ->
+                    withTimeout(5_000L) {
+                        val j = launch(twoThreadDispatcher) {
+                            runCatching { stressClient.resolveDownloadUrl("file-stress-cancel-$round") }
+                        }
+                        val c = launch(Dispatchers.Default) {
+                            j.cancel()
+                        }
+                        j.join()
+                        c.join()
+                    }
+                    assertEquals("Round $round must not leak inFlightLinkResolutions entry", 0, stressClient.inFlightLinkResolutionCountForTest())
+                }
+            } finally {
+                twoThreadDispatcher.close()
+                twoThreadExec.shutdownNow()
+            }
+        } finally {
+            callerDispatcher.close()
+            callerExecutor.shutdownNow()
         }
     }
 

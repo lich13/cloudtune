@@ -36,6 +36,34 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35])
 class MediaAndLyricsTest {
+    private suspend fun awaitPlaybackPrep(
+        rt: com.gosu.cloudtune.ui.CloudTuneAppRuntime,
+        timeoutMs: Long = 15_000L
+    ) {
+        try {
+            kotlinx.coroutines.withTimeout(timeoutMs) {
+                while (true) {
+                    val job = rt.lastPlaybackJob
+                    if (job == null) {
+                        if (rt.loadingTrackId == null) return@withTimeout
+                        kotlinx.coroutines.delay(5L)
+                        continue
+                    }
+                    job.join()
+                    if (rt.lastPlaybackJob === job) {
+                        if (rt.loadingTrackId == null) return@withTimeout
+                        kotlinx.coroutines.delay(5L)
+                    }
+                }
+            }
+        } catch (tce: kotlinx.coroutines.TimeoutCancellationException) {
+            throw AssertionError(
+                "Timed out awaiting playback prep (loading=${rt.loadingTrackId}, state=${rt.recoveryState}, status=${rt.statusMessage})",
+                tce
+            )
+        }
+    }
+
     private fun makeSolidPng(width: Int, height: Int, argb: Int): ByteArray {
         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         Canvas(bmp).drawColor(argb)
@@ -1345,6 +1373,14 @@ class MediaAndLyricsTest {
             androidx.media3.common.C.TIME_UNSET,
             retryDelay(java.io.IOException("wrapped", CloudTuneException("forbidden", httpStatusCode = 403)))
         )
+        assertEquals(
+            androidx.media3.common.C.TIME_UNSET,
+            retryDelay(java.io.IOException("wrapped", android.os.NetworkOnMainThreadException()))
+        )
+        assertEquals(
+            androidx.media3.common.C.TIME_UNSET,
+            retryDelay(java.io.IOException("wrapped", CloudTuneException("main", reasonCode = "NETWORK_ON_MAIN")))
+        )
         assertTrue("First transient IO error may retry once", retryDelay(java.io.IOException("transient reset"), count = 1) != androidx.media3.common.C.TIME_UNSET)
         assertEquals("Second transient IO error exceeds MAX_LOAD_RETRIES=1", androidx.media3.common.C.TIME_UNSET, retryDelay(java.io.IOException("transient reset"), count = 2))
 
@@ -1437,6 +1473,7 @@ class MediaAndLyricsTest {
                 // === P3 (startControllerPlayback): attached controller must NOT prematurely set isPlaying=true ===
                 val track = TrackSummary("trk-p14", "TestSong.flac", "Music", 4_000_000L)
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 assertFalse("Real attached controller must NOT prematurely set isPlaying=true before onIsPlayingChanged(true)", rt.isPlaying)
                 assertEquals(PlaybackRecoveryState.RECOVERING_POSITION, rt.recoveryState)
                 assertEquals(1, urlFetchCount.get())
@@ -1469,6 +1506,7 @@ class MediaAndLyricsTest {
 
                 // === P1 + P3: HTTP 403 cause & CLEARTEXT error fail fast immediately with diagnostic banner ===
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 rawCurrentItem = fakeItem
                 val raw403ExoErr = androidx.media3.exoplayer.ExoPlaybackException.createForSource(
                     java.io.IOException("forbidden", CloudTuneException("HTTP 403", httpStatusCode = 403)),
@@ -1481,6 +1519,7 @@ class MediaAndLyricsTest {
                 assertTrue("Banner must expose [HTTP 403], got=${rt.statusMessage}", rt.statusMessage.orEmpty().contains("[HTTP 403]"))
 
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 rawCurrentItem = fakeItem
                 val cleartextErr = androidx.media3.common.PlaybackException(
                     "Source error",
@@ -1496,6 +1535,7 @@ class MediaAndLyricsTest {
                 // === P2: Recovery retry refreshes CDN URL + extractor reopen preserves refreshed URL on MediaCacheSession ===
                 val beforeRetryFetches = urlFetchCount.get()
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE, isRecoveryRetry = true)
+                awaitPlaybackPrep(rt)
                 assertEquals(
                     "Recovery retry MUST rotate/refresh download URL via refreshDownloadUrl",
                     beforeRetryFetches + 1,
@@ -1536,6 +1576,7 @@ class MediaAndLyricsTest {
 
                 // === P3: Bounded retry budget across repeated offline/online + transient STATE_READY ===
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 // Simulate transient STATE_READY without playing progress -> MUST NOT reset recoveryAttempts!
                 rt.handlePlaybackError(track, "transient socket", wasLoopback = true, explicitIsDecode = false)
                 assertEquals(1, rt.currentRecoveryAttemptsForTest)
@@ -1551,6 +1592,7 @@ class MediaAndLyricsTest {
                     if (rt.recoveryState == PlaybackRecoveryState.FAILED_PERMANENT) break
                     rt.networkMonitor.simulateNetworkTransitionForTest(online = true, transportKey = "wifi", networkHandle = 100L + cycle)
                     kotlinx.coroutines.delay(30L)
+                    awaitPlaybackPrep(rt)
                 }
                 assertEquals(
                     "Repeated offline/online flaps in same user play session MUST terminate in FAILED_PERMANENT after cap=2 resets",
@@ -1561,6 +1603,7 @@ class MediaAndLyricsTest {
                 // === Codex R5: Confirming 500ms+ sustained playback MUST clear recoveryAttempts but MUST NOT reset epochRecoveryResetsForSession cap ===
                 rt.stablePlaybackConfirmWindowMs = 60L
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 assertEquals(0, rt.currentRecoveryAttemptsForTest)
                 for (cycle in 1..4) {
                     fakeIsPlaying = false
@@ -1575,6 +1618,7 @@ class MediaAndLyricsTest {
                     if (rt.recoveryState == PlaybackRecoveryState.FAILED_PERMANENT) break
                     rt.networkMonitor.simulateNetworkTransitionForTest(online = true, transportKey = "wifi", networkHandle = 200L + cycle)
                     kotlinx.coroutines.delay(30L)
+                    awaitPlaybackPrep(rt)
                     // Simulate brief sustained playback confirmation (position advances +600ms while playing)
                     fakePosMs = 1000L * cycle
                     fakeState = androidx.media3.common.Player.STATE_READY
@@ -1593,6 +1637,7 @@ class MediaAndLyricsTest {
                 // === Codex R7: HTTP 401 (non-session-expired CDN) and HTTP 416 fail fast in playback recovery ===
                 for (terminalCode in listOf(401, 416)) {
                     rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                    awaitPlaybackPrep(rt)
                     rt.handlePlaybackError(
                         track = track,
                         message = "Source error",
@@ -1643,6 +1688,7 @@ class MediaAndLyricsTest {
 
                 // === P4: Async metadata replacement verifies player/track/generation on rawPlayer.applicationLooper ===
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 val genForP4 = rt.currentPlaybackGenerationForTest
                 rawCurrentItem = fakeItem
                 rawReplacedItems.clear()
@@ -1669,6 +1715,7 @@ class MediaAndLyricsTest {
                 }
                 // Replay advances playbackGeneration before bgThread executes!
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 blockBg.countDown()
                 val looperFlush2 = java.util.concurrent.CountDownLatch(1)
                 android.os.Handler(bgThread.looper).post { looperFlush2.countDown() }
@@ -2211,6 +2258,7 @@ class MediaAndLyricsTest {
                 // 4a) Unconnected controller (hasAndroidContext=true, mediaController=null) -> prep_queued, isPlaying=false, isBuffering=true
                 CloudTuneDiagLog.clear()
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 assertFalse("Unconnected controller on Android MUST NOT report isPlaying=true", rt.isPlaying)
                 assertTrue("Unconnected controller on Android MUST report isBuffering=true", rt.isBuffering)
                 assertEquals(PlaybackRecoveryState.RECOVERING_POSITION, rt.recoveryState)
@@ -2273,6 +2321,7 @@ class MediaAndLyricsTest {
                     }
                     CloudTuneDiagLog.clear()
                     rtDelayed.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                    awaitPlaybackPrep(rtDelayed)
                     assertTrue(rtDelayed.applyConnectedMediaController(expectedGeneration = 0, controller = delayedFakeController))
                     val causalOps = CloudTuneDiagLog.snapshot().mapNotNull { it.op }
                     val queuedIdx = causalOps.indexOf("prep_queued")
@@ -2313,6 +2362,7 @@ class MediaAndLyricsTest {
                 val track2 = TrackSummary("trk-v152-2", "Track152Two.m4a", "Music", 4_000_000L)
                 val track3 = TrackSummary("trk-v152-3", "Track152Three.m4a", "Music", 4_000_000L)
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 val activeTokenA = rt.activeAudioSourceToken
                 assertNotNull("Connected stream playback must establish activeAudioSourceToken", activeTokenA)
                 assertNull(rt.pendingAudioSourceToken)
@@ -2321,6 +2371,7 @@ class MediaAndLyricsTest {
                 // Disconnect controller (service continues streaming Track A) and queue Track B
                 rt.detachAudioPlayerForTest()
                 rt.playTrack(track2, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 val pendingTokenB = rt.pendingAudioSourceToken
                 assertNotNull("Queueing while disconnected must record pendingAudioSourceToken", pendingTokenB)
                 assertTrue(pendingTokenB != activeTokenA)
@@ -2330,6 +2381,7 @@ class MediaAndLyricsTest {
 
                 // Supersede queued B with Track C while still disconnected -> revokes ONLY pendingTokenB, keeps activeTokenA alive!
                 rt.playTrack(track3, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 val pendingTokenC = rt.pendingAudioSourceToken
                 assertNotNull(pendingTokenC)
                 assertTrue(pendingTokenC != pendingTokenB && pendingTokenC != activeTokenA)
@@ -2350,6 +2402,7 @@ class MediaAndLyricsTest {
                 // Detach again, queue Track B, then reconnect cleanly -> promotes tokenB2 and revokes prior activeTokenA!
                 rt.detachAudioPlayerForTest()
                 rt.playTrack(track2, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 val pendingTokenB2 = rt.pendingAudioSourceToken
                 assertNotNull(pendingTokenB2)
                 assertEquals(activeTokenA, rt.activeAudioSourceToken)
@@ -2363,6 +2416,7 @@ class MediaAndLyricsTest {
                 // Stale pendingMediaItem on attachAudioPlayer revokes ONLY pending token, keeping activeTokenB2 alive!
                 rt.detachAudioPlayerForTest()
                 rt.playTrack(track3, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 val stalePendingToken = rt.pendingAudioSourceToken
                 assertNotNull(stalePendingToken)
                 assertEquals(pendingTokenB2, rt.activeAudioSourceToken)
@@ -2376,6 +2430,7 @@ class MediaAndLyricsTest {
                 // 4b) Cached track playback succeeds cleanly even when MediaMetadataRetriever() throws!
                 CloudTuneDiagLog.clear()
                 rt.playTrack(cachedTrack, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 assertEquals(PlaybackRecoveryState.RECOVERING_POSITION, rt.recoveryState)
                 assertTrue(
                     "Cached track must still complete prep_handoff when MediaMetadataRetriever() throws",
@@ -2388,6 +2443,7 @@ class MediaAndLyricsTest {
                     fakeIsPlaying = !controllerWasPaused
                     fakePlayWhenReady = !controllerWasPaused
                     rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                    awaitPlaybackPrep(rt)
                     val priorToken = rt.activeAudioSourceToken
                     assertNotNull("Stream playback must establish activeAudioSourceToken", priorToken)
                     assertEquals(track.id, fakeController.currentMediaItem?.mediaId)
@@ -2398,6 +2454,7 @@ class MediaAndLyricsTest {
                     CloudTuneDiagLog.clear()
                     throwOnSetMediaItem = IllegalArgumentException("controller commit failed")
                     rt.playTrack(track2, modeOverride = PlaybackMode.STREAM_CACHE)
+                    awaitPlaybackPrep(rt)
                     throwOnSetMediaItem = null
                     assertEquals(
                         "Failed controller commit MUST roll back activeAudioSourceToken to priorToken",
@@ -2419,6 +2476,7 @@ class MediaAndLyricsTest {
                     val setBeforeToggle = setMediaItemCount.get()
                     val pauseBeforeToggle = pauseCallCount.get()
                     rt.togglePlayback()
+                    awaitPlaybackPrep(rt)
                     assertEquals(
                         "togglePlayback after failed Track A -> B switch (controllerWasPaused=$controllerWasPaused) must re-prepare Track B",
                         setBeforeToggle + 1,
@@ -2440,16 +2498,19 @@ class MediaAndLyricsTest {
                 //      (revoking B's stream token and rolling back activeAudioSourceToken to A), togglePlayback()
                 //      MUST still re-prepare Track B with a fresh live token instead of calling play() on the revoked token!
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 val tokenBeforePrepareFail = rt.activeAudioSourceToken
                 assertNotNull(tokenBeforePrepareFail)
                 onPrepareHook = { throw IllegalArgumentException("sync prepare failed after setMediaItem") }
                 rt.playTrack(track2, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 onPrepareHook = null
                 assertEquals(PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
                 assertEquals("Controller now holds half-applied Track B item after setMediaItem succeeded", track2.id, fakeController.currentMediaItem?.mediaId)
                 assertEquals("Rollback must preserve Track A token when prepare() throws", tokenBeforePrepareFail, rt.activeAudioSourceToken)
                 val setBeforePrepareRetry = setMediaItemCount.get()
                 rt.togglePlayback()
+                awaitPlaybackPrep(rt)
                 assertEquals(
                     "togglePlayback after prepare() failure MUST re-prepare Track B with a fresh token instead of calling play() on revoked token",
                     setBeforePrepareRetry + 1,
@@ -2463,6 +2524,7 @@ class MediaAndLyricsTest {
                 val activeBeforeDelayedPrepareFail = rt.activeAudioSourceToken!!
                 rt.detachAudioPlayerForTest()
                 rt.playTrack(track3, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 val delayedPrepPendingTok = rt.pendingAudioSourceToken!!
                 onPrepareHook = { throw IllegalArgumentException("delayed prepare failed after setMediaItem") }
                 rt.attachAudioPlayer(fakeController)
@@ -2473,6 +2535,7 @@ class MediaAndLyricsTest {
                 assertEquals("Delayed prepare() failure must keep prior active token", activeBeforeDelayedPrepareFail, rt.activeAudioSourceToken)
                 val setBeforeDelayedToggle = setMediaItemCount.get()
                 rt.togglePlayback()
+                awaitPlaybackPrep(rt)
                 assertEquals(
                     "togglePlayback after delayed prepare() failure must re-prepare Track C instead of play() on revoked token",
                     setBeforeDelayedToggle + 1,
@@ -2483,6 +2546,7 @@ class MediaAndLyricsTest {
                 // 4c3) Reentrant playTrack inside prepare() (both connected and delayed attachAudioPlayer)
                 //      must NEVER overwrite newer activeAudioSourceToken or revoke the newer live token!
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 var reentrantDone = false
                 onPrepareHook = {
                     if (!reentrantDone) {
@@ -2492,6 +2556,7 @@ class MediaAndLyricsTest {
                     }
                 }
                 rt.playTrack(track2, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 val tokenAfterConnectedReentrant = rt.activeAudioSourceToken
                 assertEquals("Reentrant track3 must remain current track", track3.id, rt.currentTrack?.id)
                 assertNotNull(tokenAfterConnectedReentrant)
@@ -2502,6 +2567,7 @@ class MediaAndLyricsTest {
 
                 rt.detachAudioPlayerForTest()
                 rt.playTrack(track2, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 val supersededDelayedTok = rt.pendingAudioSourceToken!!
                 var delayedReentrantDone = false
                 onPrepareHook = {
@@ -2512,6 +2578,7 @@ class MediaAndLyricsTest {
                     }
                 }
                 rt.attachAudioPlayer(fakeController)
+                awaitPlaybackPrep(rt)
                 val tokenAfterDelayedReentrant = rt.activeAudioSourceToken
                 assertEquals("Reentrant track3 during delayed attach must remain current track", track3.id, rt.currentTrack?.id)
                 assertNotNull(tokenAfterDelayedReentrant)
@@ -2529,16 +2596,19 @@ class MediaAndLyricsTest {
                 rt.tracks = listOf(track, track2)
                 fakePositionMs = 120_000L
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 assertEquals(track.id, fakeController.currentMediaItem?.mediaId)
                 // Fail switching to Track B so controller stays on Track A at 120s while UI shows Track B at 0s
                 throwOnSetMediaItem = IllegalArgumentException("sync switch failed")
                 rt.playTrack(track2, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 throwOnSetMediaItem = null
                 assertEquals(track2.id, rt.currentTrack?.id)
                 assertEquals(track.id, fakeController.currentMediaItem?.mediaId)
                 assertEquals(0.0, rt.currentTime, 0.001)
                 // playAdjacent(-1) must go to previous track (Track A), NOT treat Track B as >= 3.5s and seek Track A!
                 rt.playAdjacent(-1)
+                awaitPlaybackPrep(rt)
                 assertEquals("playAdjacent(-1) on failed Track B at 0s must navigate to Track A instead of reading Track A's 120s position", track.id, rt.currentTrack?.id)
                 // Automatic recovery retry (isRecoveryRetry=true) of Track B while controller still holds Track A at 120s
                 // must start Track B at 0ms, NOT inherit Track A's 120_000ms controller position!
@@ -2550,16 +2620,19 @@ class MediaAndLyricsTest {
                 throwOnSetMediaItem = null
                 val retryTrackB = TrackSummary("trk-v152-retry-pos", "Track152RetryPos.m4a", "Music", 4_000_000L)
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 assertEquals(track.id, fakeController.currentMediaItem?.mediaId)
                 // Inject a single retryable IllegalStateException on setMediaItem so handlePlaybackErrorWithAction schedules
                 // an automatic isRecoveryRetry=true retry for retryTrackB while fakeController still holds Track A at 120s.
                 throwOnSetMediaItem = IllegalStateException("transient controller glitch")
                 rt.playTrack(retryTrackB, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 throwOnSetMediaItem = null
                 val retryDeadline = System.nanoTime() + 5_000_000_000L
                 while (fakeController.currentMediaItem?.mediaId != retryTrackB.id && System.nanoTime() < retryDeadline) {
                     kotlinx.coroutines.delay(10L)
                 }
+                awaitPlaybackPrep(rt)
                 assertEquals(
                     "Automatic retry must eventually load retryTrackB (state=${rt.recoveryState}, status=${rt.statusMessage}, mode=${rt.committedSettings.playbackMode}, logs=${CloudTuneDiagLog.snapshot().takeLast(6).map { "${it.stage}/${it.op}/${it.reasonCode}/${it.exc}" }})",
                     retryTrackB.id,
@@ -2591,6 +2664,7 @@ class MediaAndLyricsTest {
                 val beforeSetCount = setMediaItemCount.get()
                 try {
                     rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE, resumePositionMs = 5_000L)
+                    awaitPlaybackPrep(rt)
                 } finally {
                     rt.uiPrefs = prevPrefs
                 }
@@ -2610,6 +2684,7 @@ class MediaAndLyricsTest {
                     modeTrigger.set(trigger)
                     val freshTrack = TrackSummary("trk-v152-$trigger", "Track152.m4a", "Music", 4_000_000L)
                     rt.playTrack(freshTrack, modeOverride = PlaybackMode.STREAM_CACHE)
+                    awaitPlaybackPrep(rt)
                     modeTrigger.set("ok")
                     assertEquals("Deterministic $trigger must fail fast", PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
                     val prepErr = CloudTuneDiagLog.snapshot().lastOrNull { it.stage == "prep" && it.level == CloudTuneDiagLog.Level.ERROR }
@@ -2629,6 +2704,7 @@ class MediaAndLyricsTest {
                 // 4f) Player callback (onPlayerError) with deterministic SecurityException fast-fails + logs player_error & retry_stop
                 CloudTuneDiagLog.clear()
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 val secPlayerErr = androidx.media3.exoplayer.ExoPlaybackException.createForSource(
                     java.io.IOException("blocked", SecurityException("denied")),
                     androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED
@@ -2650,6 +2726,7 @@ class MediaAndLyricsTest {
                 modeTrigger.set("unknown_rt")
                 val unknownTrack = TrackSummary("trk-v152-unknown", "Track152.m4a", "Music", 4_000_000L)
                 rt.playTrack(unknownTrack, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 modeTrigger.set("ok")
                 assertFalse("Banner must never expose bare [UNKNOWN_ERROR], got=${rt.statusMessage}", rt.statusMessage.orEmpty().contains("[UNKNOWN_ERROR]"))
 
@@ -2657,6 +2734,7 @@ class MediaAndLyricsTest {
                 CloudTuneDiagLog.clear()
                 rt.streamServer?.close()
                 rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
+                awaitPlaybackPrep(rt)
                 assertEquals(PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
                 assertFalse("SERVER_CLOSED must NEVER claim session expired", rt.statusMessage.orEmpty().contains("会话已失效"))
                 assertFalse("SERVER_CLOSED must NEVER prompt re-login", rt.statusMessage.orEmpty().contains("请重新登录"))
@@ -2674,6 +2752,67 @@ class MediaAndLyricsTest {
             }
         } finally {
             AudioMetadataHelper.retrieverFactory = prevFactory
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyAwaitPlaybackPrepEnforcesTimeoutWhileJoinBlocks(): Unit = kotlinx.coroutines.runBlocking {
+        val tempDir = Files.createTempDirectory("cloudtune-await-prep-timeout").toFile()
+        val blockGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        try {
+            val blockingTransport = object : CloudHttpTransport {
+                override suspend fun send(
+                    url: String,
+                    method: String,
+                    headers: Map<String, String>,
+                    formBody: List<Pair<String, String>>?
+                ): CloudHttpResponse {
+                    if (url.contains("getSessionForPC.action")) {
+                        return CloudHttpResponse(
+                            200,
+                            emptyMap(),
+                            """{"res_code":0,"loginName":"timeout@example.invalid","sessionKey":"sk-to","sessionSecret":"ss-to"}""".toByteArray()
+                        )
+                    }
+                    blockGate.await()
+                    return CloudHttpResponse(200, emptyMap(), "{}".toByteArray())
+                }
+
+                override fun importCookieHeader(domainUrl: String, cookieHeader: String?) {}
+                override fun clearCookies() {}
+            }
+            val blockClient = Cloud189Client(blockingTransport)
+            blockClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=timeout")
+            val blockRt = com.gosu.cloudtune.ui.CloudTuneAppRuntime(
+                appContext = null,
+                cloudClient = blockClient,
+                accountStore = com.gosu.cloudtune.data.AccountStore(File(tempDir, "timeout-acct")),
+                credentialStore = null,
+                limiter = GlobalTransferLimiter(2),
+                enableLiveLoops = false,
+                dispatcher = kotlinx.coroutines.Dispatchers.Default,
+                ioDispatcher = kotlinx.coroutines.Dispatchers.IO
+            )
+            try {
+                blockRt.activateAccount("timeout@example.invalid", "Timeout User")
+                blockRt.playTrack(
+                    TrackSummary("trk-block-timeout", "Block.m4a", "Music", 4096L),
+                    modeOverride = PlaybackMode.STREAM_CACHE
+                )
+                val timeoutErr = runCatching { awaitPlaybackPrep(blockRt, timeoutMs = 80L) }.exceptionOrNull()
+                assertTrue("Expected AssertionError on timed-out job.join(), got $timeoutErr", timeoutErr is AssertionError)
+                assertTrue(
+                    "Expected descriptive timeout message, got ${timeoutErr?.message}",
+                    timeoutErr?.message?.contains("Timed out awaiting playback prep") == true
+                )
+            } finally {
+                blockGate.complete(Unit)
+                blockRt.streamServer?.close()
+                blockRt.networkMonitor.stop()
+                blockRt.scope.cancel()
+            }
+        } finally {
             tempDir.deleteRecursively()
         }
     }

@@ -19,15 +19,22 @@ import java.net.URL
 import java.nio.file.Files
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -3778,6 +3785,537 @@ class MediaCacheSessionConcurrencyTest {
             )
         } finally {
             java.util.Locale.setDefault(prevLocale)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyRefreshRemoteUrlSingleFlightDispatchesOffCallerThreadAndCancelsCleanlyOnRevokeRace(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("cloudtune-refresh-singleflight-race").toFile()
+        val callerExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "cloudtune-refresh-caller").apply { isDaemon = true }
+        }
+        val callerDispatcher = callerExecutor.asCoroutineDispatcher()
+        try {
+            val callerThread = withContext(callerDispatcher) { Thread.currentThread() }
+            val cm = CacheManager(File(tempDir, "cache"))
+            val limiter = GlobalTransferLimiter(maxPermits = 4)
+            val staleUrl = "https://cdn.example.invalid/stale.m4a?expires=1000"
+            val freshUrl = "https://cdn.example.invalid/fresh.m4a?expires=1893456000"
+
+            // 1) Direct refreshRemoteUrlSingleFlight AND openUpstreamWithRefresh near-expiry path MUST execute urlRefresher off caller thread
+            val refresherCalls = AtomicInteger(0)
+            val refresherThreads = Collections.synchronizedList(mutableListOf<Thread>())
+            val ioBlockThreads = Collections.synchronizedList(mutableListOf<Thread>())
+            val reg1 = StreamSourceRegistration(
+                token = "tok-off-caller",
+                accountHash = "acct-refresh-sf",
+                trackId = "trk-off-caller",
+                remoteUrl = staleUrl,
+                cacheDestination = cm.cacheFile("trk-off-caller", "OffCaller.m4a"),
+                expectedSize = 64L,
+                fileName = "OffCaller.m4a",
+                cacheLimitBytes = 16L * 1024L * 1024L
+            )
+            val session1 = MediaCacheSession(
+                registration = reg1,
+                cacheManager = cm,
+                limiter = limiter,
+                opener = UpstreamStreamOpener { url, _ ->
+                    OpenedUpstreamStream(200, emptyMap(), ByteArrayInputStream(ByteArray(64)), totalSize = 64L, supportsRange = true, finalUrl = url)
+                },
+                urlRefresher = { _, _ ->
+                    refresherCalls.incrementAndGet()
+                    refresherThreads.add(Thread.currentThread())
+                    withContext(Dispatchers.IO) {
+                        ioBlockThreads.add(Thread.currentThread())
+                        freshUrl
+                    }
+                }
+            )
+            try {
+                val refreshedDirect = withContext(callerDispatcher) {
+                    session1.refreshRemoteUrlSingleFlight(staleUrl)
+                }
+                assertEquals(freshUrl, refreshedDirect)
+                assertEquals(1, refresherCalls.get())
+                assertTrue("urlRefresher must run off caller thread", refresherThreads.all { it !== callerThread })
+                assertTrue("nested withContext(Dispatchers.IO) inside urlRefresher must run off caller thread", ioBlockThreads.all { it !== callerThread })
+                assertEquals(0, session1.inFlightRefreshCountForTest())
+
+                // Also verify openUpstreamWithRefresh near-expiry refresh dispatches urlRefresher off caller thread
+                refresherThreads.clear()
+                ioBlockThreads.clear()
+                val nearExpiryUrl = "https://cdn.example.invalid/near-expiry.m4a?expires=1700000000"
+                session1.updateRegistration(reg1.copy(remoteUrl = nearExpiryUrl), preserveRefreshedUrl = false)
+                var heldPermit: TransferPriority? = null
+                try {
+                    val opened = withContext(callerDispatcher) {
+                        session1.openUpstreamWithRefresh(rangeHeader = "bytes=0-63", priority = TransferPriority.URGENT_PLAYBACK) { p ->
+                            heldPermit = p
+                        }
+                    }
+                    opened.closeGracefully()
+                } finally {
+                    heldPermit?.let { limiter.release(it) }
+                }
+                assertEquals(2, refresherCalls.get())
+                assertTrue("openUpstreamWithRefresh urlRefresher must run off caller thread", refresherThreads.all { it !== callerThread })
+                assertTrue("openUpstreamWithRefresh nested IO block must run off caller thread", ioBlockThreads.all { it !== callerThread })
+                assertEquals(0, session1.inFlightRefreshCountForTest())
+            } finally {
+                session1.revokeAndCancelAll()
+            }
+
+            // 2) Pre-attach revoke race (regression for old self-defeating `&& !entry.deferred.isCompleted` bug):
+            //    markRevokedAndAbortInFlight() cancels entry.deferred while entry.job is still null;
+            //    refreshJob MUST still be cancelled without starting, urlRefresher MUST NOT run, and await() MUST NOT hang!
+            refresherCalls.set(0)
+            val regPreRevoke = reg1.copy(token = "tok-pre-revoke", trackId = "trk-pre-revoke")
+            val preRevokeSession = MediaCacheSession(
+                registration = regPreRevoke,
+                cacheManager = cm,
+                limiter = limiter,
+                opener = UpstreamStreamOpener { _, _ -> error("opener should not run") },
+                urlRefresher = { _, _ ->
+                    refresherCalls.incrementAndGet()
+                    freshUrl
+                }
+            )
+            try {
+                preRevokeSession.onBeforeRefreshAttachJobForTest = {
+                    preRevokeSession.onBeforeRefreshAttachJobForTest = null
+                    preRevokeSession.markRevokedAndAbortInFlight()
+                }
+                val err = withTimeout(5_000L) {
+                    runCatching {
+                        withContext(callerDispatcher) { preRevokeSession.refreshRemoteUrlSingleFlight(staleUrl) }
+                    }.exceptionOrNull()
+                }
+                assertTrue("Pre-attach revoke race must fail with CancellationException, got $err", err is CancellationException)
+                assertEquals("Pre-attach revoke must cancel lazy refreshJob before invoking urlRefresher", 0, refresherCalls.get())
+                assertEquals(0, preRevokeSession.inFlightRefreshCountForTest())
+            } finally {
+                preRevokeSession.revokeAndCancelAll()
+            }
+
+            // 3) Post-attach pre-start revoke race (both markRevokedAndAbortInFlight and full revokeAndCancelAll)
+            for (fullRevoke in listOf(false, true)) {
+                refresherCalls.set(0)
+                val regPostRevoke = reg1.copy(token = "tok-post-revoke-$fullRevoke", trackId = "trk-post-revoke-$fullRevoke")
+                val postRevokeSession = MediaCacheSession(
+                    registration = regPostRevoke,
+                    cacheManager = cm,
+                    limiter = limiter,
+                    opener = UpstreamStreamOpener { _, _ -> error("opener should not run") },
+                    urlRefresher = { _, _ ->
+                        refresherCalls.incrementAndGet()
+                        freshUrl
+                    }
+                )
+                try {
+                    postRevokeSession.onBeforeRefreshStartForTest = {
+                        postRevokeSession.onBeforeRefreshStartForTest = null
+                        if (fullRevoke) postRevokeSession.revokeAndCancelAll() else postRevokeSession.markRevokedAndAbortInFlight()
+                    }
+                    val err = withTimeout(5_000L) {
+                        runCatching {
+                            withContext(callerDispatcher) { postRevokeSession.refreshRemoteUrlSingleFlight(staleUrl) }
+                        }.exceptionOrNull()
+                    }
+                    assertTrue("Post-attach pre-start revoke (full=$fullRevoke) must fail with CancellationException, got $err", err is CancellationException)
+                    assertEquals("Post-attach pre-start revoke (full=$fullRevoke) must not invoke urlRefresher", 0, refresherCalls.get())
+                    assertEquals(0, postRevokeSession.inFlightRefreshCountForTest())
+                } finally {
+                    postRevokeSession.revokeAndCancelAll()
+                }
+            }
+
+            // 4) Sole waiter cancellation while refreshJob is in flight MUST cancel refreshJob and clear inFlightRefreshes
+            val enteredRefresher = CompletableDeferred<Unit>()
+            val refresherCancelled = CompletableDeferred<Unit>()
+            val regWaiterCancel = reg1.copy(token = "tok-waiter-cancel", trackId = "trk-waiter-cancel")
+            val cancelSession = MediaCacheSession(
+                registration = regWaiterCancel,
+                cacheManager = cm,
+                limiter = limiter,
+                opener = UpstreamStreamOpener { _, _ -> error("opener should not run") },
+                urlRefresher = { _, _ ->
+                    enteredRefresher.complete(Unit)
+                    try {
+                        delay(30_000L)
+                    } catch (ce: CancellationException) {
+                        refresherCancelled.complete(Unit)
+                        throw ce
+                    }
+                    freshUrl
+                }
+            )
+            try {
+                val waiterJob = launch(callerDispatcher) {
+                    cancelSession.refreshRemoteUrlSingleFlight(staleUrl)
+                }
+                withTimeout(5_000L) { enteredRefresher.await() }
+                waiterJob.cancelAndJoin()
+                withTimeout(5_000L) { refresherCancelled.await() }
+                assertEquals(0, cancelSession.inFlightRefreshCountForTest())
+            } finally {
+                cancelSession.revokeAndCancelAll()
+            }
+
+            // 5) Multi-thread concurrent revoke race stress: must never hang or leak refresh entries
+            repeat(20) { round ->
+                val regStress = reg1.copy(token = "tok-stress-$round", trackId = "trk-stress-$round")
+                val stressSess = MediaCacheSession(
+                    registration = regStress,
+                    cacheManager = cm,
+                    limiter = limiter,
+                    opener = UpstreamStreamOpener { _, _ -> error("opener should not run") },
+                    urlRefresher = { _, _ ->
+                        delay(5L)
+                        freshUrl
+                    }
+                )
+                try {
+                    withTimeout(5_000L) {
+                        val rJob = async(callerDispatcher) {
+                            runCatching { stressSess.refreshRemoteUrlSingleFlight(staleUrl) }
+                        }
+                        val revokeJob = async(Dispatchers.Default) {
+                            stressSess.markRevokedAndAbortInFlight()
+                        }
+                        rJob.await()
+                        revokeJob.await()
+                    }
+                    assertEquals(0, stressSess.inFlightRefreshCountForTest())
+                } finally {
+                    stressSess.revokeAndCancelAll()
+                }
+            }
+
+            // 6) Shared waiter survives sibling cancellation on refreshRemoteUrlSingleFlight
+            val sharedEntered = CompletableDeferred<Unit>()
+            val sharedRelease = CompletableDeferred<Unit>()
+            val sharedRefreshCalls = AtomicInteger(0)
+            val sharedSess = MediaCacheSession(
+                registration = reg1.copy(token = "tok-shared-ref", trackId = "trk-shared-ref"),
+                cacheManager = cm,
+                limiter = limiter,
+                opener = UpstreamStreamOpener { _, _ -> error("opener should not run") },
+                urlRefresher = { _, _ ->
+                    sharedRefreshCalls.incrementAndGet()
+                    sharedEntered.complete(Unit)
+                    sharedRelease.await()
+                    freshUrl
+                }
+            )
+            try {
+                val w1 = async(callerDispatcher) { sharedSess.refreshRemoteUrlSingleFlight(staleUrl) }
+                withTimeout(5_000L) { sharedEntered.await() }
+                val w2 = async(callerDispatcher) { sharedSess.refreshRemoteUrlSingleFlight(staleUrl) }
+                withTimeout(5_000L) {
+                    withContext(callerDispatcher) {}
+                    w1.cancelAndJoin()
+                    sharedRelease.complete(Unit)
+                    assertEquals(freshUrl, w2.await())
+                }
+                assertEquals(1, sharedRefreshCalls.get())
+                assertEquals(0, sharedSess.inFlightRefreshCountForTest())
+            } finally {
+                sharedSess.revokeAndCancelAll()
+            }
+
+            // 7) Post-start pre-entry external scope cancellation (refreshJob.start()==true, queued before entering try):
+            //    invokeOnCompletion must complete deferred and evict map entry without invoking urlRefresher or hanging!
+            refresherCalls.set(0)
+            val queuedRefresh = CompletableDeferred<Runnable>()
+            val preEntrySess = MediaCacheSession(
+                registration = reg1.copy(token = "tok-pre-entry-ref", trackId = "trk-pre-entry-ref"),
+                cacheManager = cm,
+                limiter = limiter,
+                opener = UpstreamStreamOpener { _, _ -> error("opener should not run") },
+                urlRefresher = { _, _ ->
+                    refresherCalls.incrementAndGet()
+                    freshUrl
+                }
+            )
+            try {
+                preEntrySess.refreshDispatcherForTest = object : kotlinx.coroutines.CoroutineDispatcher() {
+                    override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                        queuedRefresh.complete(block)
+                    }
+                }
+                val preEntryCall = async(callerDispatcher) {
+                    runCatching { preEntrySess.refreshRemoteUrlSingleFlight(staleUrl) }.exceptionOrNull()
+                }
+                val heldRefresh = withTimeout(5_000L) { queuedRefresh.await() }
+                preEntrySess.cancelScopeChildrenForTest()
+                // Simulate IO worker picking up the already-cancelled queued runnable before entering try
+                heldRefresh.run()
+                val preEntryErr = withTimeout(5_000L) { preEntryCall.await() }
+                assertTrue("Post-start pre-entry cancel must fail with CancellationException, got $preEntryErr", preEntryErr is CancellationException)
+                assertEquals("Post-start pre-entry cancel must never invoke urlRefresher", 0, refresherCalls.get())
+                assertEquals(0, preEntrySess.inFlightRefreshCountForTest())
+            } finally {
+                preEntrySess.revokeAndCancelAll()
+            }
+
+            // 8) Post-start pre-entry non-cancellation dispatch failure (RejectedExecutionException):
+            //    invokeOnCompletion must evict UUID entry from inFlightRefreshes (zero permanent leak!)
+            refresherCalls.set(0)
+            val rejectSess = MediaCacheSession(
+                registration = reg1.copy(token = "tok-reject-ref", trackId = "trk-reject-ref"),
+                cacheManager = cm,
+                limiter = limiter,
+                opener = UpstreamStreamOpener { _, _ -> error("opener should not run") },
+                urlRefresher = { _, _ ->
+                    refresherCalls.incrementAndGet()
+                    freshUrl
+                }
+            )
+            try {
+                rejectSess.refreshDispatcherForTest = object : kotlinx.coroutines.CoroutineDispatcher() {
+                    override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                        throw java.util.concurrent.RejectedExecutionException("simulated refresh pool rejection")
+                    }
+                }
+                val rejectErr = withTimeout(5_000L) {
+                    runCatching {
+                        withContext(callerDispatcher) { rejectSess.refreshRemoteUrlSingleFlight(staleUrl) }
+                    }.exceptionOrNull()
+                }
+                assertTrue("Dispatch rejection must propagate failure without hanging, got $rejectErr", rejectErr != null)
+                assertEquals(0, refresherCalls.get())
+                assertEquals("Dispatch rejection must evict UUID entry from inFlightRefreshes", 0, rejectSess.inFlightRefreshCountForTest())
+            } finally {
+                rejectSess.revokeAndCancelAll()
+            }
+
+            // 9) Sole waiter cancelled in pre-start window (after shouldStart=true, before refreshJob.start()):
+            //    immediate cancellation observer must cancel attached lazy refreshJob so urlRefresher NEVER runs!
+            refresherCalls.set(0)
+            val preStartSoleSess = MediaCacheSession(
+                registration = reg1.copy(token = "tok-pre-start-sole-ref", trackId = "trk-pre-start-sole-ref"),
+                cacheManager = cm,
+                limiter = limiter,
+                opener = UpstreamStreamOpener { _, _ -> error("opener should not run") },
+                urlRefresher = { _, _ ->
+                    refresherCalls.incrementAndGet()
+                    freshUrl
+                }
+            )
+            try {
+                val soleJobRef = java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.Job?>(null)
+                preStartSoleSess.onBeforeRefreshStartForTest = {
+                    preStartSoleSess.onBeforeRefreshStartForTest = null
+                    soleJobRef.get()?.cancel()
+                }
+                val soleJob = launch(callerDispatcher, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    preStartSoleSess.refreshRemoteUrlSingleFlight(staleUrl)
+                }
+                soleJobRef.set(soleJob)
+                soleJob.start()
+                withTimeout(5_000L) { soleJob.join() }
+                assertTrue("Sole waiter cancelled before refreshJob.start() must finish cancelled", soleJob.isCancelled)
+                assertEquals("Sole waiter cancelled before refreshJob.start() must NEVER invoke urlRefresher", 0, refresherCalls.get())
+                assertEquals(0, preStartSoleSess.inFlightRefreshCountForTest())
+            } finally {
+                preStartSoleSess.revokeAndCancelAll()
+            }
+
+            // 9b) Launching waiter cancelled in pre-start window WHILE a coalesced sibling waiter has joined:
+            //     launching waiter cancels cleanly, shared refreshJob still starts for sibling waiter (zero hang)!
+            refresherCalls.set(0)
+            val preStartSharedExec = Executors.newSingleThreadExecutor { r ->
+                Thread(r, "cloudtune-pre-start-shared-ref").apply { isDaemon = true }
+            }
+            val preStartSharedDispatcher = preStartSharedExec.asCoroutineDispatcher()
+            val preStartSharedSess = MediaCacheSession(
+                registration = reg1.copy(token = "tok-pre-start-shared-ref", trackId = "trk-pre-start-shared-ref"),
+                cacheManager = cm,
+                limiter = limiter,
+                opener = UpstreamStreamOpener { _, _ -> error("opener should not run") },
+                urlRefresher = { _, _ ->
+                    refresherCalls.incrementAndGet()
+                    freshUrl
+                }
+            )
+            try {
+                val w1PausedBeforeStart = java.util.concurrent.CountDownLatch(1)
+                val releaseW1BeforeStart = java.util.concurrent.CountDownLatch(1)
+                preStartSharedSess.onBeforeRefreshStartForTest = {
+                    preStartSharedSess.onBeforeRefreshStartForTest = null
+                    w1PausedBeforeStart.countDown()
+                    releaseW1BeforeStart.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                val w1 = launch(preStartSharedDispatcher) {
+                    preStartSharedSess.refreshRemoteUrlSingleFlight(staleUrl)
+                }
+                assertTrue(
+                    "Launching waiter w1 must pause in pre-start window",
+                    w1PausedBeforeStart.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                )
+                val w2 = async(callerDispatcher) {
+                    preStartSharedSess.refreshRemoteUrlSingleFlight(staleUrl)
+                }
+                // Wait for w2 to join entry.waiterIds and suspend on entry.deferred.await() on single-threaded callerDispatcher
+                withTimeout(5_000L) { withContext(callerDispatcher) {} }
+                w1.cancel()
+                releaseW1BeforeStart.countDown()
+                withTimeout(5_000L) { w1.join() }
+                assertTrue("Launching waiter w1 must finish cancelled", w1.isCancelled)
+                assertEquals(freshUrl, withTimeout(5_000L) { w2.await() })
+                assertEquals("Coalesced sibling waiter must trigger exactly 1 urlRefresher call", 1, refresherCalls.get())
+                assertEquals(0, preStartSharedSess.inFlightRefreshCountForTest())
+
+                // 9c) markRevokedAndAbortInFlight() with TWO concurrent unstarted lazy refresh jobs:
+                //     must NEVER throw ConcurrentModificationException, must not invoke urlRefresher,
+                //     and must cancel deferred with descriptive "流缓存会话已取消" reason!
+                refresherCalls.set(0)
+                val multiRefreshExec = Executors.newFixedThreadPool(2) { r ->
+                    Thread(r, "cloudtune-multi-lazy-ref").apply { isDaemon = true }
+                }
+                val multiRefreshDispatcher = multiRefreshExec.asCoroutineDispatcher()
+                val staleUrl2 = "https://cdn.example.invalid/stale-2.m4a?expires=1000"
+                val multiRefreshSess = MediaCacheSession(
+                    registration = reg1.copy(token = "tok-multi-lazy-ref", trackId = "trk-multi-lazy-ref", remoteUrl = staleUrl),
+                    cacheManager = cm,
+                    limiter = limiter,
+                    opener = UpstreamStreamOpener { _, _ -> error("opener should not run") },
+                    urlRefresher = { _, _ ->
+                        refresherCalls.incrementAndGet()
+                        freshUrl
+                    }
+                )
+                try {
+                    val firstPaused = java.util.concurrent.CountDownLatch(1)
+                    val bothPaused = java.util.concurrent.CountDownLatch(2)
+                    val releaseBoth = java.util.concurrent.CountDownLatch(1)
+                    multiRefreshSess.onBeforeRefreshStartForTest = {
+                        firstPaused.countDown()
+                        bothPaused.countDown()
+                        releaseBoth.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    val refA = async(multiRefreshDispatcher) {
+                        runCatching { multiRefreshSess.refreshRemoteUrlSingleFlight(staleUrl) }.exceptionOrNull()
+                    }
+                    assertTrue(
+                        "First lazy refresh must reach pre-start hook",
+                        firstPaused.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                    )
+                    // Switch remoteUrl so second refresh creates a second distinct InFlightSessionUrlRefresh entry
+                    multiRefreshSess.updateRegistration(
+                        reg1.copy(token = "tok-multi-lazy-ref", trackId = "trk-multi-lazy-ref", remoteUrl = staleUrl2),
+                        preserveRefreshedUrl = false
+                    )
+                    val refB = async(multiRefreshDispatcher) {
+                        runCatching { multiRefreshSess.refreshRemoteUrlSingleFlight(staleUrl2) }.exceptionOrNull()
+                    }
+                    assertTrue(
+                        "Both concurrent lazy refreshes must reach pre-start hook",
+                        bothPaused.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                    )
+                    assertEquals(2, multiRefreshSess.inFlightRefreshCountForTest())
+                    try {
+                        multiRefreshSess.markRevokedAndAbortInFlight()
+                    } finally {
+                        releaseBoth.countDown()
+                    }
+                    assertEquals(0, multiRefreshSess.inFlightRefreshCountForTest())
+                    val refErrA = withTimeout(5_000L) { refA.await() }
+                    val refErrB = withTimeout(5_000L) { refB.await() }
+                    assertTrue("Refresh A must fail with CancellationException, got $refErrA", refErrA is CancellationException)
+                    assertTrue("Refresh B must fail with CancellationException, got $refErrB", refErrB is CancellationException)
+                    assertEquals("流缓存会话已取消", refErrA?.message)
+                    assertEquals("流缓存会话已取消", refErrB?.message)
+                    assertEquals(0, refresherCalls.get())
+                } finally {
+                    multiRefreshSess.revokeAndCancelAll()
+                    multiRefreshDispatcher.close()
+                    multiRefreshExec.shutdownNow()
+                }
+
+                // 9d) Calling callerJob.cancelChildren() while caller coroutine remains active MUST NOT spuriously
+                //     detach/abort refreshRemoteUrlSingleFlight!
+                refresherCalls.set(0)
+                val cancelChildrenSess = MediaCacheSession(
+                    registration = reg1.copy(token = "tok-cancel-children-ref", trackId = "trk-cancel-children-ref"),
+                    cacheManager = cm,
+                    limiter = limiter,
+                    opener = UpstreamStreamOpener { _, _ -> error("opener should not run") },
+                    urlRefresher = { _, _ ->
+                        refresherCalls.incrementAndGet()
+                        freshUrl
+                    }
+                )
+                try {
+                    val refreshedOk = withTimeout(5_000L) {
+                        async(callerDispatcher) {
+                            val selfJob = coroutineContext[kotlinx.coroutines.Job]!!
+                            cancelChildrenSess.onBeforeRefreshStartForTest = {
+                                cancelChildrenSess.onBeforeRefreshStartForTest = null
+                                selfJob.cancelChildren()
+                            }
+                            cancelChildrenSess.refreshRemoteUrlSingleFlight(staleUrl)
+                        }.await()
+                    }
+                    assertEquals(freshUrl, refreshedOk)
+                    assertEquals(1, refresherCalls.get())
+                    assertEquals(0, cancelChildrenSess.inFlightRefreshCountForTest())
+                } finally {
+                    cancelChildrenSess.revokeAndCancelAll()
+                }
+
+                // 9e) Launching waiter cancelled BEFORE entry.job is attached while coalesced sibling has joined:
+                //     shared refreshJob must still attach and start for sibling waiter (zero hang)!
+                refresherCalls.set(0)
+                val preAttachSharedSess = MediaCacheSession(
+                    registration = reg1.copy(token = "tok-pre-attach-shared-ref", trackId = "trk-pre-attach-shared-ref"),
+                    cacheManager = cm,
+                    limiter = limiter,
+                    opener = UpstreamStreamOpener { _, _ -> error("opener should not run") },
+                    urlRefresher = { _, _ ->
+                        refresherCalls.incrementAndGet()
+                        freshUrl
+                    }
+                )
+                try {
+                    val w1PausedBeforeAttach = java.util.concurrent.CountDownLatch(1)
+                    val releaseW1BeforeAttach = java.util.concurrent.CountDownLatch(1)
+                    preAttachSharedSess.onBeforeRefreshAttachJobForTest = {
+                        preAttachSharedSess.onBeforeRefreshAttachJobForTest = null
+                        w1PausedBeforeAttach.countDown()
+                        releaseW1BeforeAttach.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    val attachW1 = launch(preStartSharedDispatcher) {
+                        preAttachSharedSess.refreshRemoteUrlSingleFlight(staleUrl)
+                    }
+                    assertTrue(
+                        "Launching refresh waiter must pause before attaching job",
+                        w1PausedBeforeAttach.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+                    )
+                    val attachW2 = async(callerDispatcher) {
+                        preAttachSharedSess.refreshRemoteUrlSingleFlight(staleUrl)
+                    }
+                    withTimeout(5_000L) { withContext(callerDispatcher) {} }
+                    attachW1.cancel()
+                    releaseW1BeforeAttach.countDown()
+                    withTimeout(5_000L) { attachW1.join() }
+                    assertTrue("Pre-attach cancelled launching refresh waiter must finish cancelled", attachW1.isCancelled)
+                    assertEquals(freshUrl, withTimeout(5_000L) { attachW2.await() })
+                    assertEquals(1, refresherCalls.get())
+                    assertEquals(0, preAttachSharedSess.inFlightRefreshCountForTest())
+                } finally {
+                    preAttachSharedSess.revokeAndCancelAll()
+                }
+            } finally {
+                preStartSharedSess.revokeAndCancelAll()
+                preStartSharedDispatcher.close()
+                preStartSharedExec.shutdownNow()
+            }
+        } finally {
+            callerDispatcher.close()
+            callerExecutor.shutdownNow()
             tempDir.deleteRecursively()
         }
     }

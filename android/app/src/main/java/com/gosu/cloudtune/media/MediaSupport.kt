@@ -42,7 +42,6 @@ import com.gosu.cloudtune.MainActivity
 import com.gosu.cloudtune.R
 import com.gosu.cloudtune.core.Cloud189Protocol
 import com.gosu.cloudtune.core.CloudTuneDiagLog
-import com.gosu.cloudtune.core.CloudTuneException
 import com.gosu.cloudtune.core.LocalStreamServer
 import com.gosu.cloudtune.core.MediaCacheSession
 import com.gosu.cloudtune.core.RecoveryRetryPolicy
@@ -50,10 +49,8 @@ import com.gosu.cloudtune.ui.CloudTuneAppRuntime
 import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.RandomAccessFile
-import java.net.UnknownServiceException
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -1646,13 +1643,14 @@ class CloudTuneMediaDataSourceFactory(
 class CloudTuneLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
         val err = loadErrorInfo.exception
+        if (RecoveryRetryPolicy.isTerminalNonRetryableError(err)) {
+            return C.TIME_UNSET
+        }
         var cur: Throwable? = err
         var depth = 0
         while (cur != null && depth < 8) {
             if (cur is Loader.UnexpectedLoaderException ||
                 cur is HttpDataSource.CleartextNotPermittedException ||
-                cur is UnknownServiceException ||
-                cur is FileNotFoundException ||
                 cur is ParserException
             ) {
                 return C.TIME_UNSET
@@ -1660,13 +1658,9 @@ class CloudTuneLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
             if (cur is DataSourceException && cur.reason == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE) {
                 return C.TIME_UNSET
             }
-            if (cur is CloudTuneException) {
-                val status = cur.httpStatusCode
-                if (cur.isSessionExpired || (status != null && status in RecoveryRetryPolicy.NON_RETRYABLE_TERMINAL_HTTP_STATUS_CODES)) {
-                    return C.TIME_UNSET
-                }
-            }
-            cur = cur.cause
+            val next = cur.cause
+            if (next === cur) break
+            cur = next
             depth += 1
         }
         val msg = err.message.orEmpty()

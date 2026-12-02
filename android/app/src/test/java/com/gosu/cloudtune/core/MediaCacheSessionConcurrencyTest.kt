@@ -3000,6 +3000,7 @@ class MediaCacheSessionConcurrencyTest {
                 val r2Cm = CacheManager(File(tempDir, "r2-cache"))
                 val totalLen = 8192
                 val v2Data = ByteArray(totalLen) { 0xBB.toByte() }
+                val releaseTailGate = java.util.concurrent.CountDownLatch(1)
                 val r2Sess = MediaCacheSession(
                     StreamSourceRegistration(
                         accountHash = "acctR2",
@@ -3024,10 +3025,31 @@ class MediaCacheSessionConcurrencyTest {
                                 validator = AssetVersionValidator(etag = "W/\"weak\"")
                             )
                         } else {
+                            // Deliver first 2048 bytes immediately, then pause before tail so session stays genuinely
+                            // mid-stream (not yet promoted) while we trigger the mid-stream version/epoch change.
+                            val gatedStream = object : java.io.InputStream() {
+                                private var pos = 0
+                                override fun read(): Int {
+                                    val b = ByteArray(1)
+                                    val n = read(b, 0, 1)
+                                    return if (n < 0) -1 else (b[0].toInt() and 0xFF)
+                                }
+                                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                    if (pos >= v2Data.size) return -1
+                                    if (pos == 2048) {
+                                        runCatching { releaseTailGate.await(5L, java.util.concurrent.TimeUnit.SECONDS) }
+                                    }
+                                    val limit = if (pos < 2048) 2048 else v2Data.size
+                                    val take = minOf(len, limit - pos)
+                                    System.arraycopy(v2Data, pos, b, off, take)
+                                    pos += take
+                                    return take
+                                }
+                            }
                             OpenedUpstreamStream(
                                 200,
                                 mapOf("content-length" to totalLen.toString(), "etag" to "W/\"weak\""),
-                                ByteArrayInputStream(v2Data),
+                                gatedStream,
                                 totalSize = totalLen.toLong(),
                                 supportsRange = false,
                                 validator = AssetVersionValidator(etag = "W/\"weak\"")
@@ -3058,7 +3080,8 @@ class MediaCacheSessionConcurrencyTest {
                     assertEquals("Byte 0 MUST come from live sequential stream (0xBB), NOT probe (0xAA)", 0xBB.toByte(), buf[0])
                     assertNotNull(observedEpoch)
                     // Mid-stream epoch switch MUST cause next blocking read with old expectedDeliveredEpoch to throw IOException
-                    r2Sess.applyUpstreamMetadata(totalLen.toLong(), false, AssetVersionValidator(etag = "\"new-strong\""), forceDisableRange = true)
+                    val bumpedEpoch = r2Sess.applyUpstreamMetadata(totalLen.toLong(), false, AssetVersionValidator(etag = "\"new-strong\""), forceDisableRange = true)
+                    assertTrue("Mid-stream validator change must advance storageEpoch", bumpedEpoch > observedEpoch!!)
                     val epochErr = runCatching {
                         r2Sess.readThroughSessionBlocking(
                             offset = readOff.toLong(),
@@ -3071,6 +3094,7 @@ class MediaCacheSessionConcurrencyTest {
                     assertTrue("Mid-stream version/epoch change MUST fail active reader so DataSource reopens, got $epochErr", epochErr is java.io.IOException)
                     r2Sess.detachReader()
                 } finally {
+                    releaseTailGate.countDown()
                     r2Sess.revokeAndCancelAll()
                 }
             }

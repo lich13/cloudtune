@@ -3109,6 +3109,7 @@ class MediaCacheSession(
 
         synchronized(lock) {
             if (isRevoked || isPromoted || supportsRange != true) return
+            if (matchingScopedErrorLocked(cursor, consume = false) != null) return
             val total = totalSize ?: return
             if (total < MULTI_CONNECTION_THRESHOLD_BYTES) return
             if (activeReaderCount <= 0 && !isPrefetching) return

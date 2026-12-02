@@ -86,25 +86,37 @@ class Slice3UninterruptedPlaybackTest {
         try {
             val cm = CacheManager(root)
             val limiter = GlobalTransferLimiter(maxPermits = 4)
-            val totalLen = 12_000_000L
-            val v1Bytes = ByteArray(totalLen.toInt()) { 0x11 }
-            val v2Bytes = ByteArray(totalLen.toInt()) { 0x22 }
-            val v3Bytes = ByteArray(totalLen.toInt()) { 0x33 }
+            val totalLen = 28_000_000L
             val nodePhase = AtomicInteger(0) // 0 = strong "v1", 1 = missing ETag, 2 = weak W/"v1"
 
             val opener = UpstreamStreamOpener { _, rangeHeader ->
                 val parsed = RangeHeaderValidator.parseRequestRange(rangeHeader)
                 val resolved = parsed?.resolve(totalLen) ?: (0L to (totalLen - 1L))
                 val phase = nodePhase.get()
-                val src = when (phase) {
-                    0 -> v1Bytes
-                    1 -> v2Bytes
-                    else -> v3Bytes
+                val fillByte: Byte = when (phase) {
+                    0 -> 0x11
+                    1 -> 0x22
+                    else -> 0x33
                 }
-                val slice = src.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                val sliceLen = (resolved.second - resolved.first + 1L).coerceAtLeast(0L)
+                val bodyStream = object : java.io.InputStream() {
+                    private var remaining = sliceLen
+                    override fun read(): Int {
+                        if (remaining <= 0L) return -1
+                        remaining -= 1L
+                        return fillByte.toInt() and 0xFF
+                    }
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        if (remaining <= 0L) return -1
+                        val n = minOf(len.toLong(), remaining).toInt()
+                        java.util.Arrays.fill(b, off, off + n, fillByte)
+                        remaining -= n.toLong()
+                        return n
+                    }
+                }
                 val hdrs = LinkedHashMap<String, String>()
                 hdrs["content-range"] = "bytes ${resolved.first}-${resolved.second}/$totalLen"
-                hdrs["content-length"] = slice.size.toString()
+                hdrs["content-length"] = sliceLen.toString()
                 if (phase == 0) {
                     hdrs["etag"] = "\"v1\""
                 } else if (phase == 2) {
@@ -113,7 +125,7 @@ class Slice3UninterruptedPlaybackTest {
                 OpenedUpstreamStream(
                     statusCode = 206,
                     headers = hdrs,
-                    bodyStream = ByteArrayInputStream(slice),
+                    bodyStream = bodyStream,
                     totalSize = totalLen,
                     supportsRange = true,
                     validator = AssetVersionValidator.fromHeaders(hdrs)
@@ -141,10 +153,10 @@ class Slice3UninterruptedPlaybackTest {
                 assertArrayEquals(ByteArray(4096) { 0x11 }, headBuf)
                 val epochBefore = session.currentStorageEpoch
 
-                // Switch to node 2 (same length, mutated bytes, NO ETag) beyond the initial 8 MiB prefetch window
+                // Switch to node 2 (same length, mutated bytes, NO ETag) beyond the 16 MiB + 8 MiB prefetch window
                 // -> MUST reset epoch, never blind-splice!
                 nodePhase.set(1)
-                val farBuf = readExact(session, 11_500_000L, 4096)
+                val farBuf = readExact(session, 27_000_000L, 4096)
                 assertArrayEquals(ByteArray(4096) { 0x22 }, farBuf)
                 assertTrue(session.currentStorageEpoch > epochBefore)
 
@@ -177,7 +189,7 @@ class Slice3UninterruptedPlaybackTest {
                 val epochStrong = weakSession.currentStorageEpoch
 
                 nodePhase.set(2)
-                val weakFarBuf = readExact(weakSession, 11_500_000L, 4096)
+                val weakFarBuf = readExact(weakSession, 27_000_000L, 4096)
                 assertArrayEquals(ByteArray(4096) { 0x33 }, weakFarBuf)
                 assertTrue(weakSession.currentStorageEpoch > epochStrong)
                 assertArrayEquals(ByteArray(4096) { 0x33 }, readExact(weakSession, 0L, 4096))

@@ -1213,7 +1213,20 @@ class Cloud189ProtocolAndProxyTest {
                 assertArrayEquals(large200Payload.copyOf(65_536), unkBytes)
 
                 // 5d) Path 3 unknown-length 200 OK with a client Range header MUST still transmit from offset 0 (RFC 9110)
-                val unkRangedConn = (URL(unk200Url).openConnection() as HttpURLConnection).apply {
+                // Use a fresh trackId so 5c's completed EOF cache/length discovery cannot convert this request into a cached 206.
+                val unkRanged200Url = server.registerSource(
+                    StreamSourceRegistration(
+                        accountHash = "acctParity",
+                        trackId = "trk-unk-200-ranged",
+                        remoteUrl = "https://cdn.example.invalid/unknown-200-only-ranged.flac",
+                        cacheDestination = cm.cacheFile("trk-unk-200-ranged", "unknown-200-only-ranged.flac"),
+                        expectedSize = MediaCacheSession.MULTI_CONNECTION_THRESHOLD_BYTES,
+                        fileName = "unknown-200-only-ranged.flac",
+                        cacheLimitBytes = 64L * 1024L * 1024L
+                    ),
+                    cm
+                )
+                val unkRangedConn = (URL(unkRanged200Url).openConnection() as HttpURLConnection).apply {
                     setRequestProperty("Range", "bytes=1000-1999")
                 }
                 assertEquals(200, unkRangedConn.responseCode)

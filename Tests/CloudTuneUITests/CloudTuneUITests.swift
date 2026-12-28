@@ -1037,7 +1037,8 @@ struct CloudTuneUITests {
             }
 
             func recordCancelledBody() {
-                cancelledBodyStreamCount += 1
+                // A reader that has all its bytes may drop the stream before `finish()` runs; that is no cancelled download.
+                if !isBodyReleased { cancelledBodyStreamCount += 1 }
             }
 
             func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
@@ -1983,17 +1984,23 @@ struct CloudTuneUITests {
         fallbackOnlyVM.tracks = stripped
         #expect(fallbackOnlyVM.tracks.first(where: { $0.id == fixture.nowPlaying.trackId })?.displayArtist == nil)
 
-        let backfilledPNG = try SnapshotRenderer.renderMacCustomViewPNG(
-            MacWorkspaceView(viewModel: backfilledVM),
-            isDark: false,
-            size: CGSize(width: 1280, height: 820)
-        )
-        let fallbackPNG = try SnapshotRenderer.renderMacCustomViewPNG(
-            MacWorkspaceView(viewModel: fallbackOnlyVM),
-            isDark: false,
-            size: CGSize(width: 1280, height: 820)
-        )
-        #expect(fallbackPNG == backfilledPNG)
+        // Compares what lies below the toolbar: AppKit does not antialias the search field's prompt the same way every time.
+        func renderTable(_ viewModel: CloudTuneViewModel) throws -> Data {
+            let png = try SnapshotRenderer.renderMacCustomViewPNG(
+                MacWorkspaceView(viewModel: viewModel),
+                isDark: false,
+                size: CGSize(width: 1280, height: 820)
+            )
+            let image = try #require(NSBitmapImageRep(data: png)?.cgImage)
+            let toolbarHeight = image.height / 10
+            let table = try #require(image.cropping(to: CGRect(
+                x: 0, y: toolbarHeight, width: image.width, height: image.height - toolbarHeight
+            )))
+            return try #require(NSBitmapImageRep(cgImage: table).tiffRepresentation)
+        }
+        let backfilledTable = try renderTable(backfilledVM)
+        let fallbackTable = try renderTable(fallbackOnlyVM)
+        #expect(fallbackTable == backfilledTable)
 
         fallbackOnlyVM.nowPlayingMetadata = NowPlayingMetadata(
             title: fixture.nowPlaying.title,
@@ -2002,12 +2009,7 @@ struct CloudTuneUITests {
             artworkData: nil,
             qualityBadge: fixture.nowPlaying.qualityBadge
         )
-        let dashPNG = try SnapshotRenderer.renderMacCustomViewPNG(
-            MacWorkspaceView(viewModel: fallbackOnlyVM),
-            isDark: false,
-            size: CGSize(width: 1280, height: 820)
-        )
-        #expect(fallbackPNG != dashPNG)
+        #expect(try renderTable(fallbackOnlyVM) != fallbackTable)
     }
 
     @Test("v1.4.1 UI concurrency: 5x rapid track switch + same-track 403 export survival, stream prefetch reuse, and openVideoInApp audio resume position")

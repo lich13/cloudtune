@@ -260,10 +260,18 @@ data class TransferStatus(
     val canDelete: Boolean = false,
     val bytesPerSecond: Long = 0L,
     val transferredBytes: Long = 0L,
-    val totalBytes: Long? = null
+    val totalBytes: Long? = null,
+    /** Queue position of an export; 0 for playback and cache activity, which lists first. */
+    val order: Long = 0L
 ) {
+    /** Unfinished and not stopped by the user, including tasks that are queued or waiting for the network. */
+    val isActive: Boolean
+        get() = state == "running" || state == "streaming" || state == "queued" || state == "waiting_network"
+
     val localizedStateLabel: String
         get() = when {
+            state == "queued" -> "等待中"
+            state == "waiting_network" -> "等待网络"
             state == "running" -> "传输中"
             state == "streaming" -> "串流中"
             state == "paused" -> "已暂停"
@@ -282,7 +290,7 @@ data class TransferSnapshotPayload(
     val items: List<TransferStatus> = emptyList()
 ) {
     val hasActiveItems: Boolean
-        get() = items.any { it.state == "running" || it.state == "streaming" }
+        get() = items.any { it.isActive }
 }
 
 data class QueueStepResult(
@@ -557,9 +565,14 @@ object CloudTuneFormatters {
     fun formatClock(seconds: Double): String {
         if (!seconds.isFinite() || seconds < 0.0) return "00:00"
         val total = seconds.toInt()
-        val m = total / 60
+        val h = total / 3600
+        val m = total / 60 % 60
         val s = total % 60
-        return String.format(Locale.US, "%02d:%02d", m, s)
+        return if (h > 0) {
+            String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        } else {
+            String.format(Locale.US, "%02d:%02d", m, s)
+        }
     }
 
     fun formatPercent(transferred: Long, total: Long?): Double? {

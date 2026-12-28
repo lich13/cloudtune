@@ -692,6 +692,8 @@ class TransferAndRuntimeLifecycleTest {
             runtime.downloadThreadsDraft = "10"
             runtime.cacheThreadsDraft = "5"
             assertFalse("Async thread write failure must return false", runtime.commitTransferThreadsDraftAsync())
+            assertEquals("59:59", CloudTuneFormatters.formatClock(3599.9))
+            assertEquals("2:05:30", CloudTuneFormatters.formatClock(7530.0))
 
             // 5) No-proxy external video never leaks raw https:// URL, and logout resets UI dialog/module state
             val noProxyRuntime = CloudTuneAppRuntime(
@@ -1552,4 +1554,135 @@ class TransferAndRuntimeLifecycleTest {
         }
     }
 
+    @Test
+    fun verifySnapshotAndCancelAllTolerateTheOnlyStatusDisappearing() {
+        val engine = TransferEngine(limiter = GlobalTransferLimiter(2), urlResolver = { "" })
+        val status = TransferStatus(id = "stream:solo", label = "solo", kind = "stream", state = "streaming")
+        val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+        val toggler = kotlin.concurrent.thread {
+            while (!stop.get()) {
+                engine.updateExternalTransferStatus(status.id, status)
+                engine.updateExternalTransferStatus(status.id, null)
+            }
+        }
+        try {
+            repeat(200_000) {
+                assertTrue(engine.snapshot().items.size <= 1)
+                engine.cancelAll("alice@example.invalid")
+            }
+        } finally {
+            stop.set(true)
+            toggler.join()
+        }
+    }
+
+    @Test
+    fun verifyExternalSpeedDropToZeroIsPushedInsideThrottleWindow() {
+        val engine = TransferEngine(limiter = GlobalTransferLimiter(1), nanoClock = { 1L }, urlResolver = { "" })
+        val pushedSpeeds = mutableListOf<Long>()
+        engine.setOnActivityChange { snapshot, _ -> pushedSpeeds += snapshot.totalSpeedBytesPerSecond }
+        val streaming = TransferStatus("stream:t1", "a.flac", "stream", "streaming", bytesPerSecond = 900L, transferredBytes = 10L)
+        engine.updateExternalTransferStatus("stream:t1", streaming)
+        engine.updateExternalTransferStatus("stream:t1", streaming.copy(bytesPerSecond = 800L))
+        engine.updateExternalTransferStatus("stream:t1", streaming.copy(bytesPerSecond = 0L))
+        assertEquals("Only the final zero may bypass the 200 ms throttle", listOf(900L, 0L), pushedSpeeds)
+    }
+
+    @Test
+    fun verifyExportQueueWaitsOfflineKeepsOrderAndSurvivesManifestWriteFailure(): Unit = runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-export-queue").toFile()
+        try {
+            val payload = ByteArray(300_000) { (it and 0x7F).toByte() }
+            val online = java.util.concurrent.atomic.AtomicBoolean(false)
+            val dropMidTransfer = java.util.concurrent.atomic.AtomicBoolean(false)
+            val opens = AtomicInteger(0)
+            var backOnline = CompletableDeferred<Unit>()
+            val engine = TransferEngine(
+                limiter = GlobalTransferLimiter(8),
+                opener = { _, rangeHeader ->
+                    opens.incrementAndGet()
+                    if (rangeHeader == "bytes=0-0") {
+                        OpenedUpstreamStream(206, mapOf("content-range" to "bytes 0-0/300000", "content-length" to "1"), ByteArrayInputStream(payload, 0, 1))
+                    } else if (dropMidTransfer.get()) {
+                        online.set(false)
+                        throw IOException("connection lost")
+                    } else {
+                        OpenedUpstreamStream(200, mapOf("content-length" to "300000"), ByteArrayInputStream(payload))
+                    }
+                },
+                isOnline = { online.get() },
+                awaitOnline = { backOnline.await() },
+                urlResolver = { "https://media.example.invalid/$it.flac" }
+            )
+            engine.retryDelayBaseMs = 1L
+            val paths = AccountStore(tempRoot).paths("queue@example.invalid")
+            val exported = Collections.synchronizedList(mutableListOf<String>())
+            val exporter = StagedFileExporter { staged, relativeSubpath, _, _ ->
+                assertArrayEquals(payload, staged.readBytes())
+                exported += relativeSubpath
+                "content://exported.invalid/document/1"
+            }
+            fun enqueue(names: List<String>, manifestsFile: File = paths.transfersFile, target: StagedFileExporter = exporter) =
+                engine.enqueueExportDownloads(
+                    accountId = "queue@example.invalid",
+                    items = names.map { ExportDownloadItem(TrackSummary(it, "$it.flac", "Q", payload.size.toLong()), "Q/$it.flac") },
+                    parallelThreads = 1,
+                    stagingRootDir = paths.stagingDir,
+                    manifestsFile = manifestsFile,
+                    exporter = target
+                )
+            fun statesOf(ids: List<String>) = engine.snapshot().items.filter { it.id in ids }.map { it.state }
+
+            // 1) Offline: every queued task parks without touching the network, then resumes on its own
+            val offlineIds = enqueue((1..5).map { "off-$it" })
+            awaitUntil { statesOf(offlineIds) == List(5) { "waiting_network" } }
+            assertEquals("Items keep enqueue order", offlineIds, engine.snapshot().items.map { it.id })
+            val afterRestart = TransferEngine(limiter = GlobalTransferLimiter(1), urlResolver = { "" })
+            afterRestart.restorePersistedDownloads("queue@example.invalid", paths.stagingDir, paths.transfersFile)
+            assertEquals("Order survives a restart", offlineIds, afterRestart.snapshot().items.map { it.id })
+            assertEquals(0, opens.get())
+            assertEquals("等待网络", engine.snapshot().items.first().localizedStateLabel)
+            assertTrue("Waiting tasks are unfinished", engine.snapshot().hasActiveItems)
+            online.set(true)
+            backOnline.complete(Unit)
+            awaitUntil { statesOf(offlineIds) == List(5) { "completed" } }
+
+            // 2) Losing the network mid-transfer also waits instead of failing
+            backOnline = CompletableDeferred()
+            dropMidTransfer.set(true)
+            val droppedId = enqueue(listOf("drop"))
+            awaitUntil { statesOf(droppedId) == listOf("waiting_network") }
+            dropMidTransfer.set(false)
+            online.set(true)
+            backOnline.complete(Unit)
+            awaitUntil { statesOf(droppedId) == listOf("completed") }
+            assertEquals("Q/drop.flac", engine.snapshot().items.first { it.id == droppedId.first() }.path)
+
+            // 3) A manifest that cannot be written rejects the enqueue instead of leaving ghost tasks
+            val countBefore = engine.snapshot().items.size
+            org.junit.Assert.assertThrows(IOException::class.java) { enqueue(listOf("ghost"), manifestsFile = paths.stagingDir) }
+            assertEquals(countBefore, engine.snapshot().items.size)
+
+            // 4) Outcomes are reported even when the final manifest write fails
+            fun breakManifest() {
+                paths.transfersFile.delete()
+                paths.transfersFile.mkdirs()
+            }
+            val doneId = enqueue(listOf("done"), target = { _, _, _, _ -> breakManifest(); "ok" })
+            awaitUntil { statesOf(doneId) == listOf("completed") }
+            paths.transfersFile.delete()
+            val failedId = enqueue(listOf("fail"), target = { _, _, _, _ -> breakManifest(); throw CloudTuneException("导出目录授权已失效") })
+            awaitUntil { statesOf(failedId) == listOf("failed: 导出目录授权已失效") }
+            assertTrue(engine.snapshot().items.first { it.id == failedId.first() }.canResume)
+
+            // 5) Retrying a failed export reuses the finished download: one probe, no media request
+            paths.transfersFile.delete()
+            val opensBeforeRetry = opens.get()
+            engine.resumeTransfer(failedId.first(), paths.stagingDir, paths.transfersFile, exporter = exporter)
+            awaitUntil { statesOf(failedId) == listOf("completed") }
+            assertEquals(1, opens.get() - opensBeforeRetry)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

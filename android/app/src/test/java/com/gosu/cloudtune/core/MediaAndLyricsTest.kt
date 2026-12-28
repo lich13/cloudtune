@@ -351,6 +351,9 @@ class MediaAndLyricsTest {
         return ftyp + moov + makeMp4Atom("mdat", ByteArray(1024))
     }
 
+    private fun parsePrefixBytes(bytes: ByteArray, fileName: String): ExtractedAudioMetadata =
+        AudioMetadataHelper.parsePrefixForStreaming(bytes, fileName).metadata
+
     @Test
     fun verifyBinaryPrefixTruncationDualArtworkResolutionAndRichExtract() {
         assertEquals("Goldberg Variations, BWV 988 - Aria", Cloud189Protocol.cleanedDisplayTitle("01. Goldberg Variations, BWV 988 - Aria.flac"))
@@ -360,7 +363,7 @@ class MediaAndLyricsTest {
         assertEquals("2025 室内乐现场录音", Cloud189Protocol.cleanedDisplayTitle("2025 室内乐现场录音.flac"))
 
         for (len in listOf(0, 1, 3, 7, 15)) {
-            val tiny = AudioMetadataHelper.parsePrefixBytes(ByteArray(len) { 0xFF.toByte() }, "01. Tiny.flac")
+            val tiny = parsePrefixBytes(ByteArray(len) { 0xFF.toByte() }, "01. Tiny.flac")
             assertEquals("Tiny", tiny.title)
             assertNull(tiny.qualityBadge)
         }
@@ -381,7 +384,7 @@ class MediaAndLyricsTest {
         )
 
         // 4 KB truncated prefix safely extracts STREAMINFO + VORBIS_COMMENT without crashing
-        val truncMeta = AudioMetadataHelper.parsePrefixBytes(flacBytes.copyOf(4096), "02. Waltz.flac")
+        val truncMeta = parsePrefixBytes(flacBytes.copyOf(4096), "02. Waltz.flac")
         assertEquals("24-bit / 96 kHz · FLAC", truncMeta.qualityBadge)
         assertEquals("Waltz for Debby", truncMeta.title)
         assertEquals("Bill Evans Trio", truncMeta.artist)
@@ -389,21 +392,18 @@ class MediaAndLyricsTest {
         assertEquals("[00:05.00]Opening piano phrase", truncMeta.embeddedLyrics)
         assertTrue(abs((truncMeta.durationSeconds ?: 0.0) - 245.0) < 0.01)
 
-        // Full prefix extracts both 512px Binder-safe artworkBytes AND 1600px hiResArtworkBytes
-        val fullFlac = AudioMetadataHelper.parsePrefixBytes(flacBytes, "02. Waltz.flac")
+        // Full prefix extracts a 512px Binder-safe thumbnail and passes the embedded cover through for the UI
+        val fullFlac = parsePrefixBytes(flacBytes, "02. Waltz.flac")
         val thumbBytes = requireNotNull(fullFlac.artworkBytes)
         val hiResBytes = requireNotNull(fullFlac.hiResArtworkBytes)
         assertTrue(thumbBytes.size <= AudioMetadataHelper.MAX_INLINE_ARTWORK_BYTES)
         val thumbBmp = requireNotNull(BitmapFactory.decodeByteArray(thumbBytes, 0, thumbBytes.size))
-        val hiResBmp = requireNotNull(BitmapFactory.decodeByteArray(hiResBytes, 0, hiResBytes.size))
         assertEquals(512, thumbBmp.width)
-        assertEquals(1600, hiResBmp.width)
-        assertEquals(1200, hiResBmp.height)
+        org.junit.Assert.assertArrayEquals(largeCrimsonPng, hiResBytes)
         thumbBmp.recycle()
-        hiResBmp.recycle()
 
         val cdFlac = makeSyntheticFlac(44_100, 2, 16, 44_100L * 60L, emptyList(), picturePng = null)
-        assertEquals("16-bit / 44.1 kHz · FLAC", AudioMetadataHelper.parsePrefixBytes(cdFlac, "cd.flac").qualityBadge)
+        assertEquals("16-bit / 44.1 kHz · FLAC", parsePrefixBytes(cdFlac, "cd.flac").qualityBadge)
 
         // ID3v2.4 UTF-16 BOM + USLT + unsync APIC
         val mp3Bytes = makeSyntheticId3v24Mp3(
@@ -413,7 +413,7 @@ class MediaAndLyricsTest {
             lyrics = "[00:10.00]月光下的琴声",
             artworkPng = largeCrimsonPng
         )
-        val mp3Meta = AudioMetadataHelper.parsePrefixBytes(mp3Bytes, "05. Nocturne.mp3")
+        val mp3Meta = parsePrefixBytes(mp3Bytes, "05. Nocturne.mp3")
         assertEquals("夜曲 Nocturne", mp3Meta.title)
         assertEquals("肖邦 / Rubinstein", mp3Meta.artist)
         assertEquals("浪漫主义钢琴集", mp3Meta.album)
@@ -421,21 +421,32 @@ class MediaAndLyricsTest {
         assertNotNull(mp3Meta.hiResArtworkBytes)
         assertEquals("320 kbps · MP3", mp3Meta.qualityBadge)
 
+        // Encoding byte 0 (nominally Latin-1) carrying raw GBK vs. genuine Latin-1 accents
+        fun latin1TaggedTitle(raw: ByteArray): String {
+            val payload = byteArrayOf(0) + raw
+            val frame = "TIT2".toByteArray() + byteArrayOf(0, 0, 0, payload.size.toByte(), 0, 0) + payload
+            val tag = "ID3".toByteArray() + byteArrayOf(3, 0, 0, 0, 0, 0, frame.size.toByte()) + frame
+            return parsePrefixBytes(tag + ByteArray(64), "fallback.mp3").title
+        }
+        assertEquals("月亮代表我的心", latin1TaggedTitle("月亮代表我的心".toByteArray(Charset.forName("GBK"))))
+        assertEquals("Beyoncé", latin1TaggedTitle("Beyoncé".toByteArray(Charsets.ISO_8859_1)))
+        assertEquals("Amélie", latin1TaggedTitle("Amélie".toByteArray(Charsets.ISO_8859_1)))
+
         // WAV & M4A (ALAC + AAC)
         val wavBytes = makeSyntheticWav(96_000L, 2, 24, 312, id3Title = "Clair de Lune")
-        val wavMeta = AudioMetadataHelper.parsePrefixBytes(wavBytes, "04. Clair.wav")
+        val wavMeta = parsePrefixBytes(wavBytes, "04. Clair.wav")
         assertEquals("24-bit / 96 kHz · WAV", wavMeta.qualityBadge)
         assertEquals("Clair de Lune", wavMeta.title)
         assertTrue(abs((wavMeta.durationSeconds ?: 0.0) - 312.0) < 0.01)
 
         val alacBytes = makeSyntheticM4a(true, 48_000L, 24, "Summer", "久石让", "菊次郎的夏天", "[00:01.00]Breeze", largeCrimsonPng)
-        val alacMeta = AudioMetadataHelper.parsePrefixBytes(alacBytes, "03. Summer.m4a")
+        val alacMeta = parsePrefixBytes(alacBytes, "03. Summer.m4a")
         assertEquals("24-bit / 48 kHz · ALAC", alacMeta.qualityBadge)
         assertEquals("Summer", alacMeta.title)
         assertEquals("[00:01.00]Breeze", alacMeta.embeddedLyrics)
 
         val aacBytes = makeSyntheticM4a(false, 48_000L, 16, "AAC", "Artist", "Album", "Plain", largeCrimsonPng)
-        assertEquals("AAC · M4A", AudioMetadataHelper.parsePrefixBytes(aacBytes, "aac.m4a").qualityBadge)
+        assertEquals("AAC · M4A", parsePrefixBytes(aacBytes, "aac.m4a").qualityBadge)
 
         // Local file extract() combines pure binary + fallback cleanly
         val tempDir = Files.createTempDirectory("cloudtune-media-kt").toFile()
@@ -445,6 +456,8 @@ class MediaAndLyricsTest {
             assertEquals("Waltz for Debby", extracted.title)
             assertEquals("24-bit / 96 kHz · FLAC", extracted.qualityBadge)
             assertNotNull(extracted.hiResArtworkBytes)
+            org.junit.Assert.assertArrayEquals(largeCrimsonPng, AudioMetadataHelper.extractCoverBytes(flacFile))
+            assertNull(AudioMetadataHelper.extractCoverBytes(File(tempDir, "missing.flac")))
         } finally {
             tempDir.deleteRecursively()
         }
@@ -1285,9 +1298,9 @@ class MediaAndLyricsTest {
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     @Test
     fun verifyLoadErrorPolicyAndPlaybackRecoveryP1P2P3P4Invariants() = kotlinx.coroutines.runBlocking {
-        // === 1) CloudTuneLoadErrorHandlingPolicy fail-fast & MAX_LOAD_RETRIES == 1 ===
+        // === 1) CloudTuneLoadErrorHandlingPolicy fail-fast & bounded retries regardless of load duration ===
         val policy = com.gosu.cloudtune.media.CloudTuneLoadErrorHandlingPolicy()
-        assertEquals(1, policy.getMinimumLoadableRetryCount(androidx.media3.common.C.DATA_TYPE_MEDIA))
+        assertEquals(2, policy.getMinimumLoadableRetryCount(androidx.media3.common.C.DATA_TYPE_MEDIA))
         val streamUri = android.net.Uri.parse("cloudtune://stream/h/t/a.flac")
         @Suppress("DEPRECATION")
         val dummyLoadEvent = androidx.media3.exoplayer.source.LoadEventInfo(
@@ -1295,8 +1308,8 @@ class MediaAndLyricsTest {
             androidx.media3.datasource.DataSpec(streamUri),
             streamUri,
             emptyMap(),
-            0L,
-            0L,
+            60_000L,
+            60_000L, // a progressive load task keeps running for minutes during playback
             0L
         )
         val dummyMediaLoad = androidx.media3.exoplayer.source.MediaLoadData(androidx.media3.common.C.DATA_TYPE_MEDIA)
@@ -1346,8 +1359,10 @@ class MediaAndLyricsTest {
             androidx.media3.common.C.TIME_UNSET,
             retryDelay(java.io.IOException("wrapped", CloudTuneException("main", reasonCode = "NETWORK_ON_MAIN")))
         )
-        assertTrue("First transient IO error may retry once", retryDelay(java.io.IOException("transient reset"), count = 1) != androidx.media3.common.C.TIME_UNSET)
-        assertEquals("Second transient IO error exceeds MAX_LOAD_RETRIES=1", androidx.media3.common.C.TIME_UNSET, retryDelay(java.io.IOException("transient reset"), count = 2))
+        for (count in 1..2) {
+            assertTrue("Transient IO error #$count must retry", retryDelay(java.io.IOException("transient reset"), count) != androidx.media3.common.C.TIME_UNSET)
+        }
+        assertEquals("Third transient IO error exceeds the retry cap", androidx.media3.common.C.TIME_UNSET, retryDelay(java.io.IOException("transient reset"), count = 3))
 
         val tempDir = Files.createTempDirectory("cloudtune-p1-p4").toFile()
         try {

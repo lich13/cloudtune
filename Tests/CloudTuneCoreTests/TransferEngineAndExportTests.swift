@@ -1147,6 +1147,14 @@ struct TransferEngineAndExportTests {
         #expect(failedItem.state.hasPrefix("failed"))
         #expect(failedItem.canResume == true)
 
+        // A folder whose access cannot be saved leaves the task paused; a restart would otherwise export to the old one.
+        let missingDir = exportDir2.appendingPathComponent("missing", isDirectory: true)
+        await engine.resumeTransfer(id: repickTaskId, explicitDirectoryURL: missingDir, accountStore: store)
+        let refusedItem = try #require(await engine.snapshot().items.first { $0.id == repickTaskId })
+        #expect(refusedItem.state.hasPrefix("failed") && refusedItem.state.contains("授权"))
+        #expect(refusedItem.canResume)
+        #expect(!FileManager.default.fileExists(atPath: missingDir.path))
+
         await engine.resumeTransfer(id: repickTaskId, explicitDirectoryURL: exportDir2, accountStore: store)
         let okDeadline = ContinuousClock.now + .seconds(5)
         while await engine.snapshot().hasActiveItems && ContinuousClock.now < okDeadline {

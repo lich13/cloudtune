@@ -1202,10 +1202,18 @@ package actor TransferEngine {
         let startEpoch = cancelEpochs[initialManifest.accountHash, default: 0]
         var refreshedBookmark: Data?
         if let explicitDirectoryURL {
-            refreshedBookmark = try? await accountStore.captureExportBookmarkData(
-                explicitDirectoryURL: explicitDirectoryURL,
-                for: accountKey
-            )
+            do {
+                refreshedBookmark = try await accountStore.captureExportBookmarkData(
+                    explicitDirectoryURL: explicitDirectoryURL,
+                    for: accountKey
+                )
+            } catch {
+                // Going on with the old bookmark would export to the previous folder once the app restarts.
+                guard manifests[id]?.state != "running" else { return }
+                statuses[id]?.state = "failed: \(error.localizedDescription)"
+                notifyActivityChanged(force: true)
+                return
+            }
         }
         let paths = try? await accountStore.paths(for: accountKey)
         guard cancelEpochs[initialManifest.accountHash, default: 0] == startEpoch,

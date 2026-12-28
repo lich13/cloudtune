@@ -2,6 +2,7 @@ package com.gosu.cloudtune.ui
 
 import android.content.Context
 import android.graphics.Bitmap
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.FlowRowScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
@@ -33,6 +35,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -46,8 +49,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.FloatState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -64,6 +69,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -126,6 +132,26 @@ internal fun rememberSafDirectoryLauncher(
         }
     }
     return remember(launcher) { { launcher.launch(null) } }
+}
+
+/** Progress (0..1) of the system back gesture; [onBack] runs once the gesture is committed. */
+@Composable
+internal fun rememberPredictiveBackProgress(enabled: Boolean, onBack: () -> Unit): FloatState {
+    val backProgress = remember { mutableFloatStateOf(0f) }
+    PredictiveBackHandler(enabled = enabled) { events ->
+        try {
+            events.collect { backProgress.floatValue = it.progress }
+            onBack()
+        } finally {
+            backProgress.floatValue = 0f
+        }
+    }
+    return backProgress
+}
+
+internal fun Modifier.predictiveBackPreview(progress: FloatState): Modifier = graphicsLayer {
+    translationX = progress.floatValue * 28.dp.toPx()
+    alpha = 1f - progress.floatValue * 0.08f
 }
 
 @Composable
@@ -753,11 +779,7 @@ internal fun StatusNoticeBanner(notice: StatusNotice, onDismiss: () -> Unit) {
 internal fun BreadcrumbAndFolderActionsBar(
     breadcrumbs: List<BreadcrumbItem>,
     onNavigateCrumb: (Int, BreadcrumbItem) -> Unit,
-    onResetRoot: () -> Unit,
-    primaryActionLabel: String? = null,
-    onPrimaryAction: (() -> Unit)? = null,
-    secondaryActionLabel: String? = null,
-    onSecondaryAction: (() -> Unit)? = null
+    actions: (@Composable FlowRowScope.() -> Unit)? = null
 ) {
     val colors = LocalCloudTuneColors.current
     Surface(
@@ -771,6 +793,7 @@ internal fun BreadcrumbAndFolderActionsBar(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             LazyRow(
+                state = rememberLazyListState(initialFirstVisibleItemIndex = breadcrumbs.lastIndex.coerceAtLeast(0)),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -785,7 +808,7 @@ internal fun BreadcrumbAndFolderActionsBar(
                             .heightIn(min = 48.dp)
                             .minimumInteractiveComponentSize()
                             .clip(CircleShape)
-                            .clickable(enabled = !isCurrent) { onNavigateCrumb(idx, crumb) }
+                            .clickable(onClickLabel = if (isCurrent) "刷新" else null) { onNavigateCrumb(idx, crumb) }
                             .padding(vertical = 6.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -810,18 +833,13 @@ internal fun BreadcrumbAndFolderActionsBar(
                 }
             }
 
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                NeutralOutlineButton("根目录", onClick = onResetRoot)
-                if (secondaryActionLabel != null && onSecondaryAction != null) {
-                    NeutralOutlineButton(secondaryActionLabel, onClick = onSecondaryAction)
-                }
-                if (primaryActionLabel != null && onPrimaryAction != null) {
-                    PineActionButton(primaryActionLabel, onClick = onPrimaryAction)
-                }
+            if (actions != null) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    content = actions
+                )
             }
         }
     }

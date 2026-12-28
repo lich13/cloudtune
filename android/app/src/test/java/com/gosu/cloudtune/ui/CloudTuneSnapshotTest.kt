@@ -14,6 +14,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsProvider
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -40,9 +41,15 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import com.gosu.cloudtune.MainActivity
 import com.gosu.cloudtune.core.AppearanceMode
+import com.gosu.cloudtune.core.BreadcrumbItem
+import com.gosu.cloudtune.core.BrowserPaneState
 import com.gosu.cloudtune.core.CloudTuneException
+import com.gosu.cloudtune.core.FolderBrowsePayload
+import com.gosu.cloudtune.core.ModuleTab
+import com.gosu.cloudtune.core.RemoteFolder
 import com.gosu.cloudtune.core.RepresentativeFixture
 import com.gosu.cloudtune.core.SnapshotScene
+import com.gosu.cloudtune.core.TrackSummary
 import com.gosu.cloudtune.data.SafExporter
 import com.gosu.cloudtune.media.AudioMetadataHelper
 import java.io.ByteArrayOutputStream
@@ -60,6 +67,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -877,6 +885,13 @@ class CloudTuneSnapshotTest {
                 assertTrue("Light-mode InAppVideoOverlay bottom slider track must remain legible on black (lum=$sliderBandLum)", sliderBandLum > 0.015)
                 bmp.recycle()
 
+                fun findSurfaceView(view: View): SurfaceView? = when (view) {
+                    is SurfaceView -> view
+                    is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { findSurfaceView(view.getChildAt(it)) }
+                    else -> null
+                }
+                val fullScreenSurface = requireNotNull(findSurfaceView(decor))
+
                 // Entering PiP while video stays active in Light mode must restore Light-mode system bar icons
                 pipState.value = true
                 Snapshot.sendApplyNotifications()
@@ -893,6 +908,7 @@ class CloudTuneSnapshotTest {
                 Shadows.shadowOf(Looper.getMainLooper()).idle()
                 assertTrue("PiP mode in Light theme must restore light status bars", ctrl.isAppearanceLightStatusBars)
                 assertTrue("PiP mode in Light theme must restore light nav bars", ctrl.isAppearanceLightNavigationBars)
+                assertSame("Entering PiP must keep the video surface alive", fullScreenSurface, findSurfaceView(decor))
 
                 // Exiting PiP back to full-screen video overlay switches system bars back to dark
                 pipState.value = false
@@ -910,6 +926,7 @@ class CloudTuneSnapshotTest {
                 Shadows.shadowOf(Looper.getMainLooper()).idle()
                 assertFalse("Exiting PiP back to full-screen video must restore dark status bars", ctrl.isAppearanceLightStatusBars)
                 assertFalse("Exiting PiP back to full-screen video must restore dark nav bars", ctrl.isAppearanceLightNavigationBars)
+                assertSame("Leaving PiP must keep the video surface alive", fullScreenSurface, findSurfaceView(decor))
 
                 // Dismiss video overlay -> light mode system bar polarity restores cleanly
                 rt.activeVideoUrl = null
@@ -1520,6 +1537,64 @@ class CloudTuneSnapshotTest {
             assertNotNull(findNodeByExactText(findSemanticsNodes(decor), "已加入待播队列"))
             driver.advance(4_000)
             assertNull("Info notices must clear themselves", rt.statusMessage)
+            driver.close()
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-xhdpi")
+    fun verifyScrollPositionsSurviveTabSwitchesAndFoldersStartAtTheTop() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val rt = CloudTuneAppRuntime.fixture(SnapshotScene.MUSIC, locateFixture(), appearanceMode = AppearanceMode.LIGHT)
+            rt.tracks = List(60) { TrackSummary("lib-$it", "Library $it.flac", "Music", 1024L, title = "Library $it") }
+            fun folder(id: String?) = BrowserPaneState(
+                breadcrumbs = listOfNotNull(BreadcrumbItem.ROOT, id?.let { BreadcrumbItem(it, it) }),
+                payload = FolderBrowsePayload(
+                    currentFolderId = id ?: "-11",
+                    currentFolderName = id ?: "root",
+                    parentFolderId = null,
+                    isRoot = id == null,
+                    folders = List(60) { RemoteFolder("${id ?: "root"}-$it", "Folder ${id ?: "root"} $it") },
+                    audioFiles = emptyList(),
+                    videoFiles = emptyList(),
+                    otherFiles = emptyList()
+                )
+            )
+            rt.cloudBrowser = folder(null)
+            val decor = activity.window.decorView
+            val driver = CompositionDriver(decor, 824, 1830)
+            activity.setContent { CloudTuneRootApp(viewModel = CloudTuneViewModel(runtime = rt)) }
+            driver.advance(100)
+            fun shows(text: String) = findNodeByExactText(findSemanticsNodes(decor), text) != null
+            fun scrollPageTo(index: Int) {
+                val page = findSemanticsNodes(decor).last {
+                    it.config.getOrNull(SemanticsActions.ScrollToIndex) != null && it.boundsInRoot.height > 600f
+                }
+                page.config[SemanticsActions.ScrollToIndex].action!!.invoke(index)
+                driver.advance(100)
+            }
+
+            scrollPageTo(40)
+            assertTrue(shows("Library 40"))
+            rt.activeModule = ModuleTab.CLOUD
+            driver.advance(100)
+            scrollPageTo(40)
+            assertTrue(shows("Folder root 42"))
+
+            rt.cloudBrowser = folder("child")
+            driver.advance(100)
+            assertTrue("A newly opened folder starts at the top", shows("Folder child 0"))
+            rt.cloudBrowser = folder(null)
+            driver.advance(100)
+            assertTrue("Going back returns to where the parent folder was left", shows("Folder root 42"))
+
+            rt.activeModule = ModuleTab.MUSIC
+            driver.advance(100)
+            assertTrue("The library keeps its position across tab switches", shows("Library 40"))
             driver.close()
         } finally {
             controller.pause().stop().destroy()

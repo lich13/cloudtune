@@ -2,7 +2,6 @@ package com.gosu.cloudtune.ui
 
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -12,6 +11,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.FlowRowScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -34,8 +34,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -48,16 +50,15 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -71,9 +72,9 @@ import com.gosu.cloudtune.core.BrowserPaneState
 import com.gosu.cloudtune.core.BrowserScope
 import com.gosu.cloudtune.core.Cloud189Protocol
 import com.gosu.cloudtune.core.CloudTuneFormatters
+import com.gosu.cloudtune.core.FolderBrowsePayload
 import com.gosu.cloudtune.core.TrackSummary
 import java.util.Locale
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
 private val VideoTopOverlayScrim = Brush.verticalGradient(
@@ -84,29 +85,118 @@ private val VideoBottomOverlayScrim = Brush.verticalGradient(
     colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))
 )
 
+/**
+ * Shared body of the two browser tabs: breadcrumbs, sub-folders, load state and the back gesture to the
+ * parent folder. Every folder keeps its own scroll position, so entering one starts at the top and going
+ * back returns to where the parent was left.
+ */
 @Composable
-internal fun CloudBrowserContent(runtime: CloudTuneAppRuntime) {
-    val colors = LocalCloudTuneColors.current
-    val context = LocalContext.current
-    val pane = runtime.cloudBrowser
-    val payload = pane.payload
-    var backProgress by remember { mutableFloatStateOf(0f) }
-    var pendingFile by remember { mutableStateOf<TrackSummary?>(null) }
-    var pendingFolderPane by remember { mutableStateOf<BrowserPaneState?>(null) }
-
-    PredictiveBackHandler(
+private fun BrowserPage(
+    runtime: CloudTuneAppRuntime,
+    scope: BrowserScope,
+    pane: BrowserPaneState,
+    folderActions: (@Composable FlowRowScope.() -> Unit)? = null,
+    files: LazyListScope.(FolderBrowsePayload) -> Unit
+) {
+    val backProgress = rememberPredictiveBackProgress(
         enabled = pane.breadcrumbs.size > 1 && runtime.activeVideoUrl == null && !runtime.isShowingNowPlayingSheet
-    ) { progress ->
-        try {
-            progress.collect { event ->
-                backProgress = event.progress
+    ) {
+        runtime.navigateBackInBrowser(scope)
+    }
+    rememberSaveableStateHolder().SaveableStateProvider(pane.breadcrumbs.lastOrNull()?.id ?: "root") {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .predictiveBackPreview(backProgress),
+            contentPadding = PaddingValues(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item(key = "breadcrumbs", contentType = "breadcrumbs") {
+                BreadcrumbAndFolderActionsBar(
+                    breadcrumbs = pane.breadcrumbs,
+                    onNavigateCrumb = { idx, crumb ->
+                        runtime.browseTo(scope, crumb.id, pane.breadcrumbs.subList(0, idx + 1))
+                    },
+                    actions = folderActions
+                )
             }
-            backProgress = 0f
-            runtime.navigateBackInBrowser(BrowserScope.CLOUD)
-        } catch (_: CancellationException) {
-            backProgress = 0f
+
+            val payload = pane.payload
+            if (payload == null) {
+                item(key = "load-state", contentType = "empty_state") {
+                    BrowserLoadState(isLoading = runtime.busyLabel != null) {
+                        runtime.browseTo(scope, pane.breadcrumbs.lastOrNull()?.id, pane.breadcrumbs)
+                    }
+                }
+                return@LazyColumn
+            }
+
+            items(
+                items = payload.folders,
+                key = { "dir-${it.id}" },
+                contentType = { "folder_row" }
+            ) { folder ->
+                FolderListRow(
+                    name = folder.name,
+                    onClick = {
+                        runtime.browseTo(scope, folder.id, pane.breadcrumbs + BreadcrumbItem(folder.id, folder.name))
+                    }
+                )
+            }
+            files(payload)
         }
     }
+}
+
+@Composable
+private fun BrowserLoadState(isLoading: Boolean, onRetry: () -> Unit) {
+    val colors = LocalCloudTuneColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (isLoading) {
+            CircularProgressIndicator(modifier = Modifier.size(24.dp), color = colors.accent, strokeWidth = 2.dp)
+        } else {
+            Text("目录尚未载入", color = colors.inkSecondary, fontSize = 13.5.sp)
+            NeutralOutlineButton("重新载入", onClick = onRetry)
+        }
+    }
+}
+
+private fun LazyListScope.sectionHeader(title: String) {
+    item(key = "header-$title", contentType = "section_header") {
+        Text(
+            title,
+            style = MaterialTheme.typography.labelLarge.tabularNums(),
+            color = LocalCloudTuneColors.current.inkSecondary,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(top = 4.dp)
+        )
+    }
+}
+
+private fun LazyListScope.emptyHint(text: String) {
+    item(key = "empty-hint", contentType = "empty_state") {
+        Text(
+            text,
+            color = LocalCloudTuneColors.current.inkTertiary,
+            fontSize = 13.sp,
+            modifier = Modifier.padding(vertical = 12.dp)
+        )
+    }
+}
+
+@Composable
+internal fun CloudBrowserContent(runtime: CloudTuneAppRuntime) {
+    val context = LocalContext.current
+    val pane = runtime.cloudBrowser
+    var pendingFile by remember { mutableStateOf<TrackSummary?>(null) }
+    var pendingFolderPane by remember { mutableStateOf<BrowserPaneState?>(null) }
 
     val launchSafPicker = rememberSafDirectoryLauncher(runtime, context) { savedTreeUri ->
         val fileTarget = pendingFile
@@ -130,75 +220,29 @@ internal fun CloudBrowserContent(runtime: CloudTuneAppRuntime) {
         }
     }
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .graphicsLayer {
-                translationX = backProgress * 28.dp.toPx()
-                alpha = 1f - backProgress * 0.08f
-            },
-        contentPadding = PaddingValues(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        item(key = "cloud-breadcrumbs", contentType = "breadcrumbs") {
-            BreadcrumbAndFolderActionsBar(
-                breadcrumbs = pane.breadcrumbs,
-                onNavigateCrumb = { idx, crumb ->
-                    runtime.browseTo(BrowserScope.CLOUD, crumb.id, pane.breadcrumbs.subList(0, idx + 1))
-                },
-                onResetRoot = {
-                    runtime.browseTo(BrowserScope.CLOUD, null, listOf(BreadcrumbItem.ROOT))
-                },
-                primaryActionLabel = "设为音乐库",
-                onPrimaryAction = { runtime.setCurrentFolderAsMusicLibrary(pane) },
-                secondaryActionLabel = "下载此目录",
-                onSecondaryAction = {
-                    if (runtime.committedSettings.exportTreeUri.isNullOrBlank()) {
-                        pendingFile = null
-                        pendingFolderPane = pane
-                        launchSafPicker()
-                    } else {
-                        runtime.enqueueCurrentFolderDownload(context, pane)
-                    }
+    BrowserPage(
+        runtime = runtime,
+        scope = BrowserScope.CLOUD,
+        pane = pane,
+        folderActions = {
+            NeutralOutlineButton("下载此目录") {
+                if (runtime.committedSettings.exportTreeUri.isNullOrBlank()) {
+                    pendingFile = null
+                    pendingFolderPane = pane
+                    launchSafPicker()
+                } else {
+                    runtime.enqueueCurrentFolderDownload(context, pane)
                 }
-            )
-        }
-
-        val folders = payload?.folders.orEmpty()
-        if (folders.isNotEmpty()) {
-            items(
-                items = folders,
-                key = { "cloud-dir-${it.id}" },
-                contentType = { "folder_row" }
-            ) { folder ->
-                FolderListRow(
-                    name = folder.name,
-                    onClick = {
-                        runtime.browseTo(
-                            BrowserScope.CLOUD,
-                            folder.id,
-                            pane.breadcrumbs + BreadcrumbItem(folder.id, folder.name)
-                        )
-                    }
-                )
             }
+            PineActionButton("设为音乐库") { runtime.setCurrentFolderAsMusicLibrary(pane) }
         }
-
-        val audioFiles = payload?.audioFiles.orEmpty()
+    ) { payload ->
+        val audioFiles = payload.audioFiles
         if (audioFiles.isNotEmpty()) {
-            item(key = "cloud-audio-header", contentType = "section_header") {
-                Text(
-                    "目录音频 (${audioFiles.size})",
-                    style = MaterialTheme.typography.labelLarge.tabularNums(),
-                    color = colors.inkSecondary,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
-            }
+            sectionHeader("目录音频 (${audioFiles.size})")
             items(
                 items = audioFiles,
-                key = { "cloud-aud-${it.id}" },
+                key = { "aud-${it.id}" },
                 contentType = { "track_row" }
             ) { track ->
                 val isActiveTrack = track.id == runtime.currentTrackId
@@ -219,21 +263,12 @@ internal fun CloudBrowserContent(runtime: CloudTuneAppRuntime) {
             }
         }
 
-        val nonAudio = payload?.let { it.videoFiles + it.otherFiles }.orEmpty()
+        val nonAudio = payload.videoFiles + payload.otherFiles
         if (nonAudio.isNotEmpty()) {
-            item(key = "cloud-other-header", contentType = "section_header") {
-                Text(
-                    "视频与附件 (${nonAudio.size})",
-                    style = MaterialTheme.typography.labelLarge.tabularNums(),
-                    color = colors.inkSecondary,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
-            }
+            sectionHeader("视频与附件 (${nonAudio.size})")
             items(
                 items = nonAudio,
-                key = { "cloud-other-${it.id}" },
+                key = { "other-${it.id}" },
                 contentType = { "track_row" }
             ) { file ->
                 val isVideo = Cloud189Protocol.isVideoFile(file.name)
@@ -254,6 +289,8 @@ internal fun CloudBrowserContent(runtime: CloudTuneAppRuntime) {
                 )
             }
         }
+
+        if (payload.folders.isEmpty() && audioFiles.isEmpty() && nonAudio.isEmpty()) emptyHint("此文件夹为空")
     }
 }
 
@@ -262,132 +299,59 @@ internal fun CloudBrowserContent(runtime: CloudTuneAppRuntime) {
 internal fun VideoWorkspaceContent(runtime: CloudTuneAppRuntime) {
     val colors = LocalCloudTuneColors.current
     val context = LocalContext.current
-    val pane = runtime.videoBrowser
-    val folders = pane.payload?.folders.orEmpty()
-    val videos = pane.payload?.videoFiles.orEmpty()
-    var backProgress by remember { mutableFloatStateOf(0f) }
 
-    PredictiveBackHandler(
-        enabled = pane.breadcrumbs.size > 1 && runtime.activeVideoUrl == null && !runtime.isShowingNowPlayingSheet
-    ) { progress ->
-        try {
-            progress.collect { event ->
-                backProgress = event.progress
-            }
-            backProgress = 0f
-            runtime.navigateBackInBrowser(BrowserScope.VIDEO)
-        } catch (_: CancellationException) {
-            backProgress = 0f
-        }
-    }
-
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .graphicsLayer {
-                translationX = backProgress * 28.dp.toPx()
-                alpha = 1f - backProgress * 0.08f
-            },
-        contentPadding = PaddingValues(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        item(key = "video-breadcrumbs", contentType = "breadcrumbs") {
-            BreadcrumbAndFolderActionsBar(
-                breadcrumbs = pane.breadcrumbs,
-                onNavigateCrumb = { idx, crumb ->
-                    runtime.browseTo(BrowserScope.VIDEO, crumb.id, pane.breadcrumbs.subList(0, idx + 1))
-                },
-                onResetRoot = {
-                    runtime.browseTo(BrowserScope.VIDEO, null, listOf(BreadcrumbItem.ROOT))
-                }
-            )
-        }
-
-        items(
-            items = folders,
-            key = { "vid-dir-${it.id}" },
-            contentType = { "folder_row" }
-        ) { folder ->
-            FolderListRow(
-                name = folder.name,
-                onClick = {
-                    runtime.browseTo(
-                        BrowserScope.VIDEO,
-                        folder.id,
-                        pane.breadcrumbs + BreadcrumbItem(folder.id, folder.name)
-                    )
-                }
-            )
-        }
-
-        item(key = "video-header", contentType = "section_header") {
-            Text(
-                "当前目录视频 (${videos.size})",
-                style = MaterialTheme.typography.labelLarge.tabularNums(),
-                color = colors.inkSecondary,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(top = 4.dp)
-            )
-        }
-
+    BrowserPage(runtime = runtime, scope = BrowserScope.VIDEO, pane = runtime.videoBrowser) { payload ->
+        val videos = payload.videoFiles
+        sectionHeader("当前目录视频 (${videos.size})")
         if (videos.isEmpty()) {
-            item(key = "video-empty", contentType = "empty_state") {
-                Text(
-                    "当前目录暂无视频文件，可进入子文件夹查找。",
-                    color = colors.inkTertiary,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(vertical = 8.dp)
-                )
-            }
-        } else {
-            items(
-                items = videos,
-                key = { "vid-item-${it.id}" },
-                contentType = { "video_card" }
-            ) { video ->
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = ShapeRounded14,
-                    color = colors.surface,
-                    border = BorderStroke(0.5.dp, colors.separator)
+            emptyHint(if (payload.folders.isEmpty()) "此文件夹没有视频文件" else "当前目录暂无视频文件，可进入子文件夹查找。")
+        }
+        items(
+            items = videos,
+            key = { "vid-${it.id}" },
+            contentType = { "video_card" }
+        ) { video ->
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = ShapeRounded14,
+                color = colors.surface,
+                border = BorderStroke(0.5.dp, colors.separator)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    Text(
+                        text = video.name,
+                        color = colors.inkPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${video.folderPath} · ${CloudTuneFormatters.formatBytes(video.sizeBytes)}",
+                        style = MaterialTheme.typography.bodySmall.tabularNums(),
+                        color = colors.inkTertiary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text(
-                            text = video.name,
-                            color = colors.inkPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                        PineActionButton(
+                            text = "应用内播放",
+                            modifier = Modifier.weight(1f),
+                            onClick = { runtime.openVideoInApp(video) }
                         )
-                        Text(
-                            text = "${video.folderPath} · ${CloudTuneFormatters.formatBytes(video.sizeBytes)}",
-                            style = MaterialTheme.typography.bodySmall.tabularNums(),
-                            color = colors.inkTertiary,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                        NeutralOutlineButton(
+                            text = "外部播放器",
+                            modifier = Modifier.weight(1f),
+                            onClick = { runtime.openVideoExternally(context, video) }
                         )
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            PineActionButton(
-                                text = "应用内播放",
-                                modifier = Modifier.weight(1f),
-                                onClick = { runtime.openVideoInApp(video) }
-                            )
-                            NeutralOutlineButton(
-                                text = "外部播放器",
-                                modifier = Modifier.weight(1f),
-                                onClick = { runtime.openVideoExternally(context, video) }
-                            )
-                        }
                     }
                 }
             }

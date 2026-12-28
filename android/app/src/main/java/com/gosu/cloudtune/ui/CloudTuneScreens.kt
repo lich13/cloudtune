@@ -5,7 +5,6 @@ import android.content.Intent
 import android.media.MediaRouter2
 import android.os.Build
 import android.provider.Settings
-import androidx.activity.compose.PredictiveBackHandler
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -55,16 +54,16 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -78,7 +77,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.gosu.cloudtune.core.AppearanceMode
 import com.gosu.cloudtune.core.CloudTuneFormatters
 import com.gosu.cloudtune.core.ModuleTab
-import kotlinx.coroutines.CancellationException
 
 internal var nowPlayingSheetRecomposeCountForTesting: Int = 0
 
@@ -159,6 +157,9 @@ fun CloudTuneRootApp(
         isInPipMode = isInPipMode
     )
 
+    // Scroll positions per tab. Held above the PiP branch, and rebuilt when the account changes.
+    val pageStates = key(runtime.accountStorageKey) { rememberSaveableStateHolder() }
+
     CloudTuneTheme(
         darkTheme = useDark,
         dynamicColor = runtime.dynamicColorEnabled,
@@ -170,19 +171,12 @@ fun CloudTuneRootApp(
                 .fillMaxSize()
                 .background(colors.canvas)
         ) {
-            if (isInPipMode && runtime.activeVideoUrl != null) {
-                InAppVideoOverlay(
-                    runtime = runtime,
-                    isInPipMode = true,
-                    onRequestPip = onRequestVideoPip
-                )
-            } else {
-                if (!runtime.isAuthenticated) {
-                    LoginStageScreen(runtime)
-                } else if (isTablet) {
-                    TabletWorkspaceScaffold(runtime)
-                } else {
-                    PhoneWorkspaceScaffold(runtime)
+            if (!isInPipMode || runtime.activeVideoUrl == null) {
+                when {
+                    !runtime.isAuthenticated && runtime.isBootstrapping -> SessionRestoreScreen()
+                    !runtime.isAuthenticated -> LoginStageScreen(runtime)
+                    isTablet -> TabletWorkspaceScaffold(runtime, pageStates)
+                    else -> PhoneWorkspaceScaffold(runtime, pageStates)
                 }
 
                 if (runtime.isShowingNowPlayingSheet && runtime.isAuthenticated) {
@@ -226,14 +220,6 @@ fun CloudTuneRootApp(
                     TianyiOfficialWebLoginDialog(runtime)
                 }
 
-                if (runtime.activeVideoUrl != null) {
-                    InAppVideoOverlay(
-                        runtime = runtime,
-                        isInPipMode = false,
-                        onRequestPip = onRequestVideoPip
-                    )
-                }
-
                 runtime.pendingExternalVideoAction?.let { pending ->
                     AlertDialog(
                         onDismissRequest = { runtime.pendingExternalVideoAction = null },
@@ -265,30 +251,24 @@ fun CloudTuneRootApp(
                     )
                 }
             }
+            // One call site for both modes: separate ones would rebuild the SurfaceView on every PiP transition.
+            if (runtime.activeVideoUrl != null) {
+                InAppVideoOverlay(runtime = runtime, isInPipMode = isInPipMode, onRequestPip = onRequestVideoPip)
+            }
         }
     }
 }
 
 @Composable
-private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
+private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime, pageStates: SaveableStateHolder) {
     val colors = LocalCloudTuneColors.current
-    var settingsBackProgress by remember { mutableFloatStateOf(0f) }
     var settingsReturnTab by rememberSaveable { mutableStateOf(ModuleTab.MUSIC) }
-
-    PredictiveBackHandler(
+    val settingsBackProgress = rememberPredictiveBackProgress(
         enabled = runtime.activeModule == ModuleTab.SETTINGS &&
             runtime.activeVideoUrl == null &&
             !runtime.isShowingNowPlayingSheet
-    ) { progress ->
-        try {
-            progress.collect { event ->
-                settingsBackProgress = event.progress
-            }
-            settingsBackProgress = 0f
-            runtime.tryLeaveSettingsModule(settingsReturnTab)
-        } catch (_: CancellationException) {
-            settingsBackProgress = 0f
-        }
+    ) {
+        runtime.tryLeaveSettingsModule(settingsReturnTab)
     }
 
     Scaffold(
@@ -427,21 +407,16 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .graphicsLayer {
-                        if (runtime.activeModule == ModuleTab.SETTINGS) {
-                            translationX = settingsBackProgress * 28.dp.toPx()
-                            alpha = 1f - settingsBackProgress * 0.08f
-                        }
-                    }
+                    .predictiveBackPreview(settingsBackProgress)
             ) {
-                ActiveModuleContent(runtime)
+                ActiveModuleContent(runtime, pageStates)
             }
         }
     }
 }
 
 @Composable
-private fun TabletWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
+private fun TabletWorkspaceScaffold(runtime: CloudTuneAppRuntime, pageStates: SaveableStateHolder) {
     val colors = LocalCloudTuneColors.current
     val safeInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
     val railInsets = safeInsets.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)
@@ -546,7 +521,7 @@ private fun TabletWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
                         .weight(1f)
                         .windowInsetsPadding(centerBottomInsets)
                 ) {
-                    ActiveModuleContent(runtime)
+                    ActiveModuleContent(runtime, pageStates)
                 }
             }
 
@@ -569,12 +544,15 @@ private fun TabletWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
 }
 
 @Composable
-private fun ActiveModuleContent(runtime: CloudTuneAppRuntime) {
-    when (runtime.activeModule) {
-        ModuleTab.MUSIC -> MusicLibraryContent(runtime)
-        ModuleTab.VIDEO -> VideoWorkspaceContent(runtime)
-        ModuleTab.CLOUD -> CloudBrowserContent(runtime)
-        ModuleTab.TRANSFERS -> TransfersWorkspaceContent(runtime)
-        ModuleTab.SETTINGS -> SettingsWorkspaceContent(runtime)
+private fun ActiveModuleContent(runtime: CloudTuneAppRuntime, pageStates: SaveableStateHolder) {
+    val module = runtime.activeModule
+    pageStates.SaveableStateProvider(module.name) {
+        when (module) {
+            ModuleTab.MUSIC -> MusicLibraryContent(runtime)
+            ModuleTab.VIDEO -> VideoWorkspaceContent(runtime)
+            ModuleTab.CLOUD -> CloudBrowserContent(runtime)
+            ModuleTab.TRANSFERS -> TransfersWorkspaceContent(runtime)
+            ModuleTab.SETTINGS -> SettingsWorkspaceContent(runtime)
+        }
     }
 }

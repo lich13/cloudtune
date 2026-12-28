@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -430,6 +431,26 @@ internal fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
         }
 
         if (runtime.visibleTracks.isEmpty()) {
+            if (runtime.tracks.isNotEmpty()) {
+                item(key = "music-no-match", contentType = "empty_state") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            "没有匹配“${runtime.searchQuery.trim()}”的曲目",
+                            color = colors.inkSecondary,
+                            fontSize = 13.5.sp,
+                            textAlign = TextAlign.Center
+                        )
+                        NeutralOutlineButton("清除搜索") { runtime.searchQuery = "" }
+                    }
+                }
+                return@LazyColumn
+            }
             item(key = "music-empty", contentType = "empty_state") {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),

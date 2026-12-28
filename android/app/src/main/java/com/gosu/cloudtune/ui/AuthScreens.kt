@@ -59,6 +59,20 @@ import androidx.compose.ui.window.DialogProperties
 import com.gosu.cloudtune.core.Cloud189Constants
 import com.gosu.cloudtune.core.Cloud189Protocol
 
+/** Shown while a stored session is being restored, so a signed-in user never lands on the sign-in form. */
+@Composable
+internal fun SessionRestoreScreen() {
+    val colors = LocalCloudTuneColors.current
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically)
+    ) {
+        CloudTuneBrandMark(size = 60.dp)
+        Text("正在恢复登录…", color = colors.inkSecondary, fontSize = 13.5.sp)
+    }
+}
+
 @Composable
 internal fun LoginStageScreen(runtime: CloudTuneAppRuntime) {
     val colors = LocalCloudTuneColors.current

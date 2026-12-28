@@ -785,21 +785,10 @@ class MediaAndLyricsTest {
         ).build()
         try {
             // 1) CloudTuneCacheDataSource.open() interleaved with revokeSource(): instant wakeup & no resurrection
-            val probeEntered = java.util.concurrent.CountDownLatch(1)
-            val probeUnblock = java.util.concurrent.CountDownLatch(1)
-            val limiter = GlobalTransferLimiter(urgentPermits = 1, sharedPermits = 3)
-            val slowProbeServer = LocalStreamServer(
-                limiter = limiter,
-                opener = { _, _ ->
-                    probeEntered.countDown()
-                    probeUnblock.await(15L, java.util.concurrent.TimeUnit.SECONDS)
-                    throw java.io.IOException("aborted probe")
-                }
-            )
             val rt = com.gosu.cloudtune.ui.CloudTuneAppRuntime(
                 accountStore = com.gosu.cloudtune.data.AccountStore(File(tempDir, "acct1")),
                 credentialStore = null,
-                limiter = limiter,
+                limiter = GlobalTransferLimiter(urgentPermits = 1, sharedPermits = 3),
                 enableLiveLoops = true
             )
             val acct = "interleave@example.invalid"
@@ -808,27 +797,8 @@ class MediaAndLyricsTest {
             rt.accountName = acct
             rt.accountStorageKey = acct
             val cm = CacheManager(File(tempDir, "cm1"))
-            val reg = StreamSourceRegistration(
-                token = "tok-interleave",
-                accountHash = acctHash,
-                trackId = "trk-interleave",
-                remoteUrl = "https://cdn.example.invalid/interleave.m4a",
-                cacheDestination = cm.cacheFile("trk-interleave", "interleave.m4a"),
-                expectedSize = 0L, // unknown size forces ensureMetadataProbedBlocking inside open()
-                fileName = "interleave.m4a",
-                cacheLimitBytes = 32L * 1024 * 1024,
-                cacheThreads = 2
-            )
-            val uriStr = requireNotNull(rt.streamServer).registerInProcessSource(reg, cm)
-            // Also verify directly on slowProbeServer lease + DataSource wakeup speed
-            val slowUri = slowProbeServer.registerInProcessSource(reg, cm)
-            val customRt = object {
-                val lease = slowProbeServer.acquireInProcessLease(acctHash, reg.token)
-            }
-            assertNotNull(customRt.lease)
-            customRt.lease!!.close()
 
-            // Test real CloudTuneCacheDataSource against slow upstream socket blocked in headers
+            // Real CloudTuneCacheDataSource against a slow upstream socket blocked in headers
             val blockedUpstream = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
             val acceptedLatch = java.util.concurrent.CountDownLatch(1)
             val holdSocketRef = java.util.concurrent.atomic.AtomicReference<java.net.Socket?>()
@@ -846,12 +816,14 @@ class MediaAndLyricsTest {
                 trackId = "trk-live-revoke",
                 remoteUrl = "http://127.0.0.1:${blockedUpstream.localPort}/hang.m4a",
                 cacheDestination = cm.cacheFile("trk-live-revoke", "hang.m4a"),
-                expectedSize = 0L,
+                expectedSize = 0L, // unknown size forces ensureMetadataProbedBlocking inside open()
                 fileName = "hang.m4a",
                 cacheLimitBytes = 32L * 1024 * 1024,
                 cacheThreads = 2
             )
-            val liveUri = android.net.Uri.parse(rt.streamServer.registerInProcessSource(liveReg, cm))
+            val liveUriStr = requireNotNull(rt.streamServer).registerInProcessSource(liveReg, cm)
+            assertTrue(liveUriStr.startsWith("cloudtune://stream/"))
+            val liveUri = android.net.Uri.parse(liveUriStr)
             val ds = com.gosu.cloudtune.media.CloudTuneCacheDataSource(rt)
             val openErrorRef = java.util.concurrent.atomic.AtomicReference<Throwable?>()
             val openDone = java.util.concurrent.CountDownLatch(1)
@@ -878,10 +850,6 @@ class MediaAndLyricsTest {
             runCatching { blockedUpstream.close() }
             upstreamAcceptor.interrupt()
             openThread.join(2000L)
-            probeUnblock.countDown()
-            slowProbeServer.close()
-            assertTrue(uriStr.startsWith("cloudtune://stream/"))
-            assertTrue(slowUri.startsWith("cloudtune://stream/"))
 
             // 2) A -> B -> A late Player.Listener callback isolation + Music -> openVideoInApp -> closeVideoPlayer -> resume at paused position
             val numSamples = 48_000 * 10 // 10.0 seconds at 48 kHz

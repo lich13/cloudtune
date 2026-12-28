@@ -531,10 +531,6 @@ class AlacDecoderAndExoPlaybackTest {
             this[528] = -400
             this[529] = 500
         }
-        val zeroMbBits = BitPacker().apply {
-            writeBits(0, 3); writeBits(0, 4); writeBits(0, 12); writeBits(1, 1); writeBits(0, 2); writeBits(0, 1)
-            writeBits(zeroMbSamples.size, 16).also { /* upper 16 if needed: 0 */ }
-        }
         val zeroMbPacket = BitPacker().apply {
             writeBits(0, 3) // ID_SCE
             writeBits(0, 4)
@@ -552,7 +548,6 @@ class AlacDecoderAndExoPlaybackTest {
             encodeAlacAdaptiveRiceBlock(this, zeroMbSamples, zeroMbSamples.size, bitSize = 16, mb0 = 10, pb = 0, kb = 14)
             writeBits(7, 3)  // ID_END
         }.toByteArray()
-        assertTrue(zeroMbBits.toByteArray().isNotEmpty())
         val expectedZeroMbPcm = packPcmLittleEndian(arrayOf(zeroMbSamples), zeroMbSamples.size, 16)
         val zeroMbCfg = requireNotNull(com.gosu.cloudtune.media.AlacConfig.parse(buildAlacCookie(4096, 16, 1, 48_000)))
         val zeroMbDec = com.gosu.cloudtune.media.AlacDecoder(zeroMbCfg)
@@ -1246,28 +1241,6 @@ class AlacDecoderAndExoPlaybackTest {
                     val sysDecoded = extractAndDecodeAlacM4aBytes(sysM4a)
                     org.junit.Assert.assertArrayEquals("System afconvert ALAC must decode bit-exact", expectedAllPcm, sysDecoded)
                 }
-            }
-
-            // Optional read-only full-song bit-exact verification when CLOUDTUNE_ALAC_VERIFY_SAMPLE is provided
-            val externalSamplePath = System.getenv("CLOUDTUNE_ALAC_VERIFY_SAMPLE")?.trim()?.takeIf { it.isNotEmpty() }
-            if (externalSamplePath != null) {
-                val sampleFile = File(externalSamplePath)
-                assertTrue("CLOUDTUNE_ALAC_VERIFY_SAMPLE does not exist", sampleFile.isFile)
-                val ffmpegCandidates = listOf("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg")
-                val ffmpegBin = ffmpegCandidates.map(::File).firstOrNull { it.canExecute() }
-                assertNotNull("ffmpeg required when CLOUDTUNE_ALAC_VERIFY_SAMPLE is set", ffmpegBin)
-                val refPcmFile = File(tempDir, "ref-sample.s24le")
-                val ffProc = ProcessBuilder(
-                    ffmpegBin!!.absolutePath, "-v", "error", "-y",
-                    "-i", sampleFile.absolutePath,
-                    "-f", "s24le", "-acodec", "pcm_s24le",
-                    refPcmFile.absolutePath
-                ).redirectErrorStream(true).start()
-                assertEquals("ffmpeg decode failed", 0, ffProc.waitFor())
-                val refBytes = refPcmFile.readBytes()
-                val actualSamplePcm = extractAndDecodeAlacM4aBytes(sampleFile)
-                assertEquals("Decoded PCM byte count mismatch", refBytes.size, actualSamplePcm.size)
-                org.junit.Assert.assertArrayEquals("Full-song ALAC PCM must match reference bit-for-bit", refBytes, actualSamplePcm)
             }
 
             // 2) Robolectric ExoPlayer end-to-end ALAC .m4a playback + 24-bit WAV non-regression

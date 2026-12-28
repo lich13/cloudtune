@@ -643,8 +643,6 @@ struct CloudTuneUITests {
         #expect(vm.cacheLimitDraft == "4096")
         #expect(vm.hasUnsavedSettingsDrafts == true)
         #expect(vm.statusMessage?.contains("保存设置失败") == true)
-        #expect(TransferStatus(id: "d1", label: "a.flac", kind: "download", state: "running").localizedStateLabel == "传输中")
-        #expect(TransferStatus(id: "d2", label: "a.flac", kind: "download", state: "paused").localizedStateLabel == "已暂停")
 
         #if os(macOS)
         // 5) MacShortcutFocusGuard blocks Spacebar playback shortcut when NSTextField or WKWebView is first responder

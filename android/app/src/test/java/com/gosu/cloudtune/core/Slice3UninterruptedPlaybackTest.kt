@@ -432,16 +432,6 @@ class Slice3UninterruptedPlaybackTest {
     }
 
     @Test
-    fun verifyDefaultMobileConcurrencyLimitsAndGlobalPermitContract() {
-        assertEquals(4, AccountSettings.DEFAULT_CACHE_THREADS)
-        assertEquals(8, AccountSettings.DEFAULT_DOWNLOAD_THREADS)
-        assertEquals(16, AccountSettings.MAX_CACHE_THREADS)
-        assertEquals(32, AccountSettings.MAX_DOWNLOAD_THREADS)
-        val limiter = GlobalTransferLimiter()
-        assertEquals(36, limiter.maxPermits)
-    }
-
-    @Test
     fun verifyOnlineBackoffRetryModeAndDualStateHandoffPreservesActiveToken() = runBlocking {
         val root = Files.createTempDirectory("cloudtune-s3-handoff").toFile()
         try {

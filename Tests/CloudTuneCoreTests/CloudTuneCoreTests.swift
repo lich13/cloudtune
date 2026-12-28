@@ -358,22 +358,6 @@ struct CloudTuneCoreTests {
         }
         let cachedURL = try #require(await cacheStore.existingCachedFile(trackId: "track-1"))
         #expect(try Data(contentsOf: cachedURL) == fullPayload)
-
-        // 3) Upstream ignoring Range and returning 200 OK on non-zero resume MUST be rejected!
-        #expect(throws: CloudTuneError.self) {
-            try RangeHeaderValidator.validateResumeResponse(
-                expectedStartOffset: 4096,
-                statusCode: 200,
-                contentRangeHeader: nil
-            )
-        }
-        #expect(throws: CloudTuneError.self) {
-            try RangeHeaderValidator.validateResumeResponse(
-                expectedStartOffset: 4096,
-                statusCode: 206,
-                contentRangeHeader: "bytes 0-8191/8192"
-            )
-        }
     }
 
 

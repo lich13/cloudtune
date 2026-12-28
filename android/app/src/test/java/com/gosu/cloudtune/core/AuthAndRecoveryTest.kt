@@ -501,7 +501,7 @@ class AuthAndRecoveryTest {
         assertTrue(resolvedForExport.startsWith("https://media.example.invalid/shared.m4a"))
         assertEquals("Coalesced request must execute once", 1, apiCalls.get())
 
-        // 2) When the ONLY waiter cancels, HttpUrlConnectionTransport immediately aborts the blocked socket (< 3000ms, never 20s timeout)
+        // 2) When the ONLY waiter cancels, OkHttpCloudTransport immediately aborts the blocked socket (< 3000ms, never 20s timeout)
         val hangServer = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
         val accepted = java.util.concurrent.CountDownLatch(1)
         val socketClosedByClientOrServer = java.util.concurrent.CountDownLatch(1)

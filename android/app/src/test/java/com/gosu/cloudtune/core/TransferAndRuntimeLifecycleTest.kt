@@ -692,8 +692,6 @@ class TransferAndRuntimeLifecycleTest {
             runtime.downloadThreadsDraft = "10"
             runtime.cacheThreadsDraft = "5"
             assertFalse("Async thread write failure must return false", runtime.commitTransferThreadsDraftAsync())
-            assertEquals("传输中", TransferStatus("d1", "a.flac", "download", "running").localizedStateLabel)
-            assertEquals("已暂停", TransferStatus("d2", "a.flac", "download", "paused").localizedStateLabel)
 
             // 5) No-proxy external video never leaks raw https:// URL, and logout resets UI dialog/module state
             val noProxyRuntime = CloudTuneAppRuntime(

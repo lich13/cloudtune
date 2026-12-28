@@ -13,12 +13,10 @@ import java.nio.file.Files
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
-import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.math.exp
 import kotlin.math.roundToLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -27,7 +25,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -76,14 +73,7 @@ class MediaCacheSession(
         val allocatedSnapshot: Long
     )
 
-    private class InFlightSessionUrlRefresh(
-        val id: UUID = UUID.randomUUID(),
-        val failedUrl: String,
-        val waiterIds: HashSet<UUID> = HashSet(),
-        val deferred: CompletableDeferred<String> = CompletableDeferred()
-    ) {
-        @Volatile var job: Job? = null
-    }
+    private class UrlRefresh(val failedUrl: String, val result: Deferred<String>)
 
     val sessionId: UUID = UUID.randomUUID()
     val accountHash: String = registration.accountHash
@@ -181,14 +171,7 @@ class MediaCacheSession(
     private var sequentialFallbackJob: Job? = null
     private var sequentialFallbackToken: Long = 0L
     private var tailWarmupScheduled: Boolean = false
-    private val inFlightRefreshes = HashMap<UUID, InFlightSessionUrlRefresh>()
-    @Volatile internal var onBeforeRefreshAttachJobForTest: (() -> Unit)? = null
-    @Volatile internal var onBeforeRefreshStartForTest: (() -> Unit)? = null
-    @Volatile internal var refreshDispatcherForTest: CoroutineDispatcher? = null
-    internal fun cancelScopeChildrenForTest() {
-        scope.coroutineContext.cancelChildren()
-    }
-    internal fun inFlightRefreshCountForTest(): Int = synchronized(lock) { inFlightRefreshes.size }
+    private var urlRefresh: UrlRefresh? = null
 
     private var windowBytesTransferred: Long = 0L
     private var lastSpeedSampleNs: Long = System.nanoTime()
@@ -676,7 +659,6 @@ class MediaCacheSession(
         val probeLatchesToWake: List<CountDownLatch>
         val jobsToCancel = ArrayList<Job>()
         val earlyJob: Job?
-        val refreshesToCancel: List<InFlightSessionUrlRefresh>
         val clearStatus: Boolean
         val allocatedSnapshot: Long
         val seqSnapshot: Long
@@ -717,8 +699,8 @@ class MediaCacheSession(
             oversizedIdlePurgeJob = null
             earlyJob = earlyMetadataJob
             earlyMetadataJob = null
-            refreshesToCancel = inFlightRefreshes.values.toList()
-            inFlightRefreshes.clear()
+            urlRefresh?.let { jobsToCancel.add(it.result) }
+            urlRefresh = null
             clearStatus = lastPublishedStatus != null
             lastPublishedStatus = null
             allocatedSnapshot = if (isPromoted) 0L else intervals.totalCoveredBytes
@@ -741,10 +723,6 @@ class MediaCacheSession(
             j.cancel()
         }
         earlyJob?.cancel()
-        for (r in refreshesToCancel) {
-            r.deferred.cancel(cancelErr)
-            r.job?.cancel(cancelErr)
-        }
         if (clearStatus) {
             onStatusUpdate?.invoke("stream:$trackId", accountHash, null)
         }
@@ -3757,170 +3735,22 @@ class MediaCacheSession(
         }
     }
 
-    private fun detachRefreshWaiter(entry: InFlightSessionUrlRefresh, waiterId: UUID) {
-        var jobToCancel: Job? = null
-        var cancelDeferred = false
-        synchronized(lock) {
-            if (entry.waiterIds.remove(waiterId) && entry.waiterIds.isEmpty()) {
-                inFlightRefreshes.remove(entry.id, entry)
-                jobToCancel = entry.job
-                cancelDeferred = true
-            }
-        }
-        if (cancelDeferred) {
-            entry.deferred.cancel(CancellationException("流缓存会话已取消"))
-        }
-        jobToCancel?.cancel()
-    }
-
+    /** Slices failing on the same link share one refresh; whoever arrives later finds the link already replaced. */
     internal suspend fun refreshRemoteUrlSingleFlight(failedUrl: String): String {
         val refresher = urlRefresher ?: return failedUrl
-        val callerContext = currentCoroutineContext()
-        callerContext.ensureActive()
-        val waiterId = UUID.randomUUID()
-        val entry: InFlightSessionUrlRefresh
-        val shouldLaunch: Boolean
-        synchronized(lock) {
+        val refresh = synchronized(lock) {
             if (isRevoked) throw CancellationException("流缓存会话已取消")
-            if (remoteUrl != failedUrl) {
-                return remoteUrl
-            }
-            val active = inFlightRefreshes.values.firstOrNull { it.failedUrl == failedUrl && it.deferred.isActive }
-            if (active != null) {
-                active.waiterIds.add(waiterId)
-                entry = active
-                shouldLaunch = false
-            } else {
-                val created = InFlightSessionUrlRefresh(failedUrl = failedUrl)
-                created.waiterIds.add(waiterId)
-                inFlightRefreshes[created.id] = created
-                entry = created
-                shouldLaunch = true
-            }
-        }
-        // Attach a child Job to observe immediate parent cancellation (Cancelling state) before await().
-        // Only detach when callerContext itself is no longer active (ignore callerJob.cancelChildren() on active caller).
-        val cancelObserver = callerContext[Job]?.let { Job(it) }
-        var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
-        var createdJob: Job? = null
-        var jobStarted = false
-        try {
-            cancelHandle = cancelObserver?.invokeOnCompletion { cause ->
-                if (cause != null && !callerContext.isActive) {
-                    detachRefreshWaiter(entry, waiterId)
-                }
-            }
-            if (shouldLaunch) {
-                val refreshJob = scope.launch(
-                    context = refreshDispatcherForTest ?: EmptyCoroutineContext,
-                    start = CoroutineStart.LAZY
-                ) {
-                    try {
-                        synchronized(lock) {
-                            if (isRevoked || inFlightRefreshes[entry.id] !== entry || entry.waiterIds.isEmpty()) {
-                                throw CancellationException("流缓存会话已取消")
-                            }
-                        }
-                        val fresh = refresher.invoke(trackId, failedUrl)
-                        synchronized(lock) {
-                            val wasActive = (inFlightRefreshes.remove(entry.id) === entry)
-                            if (wasActive && !isRevoked && remoteUrl == failedUrl) {
-                                remoteUrl = fresh
-                            }
-                        }
-                        entry.deferred.complete(fresh)
-                    } catch (t: Throwable) {
-                        synchronized(lock) {
-                            inFlightRefreshes.remove(entry.id, entry)
-                        }
-                        entry.deferred.completeExceptionally(t)
-                    }
-                }
-                createdJob = refreshJob
-                refreshJob.invokeOnCompletion { cause ->
-                    if (cause != null) {
-                        synchronized(lock) {
-                            inFlightRefreshes.remove(entry.id, entry)
-                        }
-                        if (!entry.deferred.isCompleted) {
-                            entry.deferred.completeExceptionally(cause)
-                        }
-                    }
-                }
-                onBeforeRefreshAttachJobForTest?.invoke()
-                val shouldStart: Boolean
-                synchronized(lock) {
-                    entry.job = refreshJob
-                    if (!callerContext.isActive) {
-                        entry.waiterIds.remove(waiterId)
-                    }
-                    shouldStart = inFlightRefreshes[entry.id] === entry &&
-                        !isRevoked &&
-                        entry.waiterIds.isNotEmpty() &&
-                        entry.deferred.isActive
-                    if (!shouldStart) {
-                        inFlightRefreshes.remove(entry.id, entry)
-                    }
-                }
-                if (shouldStart) {
-                    onBeforeRefreshStartForTest?.invoke()
-                    val stillShouldStart: Boolean
+            if (remoteUrl != failedUrl) return remoteUrl
+            urlRefresh?.takeIf { it.failedUrl == failedUrl && it.result.isActive }
+                ?: UrlRefresh(failedUrl, scope.async {
+                    val fresh = refresher.invoke(trackId, failedUrl)
                     synchronized(lock) {
-                        if (!callerContext.isActive) {
-                            entry.waiterIds.remove(waiterId)
-                        }
-                        stillShouldStart = inFlightRefreshes[entry.id] === entry &&
-                            !isRevoked &&
-                            entry.waiterIds.isNotEmpty() &&
-                            entry.deferred.isActive
-                        if (!stillShouldStart) {
-                            inFlightRefreshes.remove(entry.id, entry)
-                        }
+                        if (remoteUrl == failedUrl) remoteUrl = fresh
+                        remoteUrl
                     }
-                    if (stillShouldStart) {
-                        jobStarted = true
-                        if (!refreshJob.start()) {
-                            synchronized(lock) {
-                                inFlightRefreshes.remove(entry.id, entry)
-                            }
-                            if (!entry.deferred.isCompleted) {
-                                entry.deferred.cancel(CancellationException("流缓存会话已取消"))
-                            }
-                        }
-                    } else {
-                        val cancelErr = CancellationException("流缓存会话已取消")
-                        entry.deferred.cancel(cancelErr)
-                        refreshJob.cancel(cancelErr)
-                    }
-                } else {
-                    val cancelErr = CancellationException("流缓存会话已取消")
-                    entry.deferred.cancel(cancelErr)
-                    refreshJob.cancel(cancelErr)
-                }
-            }
-            return try {
-                entry.deferred.await()
-            } catch (ce: CancellationException) {
-                detachRefreshWaiter(entry, waiterId)
-                throw ce
-            }
-        } finally {
-            if (shouldLaunch && !jobStarted) {
-                val unstarted = createdJob
-                synchronized(lock) {
-                    inFlightRefreshes.remove(entry.id, entry)
-                }
-                val cancelErr = CancellationException("流缓存会话已取消")
-                if (!entry.deferred.isCompleted) {
-                    entry.deferred.cancel(cancelErr)
-                }
-                if (unstarted != null && !unstarted.isCompleted) {
-                    unstarted.cancel(cancelErr)
-                }
-            }
-            cancelHandle?.dispose()
-            cancelObserver?.complete()
+                }).also { urlRefresh = it }
         }
+        return refresh.result.await()
     }
 
     companion object {

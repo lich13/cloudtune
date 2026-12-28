@@ -231,6 +231,10 @@ package final class SingleFlightCoalescer<Key: Hashable & Sendable, Value: Senda
         }
     }
 
+    package func isInFlight(key: Key) -> Bool {
+        lock.withLock { flights[key] != nil }
+    }
+
     package func cancelAll() {
         let drained: [Flight] = lock.withLock {
             let all = Array(flights.values)

@@ -1703,6 +1703,13 @@ struct MediaCacheSessionConcurrencyTests {
         #expect(refreshedURLs.first != exportedURL)
         #expect(apiCallCount.withValue { $0 } == 2)
 
+        // Refreshing one link over and over must not push other valid links out of the cache
+        for _ in 0..<520 {
+            _ = try await sfClient.refreshDownloadURL(fileId: "flaky-track")
+        }
+        #expect(try await sfClient.resolveDownloadURL(fileId: "shared-track") == refreshedURLs.first)
+        #expect(apiCallCount.withValue { $0 } == 522)
+
         // 3) StreamProxyServer.revokeSource immediately revokes active-reader MediaCacheSession when no other token references it
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-v141-core-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)

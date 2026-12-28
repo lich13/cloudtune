@@ -551,9 +551,10 @@ struct AuthAndRecoveryTests {
 
         // Ensure HTTP 200 fileListAO with file named "InvalidSessionKey.txt" is NOT misclassified as session expiry
         let benignListBody = #"{"res_code":0,"fileListAO":{"count":1,"fileList":[{"id":1,"name":"InvalidSessionKey.txt","size":12}]}}"#
-        #expect(Cloud189Protocol.isInvalidSessionKeyResponse(statusCode: 200, body: benignListBody) == false)
+        #expect(Cloud189Protocol.isInvalidSessionKeyResponse(body: benignListBody, json: Cloud189Protocol.jsonObject(from: benignListBody)) == false)
         let realInvalidSessionBody = #"{"errorCode":"InvalidSessionKey","errorMsg":"Invalid Session Key"}"#
-        #expect(Cloud189Protocol.isInvalidSessionKeyResponse(statusCode: 400, body: realInvalidSessionBody) == true)
+        #expect(Cloud189Protocol.isInvalidSessionKeyResponse(body: realInvalidSessionBody, json: Cloud189Protocol.jsonObject(from: realInvalidSessionBody)) == true)
+        #expect(Cloud189Protocol.isInvalidSessionKeyResponse(body: "<error><code>InvalidSessionKey</code></error>", json: nil) == true)
 
         // 3) PlaybackQueueResolver.canSkipPrevious >= 3.5s restart threshold
         #expect(PlaybackQueueResolver.canSkipPrevious(

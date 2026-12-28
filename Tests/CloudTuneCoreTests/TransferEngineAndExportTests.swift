@@ -765,8 +765,15 @@ struct TransferEngineAndExportTests {
                 active -= 1
                 let q = url.query ?? ""
                 if q.contains("folderId=root") {
-                    let folders = (0..<8).map { #"{"id":"sub\#($0)","name":"Disc\#(8 - $0)"}"# }.joined(separator: ",")
+                    let folders = (0..<9).map { #"{"id":"sub\#($0 % 8)","name":"Disc\#(8 - $0 % 8)"}"# }.joined(separator: ",")
                     let b = #"{"res_code":0,"fileListAO":{"count":8,"folderList":[\#(folders)],"fileList":[]}}"#
+                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+                }
+                if q.contains("folderId=paged") {
+                    // The folder gained a file between the two requests, pushing p-999 onto page 2 as well
+                    let ids = q.contains("pageNum=2") ? 999...1000 : 0...999
+                    let files = ids.map { #"{"id":"p-\#($0)","name":"\#($0).flac","size":100}"# }.joined(separator: ",")
+                    let b = #"{"res_code":0,"fileListAO":{"count":1001,"folderList":[],"fileList":[\#(files)]}}"#
                     return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
                 }
                 let subId = q.split(separator: "&").first { $0.hasPrefix("folderId=") }.map { String($0.dropFirst("folderId=".count)) } ?? "x"
@@ -785,6 +792,9 @@ struct TransferEngineAndExportTests {
         #expect(observedPeak >= 2)
         #expect(scanned.count == 8)
         #expect(scanned.map(\.folderPath) == (1...8).map { "BoxSet/Disc\($0)" })
+        let pagedNames = try await scanClient.listRemoteFolder(folderId: "paged").audioFiles.map(\.name)
+        #expect(pagedNames.count == 1001)
+        #expect(Set(pagedNames).count == 1001)
     }
 
     @Test("Slice 3: Off-MainActor NowPlayingCoordinator remote command handler invocation and live 4-part cross-restart byte-exact export resume")

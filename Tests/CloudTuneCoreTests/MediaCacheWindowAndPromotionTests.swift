@@ -867,4 +867,34 @@ struct MediaCacheWindowAndPromotionTests {
         session.detachReader()
         await session.revokeAndCancelAll().value
     }
+
+    @Test("A 200-only upstream buffers a film no further than its window, unless the whole file is asked for")
+    func sequentialStreamKeepsFilmWithinWindow() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let asset = makePeriodicData(count: 48 * 1_048_576, mul: 107, add: 1)
+        let opens = LockedBox(0)
+        let session = try await harness.makeSession(
+            trackId: "film200", fileName: "film200.mp4", size: asset.count,
+            fetcher: MockUpstreamFetcher { _, _ in
+                opens.withValue { $0 += 1 }
+                return fullResponse(asset)
+            }
+        )
+        #expect(!session.usesOversizedBlockPool)
+        session.attachReader(initialOffset: 0)
+        _ = try await readThrough(session, from: 0, to: 65_536)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while session.currentCoveredIntervals.totalCoveredBytes < 32 * 1_048_576 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(session.currentCoveredIntervals.totalCoveredBytes == 32 * 1_048_576)
+
+        let file = try await session.ensureFullyCached(parallelThreads: 1)
+        #expect(try Data(contentsOf: file) == asset)
+        #expect(opens.withValue { $0 } == 1)
+        session.detachReader()
+        await session.revokeAndCancelAll().value
+    }
 }

@@ -121,6 +121,7 @@ package final class MediaCacheSession: @unchecked Sendable {
     private let sidecarLock = NSLock()
     private let blockPoolFileLock = NSLock()
     private var storageRWLock = pthread_rwlock_t()
+    private let isVideo: Bool
     private let sessionDirURL: URL
     private let payloadURL: URL
     private let metadataURL: URL
@@ -211,6 +212,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         self.accountHash = registration.accountHash
         self.trackId = registration.trackId
         self.fileName = registration.fileName
+        self.isVideo = Cloud189Protocol.isVideoFile(registration.fileName)
         self.remoteURL = registration.remoteURL
         self.registeredRemoteURL = registration.remoteURL
         self.registeredExpectedSize = registration.expectedSize
@@ -2171,7 +2173,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         let windowBytes: UInt64
         if memoryPassthroughMode {
             windowBytes = 2 * Self.windowSliceBytes
-        } else if Cloud189Protocol.isVideoFile(fileName) {
+        } else if isVideo {
             windowBytes = Self.videoWindowBytes
         } else if activeReaderCount > 0 {
             // The track being played is fetched to its end, so a connection lost later no longer interrupts it.
@@ -2641,6 +2643,8 @@ package final class MediaCacheSession: @unchecked Sendable {
                         await publish(lock.withLock { zeroSpeedStatusLocked() })
                         await releaseHeldPermit()
                         await waitUntilSequentialStreamMayAdvance()
+                        // The upstream may have hung up during a long pause; that must leave time to connect again.
+                        deadline = .now + .seconds(RecoveryRetryPolicy.defaultStreamSliceDeadlineSeconds)
                     }
                 }
                 await releaseHeldPermit()
@@ -2683,9 +2687,9 @@ package final class MediaCacheSession: @unchecked Sendable {
         if let permit = adopted?.permit { await semaphore.release(priority: permit) }
     }
 
-    /// The block pool and memory passthrough evict what no reader has reached yet, so the stream must not outrun the reader there.
+    /// Films keep to their window here as well. The block pool and memory passthrough even evict what no reader has reached yet.
     private func sequentialStreamMayAdvanceLocked() -> Bool {
-        guard isOversizedBlockPool || memoryPassthroughMode else { return true }
+        guard isVideo || memoryPassthroughMode else { return true }
         return sequentialCursor < windowEndLocked(for: playheadOffset)
             || waiters.values.contains { $0.offset >= sequentialCursor }
     }

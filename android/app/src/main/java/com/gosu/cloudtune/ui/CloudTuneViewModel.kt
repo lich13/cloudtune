@@ -131,7 +131,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -738,72 +740,78 @@ class CloudTuneAppRuntime(
         }
     }
     private val cachedThumbnailMissKeys = HashSet<String>()
+    private val thumbnailDecodePermits = Semaphore(2)
 
     /**
      * Loads a cover thumbnail strictly from locally cached disk files (cached track audio or sidecar cover).
      * Never performs network requests; uncached tracks stay on the mineral placeholder.
      */
-    suspend fun loadCachedArtworkThumbnail(trackId: String, coverFileId: String?): ImageBitmap? {
+    suspend fun loadCachedArtworkThumbnail(
+        trackId: String,
+        coverFileId: String?,
+        maxDimensionPx: Int = 256
+    ): ImageBitmap? {
         val cm = cacheManager ?: return null
         if (!isAuthenticated) return null
-        val key = "$trackId|${coverFileId.orEmpty()}"
-        synchronized(cachedThumbnailLruLock) {
-            cachedThumbnailLru.get(key)?.let { return it }
-            if (cachedThumbnailMissKeys.contains(key)) return null
-        }
+        val missKey = "$trackId|${coverFileId.orEmpty()}"
         val expectedEpoch = authEpoch
-        val (hadLocalFile, decoded) = withContext<Pair<Boolean, ImageBitmap?>>(ioDispatcher) {
-            val sidecarFile = coverFileId?.trim()?.takeIf { it.isNotEmpty() }?.let { cid ->
-                val safeId = Cloud189Protocol.sanitizeFileName(cid)
-                cm.existingCachedFile("cov-$safeId")
-                    ?: File(cm.cacheDir, "cov-$safeId.img").takeIf { it.isFile && it.length() in 1L..MAX_COVER_SIDECAR_BYTES.toLong() }
-            }
-            val audioFile = if (sidecarFile == null) cm.existingCachedFile(trackId) else null
-            if (sidecarFile == null && audioFile == null) {
-                return@withContext (false to null)
-            }
-            val bmp: Bitmap? = if (sidecarFile != null && sidecarFile.isFile) {
-                val raw = runCatching { sidecarFile.readBytes() }.getOrNull()
-                AudioMetadataHelper.decodeSampledBitmap(raw, maxDimensionPx = 256)
-            } else if (audioFile != null && audioFile.isFile) {
-                val meta = runCatching {
-                    AudioMetadataHelper.extract(
-                        localFile = audioFile,
-                        fallbackTitle = "",
-                        fallbackArtist = null,
-                        fallbackAlbum = ""
-                    )
-                }.getOrNull()
-                AudioMetadataHelper.decodeSampledBitmap(
-                    meta?.hiResArtworkBytes ?: meta?.artworkBytes,
-                    maxDimensionPx = 256
-                )
-            } else {
-                null
-            }
-            true to bmp?.asImageBitmap()
-        }
-        if (!isAuthenticated || authEpoch != expectedEpoch) return null
-        if (!hadLocalFile) {
-            // Never poison miss cache for tracks that simply haven't been cached to disk yet.
-            return null
-        }
-        synchronized(cachedThumbnailLruLock) {
-            if (decoded != null) {
-                cachedThumbnailLru.put(key, decoded)
-            } else {
-                if (cachedThumbnailMissKeys.size > 512) {
-                    cachedThumbnailMissKeys.clear()
+        thumbnailDecodePermits.withPermit {
+            // Checked after the wait: a neighbouring row may just have decoded the cover this folder shares.
+            peekCachedArtworkThumbnail(trackId, coverFileId, maxDimensionPx)?.let { return it }
+            if (synchronized(cachedThumbnailLruLock) { missKey in cachedThumbnailMissKeys }) return null
+            val (key, decoded) = withContext(ioDispatcher) {
+                val sidecarKey = sidecarCacheKey("cov", coverFileId)
+                val sidecarFile = sidecarKey?.let { key ->
+                    cm.peekCachedFile(key)
+                        ?: File(cm.cacheDir, "$key.img").takeIf { it.isFile && it.length() in 1L..MAX_COVER_SIDECAR_BYTES.toLong() }
                 }
-                cachedThumbnailMissKeys.add(key)
+                val coverBytes = if (sidecarFile != null) {
+                    runCatching { sidecarFile.readBytes() }.getOrNull()
+                } else {
+                    // Not on disk yet is no miss: the cover may arrive with the next download.
+                    val audioFile = cm.peekCachedFile(trackId) ?: return@withContext null
+                    runCatching { AudioMetadataHelper.extract(localFile = audioFile, fallbackTitle = "", fallbackAlbum = "") }
+                        .getOrNull()
+                        ?.let { it.hiResArtworkBytes ?: it.artworkBytes }
+                }
+                val key = if (sidecarFile != null) sidecarKey else trackId
+                thumbnailKey(key, maxDimensionPx) to
+                    AudioMetadataHelper.decodeSampledBitmap(coverBytes, maxDimensionPx = maxDimensionPx)?.asImageBitmap()
+            } ?: return null
+            if (!isAuthenticated || authEpoch != expectedEpoch) return null
+            synchronized(cachedThumbnailLruLock) {
+                if (decoded != null) {
+                    cachedThumbnailLru.put(key, decoded)
+                } else {
+                    if (cachedThumbnailMissKeys.size > 512) {
+                        cachedThumbnailMissKeys.clear()
+                    }
+                    cachedThumbnailMissKeys.add(missKey)
+                }
             }
+            return decoded
         }
-        return decoded
     }
 
     /** Synchronous LRU-only lookup so rows scrolled back into view don't flash the placeholder. */
-    fun peekCachedArtworkThumbnail(trackId: String, coverFileId: String?): ImageBitmap? =
-        synchronized(cachedThumbnailLruLock) { cachedThumbnailLru.get("$trackId|${coverFileId.orEmpty()}") }
+    fun peekCachedArtworkThumbnail(
+        trackId: String,
+        coverFileId: String?,
+        maxDimensionPx: Int = 256
+    ): ImageBitmap? = synchronized(cachedThumbnailLruLock) {
+        sidecarCacheKey("cov", coverFileId)?.let { cachedThumbnailLru.get(thumbnailKey(it, maxDimensionPx)) }
+            ?: cachedThumbnailLru.get(thumbnailKey(trackId, maxDimensionPx))
+    }
+
+    /** Sidecar covers are keyed by their own cache entry, so a folder full of tracks shares one bitmap. */
+    private fun thumbnailKey(cacheEntryId: String?, maxDimensionPx: Int) = "$cacheEntryId@$maxDimensionPx"
+
+    private fun sidecarCacheKey(kind: String, fileId: String?): String? =
+        fileId?.trim()?.takeIf { it.isNotEmpty() }?.let { "$kind-${Cloud189Protocol.sanitizeFileName(it)}" }
+
+    /** Cache entries that eviction must spare while [track] plays: the audio plus its sidecar lyrics and cover. */
+    private fun protectedCacheIds(track: TrackSummary): Set<String> =
+        setOfNotNull(track.id, sidecarCacheKey("lrc", track.lyricsFileId), sidecarCacheKey("cov", track.coverFileId))
 
     private fun clearCachedArtworkThumbnails() {
         synchronized(cachedThumbnailLruLock) {
@@ -2629,17 +2637,8 @@ class CloudTuneAppRuntime(
                 fileExt = CloudTuneDiagLog.safeFileExt(track.name)
             )
             try {
-                val protectedIds = buildSet {
-                    add(track.id)
-                    track.lyricsFileId?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                        add("lrc-${Cloud189Protocol.sanitizeFileName(it)}")
-                    }
-                    track.coverFileId?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                        add("cov-${Cloud189Protocol.sanitizeFileName(it)}")
-                    }
-                }
                 val (cached, inFlightNow) = withContext(ioDispatcher) {
-                    cm.setProtectedTrackIds(protectedIds)
+                    cm.setProtectedTrackIds(protectedCacheIds(track))
                     val existing = cm.existingCachedFile(
                         track.id,
                         expectedSizeBytes = expectedTrackSize
@@ -3374,12 +3373,12 @@ class CloudTuneAppRuntime(
         return scope.launch {
             try {
                 if (lyricsId != null && !hasSidecarLyricsForCurrentTrack) {
-                    val safeId = Cloud189Protocol.sanitizeFileName(lyricsId)
+                    val lyricsKey = "lrc-${Cloud189Protocol.sanitizeFileName(lyricsId)}"
                     val lrcBytes = runCatching {
                         fetchSidecarBytesCached(
                             fileId = lyricsId,
-                            cacheKey = "lrc-$safeId",
-                            fileName = "lrc-$safeId.lrc",
+                            cacheKey = lyricsKey,
+                            fileName = "$lyricsKey.lrc",
                             maxBytes = MAX_LYRICS_SIDECAR_BYTES,
                             expectedAccount = expectedAccount,
                             expectedEpoch = capturedEpoch,
@@ -3427,12 +3426,12 @@ class CloudTuneAppRuntime(
                     playbackGeneration == expectedGen &&
                     currentTrackId == track.id
                 ) {
-                    val safeCovId = Cloud189Protocol.sanitizeFileName(coverId)
+                    val coverKey = "cov-${Cloud189Protocol.sanitizeFileName(coverId)}"
                     val covBytes = runCatching {
                         fetchSidecarBytesCached(
                             fileId = coverId,
-                            cacheKey = "cov-$safeCovId",
-                            fileName = "cov-$safeCovId.img",
+                            cacheKey = coverKey,
+                            fileName = "$coverKey.img",
                             maxBytes = MAX_COVER_SIDECAR_BYTES,
                             expectedAccount = expectedAccount,
                             expectedEpoch = capturedEpoch,
@@ -5191,14 +5190,14 @@ class CloudTuneAppRuntime(
         val expectedEpoch = authEpoch
         val expectedPlayGen = playbackGeneration
         prefetchingTrackId = next.id
-        val activeId = currentTrackId.orEmpty()
+        val protectedIds = currentTrack?.let(::protectedCacheIds).orEmpty() + next.id
         val accountHash = Cloud189Protocol.accountBucketHash(expectedAcct)
         var selfPrefetchJob: Job? = null
         val launchedJob = scope.launch {
             try {
                 val alreadyCached = withContext(ioDispatcher) {
                     if (isAuthenticated && authEpoch == expectedEpoch && activeAccountKey == expectedAcct && cacheManager === cm) {
-                        cm.setProtectedTrackIds(setOf(activeId, next.id))
+                        cm.setProtectedTrackIds(protectedIds)
                         cm.existingCachedFile(next.id, expectedSizeBytes = next.sizeBytes.takeIf { it > 0L }) != null
                     } else {
                         false

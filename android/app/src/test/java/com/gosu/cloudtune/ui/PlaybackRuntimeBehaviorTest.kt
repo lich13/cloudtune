@@ -39,6 +39,8 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -301,17 +303,39 @@ class PlaybackRuntimeBehaviorTest {
         assertTrue(rt.isPlaying)
     }
 
-    @Test
-    fun cachedTrackStartsBeforeItsTagsAreRead() = runBlocking {
-        val cover = ByteArrayOutputStream().also {
+    private val coverJpeg by lazy {
+        ByteArrayOutputStream().also {
             Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.JPEG, 80, it)
         }.toByteArray()
-        val body = taggedMp3("Tagged Title", cover)
-        val track = TrackSummary("trk-cached", "Raw Name.mp3", "Music", body.size.toLong())
+    }
+
+    /** Puts [entries] (cache id to file body) on disk and reloads the account so the runtime sees them. */
+    private suspend fun seedCache(vararg entries: Pair<String, ByteArray>): CacheManager {
         val cache = CacheManager(AccountStore(root).paths("beh@example.invalid").cacheDir)
-        val file = cache.cacheFile(track.id, track.name).apply { writeBytes(body) }
-        cache.recordCompletedFile(track.id, file, body.size.toLong(), limitBytes = Long.MAX_VALUE)
+        entries.forEach { (id, body) ->
+            val file = cache.cacheFile(id, "body.bin").apply { writeBytes(body) }
+            cache.recordCompletedFile(id, file, body.size.toLong(), limitBytes = Long.MAX_VALUE)
+        }
         rt.activateAccount("beh@example.invalid", "Behaviour")
+        return cache
+    }
+
+    @Test
+    fun tracksSharingAFolderCoverShareOneThumbnail() = runBlocking {
+        seedCache("cov-folder" to coverJpeg, "trk-own" to taggedMp3("Own Cover", coverJpeg))
+        val first = rt.loadCachedArtworkThumbnail("trk-1", "folder")
+        assertNotNull(first)
+        assertSame(first, rt.peekCachedArtworkThumbnail("trk-2", "folder"))
+        assertNull(rt.peekCachedArtworkThumbnail("trk-2", "folder", maxDimensionPx = 512))
+        assertNotNull(rt.loadCachedArtworkThumbnail("trk-own", null))
+        assertNull(rt.loadCachedArtworkThumbnail("trk-uncached", null))
+    }
+
+    @Test
+    fun cachedTrackStartsBeforeItsTagsAreRead() = runBlocking {
+        val body = taggedMp3("Tagged Title", coverJpeg)
+        val track = TrackSummary("trk-cached", "Raw Name.mp3", "Music", body.size.toLong())
+        seedCache(track.id to body)
 
         rt.playTrack(track)
         rt.lastPlaybackJob?.join()

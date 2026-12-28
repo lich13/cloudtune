@@ -1282,8 +1282,7 @@ class AlacDecoderAndExoPlaybackTest {
                 player.playbackState != androidx.media3.common.Player.STATE_ENDED &&
                 System.nanoTime() < readyDeadline
             ) {
-                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-                Thread.sleep(10L)
+                advancePlayer()
             }
             assertNull("ALAC .m4a playback threw error: $playerErr", playerErr)
             assertTrue(
@@ -1375,8 +1374,7 @@ class AlacDecoderAndExoPlaybackTest {
                         subPlayer.playbackState != androidx.media3.common.Player.STATE_ENDED &&
                         System.nanoTime() < deadline
                     ) {
-                        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-                        Thread.sleep(10L)
+                        advancePlayer()
                     }
                     assertNull("$label playback threw error: $subErr", subErr)
                     assertTrue(
@@ -1509,8 +1507,7 @@ class AlacDecoderAndExoPlaybackTest {
                 )
                 val waitFallback = System.nanoTime() + 15_000_000_000L
                 while (fullDownloadHits.get() < 1 && System.nanoTime() < waitFallback) {
-                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-                    Thread.sleep(10L)
+                    advancePlayer()
                 }
                 assertTrue(
                     "Code $recoverableCode on first loopback error MUST trigger FallbackToFullDownloadOnce",
@@ -1651,8 +1648,7 @@ class AlacDecoderAndExoPlaybackTest {
                             ) &&
                         System.nanoTime() < deadline
                     ) {
-                        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-                        Thread.sleep(10L)
+                        advancePlayer()
                     }
                     assertNull("ALAC playback failed while vendor codec registered: $err", err)
                     assertTrue(
@@ -1824,8 +1820,7 @@ class AlacDecoderAndExoPlaybackTest {
                 rt.playTrack(TrackSummary("t-prep", "Song.m4a", "Music", 4096L), forceStreamProxy = true)
                 val waitPrep = System.nanoTime() + 10_000_000_000L
                 while ((rt.statusMessage == null || !rt.statusMessage!!.contains("正在重试")) && System.nanoTime() < waitPrep) {
-                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-                    Thread.sleep(10L)
+                    advancePlayer()
                 }
                 assertTrue("Prepare-stage error must retry transiently, got: ${rt.statusMessage}", rt.statusMessage?.contains("正在重试") == true)
                 assertFalse("Prepare-stage error must never claim unsupported codec", rt.statusMessage?.contains("不受系统解码器支持") == true)

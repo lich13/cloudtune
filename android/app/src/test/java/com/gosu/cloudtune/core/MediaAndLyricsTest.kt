@@ -976,8 +976,7 @@ class MediaAndLyricsTest {
             abaRt.playTrack(trackA, modeOverride = PlaybackMode.DOWNLOAD_FIRST)
             val waitGen1 = System.nanoTime() + 15_000_000_000L
             while (audioExo.currentMediaItem == null && System.nanoTime() < waitGen1) {
-                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-                Thread.sleep(10L)
+                advancePlayer()
             }
             val staleGen1Item = requireNotNull(audioExo.currentMediaItem) {
                 "Expected MediaItem on audioExo; status=${abaRt.statusMessage}, lastUrl=${abaRt.lastPreparedPlaybackUrl}, loading=${abaRt.loadingTrackId}"
@@ -994,8 +993,7 @@ class MediaAndLyricsTest {
                     audioExo.playbackState != androidx.media3.common.Player.STATE_READY) &&
                 System.nanoTime() < waitGen3
             ) {
-                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-                Thread.sleep(10L)
+                advancePlayer()
             }
             val gen3Item = requireNotNull(audioExo.currentMediaItem)
             val gen3Val = gen3Item.mediaMetadata.extras?.getInt(com.gosu.cloudtune.ui.CloudTuneAppRuntime.EXTRA_PLAYBACK_GENERATION, -1) ?: -1
@@ -1095,8 +1093,7 @@ class MediaAndLyricsTest {
                     audioExo.playbackState != androidx.media3.common.Player.STATE_READY) &&
                 System.nanoTime() < waitVid
             ) {
-                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-                Thread.sleep(10L)
+                advancePlayer()
             }
             val pauseSettled = java.util.concurrent.CountDownLatch(1)
             android.os.Handler(audioExo.playbackLooper).post { pauseSettled.countDown() }
@@ -1134,8 +1131,7 @@ class MediaAndLyricsTest {
                 (!audioExo.isPlaying || audioExo.playbackState != androidx.media3.common.Player.STATE_READY) &&
                 System.nanoTime() < waitResume
             ) {
-                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-                Thread.sleep(10L)
+                advancePlayer()
             }
             val resumeSettled = java.util.concurrent.CountDownLatch(1)
             android.os.Handler(audioExo.playbackLooper).post { resumeSettled.countDown() }
@@ -1157,8 +1153,7 @@ class MediaAndLyricsTest {
             abaRt.openVideoInApp(videoClip)
             val waitVid1Again = System.nanoTime() + 15_000_000_000L
             while (abaRt.activeVideoUrl == null && System.nanoTime() < waitVid1Again) {
-                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-                Thread.sleep(10L)
+                advancePlayer()
             }
             val firstVidUri = android.net.Uri.parse(requireNotNull(abaRt.activeVideoUrl))
             val firstVidAcctHash = firstVidUri.pathSegments[0]

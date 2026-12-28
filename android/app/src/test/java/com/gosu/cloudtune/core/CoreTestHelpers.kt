@@ -10,6 +10,15 @@ import kotlinx.coroutines.delay
 
 internal const val PERIODIC_PRIME_MODULUS = 4093L
 
+/**
+ * One step of waiting for an ExoPlayer: Robolectric freezes the clock, and a buffering player polls again only
+ * through delayed messages, so a wait that never moves the clock hangs whenever the data arrives a moment late.
+ */
+internal fun advancePlayer() {
+    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(10L))
+    Thread.sleep(10L)
+}
+
 internal fun periodicByte(offset: Long, mul: Long, add: Long = 0L): Byte {
     val phase = offset % PERIODIC_PRIME_MODULUS
     return (((phase * mul) + (phase ushr 5) + add) and 0xFFL).toByte()

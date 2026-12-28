@@ -1717,6 +1717,10 @@ private struct MacBrowserHeaderStrip: View {
                 SecondaryActionButton("上一级", systemImage: "chevron.left", palette: palette) {
                     Task { await viewModel.navigateBackInBrowser(scope: scope) }
                 }
+            } else if pane.payload == nil {
+                SecondaryActionButton("重新加载", systemImage: "arrow.clockwise", palette: palette) {
+                    Task { await viewModel.browseTo(scope: scope, folderId: nil, nextBreadcrumbs: [.root]) }
+                }
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -1738,7 +1742,6 @@ private struct MacBrowserHeaderStrip: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 12))
-                        .disabled(isLast)
                     }
                 }
             }

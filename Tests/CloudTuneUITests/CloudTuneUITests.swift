@@ -422,7 +422,7 @@ struct CloudTuneUITests {
     @MainActor
     func verifyDecoupledBrowsersActiveTrackSurvivalAndCheckedSettings() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-vm-s1a-\(UUID().uuidString)")
-        let suiteName = "com.gosu.cloudtune.test.\(UUID().uuidString)"
+        let suiteName = root.appendingPathComponent("Preferences").path
         let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
         defer {
             isolatedDefaults.removePersistentDomain(forName: suiteName)
@@ -668,7 +668,7 @@ struct CloudTuneUITests {
     @MainActor
     func verifyBrowserGenerationSettingsAtomicityExternalVideoAndQueueConsumption() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-vm-r14-\(UUID().uuidString)")
-        let suiteName = "com.gosu.cloudtune.test.r14.\(UUID().uuidString)"
+        let suiteName = root.appendingPathComponent("Preferences").path
         let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
         defer {
             isolatedDefaults.removePersistentDomain(forName: suiteName)
@@ -1002,7 +1002,7 @@ struct CloudTuneUITests {
     @MainActor
     func verifyPrefetchPlaybackCoalescingAndBootstrapEpochProtection() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-vm-coal-\(UUID().uuidString)")
-        let suiteName = "com.gosu.cloudtune.test.coal.\(UUID().uuidString)"
+        let suiteName = root.appendingPathComponent("Preferences").path
         let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
         defer {
             isolatedDefaults.removePersistentDomain(forName: suiteName)
@@ -1293,7 +1293,7 @@ struct CloudTuneUITests {
 
         // 4) Rapid playTrack switching + concurrent logout race + live ViewModel off-MainActor remote command dispatch
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-race-\(UUID().uuidString)")
-        let suiteName = "com.gosu.cloudtune.s3.race.\(UUID().uuidString)"
+        let suiteName = root.appendingPathComponent("Preferences").path
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer {
             defaults.removePersistentDomain(forName: suiteName)
@@ -1702,7 +1702,7 @@ struct CloudTuneUITests {
     func verifyMacOSDefaultCredentialBackendRestartMuteAndFolderQueue() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("cloudtune-mac-v13-\(UUID().uuidString)", isDirectory: true)
-        let suiteName = "com.gosu.cloudtune.tests.\(UUID().uuidString)"
+        let suiteName = tempRoot.appendingPathComponent("Preferences").path
         let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
         defer {
             isolatedDefaults.removePersistentDomain(forName: suiteName)
@@ -2149,9 +2149,10 @@ struct CloudTuneUITests {
             }
         }
 
-        let suiteName = "com.gosu.cloudtune.v141.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaultsDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-v141-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: defaultsDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: defaultsDirectory) }
+        let defaults = try #require(UserDefaults(suiteName: defaultsDirectory.appendingPathComponent("Preferences").path))
         let sem = GlobalTransferSemaphore(urgentPermits: 2, sharedPermits: 6)
         let fetcher = StormUpstreamFetcher(
             payloads: trackPayloads,

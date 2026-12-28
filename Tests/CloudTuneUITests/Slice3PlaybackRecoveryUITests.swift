@@ -183,7 +183,7 @@ struct Slice3PlaybackRecoveryUITests {
     @Test("DOWNLOAD_FIRST via CloudTuneViewModel releases shared MediaCacheSession after promotion so promoted FD is not leaked")
     func verifyDownloadFirstReleasesSharedSessionAfterCompletion() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-dlfirst-release-\(UUID().uuidString)")
-        let suiteName = "com.gosu.cloudtune.s3.dlfirst.\(UUID().uuidString)"
+        let suiteName = root.appendingPathComponent("Preferences").path
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer {
             defaults.removePersistentDomain(forName: suiteName)
@@ -209,7 +209,7 @@ struct Slice3PlaybackRecoveryUITests {
     @Test("Playing the track being prefetched reuses its requests, and its MediaCacheSession closes once fully cached")
     func verifyPrefetchHandoverAndRelease() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-prefetch-\(UUID().uuidString)")
-        let suiteName = "com.gosu.cloudtune.s3.prefetch.\(UUID().uuidString)"
+        let suiteName = root.appendingPathComponent("Preferences").path
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer {
             defaults.removePersistentDomain(forName: suiteName)
@@ -231,6 +231,8 @@ struct Slice3PlaybackRecoveryUITests {
             TrackSummary(id: "t-prefetch-\($0)", name: "prefetch\($0).wav", folderPath: "Music", sizeBytes: UInt64(wav.count))
         }
         vm.shuffle = false
+        // Otherwise the last track would go on to prefetch the first one, which has the same ranges.
+        vm.loopMode = .off
         vm.tracks = tracks
         @MainActor func startPrefetch(after track: TrackSummary) {
             vm.activeTrack = track
@@ -272,7 +274,7 @@ struct Slice3PlaybackRecoveryUITests {
     @Test("A pause during loading keeps the track silent, and Previous during loading leaves the loading track", .timeLimit(.minutes(1)))
     func verifyPauseAndPreviousWhileLoading() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-loading-\(UUID().uuidString)")
-        let suiteName = "com.gosu.cloudtune.s3.loading.\(UUID().uuidString)"
+        let suiteName = root.appendingPathComponent("Preferences").path
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer {
             defaults.removePersistentDomain(forName: suiteName)

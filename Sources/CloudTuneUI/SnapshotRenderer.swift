@@ -253,8 +253,14 @@ public enum SnapshotRenderer {
         isDark: Bool,
         size: CGSize
     ) throws -> Data {
+        // Remembered table column widths must not leak from one render into the next, nor into ~/Library/Preferences.
+        let defaultsDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-snapshot-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: defaultsDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: defaultsDirectory) }
+        let defaults = UserDefaults(suiteName: defaultsDirectory.appendingPathComponent("Preferences").path)
         let rootView = view
             .environment(\.colorScheme, isDark ? .dark : .light)
+            .defaultAppStorage(defaults ?? .standard)
             .frame(width: size.width, height: size.height)
 
         let hosting = NSHostingView(rootView: rootView)

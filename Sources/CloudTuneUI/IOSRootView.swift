@@ -817,7 +817,7 @@ private struct IOSLibraryModePicker: View {
                     .background {
                         if isSelected {
                             Capsule()
-                                .fill(palette.primaryGradient)
+                                .fill(palette.accent)
                         }
                     }
                     .contentShape(Rectangle())
@@ -2158,7 +2158,7 @@ package struct IPadNowPlayingInspectorView: View {
                             .background {
                                 if isSelected {
                                     Capsule()
-                                        .fill(palette.primaryGradient)
+                                        .fill(palette.accent)
                                 }
                             }
                             .contentShape(Rectangle())
@@ -2668,7 +2668,7 @@ package struct IOSFullPlayerView: View {
                     .background {
                         if isSelected {
                             Capsule()
-                                .fill(palette.primaryGradient)
+                                .fill(palette.accent)
                         }
                     }
                     .contentShape(Rectangle())

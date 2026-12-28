@@ -637,7 +637,7 @@ package struct MacFullScreenPlayerView: View {
             .padding(.vertical, 6)
             .background(
                 Capsule()
-                    .fill(isActive ? AnyShapeStyle(palette.primaryGradient) : AnyShapeStyle(Color.clear))
+                    .fill(isActive ? palette.accent : Color.clear)
             )
             .contentShape(Rectangle())
         }

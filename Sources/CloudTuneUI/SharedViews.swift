@@ -1266,9 +1266,7 @@ package struct SyncedLyricsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(24)
         } else {
-            let activeIdx: Int? = timeline.hasBoundLyrics(matching: document)
-                ? timeline.activeLyricLineIndex
-                : document.activeLineIndex(at: timeline.currentTime)
+            let activeIdx = timeline.activeLyricLineIndex
             ScrollViewReader { proxy in
                 ZStack(alignment: .bottomTrailing) {
                     ScrollView(.vertical, showsIndicators: false) {
@@ -1307,18 +1305,11 @@ package struct SyncedLyricsView: View {
                     }
                     #endif
 
-                    if isUserScrollingPaused && document.isSynchronized, let activeIdx {
+                    if isUserScrollingPaused && document.isSynchronized, activeIdx != nil {
                         Button {
                             resumeAutoScrollTask?.cancel()
                             resumeAutoScrollTask = nil
                             isUserScrollingPaused = false
-                            if reduceMotion {
-                                proxy.scrollTo(activeIdx, anchor: .center)
-                            } else {
-                                withAnimation(.easeInOut(duration: 0.30)) {
-                                    proxy.scrollTo(activeIdx, anchor: .center)
-                                }
-                            }
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "arrow.uturn.left.circle.fill")
@@ -1352,9 +1343,6 @@ package struct SyncedLyricsView: View {
                 }
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: isUserScrollingPaused)
                 .onAppear {
-                    if !timeline.hasBoundLyrics(matching: document) {
-                        timeline.updateLyricsDocument(document)
-                    }
                     if document.isSynchronized, let activeIdx {
                         proxy.scrollTo(activeIdx, anchor: .center)
                     }
@@ -1387,19 +1375,19 @@ package struct SyncedLyricsView: View {
                     #if os(macOS)
                     isDocumentSynchronized = nextDoc.isSynchronized
                     #endif
-                    timeline.updateLyricsDocument(nextDoc)
+                    proxy.scrollTo(activeIdx ?? 0, anchor: .center)
                 }
-                .onChange(of: activeIdx) { _, nextIdx in
-                    guard document.isSynchronized, !isUserScrollingPaused, let nextIdx else { return }
-                    if reduceMotion {
-                        proxy.scrollTo(nextIdx, anchor: .center)
-                    } else {
-                        withAnimation(.easeInOut(duration: 0.32)) {
-                            proxy.scrollTo(nextIdx, anchor: .center)
-                        }
-                    }
-                }
+                .onChange(of: activeIdx) { followActiveLine(activeIdx, using: proxy) }
+                // Browsing by hand ends between two lines, so catch up now instead of at the next one.
+                .onChange(of: isUserScrollingPaused) { followActiveLine(activeIdx, using: proxy) }
             }
+        }
+    }
+
+    private func followActiveLine(_ index: Int?, using proxy: ScrollViewProxy) {
+        guard document.isSynchronized, !isUserScrollingPaused, let index else { return }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.32)) {
+            proxy.scrollTo(index, anchor: .center)
         }
     }
 
@@ -1424,6 +1412,7 @@ package struct SyncedLyricsView: View {
         let lineOpacity: Double = {
             guard isSynced else { return 0.88 }
             if isActive { return 1.0 }
+            if isUserScrollingPaused { return 0.7 }
             guard let activeIndex else { return index == 0 ? 0.68 : 0.44 }
             let dist = abs(index - activeIndex)
             switch dist {
@@ -1432,25 +1421,26 @@ package struct SyncedLyricsView: View {
             default: return 0.26
             }
         }()
-        let primarySize: CGFloat = (isActive ? 19.5 : 15.5) * fontScale
-        let secondarySize: CGFloat = (isActive ? 13.5 : 12.0) * fontScale
 
-        let content = VStack(alignment: .leading, spacing: 4) {
-            Text(line.primaryText)
-                .font(.system(size: primarySize, weight: isActive ? .bold : .semibold))
-                .foregroundStyle(activeLineInk)
-                .fixedSize(horizontal: false, vertical: true)
-            if let secondary = line.secondaryText?.trimmedNilIfEmpty {
-                Text(secondary)
-                    .font(.system(size: secondarySize, weight: isActive ? .medium : .regular))
-                    .foregroundStyle(activeLineInk.opacity(isActive ? 0.84 : 0.72))
-                    .fixedSize(horizontal: false, vertical: true)
+        // Only scale and opacity change for the active line. Changing the font would re-wrap it
+        // and move the scroll target while the scroll animation is running.
+        let content = LyricLineLayout {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(line.primaryText)
+                    .font(.system(size: 17.5 * fontScale, weight: .semibold))
+                    .foregroundStyle(activeLineInk)
+                if let secondary = line.secondaryText?.trimmedNilIfEmpty {
+                    Text(secondary)
+                        .font(.system(size: 13 * fontScale, weight: .medium))
+                        .foregroundStyle(activeLineInk.opacity(0.8))
+                }
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .scaleEffect(isActive ? LyricLineLayout.activeScale : 1, anchor: .leading)
         }
         .opacity(lineOpacity)
         .padding(.horizontal, 10)
-        .padding(.vertical, isActive ? 9 : 7)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 8)
         .background {
             if isActive {
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -1472,6 +1462,24 @@ package struct SyncedLyricsView: View {
         } else {
             content
         }
+    }
+}
+
+/// Wraps a line narrower than the row so the active line can scale up without being clipped.
+private struct LyricLineLayout: Layout {
+    static let activeScale: CGFloat = 1.08
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.replacingUnspecifiedDimensions().width
+        let line = subviews[0].sizeThatFits(ProposedViewSize(width: width / Self.activeScale, height: nil))
+        return CGSize(width: width, height: line.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(
+            at: bounds.origin,
+            proposal: ProposedViewSize(width: bounds.width / Self.activeScale, height: nil)
+        )
     }
 }
 
@@ -1779,7 +1787,7 @@ package struct PrimaryActionButton: View {
             .padding(.vertical, 9)
             .background(
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(palette.primaryGradient)
+                    .fill(palette.accent)
             )
             .contentShape(Rectangle())
         }
@@ -1877,7 +1885,7 @@ package struct ToggleChipButton: View {
             .padding(.vertical, 7)
             .background(
                 Capsule()
-                    .fill(isActive ? AnyShapeStyle(palette.primaryGradient) : AnyShapeStyle(palette.rowSurface))
+                    .fill(isActive ? palette.accent : palette.rowSurface)
             )
             .overlay(
                 Capsule()

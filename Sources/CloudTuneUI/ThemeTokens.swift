@@ -33,8 +33,6 @@ package struct CloudTunePalette: Sendable {
     package let inkPrimary: Color
     package let inkSecondary: Color
     package let inkTertiary: Color
-    package let primaryStart: Color
-    package let primaryEnd: Color
     package let primaryForeground: Color
     package let destructive: Color
     package let noticeBackground: Color
@@ -72,10 +70,8 @@ package struct CloudTunePalette: Sendable {
             self.accentBorder = Color.white.opacity(0.11)
             self.inkPrimary = Color(red: 0xF1 / 255.0, green: 0xF3 / 255.0, blue: 0xF5 / 255.0)
             self.inkSecondary = Color(red: 0xAA / 255.0, green: 0xB2 / 255.0, blue: 0xBD / 255.0)
-            self.inkTertiary = Color(red: 0x78 / 255.0, green: 0x81 / 255.0, blue: 0x8E / 255.0)
-            self.primaryStart = Color(red: 0x2D / 255.0, green: 0x7A / 255.0, blue: 0x64 / 255.0)
-            self.primaryEnd = Color(red: 0x3A / 255.0, green: 0x8D / 255.0, blue: 0x75 / 255.0)
-            self.primaryForeground = Color(red: 0xF8 / 255.0, green: 0xFA / 255.0, blue: 0xF9 / 255.0)
+            self.inkTertiary = Color(red: 0x87 / 255.0, green: 0x90 / 255.0, blue: 0x9C / 255.0)
+            self.primaryForeground = Color(red: 0x0B / 255.0, green: 0x22 / 255.0, blue: 0x1C / 255.0)
             self.destructive = Color(red: 0xE5 / 255.0, green: 0x6B / 255.0, blue: 0x6F / 255.0)
             self.noticeBackground = pine.opacity(0.14)
         } else {
@@ -102,17 +98,11 @@ package struct CloudTunePalette: Sendable {
             self.accentBorder = Color(red: 0xDC / 255.0, green: 0xE1 / 255.0, blue: 0xE8 / 255.0)
             self.inkPrimary = Color(red: 0x16 / 255.0, green: 0x19 / 255.0, blue: 0x1D / 255.0)
             self.inkSecondary = Color(red: 0x4E / 255.0, green: 0x56 / 255.0, blue: 0x61 / 255.0)
-            self.inkTertiary = Color(red: 0x7B / 255.0, green: 0x84 / 255.0, blue: 0x91 / 255.0)
-            self.primaryStart = pine
-            self.primaryEnd = Color(red: 0x33 / 255.0, green: 0x80 / 255.0, blue: 0x69 / 255.0)
+            self.inkTertiary = Color(red: 0x66 / 255.0, green: 0x70 / 255.0, blue: 0x7D / 255.0)
             self.primaryForeground = Color.white
             self.destructive = Color(red: 0xC9 / 255.0, green: 0x3B / 255.0, blue: 0x3B / 255.0)
             self.noticeBackground = pine.opacity(0.08)
         }
-    }
-
-    package var primaryGradient: LinearGradient {
-        LinearGradient(colors: [primaryStart, primaryEnd], startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 }
 

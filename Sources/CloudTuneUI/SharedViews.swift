@@ -627,7 +627,8 @@ package struct AlbumGridCard: View {
 
     @ViewBuilder
     private func playButton(isCurrent: Bool) -> some View {
-        let isPlaying = isCurrent && viewModel.isPlaying
+        // Tapping pauses a track that is still loading, too.
+        let isPlaying = isCurrent && (viewModel.isPlaying || viewModel.isPlaybackPending)
         #if os(iOS)
         let isVisible = true
         let diameter: CGFloat = 32

@@ -1351,7 +1351,8 @@ private struct MacTrackTitleCell: View {
 
     var body: some View {
         let isCurrent = track.id == viewModel.currentTrackId
-        let isPlaying = isCurrent && viewModel.isPlaying
+        // Clicking pauses a track that is still loading, too.
+        let isPlaying = isCurrent && (viewModel.isPlaying || viewModel.isPlaybackPending)
         HStack(spacing: 10) {
             Button {
                 Task {

@@ -5,6 +5,7 @@ import com.gosu.cloudtune.media.ExtractedAudioMetadata
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.InputStream
 import java.io.InterruptedIOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -13,6 +14,7 @@ import java.nio.file.Files
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.exp
 import kotlin.math.roundToLong
 import kotlinx.coroutines.CancellationException
@@ -2513,6 +2515,7 @@ class MediaCacheSession(
     }
 
     private suspend fun runWindowWorkerLoop(workerId: Int, defaultPriority: TransferPriority) {
+        val buf = ByteArray(STREAM_CHUNK_BYTES)
         try {
             while (true) {
                 val claimed: Triple<ByteInterval, TransferPriority, Long>? = synchronized(lock) {
@@ -2536,7 +2539,7 @@ class MediaCacheSession(
                     null
                 }
                 val (slice, prio, token) = claimed ?: break
-                if (!runRangeSlice(slice, prio, sliceToken = token, removeOnExit = true)) break
+                if (!runRangeSlice(slice, prio, sliceToken = token, removeOnExit = true, buf = buf)) break
                 val head = synchronized(lock) { if (activeReaderCount > 0) playheadOffset else -1L }
                 if (head >= 0L) {
                     scheduleSlidingWindowIfNeeded(head, null)
@@ -2561,9 +2564,9 @@ class MediaCacheSession(
         priority: TransferPriority,
         sliceToken: Long,
         removeOnExit: Boolean,
-        ownerKeyOverride: String? = null
+        ownerKeyOverride: String? = null,
+        buf: ByteArray = ByteArray(STREAM_CHUNK_BYTES)
     ): Boolean {
-        val buf = ByteArray(131_072)
         val sliceStartNs = System.nanoTime()
         var sliceDeadlineMs = System.currentTimeMillis() + RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
         var sliceFailed = false
@@ -2633,21 +2636,11 @@ class MediaCacheSession(
                                     requireConfirmedSameVersion = true
                                 )
                                 var seqOff = 0L
-                                var stoppedEarly = false
-                                while (!isSessionRevoked && !abortedFlag.get() && currentCoroutineContext().isActive) {
-                                    val n = opened.bodyStream.read(buf)
-                                    if (isSessionRevoked || abortedFlag.get() || !currentCoroutineContext().isActive) {
-                                        stoppedEarly = true
-                                        break
-                                    }
-                                    if (n < 0) break
-                                    if (n == 0) continue
-                                    recordDirectStreamChunk(buf, 0, n, seqOff, streamEpoch)
-                                    seqOff += n.toLong()
+                                val reachedEnd = copyToStorage(opened.bodyStream, buf, 0L, Long.MAX_VALUE, streamEpoch, abortedFlag) {
+                                    seqOff = it
                                     sliceDeadlineMs = System.currentTimeMillis() + RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
                                 }
-                                currentCoroutineContext().ensureActive()
-                                if (!stoppedEarly && !isSessionRevoked && !abortedFlag.get() && currentCoroutineContext().isActive) {
+                                if (reachedEnd) {
                                     if (expectedFullLen != null && seqOff < expectedFullLen) {
                                         throw IOException("无 Range 顺序流提前 EOF ($seqOff / $expectedFullLen)")
                                     }
@@ -2716,25 +2709,17 @@ class MediaCacheSession(
                                 targetEndExclusive
                             }
 
-                            var readThisOpen = 0L
-                            while (!isSessionRevoked && !abortedFlag.get() && currentCoroutineContext().isActive && cursor < clampedStopExclusive) {
-                                val maxTake = minOf(buf.size.toLong(), clampedStopExclusive - cursor).toInt()
-                                val n = opened.bodyStream.read(buf, 0, maxTake)
-                                if (isSessionRevoked || abortedFlag.get() || !currentCoroutineContext().isActive) break
-                                if (n < 0) break
-                                if (n == 0) continue
-                                recordDirectStreamChunk(buf, 0, n, cursor, streamEpoch)
-                                cursor += n.toLong()
-                                readThisOpen += n.toLong()
+                            val openedAt = cursor
+                            copyToStorage(opened.bodyStream, buf, cursor, clampedStopExclusive, streamEpoch, abortedFlag) {
+                                cursor = it
                                 attempt = 0
                                 sliceDeadlineMs = System.currentTimeMillis() + RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
                                 synchronized(lock) {
                                     clearScopedErrorsOverlappingLocked(streamEpoch, slice.start, cursor)
                                 }
                             }
-                            currentCoroutineContext().ensureActive()
                             if (cursor >= targetEndExclusive) return@useWithCancelAbort true
-                            if (!isSessionRevoked && readThisOpen == 0L) {
+                            if (!isSessionRevoked && cursor == openedAt) {
                                 throw IOException("流式分片提前 EOF")
                             }
                             false
@@ -2909,8 +2894,70 @@ class MediaCacheSession(
         jobToStart?.start()
     }
 
+    /**
+     * Stores [stream] from file offset [start] until [stopExclusive] or EOF; false when the session stopped first.
+     * OkHttp returns at most 8 KiB per read, so bytes are gathered before each locked write, except near the playhead
+     * where a stalled connection must not hold back bytes that already arrived.
+     */
+    private suspend fun copyToStorage(
+        stream: InputStream,
+        buf: ByteArray,
+        start: Long,
+        stopExclusive: Long,
+        epoch: Long,
+        abortedFlag: AtomicBoolean,
+        beforeRead: suspend () -> Unit = {},
+        onStored: (Long) -> Unit
+    ): Boolean {
+        var stored = start
+        var gathered = 0
+
+        fun store() {
+            if (gathered == 0) return
+            recordDirectStreamChunk(buf, 0, gathered, stored, epoch)
+            stored += gathered
+            gathered = 0
+            onStored(stored)
+        }
+
+        while (stored < stopExclusive) {
+            beforeRead()
+            val n = try {
+                stream.read(buf, gathered, minOf((buf.size - gathered).toLong(), stopExclusive - stored - gathered).toInt())
+            } catch (err: IOException) {
+                currentCoroutineContext().ensureActive()
+                store()
+                throw err
+            }
+            currentCoroutineContext().ensureActive()
+            if (isSessionRevoked || abortedFlag.get()) return false
+            if (n > 0) gathered += n
+            val storedEnd = stored + gathered
+            if (n < 0 || gathered == buf.size || storedEnd >= stopExclusive ||
+                synchronized(lock) { activeReaderCount > 0 && playheadOffset in stored - URGENT_SLICE_BYTES until storedEnd }
+            ) {
+                store()
+            }
+            if (n < 0) break
+        }
+        return true
+    }
+
+    /** Parks an oversized download while nobody reads it, until a reader returns or the grace period cancels it. */
+    private suspend fun awaitOversizedGraceResume() {
+        while (true) {
+            val resume = synchronized(lock) {
+                if (isRevoked || !isOversizedBlockPool || activeReaderCount > 0 || isPrefetching || sequentialIdleGraceJob == null) {
+                    return
+                }
+                sequentialGraceResumeSignal ?: CompletableDeferred<Unit>().also { sequentialGraceResumeSignal = it }
+            }
+            resume.await()
+        }
+    }
+
     private suspend fun runSequentialFallback(fallbackToken: Long) {
-        val buf = ByteArray(65_536)
+        val buf = ByteArray(STREAM_CHUNK_BYTES)
         val fallbackStartNs = System.nanoTime()
         var deadlineMs = System.currentTimeMillis() + RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
         var attempt = 0
@@ -2948,39 +2995,14 @@ class MediaCacheSession(
                             requireConfirmedSameVersion = true
                         )
                         var seqCursor = 0L
-                        var stoppedEarly = false
-                        while (!isSessionRevoked && !abortedFlag.get() && currentCoroutineContext().isActive) {
-                            val pauseSignal: CompletableDeferred<Unit>? = synchronized(lock) {
-                                if (!isRevoked &&
-                                    isOversizedBlockPool &&
-                                    activeReaderCount <= 0 &&
-                                    !isPrefetching &&
-                                    sequentialIdleGraceJob != null
-                                ) {
-                                    sequentialGraceResumeSignal ?: CompletableDeferred<Unit>().also {
-                                        sequentialGraceResumeSignal = it
-                                    }
-                                } else {
-                                    null
-                                }
-                            }
-                            if (pauseSignal != null) {
-                                pauseSignal.await()
-                                continue
-                            }
-                            val n = opened.bodyStream.read(buf)
-                            if (isSessionRevoked || abortedFlag.get() || !currentCoroutineContext().isActive) {
-                                stoppedEarly = true
-                                break
-                            }
-                            if (n < 0) break
-                            if (n == 0) continue
-                            recordDirectStreamChunk(buf, 0, n, seqCursor, streamEpoch)
-                            seqCursor += n.toLong()
+                        val reachedEnd = copyToStorage(
+                            opened.bodyStream, buf, 0L, Long.MAX_VALUE, streamEpoch, abortedFlag,
+                            beforeRead = { awaitOversizedGraceResume() }
+                        ) {
+                            seqCursor = it
                             deadlineMs = System.currentTimeMillis() + RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
                         }
-                        currentCoroutineContext().ensureActive()
-                        if (!stoppedEarly && !isSessionRevoked && !abortedFlag.get() && currentCoroutineContext().isActive) {
+                        if (reachedEnd) {
                             if (expectedFullLen != null && seqCursor < expectedFullLen) {
                                 throw IOException("顺序回退流提前 EOF ($seqCursor / $expectedFullLen)")
                             }
@@ -3221,6 +3243,7 @@ class MediaCacheSession(
         const val VIDEO_WINDOW_BYTES = 32L * 1024L * 1024L
         const val TAIL_EXTEND_THRESHOLD_BYTES = 8L * 1024L * 1024L
         const val SEEK_TAIL_WARMUP_BYTES = 262_144L
+        private const val STREAM_CHUNK_BYTES = 65_536
         const val OVERSIZED_BLOCK_BYTES = 4L * 1024L * 1024L
         const val OVERSIZED_MAX_RESIDENT_BLOCKS = 8
         const val MAX_OPEN_OVERSIZED_CHANNELS = 8

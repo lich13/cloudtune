@@ -1,8 +1,6 @@
 package com.gosu.cloudtune.core
 
 import com.gosu.cloudtune.media.ExtractedAudioMetadata
-import java.io.BufferedInputStream
-import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
@@ -20,7 +18,6 @@ import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -316,117 +313,12 @@ class OkHttpUpstreamStreamOpener(
                             contentRangeHeader = headers["content-range"],
                             contentLengthHeader = headers["content-length"]
                         )
-                        val rawBody = response.body
-                        val rawStream: InputStream? = rawBody?.byteStream()
-                        val reachedEof = AtomicBoolean(rawStream == null || contentLength == 0L)
-                        val rawBytesCounter = AtomicLong(0L)
-                        val closedOnce = AtomicBoolean(rawStream == null)
-                        val abortedByCaller = AtomicBoolean(false)
-
-                        val stream: InputStream = if (rawStream != null) {
-                            BufferedInputStream(
-                                object : FilterInputStream(rawStream) {
-                                    override fun read(): Int {
-                                        return try {
-                                            val b = super.read()
-                                            if (b < 0) {
-                                                reachedEof.set(true)
-                                            } else {
-                                                val cur = rawBytesCounter.incrementAndGet()
-                                                if (contentLength != null && contentLength >= 0L && cur >= contentLength) {
-                                                    reachedEof.set(true)
-                                                }
-                                            }
-                                            b
-                                            } catch (t: Throwable) {
-                                            runCatching { createdCall.cancel() }
-                                            throw t
-                                        }
-                                    }
-
-                                    override fun read(b: ByteArray, off: Int, len: Int): Int {
-                                        return try {
-                                            val n = super.read(b, off, len)
-                                            if (n < 0) {
-                                                reachedEof.set(true)
-                                            } else if (n > 0) {
-                                                val cur = rawBytesCounter.addAndGet(n.toLong())
-                                                if (contentLength != null && contentLength >= 0L && cur >= contentLength) {
-                                                    reachedEof.set(true)
-                                                }
-                                            }
-                                            n
-                                        } catch (t: Throwable) {
-                                            runCatching { createdCall.cancel() }
-                                            throw t
-                                        }
-                                    }
-
-                                    override fun close() {
-                                        if (!closedOnce.compareAndSet(false, true)) return
-                                        try {
-                                            if (!abortedByCaller.get() && !reachedEof.get()) {
-                                                val remaining = if (contentLength != null && contentLength >= 0L) {
-                                                    contentLength - rawBytesCounter.get()
-                                                } else {
-                                                    Long.MAX_VALUE
-                                                }
-                                                if (remaining in 1L..SMALL_DRAIN_MAX_BYTES) {
-                                                    val drained = runCatching {
-                                                        val scratch = ByteArray(4096)
-                                                        var left = remaining
-                                                        while (left > 0L) {
-                                                            val n = `in`.read(scratch, 0, minOf(scratch.size.toLong(), left).toInt())
-                                                            if (n <= 0) break
-                                                            rawBytesCounter.addAndGet(n.toLong())
-                                                            left -= n.toLong()
-                                                        }
-                                                        left <= 0L
-                                                    }.getOrDefault(false)
-                                                    if (drained) {
-                                                        reachedEof.set(true)
-                                                    } else {
-                                                        runCatching { createdCall.cancel() }
-                                                    }
-                                                } else {
-                                                    runCatching { createdCall.cancel() }
-                                                }
-                                            }
-                                        } finally {
-                                            runCatching { super.close() }
-                                            runCatching { response.close() }
-                                            CloudTuneHttp.unregisterActiveCall(createdCall)
-                                        }
-                                    }
-                                },
-                                UPSTREAM_READ_BUFFER_BYTES
-                            )
-                        } else {
-                            runCatching { response.close() }
-                            CloudTuneHttp.unregisterActiveCall(createdCall)
-                            ByteArrayInputStream(ByteArray(0))
-                        }
-
+                        val body = UpstreamBody(createdCall, response, contentLength)
                         val opened = OpenedUpstreamStream(
                             statusCode = status,
                             headers = headers,
-                            bodyStream = stream,
-                            onClose = {
-                                if (closedOnce.compareAndSet(false, true)) {
-                                    abortedByCaller.set(true)
-                                    if (!reachedEof.get()) {
-                                        runCatching { createdCall.cancel() }
-                                    }
-                                    runCatching { response.close() }
-                                    CloudTuneHttp.unregisterActiveCall(createdCall)
-                                } else {
-                                    if (!reachedEof.get()) {
-                                        runCatching { createdCall.cancel() }
-                                    }
-                                    runCatching { response.close() }
-                                    CloudTuneHttp.unregisterActiveCall(createdCall)
-                                }
-                            },
+                            bodyStream = body,
+                            onClose = body::abort,
                             finalUrl = resolvedFinalUrl,
                             totalSize = totalAssetSize
                         )
@@ -482,7 +374,58 @@ class OkHttpUpstreamStreamOpener(
     companion object {
         private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
         private const val MAX_STREAM_REDIRECTS = 6
-        private const val UPSTREAM_READ_BUFFER_BYTES = 131_072
+    }
+}
+
+/** A response body that leaves its connection reusable once read (or nearly read) to the end and cancels the call otherwise. */
+private class UpstreamBody(
+    private val call: Call,
+    private val response: okhttp3.Response,
+    private val contentLength: Long?
+) : FilterInputStream(response.body!!.byteStream()) {
+    private var received = 0L
+    @Volatile
+    private var reachedEof = contentLength == 0L
+    private val released = AtomicBoolean(false)
+
+    override fun read(): Int {
+        val one = ByteArray(1)
+        return if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 0xFF
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = try {
+            super.read(b, off, len)
+        } catch (t: Throwable) {
+            call.cancel()
+            throw t
+        }
+        if (n > 0) received += n
+        if (n < 0 || (contentLength != null && received >= contentLength)) reachedEof = true
+        return n
+    }
+
+    override fun close() {
+        if (released.get()) return
+        if (!reachedEof && contentLength != null && contentLength - received <= SMALL_DRAIN_MAX_BYTES) {
+            runCatching {
+                val scratch = ByteArray(4096)
+                while (!reachedEof) read(scratch)
+            }
+        }
+        abort()
+    }
+
+    /** Cancelling the call also unblocks another thread that is reading or draining this body. */
+    fun abort() {
+        if (!reachedEof) call.cancel()
+        if (released.compareAndSet(false, true)) {
+            runCatching { response.close() }
+            CloudTuneHttp.unregisterActiveCall(call)
+        }
+    }
+
+    private companion object {
         private const val SMALL_DRAIN_MAX_BYTES = 32_768L
     }
 }

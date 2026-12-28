@@ -260,7 +260,7 @@ class MediaCacheSessionConcurrencyTest {
             )
             MediaCacheSession(videoReg, qcm, limiter, videoOpener).use { vidSession ->
                 vidSession.attachReader(0L)
-                val readBuf = ByteArray(131_072)
+                val readBuf = ByteArray(65_536)
                 val headN = vidSession.readThroughSession(0L, readBuf, 0, readBuf.size, readBuf.size.toLong())
                 assertEquals(readBuf.size, headN)
                 assertEquals(periodicByte(0L, 13L), readBuf[0])

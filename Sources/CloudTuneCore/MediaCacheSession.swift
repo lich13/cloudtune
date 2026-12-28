@@ -171,23 +171,12 @@ package final class MediaCacheSession: @unchecked Sendable {
     private var nextWindowWorkerID: Int = 0
     private var nextWorkerToken: UInt64 = 0
     private var revokeLedgerTask: Task<Void, Never>?
-    private final class InFlightRefreshEntry: @unchecked Sendable {
-        let id = UUID()
-        let failedURL: URL
-        var waiters: [UUID: CheckedContinuation<URL, Error>] = [:]
-        var task: Task<Void, Never>?
-
-        init(failedURL: URL) {
-            self.failedURL = failedURL
-        }
-    }
-
     private var sequentialFallbackTask: Task<Void, Never>?
     private var sequentialFallbackToken: UInt64 = 0
     private var sequentialCursor: UInt64 = 0
     private var sequentialPacer: CheckedContinuation<Void, Never>?
     private var tailWarmupScheduled = false
-    private var inFlightRefreshEntries: [UUID: InFlightRefreshEntry] = [:]
+    private let urlRefreshes = SingleFlightCoalescer<URL, URL>()
 
     private var windowBytesTransferred: UInt64 = 0
     private var lastSpeedSampleInstant: ContinuousClock.Instant = .now
@@ -696,7 +685,6 @@ package final class MediaCacheSession: @unchecked Sendable {
     package func revokeAndCancelAll() -> Task<Void, Never> {
         var waitersToFail: [ReaderWaiter] = []
         var idleToWake: [CheckedContinuation<Void, Never>] = []
-        var refreshWaitersToFail: [CheckedContinuation<URL, Error>] = []
         var tasksToCancel: [Task<Void, Never>] = []
         var earlyTask: Task<Void, Never>?
         var clearedStatus: StatusPush?
@@ -733,14 +721,6 @@ package final class MediaCacheSession: @unchecked Sendable {
                 tasksToCancel.append(grace)
                 oversizedIdlePurgeTask = nil
             }
-            for refresh in inFlightRefreshEntries.values {
-                refreshWaitersToFail.append(contentsOf: refresh.waiters.values)
-                refresh.waiters.removeAll()
-                if let t = refresh.task {
-                    tasksToCancel.append(t)
-                }
-            }
-            inFlightRefreshEntries.removeAll()
             earlyTask = earlyMetadataTask
             earlyMetadataTask = nil
             clearedStatus = settledStatusLocked()
@@ -756,9 +736,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         for c in idleToWake {
             c.resume()
         }
-        for rw in refreshWaitersToFail {
-            rw.resume(throwing: CancellationError())
-        }
+        urlRefreshes.cancelAll()
         for t in tasksToCancel {
             t.cancel()
         }
@@ -3204,91 +3182,20 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     private func refreshRemoteURLSingleFlight(failedURL: URL) async throws -> URL {
         guard let refresher = urlRefresher else { return failedURL }
-        try Task.checkCancellation()
-        let waiterID = UUID()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
-                var spawnedEntry: InFlightRefreshEntry?
-                lock.withLock {
-                    if Task.isCancelled || isRevoked {
-                        cont.resume(throwing: CancellationError())
-                        return
-                    }
-                    if remoteURL != failedURL {
-                        cont.resume(returning: remoteURL)
-                        return
-                    }
-                    if let active = inFlightRefreshEntries.values.first(where: { $0.failedURL == failedURL }) {
-                        active.waiters[waiterID] = cont
-                        return
-                    }
-                    let created = InFlightRefreshEntry(failedURL: failedURL)
-                    created.waiters[waiterID] = cont
-                    inFlightRefreshEntries[created.id] = created
-                    spawnedEntry = created
-                }
-                guard let entry = spawnedEntry else { return }
-                let tid = trackId
-                let entryID = entry.id
-                let task = Task<Void, Never> { [weak self] in
-                    let result: Result<URL, Error>
-                    do {
-                        let fresh = try await refresher(tid, failedURL)
-                        result = .success(fresh)
-                    } catch {
-                        result = .failure(error)
-                    }
-                    self?.completeRemoteURLRefresh(entryID: entryID, result: result)
-                }
-                var cancelImmediately = false
-                lock.withLock {
-                    if inFlightRefreshEntries[entryID] != nil && !entry.waiters.isEmpty && !isRevoked {
-                        entry.task = task
-                    } else {
-                        inFlightRefreshEntries.removeValue(forKey: entryID)
-                        cancelImmediately = true
-                    }
-                }
-                if cancelImmediately {
-                    task.cancel()
+        return try await urlRefreshes.run(key: failedURL) { [self] in
+            // Checked inside the flight, so a caller arriving right after an earlier flight finished gets its link.
+            let current = try lock.withLock {
+                if isRevoked { throw CancellationError() }
+                return remoteURL
+            }
+            guard current == failedURL else { return current }
+            let fresh = try await refresher(trackId, failedURL)
+            lock.withLock {
+                if !isRevoked, remoteURL == failedURL {
+                    remoteURL = fresh
                 }
             }
-        } onCancel: { [weak self] in
-            self?.cancelRemoteURLRefreshWaiter(waiterID: waiterID)
+            return fresh
         }
-    }
-
-    private func completeRemoteURLRefresh(entryID: UUID, result: Result<URL, Error>) {
-        var waitersToResume: [CheckedContinuation<URL, Error>] = []
-        lock.withLock {
-            guard let active = inFlightRefreshEntries.removeValue(forKey: entryID) else { return }
-            if case let .success(fresh) = result, !isRevoked, remoteURL == active.failedURL {
-                remoteURL = fresh
-            }
-            waitersToResume = Array(active.waiters.values)
-            active.waiters.removeAll()
-        }
-        for cont in waitersToResume {
-            cont.resume(with: result)
-        }
-    }
-
-    private func cancelRemoteURLRefreshWaiter(waiterID: UUID) {
-        var removedCont: CheckedContinuation<URL, Error>?
-        var taskToCancel: Task<Void, Never>?
-        lock.withLock {
-            for (entryID, entry) in inFlightRefreshEntries {
-                if let cont = entry.waiters.removeValue(forKey: waiterID) {
-                    removedCont = cont
-                    if entry.waiters.isEmpty {
-                        inFlightRefreshEntries.removeValue(forKey: entryID)
-                        taskToCancel = entry.task
-                    }
-                    break
-                }
-            }
-        }
-        removedCont?.resume(throwing: CancellationError())
-        taskToCancel?.cancel()
     }
 }

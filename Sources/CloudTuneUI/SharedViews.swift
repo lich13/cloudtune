@@ -1311,7 +1311,8 @@ package struct SyncedLyricsView: View {
             ScrollViewReader { proxy in
                 ZStack(alignment: .bottomTrailing) {
                     ScrollView(.vertical, showsIndicators: false) {
-                        LazyVStack(alignment: .leading, spacing: 6 * fontScale) {
+                        // Not lazy: scrolling to a line centres it only when the height of every line is known.
+                        VStack(alignment: .leading, spacing: 6 * fontScale) {
                             ForEach(Array(document.lines.enumerated()), id: \.element.id) { idx, line in
                                 lyricsRow(line: line, index: idx, activeIndex: activeIdx)
                                     .id(idx)
@@ -1319,6 +1320,11 @@ package struct SyncedLyricsView: View {
                         }
                         .padding(.vertical, 32)
                         .padding(.horizontal, 12)
+                    }
+                    // Also fires for the first layout, so the current line is centred as soon as the lyrics open.
+                    .onGeometryChange(for: CGSize.self, of: \.size) { _ in
+                        guard document.isSynchronized, !isUserScrollingPaused, let activeIdx else { return }
+                        proxy.scrollTo(activeIdx, anchor: .center)
                     }
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 6)
@@ -1384,9 +1390,6 @@ package struct SyncedLyricsView: View {
                 }
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: isUserScrollingPaused)
                 .onAppear {
-                    if document.isSynchronized, let activeIdx {
-                        proxy.scrollTo(activeIdx, anchor: .center)
-                    }
                     #if os(macOS)
                     isDocumentSynchronized = document.isSynchronized
                     if scrollWheelMonitor == nil {

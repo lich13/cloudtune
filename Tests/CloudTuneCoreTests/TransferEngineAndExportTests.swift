@@ -261,6 +261,38 @@ struct TransferEngineAndExportTests {
         #expect(try Data(contentsOf: replacedURL) == newContent)
         let children = try FileManager.default.contentsOfDirectory(atPath: exportDir.path)
         #expect(!children.contains { $0.contains(".tmp") })
+        #expect(try Data(contentsOf: staged) == newContent)
+
+        // A cached track keeps its private mode in the cache but not in the exported copy; a wrong size is refused
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staged.path)
+        let copiedURL = try await store.exportStagedParts(
+            partURLs: [staged],
+            expectedTotalBytes: UInt64(newContent.count),
+            relativeSubpath: "Copied.flac",
+            explicitDirectoryURL: exportDir,
+            for: "alice@example.invalid"
+        )
+        #expect(try Data(contentsOf: copiedURL) == newContent)
+        #expect(try FileManager.default.attributesOfItem(atPath: copiedURL.path)[.posixPermissions] as? Int == 0o644)
+        #expect(try FileManager.default.attributesOfItem(atPath: staged.path)[.posixPermissions] as? Int == 0o600)
+        await #expect(throws: CloudTuneError.self) {
+            _ = try await store.exportStagedParts(
+                partURLs: [staged],
+                expectedTotalBytes: UInt64(newContent.count) + 1,
+                relativeSubpath: "WrongSize.flac",
+                explicitDirectoryURL: exportDir,
+                for: "alice@example.invalid"
+            )
+        }
+        #expect(!FileManager.default.fileExists(atPath: exportDir.appendingPathComponent("WrongSize.flac").path))
+
+        // An explicitly chosen folder that cannot be bookmarked is reported instead of silently using the default one
+        await #expect(throws: CloudTuneError.self) {
+            _ = try await store.captureExportBookmarkData(
+                explicitDirectoryURL: root.appendingPathComponent("missing-folder", isDirectory: true),
+                for: "alice@example.invalid"
+            )
+        }
 
         // 4) Path traversal segments (".." / ".") are neutralized and NEVER escape exportDir
         #expect(Cloud189Protocol.sanitizeFileName("..") == "_")
@@ -542,12 +574,21 @@ struct TransferEngineAndExportTests {
           null,
           {"id":99999,"name":"WrongIdType.flac","folderPath":"Disc1","sizeBytes":10},
           {"id":"","name":"","folderPath":"Empty"},
+          {"id":"ok-1","name":"First again.flac","folderPath":"Disc1","sizeBytes":1024},
           {"id":"ok-2","name":"Second.wav","folderPath":"Disc2","sizeBytes":2048}
         ]
         """
         try Data(mixedLibraryJSON.utf8).write(to: paths.libraryURL, options: .atomic)
         let loadedTracks = try await store.loadLibrary(for: accountId)
-        #expect(loadedTracks.map(\.id) == ["ok-1", "ok-2"])
+        #expect(loadedTracks.map(\.name) == ["First.flac", "Second.wav"])
+        try await store.saveLibrary(loadedTracks + loadedTracks, for: accountId)
+        #expect(try await store.loadLibrary(for: accountId) == loadedTracks)
+
+        // Re-downloadable media must not fill the user's backups; the account's own JSON files still belong there
+        for (dir, excluded) in [(paths.cacheDir, true), (paths.stagingDir, true), (paths.accountDir, false)] {
+            let freshURL = URL(fileURLWithPath: dir.path, isDirectory: true)
+            #expect(try freshURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == excluded)
+        }
 
         // (c) Corrupt index.json rebuilds valid <trackId>-<name> entries, deletes temp files, and throttles flush until 16 hits
         let cacheDir = root.appendingPathComponent("corrupt-cache-test", isDirectory: true)
@@ -724,8 +765,15 @@ struct TransferEngineAndExportTests {
                 active -= 1
                 let q = url.query ?? ""
                 if q.contains("folderId=root") {
-                    let folders = (0..<8).map { #"{"id":"sub\#($0)","name":"Disc\#(8 - $0)"}"# }.joined(separator: ",")
+                    let folders = (0..<9).map { #"{"id":"sub\#($0 % 8)","name":"Disc\#(8 - $0 % 8)"}"# }.joined(separator: ",")
                     let b = #"{"res_code":0,"fileListAO":{"count":8,"folderList":[\#(folders)],"fileList":[]}}"#
+                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+                }
+                if q.contains("folderId=paged") {
+                    // The folder gained a file between the two requests, pushing p-999 onto page 2 as well
+                    let ids = q.contains("pageNum=2") ? 999...1000 : 0...999
+                    let files = ids.map { #"{"id":"p-\#($0)","name":"\#($0).flac","size":100}"# }.joined(separator: ",")
+                    let b = #"{"res_code":0,"fileListAO":{"count":1001,"folderList":[],"fileList":[\#(files)]}}"#
                     return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
                 }
                 let subId = q.split(separator: "&").first { $0.hasPrefix("folderId=") }.map { String($0.dropFirst("folderId=".count)) } ?? "x"
@@ -744,6 +792,9 @@ struct TransferEngineAndExportTests {
         #expect(observedPeak >= 2)
         #expect(scanned.count == 8)
         #expect(scanned.map(\.folderPath) == (1...8).map { "BoxSet/Disc\($0)" })
+        let pagedNames = try await scanClient.listRemoteFolder(folderId: "paged").audioFiles.map(\.name)
+        #expect(pagedNames.count == 1001)
+        #expect(Set(pagedNames).count == 1001)
     }
 
     @Test("Slice 3: Off-MainActor NowPlayingCoordinator remote command handler invocation and live 4-part cross-restart byte-exact export resume")
@@ -1391,5 +1442,240 @@ struct TransferEngineAndExportTests {
         for t in hammerTasks {
             await t.value
         }
+    }
+
+    private static func rangeResponse(_ data: Data, _ rangeHeader: String?) throws -> (Int, [String: String], AsyncThrowingStream<Data, Error>) {
+        let parsed = try #require(RangeHeaderValidator.parseRequestRange(rangeHeader))
+        let start = Int(parsed.start)
+        let end = Int(parsed.end ?? UInt64(data.count - 1))
+        let sub = data.subdata(in: start..<(end + 1))
+        return (
+            206,
+            ["content-range": "bytes \(start)-\(end)/\(data.count)", "content-length": "\(sub.count)"],
+            AsyncThrowingStream { $0.yield(sub); $0.finish() }
+        )
+    }
+
+    private static func waitUntilIdle(_ engine: TransferEngine) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while await engine.snapshot().hasActiveItems && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    @Test("Export completes when another worker finishes a range one worker gave up on, and a failed export folder resumes without re-downloading")
+    func verifyExportSurvivesWorkerExhaustionAndExportFailureKeepsBytes() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-worker-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let blockedDir = root.appendingPathComponent("blocked")
+        let exportDir = root.appendingPathComponent("exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        try Data("not a folder".utf8).write(to: blockedDir)
+        let store = try AccountScopedStore(rootDirectory: root.appendingPathComponent("store", isDirectory: true))
+
+        let payload = makePeriodicData(count: 1_048_576, mul: 7)
+        let secondHalfFailures = LockedBox(0)
+        let bodyRequests = LockedBox(0)
+        let engine = TransferEngine(
+            semaphore: GlobalTransferSemaphore(maxPermits: 4),
+            fetcher: MockUpstreamFetcher { _, rangeHeader in
+                if rangeHeader != "bytes=0-0" {
+                    bodyRequests.withValue { $0 += 1 }
+                }
+                if rangeHeader == "bytes=524288-1048575", secondHalfFailures.withValue({ $0 += 1; return $0 <= 5 }) {
+                    throw CloudTuneError.httpStatus(500, "flaky range")
+                }
+                if rangeHeader == "bytes=0-524287" {
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    while secondHalfFailures.withValue({ $0 }) < 5 && ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+                    try await Task.sleep(for: .milliseconds(150))
+                }
+                return try Self.rangeResponse(payload, rangeHeader)
+            },
+            retryBaseDelayMs: 1,
+            urlResolver: { _ in URL(string: "https://media.example.invalid/flaky.flac")! }
+        )
+
+        let taskId = try await engine.enqueueExportDownload(
+            accountId: "worker@example.invalid",
+            track: TrackSummary(id: "t-flaky", name: "Flaky.flac", folderPath: "M", sizeBytes: UInt64(payload.count)),
+            relativeExportSubpath: "sub/Flaky.flac",
+            parallelThreads: 2,
+            explicitDirectoryURL: blockedDir,
+            accountStore: store
+        )
+        try await Self.waitUntilIdle(engine)
+        #expect(secondHalfFailures.withValue { $0 } == 6)
+        let failed = try #require(await engine.snapshot().items.first { $0.id == taskId })
+        #expect(failed.state.hasPrefix("failed"))
+        #expect(failed.canResume)
+
+        // Every byte arrived before the export folder was rejected, so only the length probe may go out again.
+        let requestsBeforeResume = bodyRequests.withValue { $0 }
+        await engine.resumeTransfer(id: taskId, explicitDirectoryURL: exportDir, accountStore: store)
+        try await Self.waitUntilIdle(engine)
+        #expect(await engine.snapshot().items.first { $0.id == taskId }?.state == "completed")
+        #expect(bodyRequests.withValue { $0 } == requestsBeforeResume)
+        let exported = exportDir.appendingPathComponent("sub/Flaky.flac")
+        #expect(try Data(contentsOf: exported) == payload)
+        let mode = try FileManager.default.attributesOfItem(atPath: exported.path)[.posixPermissions] as? NSNumber
+        #expect(mode?.intValue == 0o644)
+    }
+
+    @Test("A drained stream pushes its zero speed inside the throttle window without clearing a concurrent export's speed")
+    func verifyDrainedStreamSpeedResetsImmediately() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-speed-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try AccountScopedStore(rootDirectory: root.appendingPathComponent("store", isDirectory: true))
+        let hold = CoreAsyncGate()
+        let chunk = Data(repeating: 0x5A, count: 300_000)
+        let pushes = LockedBox<[TransferSnapshotPayload]>([])
+        let engine = TransferEngine(
+            semaphore: GlobalTransferSemaphore(maxPermits: 4),
+            fetcher: MockUpstreamFetcher { _, rangeHeader in
+                if rangeHeader == "bytes=0-0" {
+                    return (200, [:], AsyncThrowingStream { $0.finish() })
+                }
+                return (200, [:], AsyncThrowingStream { cont in
+                    let producer = Task {
+                        for _ in 0..<2 {
+                            try? await Task.sleep(for: .milliseconds(220))
+                            cont.yield(chunk)
+                        }
+                        await hold.enterAndWaitIfClosed()
+                        cont.finish()
+                    }
+                    cont.onTermination = { _ in producer.cancel() }
+                })
+            },
+            onActivityChange: { snapshot, _ in pushes.withValue { $0.append(snapshot) } },
+            urlResolver: { _ in URL(string: "https://media.example.invalid/speed.flac")! }
+        )
+        func push(speed: UInt64) async {
+            await engine.updateExternalTransferStatus(
+                id: "stream:t1",
+                accountHash: "hashA",
+                status: TransferStatus(id: "stream:t1", label: "01.flac", kind: "stream", state: "streaming", bytesPerSecond: speed, transferredBytes: 4096)
+            )
+        }
+
+        await push(speed: 2_000_000)
+        #expect(pushes.withValue { $0.last }?.totalSpeedBytesPerSecond == 2_000_000)
+        await push(speed: 0)
+        #expect(pushes.withValue { $0.last }?.totalSpeedBytesPerSecond == 0)
+
+        _ = try await engine.enqueueExportDownload(
+            accountId: "speed@example.invalid",
+            track: TrackSummary(id: "t-speed", name: "Speed.flac", folderPath: "M", sizeBytes: 900_000),
+            relativeExportSubpath: "Speed.flac",
+            parallelThreads: 1,
+            explicitDirectoryURL: root,
+            accountStore: store
+        )
+        await hold.waitUntilEntered()
+        await push(speed: 2_000_000)
+        await push(speed: 0)
+        let latest = try #require(pushes.withValue { $0.last })
+        let exportSpeed = try #require(latest.items.first { $0.kind == "download" }).bytesPerSecond
+        #expect(exportSpeed > 0)
+        #expect(latest.totalSpeedBytesPerSecond == exportSpeed)
+        await engine.cancelAll(forAccountId: "speed@example.invalid")
+        await hold.open()
+    }
+
+    @Test("Going offline parks running exports without permits or failures, keeps the queue waiting, and resumes from the staged bytes")
+    func verifyOfflineExportsWaitAndResume() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-offline-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let exportDir = root.appendingPathComponent("exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        let store = try AccountScopedStore(rootDirectory: root.appendingPathComponent("store", isDirectory: true))
+        let payload = makePeriodicData(count: 600_000, mul: 11)
+        let offline = LockedBox(false)
+        let droppedBodies = LockedBox(0)
+        let ranges = LockedBox<[String]>([])
+        let onlineGate = CoreAsyncGate()
+        let semaphore = GlobalTransferSemaphore(maxPermits: 8)
+        let engine = TransferEngine(
+            semaphore: semaphore,
+            fetcher: MockUpstreamFetcher { _, rangeHeader in
+                if offline.withValue({ $0 }) { throw URLError(.notConnectedToInternet) }
+                if rangeHeader == "bytes=0-599999", droppedBodies.withValue({ $0 += 1; return $0 <= 3 }) {
+                    return (206, ["content-range": "bytes 0-599999/600000"], AsyncThrowingStream { cont in
+                        cont.yield(payload.prefix(300_000))
+                        // The link drops only once all three running exports hold half of their file.
+                        Task {
+                            while droppedBodies.withValue({ $0 }) < 3 { try? await Task.sleep(for: .milliseconds(5)) }
+                            offline.withValue { $0 = true }
+                            cont.finish(throwing: URLError(.networkConnectionLost))
+                        }
+                    })
+                }
+                if let rangeHeader, rangeHeader != "bytes=0-0" { ranges.withValue { $0.append(rangeHeader) } }
+                return try Self.rangeResponse(payload, rangeHeader)
+            },
+            retryBaseDelayMs: 1,
+            waitUntilOnline: {
+                if offline.withValue({ $0 }) { await onlineGate.enterAndWaitIfClosed() }
+            },
+            urlResolver: { trackId in
+                if offline.withValue({ $0 }) { throw URLError(.notConnectedToInternet) }
+                return URL(string: "https://media.example.invalid/\(trackId).flac")!
+            }
+        )
+        func states() async -> [String: Int] {
+            Dictionary(grouping: await engine.snapshot().items, by: \.state).mapValues(\.count)
+        }
+
+        _ = try await engine.enqueueExportDownloads(
+            accountId: "offline@example.invalid",
+            items: (0..<5).map { (TrackSummary(id: "t\($0)", name: "\($0).flac", folderPath: "M", sizeBytes: 600_000), "\($0).flac") },
+            parallelThreads: 1,
+            explicitDirectoryURL: exportDir,
+            accountStore: store
+        )
+        #expect(await states() == ["running": 3, "queued": 2])
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await states() != ["waiting_network": 3, "queued": 2] && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await states() == ["waiting_network": 3, "queued": 2])
+        #expect(await engine.snapshot().hasActiveItems)
+        #expect(await engine.snapshot().totalSpeedBytesPerSecond == 0)
+        #expect(await semaphore.activePermits == 0)
+
+        offline.withValue { $0 = false }
+        await onlineGate.open()
+        try await Self.waitUntilIdle(engine)
+        #expect(await states() == ["completed": 5])
+        #expect(ranges.withValue { $0.filter { $0 == "bytes=300000-599999" }.count } == 3)
+        for index in 0..<5 {
+            #expect(try Data(contentsOf: exportDir.appendingPathComponent("\(index).flac")) == payload)
+        }
+
+        // Starting while already offline waits in the resolve step instead of failing.
+        offline.withValue { $0 = true }
+        await onlineGate.reset()
+        _ = try await engine.enqueueExportDownload(
+            accountId: "offline@example.invalid",
+            track: TrackSummary(id: "late", name: "late.flac", folderPath: "M", sizeBytes: 600_000),
+            relativeExportSubpath: "late.flac",
+            parallelThreads: 2,
+            explicitDirectoryURL: exportDir,
+            accountStore: store
+        )
+        await onlineGate.waitUntilEntered()
+        let lateDeadline = ContinuousClock.now + .seconds(5)
+        while await states()["waiting_network"] != 1 && ContinuousClock.now < lateDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await states() == ["completed": 5, "waiting_network": 1])
+        offline.withValue { $0 = false }
+        await onlineGate.open()
+        try await Self.waitUntilIdle(engine)
+        #expect(await states() == ["completed": 6])
     }
 }

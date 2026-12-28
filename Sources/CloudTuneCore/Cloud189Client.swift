@@ -226,6 +226,7 @@ package actor Cloud189Client {
     }
 
     private static let maxCachedResolvedLinks = 512
+    private static let listPageSize = 1000
 
     private let transport: CloudHTTPTransport
     private let sleepSeconds: @Sendable (Double) async throws -> Void
@@ -234,18 +235,11 @@ package actor Cloud189Client {
     package private(set) var activeSession: ActiveCloudSession?
     package private(set) var persistedCredential: PersistedRefreshCredential?
     private var pendingQr: PendingQrLogin?
-    private struct InFlightLinkResolution {
-        let id: UUID
-        var waiters: [UUID: CheckedContinuation<URL, Error>]
-        let task: Task<Void, Never>
-    }
-
     private var sessionEpoch: UInt64 = 0
     private var authCycleId: UInt64 = 0
     private var inFlightRenewal: (authCycle: UInt64, failedEpoch: UInt64, task: Task<Void, Error>)?
     private var resolvedLinks: [ResolvedLinkKey: ResolvedLinkEntry] = [:]
-    private var resolvedLinkOrder: [ResolvedLinkKey] = []
-    private var inFlightLinkResolutions: [ResolvedLinkKey: InFlightLinkResolution] = [:]
+    private let linkResolutions = SingleFlightCoalescer<ResolvedLinkKey, URL>()
 
     package init(
         transport: CloudHTTPTransport = URLSessionCloudHTTPTransport(),
@@ -334,7 +328,8 @@ package actor Cloud189Client {
                 throw CancellationError()
             }
             let probeBody = probeResp.text
-            if Cloud189Protocol.isInvalidSessionKeyResponse(statusCode: probeResp.statusCode, body: probeBody) {
+            let probeJSON = Cloud189Protocol.jsonObject(from: probeBody)
+            if Cloud189Protocol.isInvalidSessionKeyResponse(body: probeBody, json: probeJSON) {
                 guard hasAccessToken || hasRefreshToken else {
                     throw CloudTuneError.sessionExpired
                 }
@@ -342,15 +337,10 @@ package actor Cloud189Client {
                 guard (200..<300).contains(probeResp.statusCode) else {
                     throw CloudTuneError.httpStatus(probeResp.statusCode, "恢复云盘会话请求失败")
                 }
-                if let apiErr = Cloud189Protocol.extractAPIErrorMessage(probeBody) {
+                if let apiErr = probeJSON.flatMap(Cloud189Protocol.extractAPIErrorMessage) {
                     throw CloudTuneError.protocolError(apiErr)
                 }
-                guard let probeData = probeBody.data(using: .utf8),
-                      let probeJSON = try? JSONSerialization.jsonObject(with: probeData) as? [String: Any],
-                      let firstBlock = probeJSON["fileListAO"] as? [String: Any],
-                      firstBlock["count"] != nil || firstBlock["folderList"] != nil || firstBlock["fileList"] != nil else {
-                    throw CloudTuneError.protocolError("云盘目录响应缺少合法 fileListAO 结构")
-                }
+                let firstPage = try Self.fileListBlock(in: probeJSON)
                 guard let active = ActiveCloudSession(
                     accessToken: credential.accessToken ?? "",
                     sessionKey: sk,
@@ -384,74 +374,28 @@ package actor Cloud189Client {
                 self.activeSession = active
                 self.persistedCredential = normalizedCred
 
-                var folders: [RemoteFolder] = []
-                var audioFiles: [TrackSummary] = []
-                var videoFiles: [TrackSummary] = []
-                var otherFiles: [TrackSummary] = []
-                let firstPageItems = Self.appendFileListPage(
-                    block: firstBlock,
-                    resolvedFolderPath: Cloud189Constants.rootFolderName,
-                    folders: &folders,
-                    audioFiles: &audioFiles,
-                    videoFiles: &videoFiles,
-                    otherFiles: &otherFiles
-                )
                 var rootBrowse: FolderBrowsePayload?
-                if firstPageItems < 1000 {
-                    rootBrowse = Self.finalizeFolderBrowsePayload(
-                        targetId: Cloud189Constants.rootFolderId,
-                        resolvedFolderName: Cloud189Constants.rootFolderName,
-                        isRoot: true,
-                        folders: folders,
-                        audioFiles: audioFiles,
-                        videoFiles: videoFiles,
-                        otherFiles: otherFiles
+                do {
+                    rootBrowse = try await fetchFolderListing(
+                        folderId: Cloud189Constants.rootFolderId,
+                        folderPath: Cloud189Constants.rootFolderName,
+                        firstPage: firstPage
+                    ).browsePayload(
+                        folderId: Cloud189Constants.rootFolderId,
+                        folderName: Cloud189Constants.rootFolderName,
+                        isRoot: true
                     )
-                } else {
-                    do {
-                        var pageNum = 2
-                        while pageNum <= 200 {
-                            let nextJSON = try await signedGetJSON(
-                                path: "/listFiles.action",
-                                query: Self.listFilesQuery(folderId: Cloud189Constants.rootFolderId, pageNum: pageNum)
-                            )
-                            guard let nextBlock = nextJSON["fileListAO"] as? [String: Any],
-                                  nextBlock["count"] != nil || nextBlock["folderList"] != nil || nextBlock["fileList"] != nil else {
-                                throw CloudTuneError.protocolError("云盘目录响应缺少 fileListAO 字段")
-                            }
-                            let added = Self.appendFileListPage(
-                                block: nextBlock,
-                                resolvedFolderPath: Cloud189Constants.rootFolderName,
-                                folders: &folders,
-                                audioFiles: &audioFiles,
-                                videoFiles: &videoFiles,
-                                otherFiles: &otherFiles
-                            )
-                            if added < 1000 { break }
-                            pageNum += 1
-                        }
-                        rootBrowse = Self.finalizeFolderBrowsePayload(
-                            targetId: Cloud189Constants.rootFolderId,
-                            resolvedFolderName: Cloud189Constants.rootFolderName,
-                            isRoot: true,
-                            folders: folders,
-                            audioFiles: audioFiles,
-                            videoFiles: videoFiles,
-                            otherFiles: otherFiles
-                        )
-                    } catch {
-                        if Task.isCancelled || authCycleId != committedAuthCycle {
-                            throw CancellationError()
-                        }
-                        if let ctErr = error as? CloudTuneError, case .sessionExpired = ctErr {
-                            throw error
-                        }
-                        if self.activeSession == nil {
-                            throw error
-                        }
-                        // Page 1 already authenticated the session; defer full directory fetch/retry to browser layer.
-                        rootBrowse = nil
+                } catch {
+                    if Task.isCancelled || authCycleId != committedAuthCycle {
+                        throw CancellationError()
                     }
+                    if let ctErr = error as? CloudTuneError, case .sessionExpired = ctErr {
+                        throw error
+                    }
+                    if self.activeSession == nil {
+                        throw error
+                    }
+                    // Page 1 already authenticated the session; defer full directory fetch/retry to browser layer.
                 }
                 guard authCycleId == committedAuthCycle, let currentActive = self.activeSession else {
                     throw CancellationError()
@@ -736,44 +680,8 @@ package actor Cloud189Client {
             resolvedFolderPath = trimmedPath ?? resolvedFolderName
         }
 
-        var folders: [RemoteFolder] = []
-        var audioFiles: [TrackSummary] = []
-        var videoFiles: [TrackSummary] = []
-        var otherFiles: [TrackSummary] = []
-
-        var pageNum = 1
-        while pageNum <= 200 {
-            let json = try await signedGetJSON(
-                path: "/listFiles.action",
-                query: Self.listFilesQuery(folderId: targetId, pageNum: pageNum)
-            )
-            guard let block = json["fileListAO"] as? [String: Any] else {
-                throw CloudTuneError.protocolError("云盘目录响应缺少 fileListAO 字段")
-            }
-            guard block["count"] != nil || block["folderList"] != nil || block["fileList"] != nil else {
-                throw CloudTuneError.protocolError("云盘目录 fileListAO 结构无效")
-            }
-            let added = Self.appendFileListPage(
-                block: block,
-                resolvedFolderPath: resolvedFolderPath,
-                folders: &folders,
-                audioFiles: &audioFiles,
-                videoFiles: &videoFiles,
-                otherFiles: &otherFiles
-            )
-            if added < 1000 { break }
-            pageNum += 1
-        }
-
-        return Self.finalizeFolderBrowsePayload(
-            targetId: targetId,
-            resolvedFolderName: resolvedFolderName,
-            isRoot: isRoot,
-            folders: folders,
-            audioFiles: audioFiles,
-            videoFiles: videoFiles,
-            otherFiles: otherFiles
-        )
+        return try await fetchFolderListing(folderId: targetId, folderPath: resolvedFolderPath)
+            .browsePayload(folderId: targetId, folderName: resolvedFolderName, isRoot: isRoot)
     }
 
     package func scanMusicLibrary(folderId: String, folderName: String) async throws -> [TrackSummary] {
@@ -815,7 +723,7 @@ package actor Cloud189Client {
         guard activeSession != nil else { return }
         let normalizedFinal = Cloud189Protocol.normalizeMediaStreamURL(finalURL)
         let key = ResolvedLinkKey(authCycleId: authCycleId, fileId: fileId)
-        guard inFlightLinkResolutions[key] == nil else { return }
+        guard !linkResolutions.isInFlight(key: key) else { return }
         let now = nowEpochSeconds()
         let expiry = Cloud189Protocol.parseLinkExpirationEpochSeconds(normalizedFinal) ?? (now + 300.0)
         guard expiry > now else { return }
@@ -840,7 +748,6 @@ package actor Cloud189Client {
             if entry.edgeURL != nil {
                 if entry.gatewayURL == entry.edgeURL {
                     resolvedLinks.removeValue(forKey: key)
-                    resolvedLinkOrder.removeAll { $0 == key }
                 } else {
                     entry.edgeURL = nil
                     resolvedLinks[key] = entry
@@ -850,43 +757,24 @@ package actor Cloud189Client {
     }
 
     private func clearResolvedLinkState() {
-        let entries = Array(inFlightLinkResolutions.values)
-        inFlightLinkResolutions.removeAll()
-        for entry in entries {
-            entry.task.cancel()
-            for cont in entry.waiters.values {
-                cont.resume(throwing: CancellationError())
-            }
-        }
+        linkResolutions.cancelAll()
         resolvedLinks.removeAll()
-        resolvedLinkOrder.removeAll()
     }
 
     private func storeResolvedLink(_ entry: ResolvedLinkEntry, for key: ResolvedLinkKey) {
-        if resolvedLinks[key] == nil {
-            resolvedLinkOrder.append(key)
-            if resolvedLinkOrder.count > Self.maxCachedResolvedLinks {
-                let overflow = resolvedLinkOrder.count - Self.maxCachedResolvedLinks
-                for oldKey in resolvedLinkOrder.prefix(overflow) {
-                    resolvedLinks.removeValue(forKey: oldKey)
-                }
-                resolvedLinkOrder.removeFirst(overflow)
+        if resolvedLinks[key] == nil, resolvedLinks.count >= Self.maxCachedResolvedLinks {
+            let now = nowEpochSeconds()
+            resolvedLinks = resolvedLinks.filter { $0.value.effectiveExpiresAtEpochSeconds > now }
+            if resolvedLinks.count >= Self.maxCachedResolvedLinks {
+                resolvedLinks.removeAll()
             }
         }
         resolvedLinks[key] = entry
     }
 
     private func fetchDownloadURLSingleFlight(key: ResolvedLinkKey) async throws -> URL {
-        try Task.checkCancellation()
-        let waiterID = UUID()
-        let resolved = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
-                attachOrStartLinkResolution(key: key, waiterID: waiterID, continuation: cont)
-            }
-        } onCancel: {
-            Task {
-                await self.cancelLinkResolutionWaiter(key: key, waiterID: waiterID)
-            }
+        let resolved = try await linkResolutions.run(key: key) {
+            try await self.requestDownloadURL(key: key)
         }
         guard authCycleId == key.authCycleId, activeSession != nil else {
             throw CancellationError()
@@ -894,56 +782,21 @@ package actor Cloud189Client {
         return resolved
     }
 
-    private func attachOrStartLinkResolution(
-        key: ResolvedLinkKey,
-        waiterID: UUID,
-        continuation: CheckedContinuation<URL, Error>
-    ) {
-        if Task.isCancelled {
-            continuation.resume(throwing: CancellationError())
-            return
+    private func requestDownloadURL(key: ResolvedLinkKey) async throws -> URL {
+        // Another flight may have finished between the caller's cache lookup and this one starting.
+        if let cached = resolvedLinks[key], cached.effectiveExpiresAtEpochSeconds > nowEpochSeconds() {
+            return cached.preferredURL
         }
-        guard authCycleId == key.authCycleId, activeSession != nil else {
-            continuation.resume(throwing: CancellationError())
-            return
-        }
-        let now = nowEpochSeconds()
-        if let cached = resolvedLinks[key], cached.effectiveExpiresAtEpochSeconds > now {
-            continuation.resume(returning: cached.preferredURL)
-            return
-        }
-        if var existing = inFlightLinkResolutions[key] {
-            existing.waiters[waiterID] = continuation
-            inFlightLinkResolutions[key] = existing
-            return
-        }
-        let entryID = UUID()
-        let task = Task<Void, Never> {
-            let result: Result<URL, Error>
-            do {
-                let url = try await self.performLinkResolutionRequest(key: key)
-                result = .success(url)
-            } catch {
-                result = .failure(error)
-            }
-            self.completeLinkResolution(key: key, entryID: entryID, result: result)
-        }
-        inFlightLinkResolutions[key] = InFlightLinkResolution(
-            id: entryID,
-            waiters: [waiterID: continuation],
-            task: task
-        )
-    }
-
-    private func performLinkResolutionRequest(key: ResolvedLinkKey) async throws -> URL {
         // Callers (CloudTuneViewModel / MediaCacheSession / TransferEngine) manage unified recovery deadlines;
         // avoid layered retry multiplication on getFileDownloadUrl.action.
-        let json = try await self.signedGetJSON(
+        let json = try await signedGetJSON(
             path: "/getFileDownloadUrl.action",
             query: [("fileId", key.fileId), ("dt", "3"), ("flag", "1")],
             maxTransientRetries: 0
         )
-        guard self.authCycleId == key.authCycleId, self.activeSession != nil else {
+        // An abandoned request that finishes late must not overwrite a link resolved after it.
+        try Task.checkCancellation()
+        guard authCycleId == key.authCycleId, activeSession != nil else {
             throw CancellationError()
         }
         guard let raw = Cloud189Protocol.stringValue(json["fileDownloadUrl"]), !raw.isEmpty else {
@@ -952,52 +805,13 @@ package actor Cloud189Client {
         guard let url = Cloud189Protocol.normalizeMediaStreamURL(raw) else {
             throw CloudTuneError.protocolError("文件下载地址格式无效")
         }
+        if let expiry = Cloud189Protocol.parseLinkExpirationEpochSeconds(url), expiry > nowEpochSeconds() {
+            storeResolvedLink(
+                ResolvedLinkEntry(gatewayURL: url, edgeURL: nil, effectiveExpiresAtEpochSeconds: expiry),
+                for: key
+            )
+        }
         return url
-    }
-
-    private func completeLinkResolution(
-        key: ResolvedLinkKey,
-        entryID: UUID,
-        result: Result<URL, Error>
-    ) {
-        guard let active = inFlightLinkResolutions[key], active.id == entryID else { return }
-        inFlightLinkResolutions.removeValue(forKey: key)
-        let finalResult: Result<URL, Error>
-        if authCycleId != key.authCycleId || activeSession == nil {
-            finalResult = .failure(CancellationError())
-        } else {
-            if case let .success(url) = result {
-                let now = nowEpochSeconds()
-                if let expiry = Cloud189Protocol.parseLinkExpirationEpochSeconds(url), expiry > now {
-                    storeResolvedLink(
-                        ResolvedLinkEntry(
-                            gatewayURL: url,
-                            edgeURL: nil,
-                            effectiveExpiresAtEpochSeconds: expiry
-                        ),
-                        for: key
-                    )
-                }
-            }
-            finalResult = result
-        }
-        for cont in active.waiters.values {
-            cont.resume(with: finalResult)
-        }
-    }
-
-    private func cancelLinkResolutionWaiter(key: ResolvedLinkKey, waiterID: UUID) {
-        guard var active = inFlightLinkResolutions[key],
-              let removed = active.waiters.removeValue(forKey: waiterID) else {
-            return
-        }
-        if active.waiters.isEmpty {
-            inFlightLinkResolutions.removeValue(forKey: key)
-            active.task.cancel()
-        } else {
-            inFlightLinkResolutions[key] = active
-        }
-        removed.resume(throwing: CancellationError())
     }
 
     private func scanRecursive(folderId: String, folderName: String, audioOnly: Bool) async throws -> [TrackSummary] {
@@ -1014,23 +828,12 @@ package actor Cloud189Client {
                     let (currId, currPath) = pending[pendingIndex]
                     pendingIndex += 1
                     inFlight += 1
-                    let leafName = currPath.split(separator: "/").last.map(String.init) ?? currPath
                     group.addTask {
-                        try Task.checkCancellation()
-                        let listing = try await self.listRemoteFolder(
-                            folderId: currId,
-                            folderName: leafName,
-                            folderPath: currPath
-                        )
+                        let listing = try await self.fetchFolderListing(folderId: currId, folderPath: currPath)
                         let subfolders = listing.folders.map { ($0.id, "\(currPath)/\($0.name)") }
-                        let rawItems = audioOnly
+                        let tracks = audioOnly
                             ? listing.audioFiles
                             : (listing.audioFiles + listing.videoFiles + listing.otherFiles)
-                        let tracks = rawItems.map { item -> TrackSummary in
-                            var copy = item
-                            copy.folderPath = currPath
-                            return copy
-                        }
                         return (subfolders, tracks)
                     }
                 }
@@ -1049,21 +852,15 @@ package actor Cloud189Client {
             }
         }
 
-        collected.sort { lhs, rhs in
-            let leftKey = "\(lhs.folderPath)/\(lhs.name)".lowercased()
-            let rightKey = "\(rhs.folderPath)/\(rhs.name)".lowercased()
-            if leftKey != rightKey {
-                return leftKey < rightKey
+        let sorted = collected
+            .map { (key: "\($0.folderPath)/\($0.name)".lowercased(), track: $0) }
+            .sorted { lhs, rhs in
+                if lhs.key != rhs.key { return lhs.key < rhs.key }
+                return (lhs.track.folderPath, lhs.track.name, lhs.track.id)
+                    < (rhs.track.folderPath, rhs.track.name, rhs.track.id)
             }
-            if lhs.folderPath != rhs.folderPath {
-                return lhs.folderPath < rhs.folderPath
-            }
-            if lhs.name != rhs.name {
-                return lhs.name < rhs.name
-            }
-            return lhs.id < rhs.id
-        }
-        return collected
+        // A file moved between folders during the scan is listed twice.
+        return sorted.map(\.track).uniquedByID()
     }
 
     private static func listFilesQuery(folderId: String, pageNum: Int) -> [(String, String)] {
@@ -1073,88 +870,107 @@ package actor Cloud189Client {
             ("mediaAttr", "0"),
             ("iconOption", "5"),
             ("pageNum", String(pageNum)),
-            ("pageSize", "1000"),
+            ("pageSize", String(listPageSize)),
             ("recursive", "0"),
             ("orderBy", "filename"),
             ("descending", "false")
         ]
     }
 
-    private static func appendFileListPage(
-        block: [String: Any],
-        resolvedFolderPath: String,
-        folders: inout [RemoteFolder],
-        audioFiles: inout [TrackSummary],
-        videoFiles: inout [TrackSummary],
-        otherFiles: inout [TrackSummary]
-    ) -> Int {
-        let count = Cloud189Protocol.intValue(block["count"]) ?? 0
-        let rawFolders = (block["folderList"] as? [[String: Any]]) ?? []
-        let rawFiles = (block["fileList"] as? [[String: Any]]) ?? []
-        if (count == 0 && rawFolders.isEmpty && rawFiles.isEmpty) || (rawFolders.isEmpty && rawFiles.isEmpty) {
-            return 0
+    private static func fileListBlock(in json: [String: Any]?) throws -> [String: Any] {
+        guard let block = json?["fileListAO"] as? [String: Any],
+              block["count"] != nil || block["folderList"] != nil || block["fileList"] != nil else {
+            throw CloudTuneError.protocolError("云盘目录响应缺少合法 fileListAO 结构")
         }
-        for item in rawFolders {
-            if let id = Cloud189Protocol.stringValue(item["id"]),
-               let name = Cloud189Protocol.stringValue(item["name"]) {
-                folders.append(RemoteFolder(
-                    id: id,
-                    name: name,
-                    parentId: Cloud189Protocol.stringValue(item["parentId"])
-                ))
-            }
-        }
-        for item in rawFiles {
-            if let id = Cloud189Protocol.stringValue(item["id"]),
-               let name = Cloud189Protocol.stringValue(item["name"]) {
-                let size = UInt64(max(0, Cloud189Protocol.intValue(item["size"]) ?? 0))
-                let summary = TrackSummary(
-                    id: id,
-                    name: name,
-                    folderPath: resolvedFolderPath,
-                    sizeBytes: size,
-                    modifiedAt: Cloud189Protocol.stringValue(item["lastOpTime"])
-                )
-                if Cloud189Protocol.isAudioFile(name) {
-                    audioFiles.append(summary)
-                } else if Cloud189Protocol.isVideoFile(name) {
-                    videoFiles.append(summary)
-                } else {
-                    otherFiles.append(summary)
-                }
-            }
-        }
-        return rawFolders.count + rawFiles.count
+        return block
     }
 
-    private static func finalizeFolderBrowsePayload(
-        targetId: String,
-        resolvedFolderName: String,
-        isRoot: Bool,
-        folders: [RemoteFolder],
-        audioFiles: [TrackSummary],
-        videoFiles: [TrackSummary],
-        otherFiles: [TrackSummary]
-    ) -> FolderBrowsePayload {
-        var sortedFolders = folders
-        var sortedAudio = audioFiles
-        var sortedVideo = videoFiles
-        var sortedOther = otherFiles
-        sortedFolders.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        sortedAudio.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        sortedVideo.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        sortedOther.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        sortedAudio = Cloud189Protocol.associateSidecarFiles(audioFiles: sortedAudio, otherFiles: sortedOther)
-        return FolderBrowsePayload(
-            currentFolderId: targetId,
-            currentFolderName: resolvedFolderName,
-            parentFolderId: nil,
-            isRoot: isRoot,
-            folders: sortedFolders,
-            audioFiles: sortedAudio,
-            videoFiles: sortedVideo,
-            otherFiles: sortedOther
+    private struct FolderListing: Sendable {
+        let folderPath: String
+        var folders: [RemoteFolder] = []
+        var audioFiles: [TrackSummary] = []
+        var videoFiles: [TrackSummary] = []
+        var otherFiles: [TrackSummary] = []
+
+        /// Returns the number of entries on the page.
+        mutating func append(_ block: [String: Any]) -> Int {
+            let rawFolders = (block["folderList"] as? [[String: Any]]) ?? []
+            let rawFiles = (block["fileList"] as? [[String: Any]]) ?? []
+            for item in rawFolders {
+                if let id = Cloud189Protocol.stringValue(item["id"]),
+                   let name = Cloud189Protocol.stringValue(item["name"]) {
+                    folders.append(RemoteFolder(
+                        id: id,
+                        name: name,
+                        parentId: Cloud189Protocol.stringValue(item["parentId"])
+                    ))
+                }
+            }
+            for item in rawFiles {
+                if let id = Cloud189Protocol.stringValue(item["id"]),
+                   let name = Cloud189Protocol.stringValue(item["name"]) {
+                    let summary = TrackSummary(
+                        id: id,
+                        name: name,
+                        folderPath: folderPath,
+                        sizeBytes: UInt64(max(0, Cloud189Protocol.intValue(item["size"]) ?? 0)),
+                        modifiedAt: Cloud189Protocol.stringValue(item["lastOpTime"])
+                    )
+                    if Cloud189Protocol.isAudioFile(name) {
+                        audioFiles.append(summary)
+                    } else if Cloud189Protocol.isVideoFile(name) {
+                        videoFiles.append(summary)
+                    } else {
+                        otherFiles.append(summary)
+                    }
+                }
+            }
+            return rawFolders.count + rawFiles.count
+        }
+
+        func browsePayload(folderId: String, folderName: String, isRoot: Bool) -> FolderBrowsePayload {
+            FolderBrowsePayload(
+                currentFolderId: folderId,
+                currentFolderName: folderName,
+                parentFolderId: nil,
+                isRoot: isRoot,
+                folders: folders.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending },
+                audioFiles: audioFiles.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending },
+                videoFiles: videoFiles.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending },
+                otherFiles: otherFiles
+            )
+        }
+    }
+
+    private func fetchFolderListing(
+        folderId: String,
+        folderPath: String,
+        firstPage: [String: Any]? = nil
+    ) async throws -> FolderListing {
+        var listing = FolderListing(folderPath: folderPath)
+        for pageNum in 1...200 {
+            let block: [String: Any]
+            if pageNum == 1, let firstPage {
+                block = firstPage
+            } else {
+                block = try Self.fileListBlock(in: await signedGetJSON(
+                    path: "/listFiles.action",
+                    query: Self.listFilesQuery(folderId: folderId, pageNum: pageNum)
+                ))
+            }
+            if listing.append(block) < Self.listPageSize { break }
+        }
+        // Entries repeat when the folder changes between two page requests.
+        listing.folders = listing.folders.uniquedByID()
+        listing.videoFiles = listing.videoFiles.uniquedByID()
+        // Several sidecars can match one track and the first wins, so scans need this order as much as the browser does.
+        listing.otherFiles = listing.otherFiles.uniquedByID()
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        listing.audioFiles = Cloud189Protocol.associateSidecarFiles(
+            audioFiles: listing.audioFiles.uniquedByID(),
+            otherFiles: listing.otherFiles
         )
+        return listing
     }
 
     private func sendGetSessionByAccessTokenRaw(
@@ -1499,7 +1315,8 @@ package actor Cloud189Client {
                 throw CancellationError()
             }
             let body = resp.text
-            if Cloud189Protocol.isInvalidSessionKeyResponse(statusCode: resp.statusCode, body: body) {
+            let json = Cloud189Protocol.jsonObject(from: body)
+            if Cloud189Protocol.isInvalidSessionKeyResponse(body: body, json: json) {
                 if !didRenewSession {
                     didRenewSession = true
                     try await renewSessionSingleFlight(
@@ -1530,14 +1347,13 @@ package actor Cloud189Client {
                     continue
                 }
             }
-            if let err = Cloud189Protocol.extractAPIErrorMessage(body) {
+            if let err = json.flatMap(Cloud189Protocol.extractAPIErrorMessage) {
                 throw CloudTuneError.protocolError(err)
             }
             guard (200..<300).contains(resp.statusCode) else {
                 throw CloudTuneError.httpStatus(resp.statusCode, "读取天翼云盘接口失败")
             }
-            guard let data = body.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            guard let json else {
                 throw CloudTuneError.protocolError("读取天翼云盘接口失败 (HTTP \(resp.statusCode))")
             }
             return json

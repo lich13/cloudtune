@@ -42,7 +42,6 @@ package enum Cloud189Constants {
     package static let pcClient = "TELEPC"
     package static let version = "6.2"
     package static let channelId = "web_cloud.189.cn"
-    package static let userAgent = "CloudTune/1.0.0"
     package static let desktopBrowserUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
     package static let referer = "https://cloud.189.cn/"
     package static let authOrigin = "https://open.e.189.cn"
@@ -281,12 +280,11 @@ package enum Cloud189Protocol {
             sessionSecret = extractXMLTag("sessionSecret", in: cleaned) ?? ""
             emptySessionKeyError = "189CloudPC XML 会话初始化失败，sessionKey 为空"
         } else {
-            if let err = extractAPIErrorMessage(cleaned) {
-                throw CloudTuneError.protocolError(err)
-            }
-            guard let data = cleaned.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            guard let json = jsonObject(from: cleaned) else {
                 throw CloudTuneError.protocolError("会话接口返回非预期响应，HTTP \(statusCode)")
+            }
+            if let err = extractAPIErrorMessage(json) {
+                throw CloudTuneError.protocolError(err)
             }
             accessToken = stringValue(json["accessToken"]) ?? fallbackAccessToken
             refreshToken = stringValue(json["refreshToken"]) ?? fallbackRefreshToken
@@ -415,11 +413,15 @@ package enum Cloud189Protocol {
         return (derived, Cloud189Constants.defaultAccountDisplayName)
     }
 
+    package static func jsonObject(from body: String) -> [String: Any]? {
+        try? JSONSerialization.jsonObject(with: Data(normalizeBody(body).utf8)) as? [String: Any]
+    }
+
     package static func extractAPIErrorMessage(_ body: String) -> String? {
-        guard let data = normalizeBody(body).data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
+        jsonObject(from: body).flatMap(extractAPIErrorMessage)
+    }
+
+    package static func extractAPIErrorMessage(_ json: [String: Any]) -> String? {
         if let resCode = json["res_code"] {
             if let num = intValue(resCode), num != 0 {
                 return stringValue(json["res_message"]) ?? stringValue(json["msg"]) ?? stringValue(json["message"]) ?? "189Cloud error \(num)"
@@ -616,36 +618,22 @@ package enum Cloud189Protocol {
         return nil
     }
 
-    package static func isInvalidSessionKeyResponse(statusCode: Int, body: String) -> Bool {
-        _ = statusCode
-        let cleaned = normalizeBody(body)
-        guard !cleaned.isEmpty else { return false }
-        if cleaned.hasPrefix("{"),
-           let data = cleaned.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+    /// `json` is the parsed form of `body`, or nil when the response is not a JSON object.
+    package static func isInvalidSessionKeyResponse(body: String, json: [String: Any]?) -> Bool {
+        let candidates: [String]
+        if let json {
             if json["fileListAO"] is [String: Any] || json["fileDownloadUrl"] != nil {
                 return false
             }
-            let errorFields: [String?] = [
-                stringValue(json["errorCode"]),
-                stringValue(json["code"]),
-                stringValue(json["res_message"]),
-                stringValue(json["errorMsg"]),
-                stringValue(json["msg"]),
-                stringValue(json["message"]),
-                stringValue(json["error"])
-            ]
-            for field in errorFields {
-                guard let field else { continue }
-                if field.range(of: "InvalidSessionKey", options: .caseInsensitive) != nil
-                    || field.range(of: "userSessionBO is null", options: .caseInsensitive) != nil {
-                    return true
-                }
-            }
-            return false
+            candidates = ["errorCode", "code", "res_message", "errorMsg", "msg", "message", "error"]
+                .compactMap { stringValue(json[$0]) }
+        } else {
+            candidates = [body]
         }
-        return cleaned.range(of: "InvalidSessionKey", options: .caseInsensitive) != nil
-            || cleaned.range(of: "userSessionBO is null", options: .caseInsensitive) != nil
+        return candidates.contains {
+            $0.range(of: "InvalidSessionKey", options: .caseInsensitive) != nil
+                || $0.range(of: "userSessionBO is null", options: .caseInsensitive) != nil
+        }
     }
 
     package static func isInvalidOpenTokenError(_ bodyOrMessage: String) -> Bool {

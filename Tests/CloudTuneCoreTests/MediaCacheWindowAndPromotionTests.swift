@@ -223,6 +223,43 @@ struct MediaCacheWindowAndPromotionTests {
         await session.revokeAndCancelAll().value
     }
 
+    @Test("Reconnecting keeps the downloaded bytes and the refreshed link even if the library's size is outdated")
+    func reconnectKeepsBytesAndRefreshedLink() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let origin = RecordingOrigin(asset: makePeriodicData(count: 3 * 1_048_576, mul: 61, add: 3))
+        let expiredLinkHits = LockedBox(0)
+        let freshURL = URL(string: "https://cdn.example.invalid/fresh.flac")!
+        let server = try StreamProxyServer(
+            semaphore: GlobalTransferSemaphore(),
+            fetcher: MockUpstreamFetcher { url, rangeHeader in
+                guard url == freshURL else {
+                    expiredLinkHits.withValue { $0 += 1 }
+                    return (403, [:], AsyncThrowingStream { $0.finish() })
+                }
+                return try await origin.fetcher.handler(url, rangeHeader)
+            },
+            urlRefresher: { _, _ in freshURL }
+        )
+        let registration = await harness.registration(trackId: "rec1", fileName: "rec1.flac", size: 2 * 1_048_576)
+        let session = try await server.obtainOrCreateSession(for: registration, cacheStore: harness.store)
+        session.attachReader(initialOffset: 0)
+        _ = try await readThrough(session, from: 0, to: 65_536)
+        session.detachReader()
+        let expiredLinkHitsBefore = expiredLinkHits.withValue { $0 }
+
+        let reconnected = try await server.obtainOrCreateSession(for: registration, cacheStore: harness.store)
+        #expect(reconnected === session)
+        #expect(reconnected.hasCachedSpan(start: 0, endExclusive: 65_536))
+        #expect(reconnected.knownTotalSize == UInt64(origin.asset.count))
+        reconnected.attachReader(initialOffset: 2_500_000)
+        let tail = try await readThrough(reconnected, from: 2_500_000, to: UInt64(origin.asset.count))
+        reconnected.detachReader()
+        #expect(tail == origin.asset.suffix(from: 2_500_000))
+        #expect(expiredLinkHits.withValue { $0 } == expiredLinkHitsBefore)
+        await server.shutdown()
+    }
+
     @Test("Logging out while a finished download is being promoted leaves the cache untouched")
     func revocationDuringPromotionNeverCommits() async throws {
         let harness = try Harness()

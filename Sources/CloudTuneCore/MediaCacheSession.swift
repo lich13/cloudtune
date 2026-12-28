@@ -126,6 +126,7 @@ package final class MediaCacheSession: @unchecked Sendable {
     private let metadataURL: URL
 
     private var remoteURL: URL
+    private var registeredRemoteURL: URL
     private var registeredExpectedSize: UInt64
     private var cacheThreads: Int
     private var payloadFD: Int32 = -1
@@ -211,6 +212,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         self.trackId = registration.trackId
         self.fileName = registration.fileName
         self.remoteURL = registration.remoteURL
+        self.registeredRemoteURL = registration.remoteURL
         self.registeredExpectedSize = registration.expectedSize
         self.cacheDestinationURL = registration.cacheDestinationURL
         self.cacheLimitBytes = registration.cacheLimitBytes
@@ -367,13 +369,13 @@ package final class MediaCacheSession: @unchecked Sendable {
         return blockPoolFileLock.withLock { !oversizedBlockFDs.isEmpty }
     }
 
+    /// A track whose declared size changed was replaced and needs a new session. The declared size is only ever compared with
+    /// the previous one: the library may be outdated, so it must not overrule the length the upstream reported.
     package func isCompatible(withExpectedSize expectedSize: UInt64) -> Bool {
         lock.withLock {
             if isRevoked { return false }
-            if (isPromoted || isPromoting), expectedSize > 0, let known = totalSize, known > 0, known != expectedSize {
-                return false
-            }
-            return true
+            let known = registeredExpectedSize > 0 ? registeredExpectedSize : (totalSize ?? 0)
+            return expectedSize == 0 || known == 0 || expectedSize == known
         }
     }
 
@@ -465,163 +467,17 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
     }
 
+    /// Adopts a newer registration of the same asset, i.e. one that `isCompatible`.
     package func updateRegistration(_ registration: StreamSourceRegistration) {
-        let clampedThreads = max(1, min(registration.cacheThreads, AccountSettings.maxCacheThreads))
-        let fastHandled: Bool = lock.withLock {
-            if isRevoked || isPromoted || isPromoting {
-                self.remoteURL = registration.remoteURL
-                self.cacheThreads = clampedThreads
-                self.registeredExpectedSize = registration.expectedSize
-                return true
+        lock.withLock {
+            cacheThreads = max(1, min(registration.cacheThreads, AccountSettings.maxCacheThreads))
+            if registration.expectedSize > 0 {
+                registeredExpectedSize = registration.expectedSize
             }
-            let incomingExp = registration.expectedSize
-            let wantOversized = Self.shouldUseOversizedBlockPool(
-                fileName: fileName,
-                totalSize: incomingExp > 0 ? incomingExp : nil,
-                cacheLimitBytes: cacheLimitBytes
-            )
-            let sizeConflict = incomingExp > 0 && (
-                (totalSize != nil && totalSize! > 0 && totalSize! != incomingExp) ||
-                (registeredExpectedSize > 0 && registeredExpectedSize != incomingExp) ||
-                (intervals.upperBoundExclusive > incomingExp) ||
-                (totalSize == nil && wantOversized != isOversizedBlockPool)
-            )
-            if !sizeConflict {
-                self.remoteURL = registration.remoteURL
-                self.cacheThreads = clampedThreads
-                self.registeredExpectedSize = incomingExp
-                return true
-            }
-            return false
-        }
-        if fastHandled { return }
-
-        var tasksToCancel: [Task<Void, Never>] = []
-        var waitersToWake: [ReaderWaiter] = []
-        var newCountsTowardQuota = true
-        var resetTransitionSeq: UInt64 = 0
-        var didReset = false
-
-        withStorageWriteLock {
-            var closeOldPayloadFD: Int32 = -1
-            var reopenPayload = false
-            var shouldTruncateExisting = false
-            lock.withLock {
-                self.remoteURL = registration.remoteURL
-                self.cacheThreads = clampedThreads
-                let incomingExp = registration.expectedSize
-                let wantOversized = Self.shouldUseOversizedBlockPool(
-                    fileName: fileName,
-                    totalSize: incomingExp > 0 ? incomingExp : nil,
-                    cacheLimitBytes: cacheLimitBytes
-                )
-                let sizeConflict = !isRevoked && !isPromoted && !isPromoting && incomingExp > 0 && (
-                    (totalSize != nil && totalSize! > 0 && totalSize! != incomingExp) ||
-                    (registeredExpectedSize > 0 && registeredExpectedSize != incomingExp) ||
-                    (intervals.upperBoundExclusive > incomingExp) ||
-                    (totalSize == nil && wantOversized != isOversizedBlockPool)
-                )
-                self.registeredExpectedSize = incomingExp
-                guard sizeConflict else { return }
-
-                didReset = true
-                storageEpoch &+= 1
-                resetTransitionSeq = Self.nextTransitionSeq()
-                activityTransitionSeq = resetTransitionSeq
-                totalSize = nil
-                supportsRange = nil
-                validator = nil
-                intervals = DisjointByteIntervals()
-                residentBlockAccessSeq.removeAll()
-                eofReachedForUnknownTotal = false
-                tailWarmupScheduled = false
-                lastWindowPlan = nil
-                lastReservedQuotaBytes = 0
-                dirtySidecarBytes = 0
-                mutationSeq &+= 1
-                didAttemptInitialHeaderPass = false
-                nextEarlyMetadataThreshold = Self.earlyMetadataInitialBytes
-                lastEmittedMetadata = nil
-                earlyMetadataComplete = !Cloud189Protocol.isAudioFile(fileName) || onEarlyMetadata == nil
-
-                pendingWindowSlices.removeAll()
-                tasksToCancel.append(contentsOf: inFlightSlices.values)
-                inFlightSlices.removeAll()
-                inFlightSliceTokens.removeAll()
-                tasksToCancel.append(contentsOf: activeWindowWorkers.values)
-                activeWindowWorkers.removeAll()
-                if let seqTask = sequentialFallbackTask {
-                    tasksToCancel.append(seqTask)
-                    sequentialFallbackTask = nil
-                    sequentialFallbackToken = 0
-                }
-                waitersToWake = Array(waiters.values)
-                waiters.removeAll()
-
-                if wantOversized && !isOversizedBlockPool {
-                    isOversizedBlockPool = true
-                    countsTowardQuota = false
-                    closeOldPayloadFD = payloadFD
-                    payloadFD = -1
-                } else if !wantOversized && isOversizedBlockPool {
-                    isOversizedBlockPool = false
-                    countsTowardQuota = true
-                    reopenPayload = true
-                } else if !isOversizedBlockPool {
-                    shouldTruncateExisting = true
-                }
-                newCountsTowardQuota = countsTowardQuota
-            }
-            guard didReset else { return }
-            if closeOldPayloadFD >= 0 {
-                _ = Darwin.close(closeOldPayloadFD)
-                try? FileManager.default.removeItem(at: payloadURL)
-            }
-            blockPoolFileLock.withLock {
-                closeAllOversizedBlockFDsLocked()
-            }
-            Self.removeOversizedBlockFiles(in: sessionDirURL)
-            try? FileManager.default.removeItem(at: metadataURL)
-            if reopenPayload {
-                try? FileManager.default.createDirectory(at: sessionDirURL, withIntermediateDirectories: true)
-                let newFD = Darwin.open(payloadURL.path, O_CREAT | O_RDWR | O_TRUNC, S_IRUSR | S_IWUSR)
-                if newFD >= 0 {
-                    let closeDup = lock.withLock { () -> Bool in
-                        if !isRevoked && payloadFD < 0 && !isOversizedBlockPool {
-                            payloadFD = newFD
-                            return false
-                        }
-                        return true
-                    }
-                    if closeDup { _ = Darwin.close(newFD) }
-                }
-            } else if shouldTruncateExisting {
-                let fd = lock.withLock { payloadFD }
-                if fd >= 0 {
-                    _ = Darwin.ftruncate(fd, 0)
-                }
-            }
-        }
-
-        for t in tasksToCancel {
-            t.cancel()
-        }
-        for w in waitersToWake {
-            w.continuation.resume(returning: ())
-        }
-        if didReset {
-            let store = cacheStore
-            let tid = trackId
-            let limit = cacheLimitBytes
-            let counts = newCountsTowardQuota
-            let seq = resetTransitionSeq
-            Task {
-                await store.syncSessionQuotaReset(
-                    trackId: tid,
-                    countsTowardQuota: counts,
-                    limitBytes: limit,
-                    transitionSeq: seq
-                )
+            // Every client connection passes its registration again; that must not undo a link refresh done in between.
+            if registration.remoteURL != registeredRemoteURL {
+                registeredRemoteURL = registration.remoteURL
+                remoteURL = registration.remoteURL
             }
         }
     }

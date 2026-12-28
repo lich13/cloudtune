@@ -1064,7 +1064,7 @@ struct MediaCacheSessionConcurrencyTests {
         #expect(FileManager.default.fileExists(atPath: stagedSingle.path))
         #expect(try Data(contentsOf: stagedSingle) == stagedBytes)
 
-        // 3) Persisted resume & updateRegistration with conflicting expectedSize resets stale intervals/payload and re-probes
+        // 3) Persisted resume & re-registration with conflicting expectedSize drops stale intervals/payload and re-probes
         let conflictStore = try CacheStore(cacheDirectory: root.appendingPathComponent("conflict-cache", isDirectory: true))
         let oldConflictDir = await conflictStore.markSessionActive(trackId: "track-size-chg", countsTowardQuota: true)
         try FileManager.default.createDirectory(at: oldConflictDir, withIntermediateDirectories: true)
@@ -1116,17 +1116,8 @@ struct MediaCacheSessionConcurrencyTests {
             cacheLimitBytes: 64 * 1024 * 1024,
             cacheThreads: 4
         )
-        let resumedChgSession = try await MediaCacheSession(
-            registration: newSizeReg,
-            cacheStore: conflictStore,
-            semaphore: epochSem,
-            fetcher: sizeFetcher,
-            urlRefresher: nil,
-            onEdgeURLResolved: nil,
-            onStatusUpdate: nil,
-            onWriteThroughCompleted: nil,
-            onEarlyMetadata: nil
-        )
+        let chgServer = try StreamProxyServer(semaphore: epochSem, fetcher: sizeFetcher)
+        let resumedChgSession = try await chgServer.obtainOrCreateSession(for: newSizeReg, cacheStore: conflictStore)
         #expect(resumedChgSession.currentCoveredIntervals.isEmpty)
         #expect(resumedChgSession.knownTotalSize == nil)
         try await resumedChgSession.ensureMetadataProbed()
@@ -1134,7 +1125,7 @@ struct MediaCacheSessionConcurrencyTests {
         #expect(resumedChgSession.knownTotalSize == UInt64(newSizedAsset.count))
         try resumedChgSession.recordDirectStreamChunk(Data(repeating: 0x77, count: 32_768), at: 0, expectedEpoch: resumedChgSession.currentStorageEpoch)
         #expect(!resumedChgSession.currentCoveredIntervals.isEmpty)
-        // Now trigger updateRegistration with a third expectedSize -> must wipe intervals & force re-probe!
+        // Now register a third expectedSize -> a new session must start without the old bytes & force re-probe!
         let thirdReg = StreamSourceRegistration(
             accountHash: "acctChg",
             trackId: "track-size-chg",
@@ -1145,11 +1136,13 @@ struct MediaCacheSessionConcurrencyTests {
             cacheLimitBytes: 64 * 1024 * 1024,
             cacheThreads: 4
         )
-        resumedChgSession.updateRegistration(thirdReg)
-        #expect(resumedChgSession.currentCoveredIntervals.isEmpty)
-        #expect(resumedChgSession.knownTotalSize == nil)
-        #expect(resumedChgSession.knownSupportsRange == nil)
-        resumedChgSession.revokeAndCancelAll()
+        let rebuiltChgSession = try await chgServer.obtainOrCreateSession(for: thirdReg, cacheStore: conflictStore)
+        #expect(rebuiltChgSession !== resumedChgSession)
+        #expect(resumedChgSession.isSessionRevoked)
+        #expect(rebuiltChgSession.currentCoveredIntervals.isEmpty)
+        #expect(rebuiltChgSession.knownTotalSize == nil)
+        #expect(rebuiltChgSession.knownSupportsRange == nil)
+        await chgServer.shutdown()
 
         // 4) StreamProxyServer direct 200 OK without Content-Length omits Content-Length, sends Connection: close, and never corrupts framing when actual bytes != expectedSize
         let actualBody = Data((0..<74_500).map { UInt8(($0 * 11 + 3) & 0xFF) })
@@ -1534,30 +1527,13 @@ struct MediaCacheSessionConcurrencyTests {
         )
         _ = try promRaceSess.applyUpstreamMetadata(totalSize: UInt64(promRaceBytes.count), supportsRange: true, validator: nil)
         try promRaceSess.recordDirectStreamChunk(promRaceBytes, at: 0, expectedEpoch: promRaceSess.currentStorageEpoch)
-        promRaceSess.updateRegistration(
-            StreamSourceRegistration(
-                accountHash: "acctPromRace",
-                trackId: "track-prom-race",
-                remoteURL: promRaceReg.remoteURL,
-                cacheDestinationURL: promRaceReg.cacheDestinationURL,
-                expectedSize: UInt64(promRaceBytes.count) + 65_536,
-                fileName: "prom-race.flac",
-                cacheLimitBytes: 32 * 1024 * 1024,
-                cacheThreads: 2
-            )
-        )
-        if !promRaceSess.currentCoveredIntervals.isEmpty {
-            let promRaceDeadline = ContinuousClock.now + .seconds(10)
-            while await promRaceStore.existingCachedFile(trackId: "track-prom-race") == nil && ContinuousClock.now < promRaceDeadline {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            let promCached = try #require(await promRaceStore.existingCachedFile(trackId: "track-prom-race"))
-            #expect(try Data(contentsOf: promCached) == promRaceBytes)
-            #expect(promRaceSess.isCompatible(withExpectedSize: UInt64(promRaceBytes.count) + 65_536) == false)
-        } else {
-            #expect(await promRaceStore.existingCachedFile(trackId: "track-prom-race") == nil)
-        }
+        #expect(promRaceSess.isCompatible(withExpectedSize: UInt64(promRaceBytes.count) + 65_536) == false)
+        let promRaceCommit = promRaceSess.pendingPromotion
         promRaceSess.revokeAndCancelAll()
+        await promRaceCommit?.value
+        if let promCached = await promRaceStore.existingCachedFile(trackId: "track-prom-race") {
+            #expect(try Data(contentsOf: promCached) == promRaceBytes)
+        }
 
         // fetchRawHTTPWireResponse MUST throw on SO_RCVTIMEO (EAGAIN) if peer leaves connection open without EOF
         let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)

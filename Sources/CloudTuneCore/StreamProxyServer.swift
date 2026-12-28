@@ -755,14 +755,10 @@ package actor StreamProxyServer {
     private nonisolated let onWriteThroughCompleted: (@Sendable (String, String, URL) async -> Void)?
     private nonisolated let onEarlyMetadata: (@Sendable (String, String, ParsedAudioMetadata) async -> Void)?
     private nonisolated let connectionRegistry = ConnectionRegistry()
-    private final class InFlightSessionCreation: @unchecked Sendable {
-        var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-    }
-
     private var sourcesByToken: [String: StreamSourceRegistration] = [:]
     private var cacheStoresByAccount: [String: CacheStore] = [:]
     private var sessionsByKey: [String: MediaCacheSession] = [:]
-    private var inFlightSessionCreations: [String: InFlightSessionCreation] = [:]
+    private nonisolated let sessionCreations = SingleFlightCoalescer<String, MediaCacheSession>()
     private var activeDirectStreamCounts: [String: Int] = [:]
 
     package init(
@@ -938,41 +934,10 @@ package actor StreamProxyServer {
         "\(accountHash):\(trackId)"
     }
 
-    private func awaitInFlightSessionCreation(forKey key: String) async {
-        guard let pending = inFlightSessionCreations[key] else { return }
-        let waiterID = UUID()
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                if Task.isCancelled || inFlightSessionCreations[key] !== pending {
-                    cont.resume()
-                    return
-                }
-                pending.waiters[waiterID] = cont
-            }
-        } onCancel: {
-            Task {
-                await self.cancelInFlightSessionCreationWaiter(key: key, waiterID: waiterID)
-            }
-        }
-    }
-
-    private func cancelInFlightSessionCreationWaiter(key: String, waiterID: UUID) {
-        guard let pending = inFlightSessionCreations[key],
-              let removed = pending.waiters.removeValue(forKey: waiterID) else {
-            return
-        }
-        removed.resume()
-    }
-
-    private func finishInFlightSessionCreation(key: String, gate: InFlightSessionCreation) {
-        if inFlightSessionCreations[key] === gate {
-            inFlightSessionCreations.removeValue(forKey: key)
-        }
-        let waiters = Array(gate.waiters.values)
-        gate.waiters.removeAll()
-        for cont in waiters {
-            cont.resume()
-        }
+    private static func isReusable(_ session: MediaCacheSession, for registration: StreamSourceRegistration) -> Bool {
+        !session.isSessionRevoked
+            && session.hasValidBackingOnDisk
+            && session.isCompatible(withExpectedSize: registration.expectedSize)
     }
 
     package func obtainOrCreateSession(
@@ -980,58 +945,68 @@ package actor StreamProxyServer {
         cacheStore: CacheStore
     ) async throws -> MediaCacheSession {
         cacheStoresByAccount[registration.accountHash] = cacheStore
+        return try await obtainSession(for: registration, cacheStore: cacheStore) { server in
+            server.cacheStoresByAccount[registration.accountHash] != nil
+        }
+    }
+
+    /// `isStillWanted` is asked again after every suspension: the account may have logged out or the client may be gone by then.
+    private func obtainSession(
+        for registration: StreamSourceRegistration,
+        cacheStore: CacheStore,
+        isStillWanted: @escaping @Sendable (isolated StreamProxyServer) -> Bool
+    ) async throws -> MediaCacheSession {
         let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
         while true {
             try Task.checkCancellation()
-            guard cacheStoresByAccount[registration.accountHash] != nil else {
-                throw CancellationError()
-            }
+            guard isStillWanted(self) else { throw CancellationError() }
             if let existing = sessionsByKey[key] {
-                if !existing.isSessionRevoked && existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
+                if Self.isReusable(existing, for: registration) {
                     existing.updateRegistration(registration)
                     return existing
                 }
                 sessionsByKey.removeValue(forKey: key)
                 existing.revokeAndCancelAll()
             }
-            if inFlightSessionCreations[key] != nil {
-                await awaitInFlightSessionCreation(forKey: key)
-                continue
-            }
-            let gate = InFlightSessionCreation()
-            inFlightSessionCreations[key] = gate
-            defer { finishInFlightSessionCreation(key: key, gate: gate) }
-            let created = try await MediaCacheSession(
-                registration: registration,
-                cacheStore: cacheStore,
-                semaphore: semaphore,
-                fetcher: fetcher,
-                urlRefresher: urlRefresher,
-                onEdgeURLResolved: onEdgeURLResolved,
-                onStatusUpdate: onAccountStreamStatusUpdate,
-                onWriteThroughCompleted: onWriteThroughCompleted,
-                onEarlyMetadata: onEarlyMetadata
-            )
-            guard !Task.isCancelled, cacheStoresByAccount[registration.accountHash] != nil else {
-                created.revokeAndCancelAll()
-                throw CancellationError()
-            }
-            if let raced = sessionsByKey[key] {
-                if !raced.isSessionRevoked && raced.hasValidBackingOnDisk && raced.isCompatible(withExpectedSize: registration.expectedSize) {
-                    created.revokeAndCancelAll()
-                    raced.updateRegistration(registration)
-                    return raced
+            do {
+                let created = try await sessionCreations.run(key: key) {
+                    try await self.createSession(
+                        forKey: key, registration: registration, cacheStore: cacheStore, isStillWanted: isStillWanted
+                    )
                 }
-                raced.revokeAndCancelAll()
+                if Self.isReusable(created, for: registration) {
+                    created.updateRegistration(registration)
+                    return created
+                }
+            } catch is CancellationError {
+                // Whoever started this creation gave up; the checks above decide whether this caller does as well.
             }
-            sessionsByKey[key] = created
-            return created
         }
     }
 
-    private enum ClientSessionAcquisition {
-        case active(MediaCacheSession)
-        case revoked
+    private func createSession(
+        forKey key: String,
+        registration: StreamSourceRegistration,
+        cacheStore: CacheStore,
+        isStillWanted: @Sendable (isolated StreamProxyServer) -> Bool
+    ) async throws -> MediaCacheSession {
+        let created = try await MediaCacheSession(
+            registration: registration,
+            cacheStore: cacheStore,
+            semaphore: semaphore,
+            fetcher: fetcher,
+            urlRefresher: urlRefresher,
+            onEdgeURLResolved: onEdgeURLResolved,
+            onStatusUpdate: onAccountStreamStatusUpdate,
+            onWriteThroughCompleted: onWriteThroughCompleted,
+            onEarlyMetadata: onEarlyMetadata
+        )
+        guard !Task.isCancelled, isStillWanted(self) else {
+            created.revokeAndCancelAll()
+            throw CancellationError()
+        }
+        sessionsByKey[key] = created
+        return created
     }
 
     private func isClientRegistrationActive(
@@ -1045,59 +1020,6 @@ package actor StreamProxyServer {
             return false
         }
         return true
-    }
-
-    private func obtainOrCreateSessionForClient(
-        conn: ActiveStreamConnection,
-        registration: StreamSourceRegistration,
-        cacheStore: CacheStore
-    ) async throws -> ClientSessionAcquisition {
-        let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
-        while true {
-            guard isClientRegistrationActive(conn: conn, registration: registration) else {
-                return .revoked
-            }
-            if let existing = sessionsByKey[key] {
-                if !existing.isSessionRevoked && existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
-                    existing.updateRegistration(registration)
-                    return .active(existing)
-                }
-                sessionsByKey.removeValue(forKey: key)
-                existing.revokeAndCancelAll()
-            }
-            if inFlightSessionCreations[key] != nil {
-                await awaitInFlightSessionCreation(forKey: key)
-                continue
-            }
-            let gate = InFlightSessionCreation()
-            inFlightSessionCreations[key] = gate
-            defer { finishInFlightSessionCreation(key: key, gate: gate) }
-            let created = try await MediaCacheSession(
-                registration: registration,
-                cacheStore: cacheStore,
-                semaphore: semaphore,
-                fetcher: fetcher,
-                urlRefresher: urlRefresher,
-                onEdgeURLResolved: onEdgeURLResolved,
-                onStatusUpdate: onAccountStreamStatusUpdate,
-                onWriteThroughCompleted: onWriteThroughCompleted,
-                onEarlyMetadata: onEarlyMetadata
-            )
-            guard isClientRegistrationActive(conn: conn, registration: registration) else {
-                created.revokeAndCancelAll()
-                return .revoked
-            }
-            if let raced = sessionsByKey[key] {
-                if !raced.isSessionRevoked && raced.hasValidBackingOnDisk && raced.isCompatible(withExpectedSize: registration.expectedSize) {
-                    created.revokeAndCancelAll()
-                    raced.updateRegistration(registration)
-                    return .active(raced)
-                }
-                raced.revokeAndCancelAll()
-            }
-            sessionsByKey[key] = created
-            return .active(created)
-        }
     }
 
     package func promoteSessionIfPresent(accountHash: String, trackId: String) {
@@ -1169,7 +1091,7 @@ package actor StreamProxyServer {
         }
         let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
         if let existing = sessionsByKey[key] {
-            if !existing.isSessionRevoked && existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
+            if Self.isReusable(existing, for: registration) {
                 existing.updateRegistration(registration)
             } else {
                 sessionsByKey.removeValue(forKey: key)
@@ -1229,26 +1151,17 @@ package actor StreamProxyServer {
     }
 
     package func shutdown() {
-        sourcesByToken.removeAll()
-        cacheStoresByAccount.removeAll()
-        let sessions = Array(sessionsByKey.values)
-        sessionsByKey.removeAll()
-        for sess in sessions {
-            sess.revokeAndCancelAll()
-        }
-        for conn in connectionRegistry.drainAll() {
-            conn.revokeAndShutdownSocket()
-        }
-        let src = listenerLock.withLock { () -> DispatchSourceRead? in
-            let s = currentAcceptSource
-            currentAcceptSource = nil
-            currentListenFD = -1
-            return s
-        }
-        src?.cancel()
+        closeListenerAndConnections()
+        clearSourcesAndSessions()
     }
 
+    /// Callable while the process exits: sockets close before this returns, the rest follows on the actor.
     package nonisolated func shutdownImmediate() {
+        closeListenerAndConnections()
+        Task { await self.clearSourcesAndSessions() }
+    }
+
+    private nonisolated func closeListenerAndConnections() {
         for conn in connectionRegistry.drainAll() {
             conn.revokeAndShutdownSocket()
         }
@@ -1259,10 +1172,9 @@ package actor StreamProxyServer {
             return s
         }
         src?.cancel()
-        Task { await self.clearSourcesOnTermination() }
     }
 
-    private func clearSourcesOnTermination() {
+    private func clearSourcesAndSessions() {
         sourcesByToken.removeAll()
         cacheStoresByAccount.removeAll()
         let sessions = Array(sessionsByKey.values)
@@ -1729,12 +1641,11 @@ package actor StreamProxyServer {
 
         let session: MediaCacheSession
         do {
-            switch try await obtainOrCreateSessionForClient(conn: conn, registration: source, cacheStore: cacheStore) {
-            case let .active(resolved):
-                session = resolved
-            case .revoked:
-                return false
+            session = try await obtainSession(for: source, cacheStore: cacheStore) { [source] server in
+                server.isClientRegistrationActive(conn: conn, registration: source)
             }
+        } catch is CancellationError {
+            return false
         } catch {
             await respondBadGateway(clientFD, reason: "createSession", error: error)
             return false

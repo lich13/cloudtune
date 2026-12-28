@@ -531,10 +531,6 @@ class AlacDecoderAndExoPlaybackTest {
             this[528] = -400
             this[529] = 500
         }
-        val zeroMbBits = BitPacker().apply {
-            writeBits(0, 3); writeBits(0, 4); writeBits(0, 12); writeBits(1, 1); writeBits(0, 2); writeBits(0, 1)
-            writeBits(zeroMbSamples.size, 16).also { /* upper 16 if needed: 0 */ }
-        }
         val zeroMbPacket = BitPacker().apply {
             writeBits(0, 3) // ID_SCE
             writeBits(0, 4)
@@ -552,7 +548,6 @@ class AlacDecoderAndExoPlaybackTest {
             encodeAlacAdaptiveRiceBlock(this, zeroMbSamples, zeroMbSamples.size, bitSize = 16, mb0 = 10, pb = 0, kb = 14)
             writeBits(7, 3)  // ID_END
         }.toByteArray()
-        assertTrue(zeroMbBits.toByteArray().isNotEmpty())
         val expectedZeroMbPcm = packPcmLittleEndian(arrayOf(zeroMbSamples), zeroMbSamples.size, 16)
         val zeroMbCfg = requireNotNull(com.gosu.cloudtune.media.AlacConfig.parse(buildAlacCookie(4096, 16, 1, 48_000)))
         val zeroMbDec = com.gosu.cloudtune.media.AlacDecoder(zeroMbCfg)
@@ -1904,6 +1899,7 @@ class AlacDecoderAndExoPlaybackTest {
         var fallbackConfiguredEncoding = 0
         var firstFallbackBuf: java.nio.ByteBuffer? = null
         var fallbackCalls = 0
+        var fallbackPlayCalls = 0
         var deliveredPcm16: ByteArray? = null
 
         fun makeStubSink(
@@ -1920,7 +1916,9 @@ class AlacDecoderAndExoPlaybackTest {
                     fallbackConfiguredEncoding = config.format.pcmEncoding
                 }
             }
-            override fun play() {}
+            override fun play() {
+                if (!throwOnHandle) fallbackPlayCalls += 1
+            }
             override fun handleDiscontinuity() {}
             override fun handleBuffer(
                 buffer: java.nio.ByteBuffer,
@@ -1984,6 +1982,7 @@ class AlacDecoderAndExoPlaybackTest {
         // 2 samples of 24-bit signed LE: [0x11, 0x22, 0x33], [0xAA, 0xBB, 0xCC] -> top 16 bits: [0x22, 0x33, 0xBB, 0xCC]
         val src = java.nio.ByteBuffer.wrap(byteArrayOf(0x11, 0x22, 0x33, 0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte()))
         val firstAttempt = sink.handleBuffer(src, 0L, 1)
+        assertEquals("Pre-roll while paused must not start the fallback sink", 0, fallbackPlayCalls)
         assertTrue(primaryInitFailedOnce)
         assertEquals(androidx.media3.common.C.ENCODING_PCM_16BIT, fallbackConfiguredEncoding)
         assertFalse("First partial write must return false without consuming source buffer", firstAttempt)
@@ -1996,6 +1995,14 @@ class AlacDecoderAndExoPlaybackTest {
             byteArrayOf(0x22, 0x33, 0xBB.toByte(), 0xCC.toByte()),
             deliveredPcm16
         )
+
+        sink.reset()
+        sink.configure(androidx.media3.exoplayer.audio.AudioSink.AudioSinkConfig.Builder(pcm24Format).build())
+        sink.play()
+        fallbackCalls = 0
+        src.position(0)
+        sink.handleBuffer(src, 0L, 1)
+        assertEquals("Falling back during playback must keep playing", 1, fallbackPlayCalls)
     }
 
 }

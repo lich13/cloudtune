@@ -751,7 +751,7 @@ class MediaCacheSessionConcurrencyTest {
                 assertTrue(s2.hasValidBackingOnDisk)
             }
 
-            // 4) HttpUrlConnectionStreamOpener <= 32 KiB residual drain before close preserves HTTP/1.1 Keep-Alive socket reuse
+            // 4) OkHttpUpstreamStreamOpener <= 32 KiB residual drain before close preserves HTTP/1.1 Keep-Alive socket reuse
             val acceptedSockets = java.util.concurrent.atomic.AtomicInteger(0)
             val kaPayload = ByteArray(48_000) { (it and 0xFF).toByte() }
             java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1")).use { kaServer ->
@@ -2385,7 +2385,7 @@ class MediaCacheSessionConcurrencyTest {
             failPrefetchSess.revokeAndCancelAll()
 
             // 6) Item 8: HTTPS Keep-Alive reuses 1 TLS handshake across 2 Range slices AND aborts reused stalled TLS stream in < 3000ms,
-            //            plus HttpUrlConnectionStreamOpener.close() cleans idlePlainPool
+            //            plus OkHttpUpstreamStreamOpener.close() evicts its idle connection pool
             val p12 = File(tempDir, "r2-ka-tls.p12")
             val keytool = File(System.getProperty("java.home"), "bin/keytool")
             if (keytool.canExecute()) {

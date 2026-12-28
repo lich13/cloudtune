@@ -1557,64 +1557,6 @@ struct MediaCacheSessionConcurrencyTests {
             #expect(await promRaceStore.existingCachedFile(trackId: "track-prom-race") == nil)
         }
         promRaceSess.revokeAndCancelAll()
-
-        // fetchRawHTTPWireResponse MUST throw on SO_RCVTIMEO (EAGAIN) if peer leaves connection open without EOF
-        let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        #expect(listenFD >= 0)
-        defer { if listenFD >= 0 { Darwin.close(listenFD) } }
-        var reuse: Int32 = 1
-        _ = Darwin.setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-        var acceptTimeout = timeval(tv_sec: 5, tv_usec: 0)
-        _ = Darwin.setsockopt(listenFD, SOL_SOCKET, SO_RCVTIMEO, &acceptTimeout, socklen_t(MemoryLayout<timeval>.size))
-        var bindAddr = sockaddr_in()
-        bindAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        bindAddr.sin_family = sa_family_t(AF_INET)
-        bindAddr.sin_port = 0
-        bindAddr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let boundOK = withUnsafePointer(to: &bindAddr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
-            }
-        }
-        #expect(boundOK)
-        #expect(Darwin.listen(listenFD, 1) == 0)
-        var actualAddr = sockaddr_in()
-        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-        _ = withUnsafeMutablePointer(to: &actualAddr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.getsockname(listenFD, $0, &addrLen)
-            }
-        }
-        let hangPort = Int(UInt16(bigEndian: actualAddr.sin_port))
-        let acceptedBox = LockedBox<Int32>(-1)
-        defer {
-            let fd = acceptedBox.withValue { cur -> Int32 in
-                let old = cur
-                cur = -1
-                return old
-            }
-            if fd >= 0 { Darwin.close(fd) }
-        }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let clientFD = Darwin.accept(listenFD, nil, nil)
-            if clientFD >= 0 {
-                acceptedBox.withValue { $0 = clientFD }
-                var noPipe: Int32 = 1
-                _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noPipe, socklen_t(MemoryLayout<Int32>.size))
-                let partial = "HTTP/1.1 200 OK\r\n\r\nhello"
-                _ = partial.withCString { Darwin.send(clientFD, $0, strlen($0), 0) }
-            }
-        }
-        do {
-            _ = try await fetchRawHTTPWireResponse(
-                url: URL(string: "http://127.0.0.1:\(hangPort)/hang")!,
-                receiveTimeoutMs: 120
-            )
-            Issue.record("Expected fetchRawHTTPWireResponse to throw on SO_RCVTIMEO without peer EOF")
-        } catch {
-            #expect(String(describing: error).contains("timed out"))
-        }
-        #expect(acceptedBox.withValue { $0 } >= 0)
     }
 
 
@@ -1660,10 +1602,10 @@ struct MediaCacheSessionConcurrencyTests {
                     let s = #"{"res_code":0,"loginName":"sf@example.invalid","sessionKey":"sk","sessionSecret":"ss","refreshToken":"rt"}"#
                     return CloudHTTPResponse(statusCode: 200, body: Data(s.utf8), finalURL: url)
                 }
-                apiCallCount.withValue { $0 += 1 }
+                let serial = apiCallCount.withValue { $0 += 1; return $0 }
                 await resolveGate.enterAndWaitIfClosed()
                 let exp = Int(Date().timeIntervalSince1970) + 600
-                let body = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/shared.m4a?expired=\#(exp)"}"#
+                let body = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/shared.m4a?expired=\#(exp)&n=\#(serial)"}"#
                 return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
             }
             func importCookies(_ cookies: [HTTPCookie]) async {}
@@ -1690,6 +1632,25 @@ struct MediaCacheSessionConcurrencyTests {
         let exportedURL = try await exportWaiter.value
         #expect(exportedURL.absoluteString.hasPrefix("https://media.example.invalid/shared.m4a"))
         #expect(apiCallCount.withValue { $0 } == 1)
+
+        // Playback and export workers hitting 403 on the same link together must cost one refresh request
+        let refreshedURLs = try await withThrowingTaskGroup(of: URL.self, returning: [URL].self) { group in
+            for _ in 0..<6 {
+                group.addTask { try await sfClient.refreshDownloadURL(fileId: "shared-track", failedURL: exportedURL) }
+            }
+            return try await group.reduce(into: []) { $0.append($1) }
+        }
+        #expect(refreshedURLs.count == 6)
+        #expect(Set(refreshedURLs).count == 1)
+        #expect(refreshedURLs.first != exportedURL)
+        #expect(apiCallCount.withValue { $0 } == 2)
+
+        // Refreshing one link over and over must not push other valid links out of the cache
+        for _ in 0..<520 {
+            _ = try await sfClient.refreshDownloadURL(fileId: "flaky-track")
+        }
+        #expect(try await sfClient.resolveDownloadURL(fileId: "shared-track") == refreshedURLs.first)
+        #expect(apiCallCount.withValue { $0 } == 522)
 
         // 3) StreamProxyServer.revokeSource immediately revokes active-reader MediaCacheSession when no other token references it
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-v141-core-\(UUID().uuidString)", isDirectory: true)

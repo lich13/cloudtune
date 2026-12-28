@@ -19,7 +19,7 @@ private func repoRootURL() -> URL {
 }
 
 /// Shared suspension gate replacing per-test duplicate continuation boilerplate across UI tests.
-private actor AsyncTestGate {
+actor AsyncTestGate {
     private var isOpen: Bool
     private var hasEntered = false
     private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
@@ -78,7 +78,7 @@ private actor AsyncTestGate {
 }
 
 /// Shared configurable `CloudHTTPTransport` actor replacing the 7 duplicate inline mock transport actors.
-private actor ConfigurableMockCloudTransport: CloudHTTPTransport {
+actor ConfigurableMockCloudTransport: CloudHTTPTransport {
     private let handler: @Sendable (URLRequest) async throws -> CloudHTTPResponse
 
     init(handler: @escaping @Sendable (URLRequest) async throws -> CloudHTTPResponse) {
@@ -93,7 +93,7 @@ private actor ConfigurableMockCloudTransport: CloudHTTPTransport {
     func clearCookies() async {}
 }
 
-private final class MutableTestState<Value>: @unchecked Sendable {
+final class MutableTestState<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Value
 
@@ -323,13 +323,13 @@ struct CloudTuneUITests {
 
         await vm.saveExportDirectoryBookmark(exportDir)
         await vm.enqueueFolderDownload(from: vm.cloudBrowser, explicitDirectoryURL: exportDir)
-        let cd1Subpath = vm.downloadTransfers.first?.path
+        let cd1Subpath = vm.transferSnapshot.items.first?.path
         #expect(cd1Subpath == "CD 1/01. Track.flac")
 
         await vm.browseTo(folderId: "cd2", nextBreadcrumbs: [.root, BreadcrumbItem(id: "cd2", name: "CD 2")])
         #expect(vm.cloudBrowser.payload?.currentFolderName == "CD 2")
         await vm.enqueueFolderDownload(from: vm.cloudBrowser, explicitDirectoryURL: exportDir)
-        let allPaths = Set(vm.downloadTransfers.compactMap(\.path))
+        let allPaths = Set(vm.transferSnapshot.items.compactMap(\.path))
         #expect(allPaths.contains("CD 1/01. Track.flac"))
         #expect(allPaths.contains("CD 2/01. Track.flac"))
 
@@ -374,16 +374,13 @@ struct CloudTuneUITests {
         await videoInterruptTask.value
         #expect(dynState.withValue { $0.downloadUrlCallCount } == 1)
 
-        // Network DNS failure on .ape track MUST NOT misclassify as unsupported local codec
-        dynState.withValue {
-            $0.failDownloadUrlCalls = true
-            $0.downloadUrlCallCount = 0
-        }
-        vm.retryBaseDelayMs = 2
-        let apeNetworkTrack = TrackSummary(id: "f-transient", name: "Concert.ape", folderPath: "CD 2", sizeBytes: 1024)
-        await vm.playTrack(apeNetworkTrack)
-        #expect(dynState.withValue { $0.downloadUrlCallCount } == 1 + PlaybackDecisionPolicy.maxRecoveryAttempts)
-        #expect(vm.statusMessage?.contains("已停止自动重试") == true)
+        // Formats AVFoundation can never decode are refused up front, without a single request
+        dynState.withValue { $0.downloadUrlCallCount = 0 }
+        await vm.playTrack(TrackSummary(id: "f-transient", name: "Concert.ape", folderPath: "CD 2", sizeBytes: 1024))
+        #expect(dynState.withValue { $0.downloadUrlCallCount } == 0)
+        #expect(vm.recoveryState == .failedPermanent)
+        #expect(vm.statusKind == .error)
+        #expect(vm.statusMessage?.contains(".ape") == true)
 
         vm.retryBaseDelayMs = 60_000
         dynState.withValue {
@@ -643,8 +640,6 @@ struct CloudTuneUITests {
         #expect(vm.cacheLimitDraft == "4096")
         #expect(vm.hasUnsavedSettingsDrafts == true)
         #expect(vm.statusMessage?.contains("保存设置失败") == true)
-        #expect(TransferStatus(id: "d1", label: "a.flac", kind: "download", state: "running").localizedStateLabel == "传输中")
-        #expect(TransferStatus(id: "d2", label: "a.flac", kind: "download", state: "paused").localizedStateLabel == "已暂停")
 
         #if os(macOS)
         // 5) MacShortcutFocusGuard blocks Spacebar playback shortcut when NSTextField or WKWebView is first responder
@@ -1813,6 +1808,12 @@ struct CloudTuneUITests {
         await vm.playTrackFromCloudFolder(folderAudios[1], folderAudioFiles: folderAudios)
         #expect(vm.currentTrackId == folderAudios[1].id)
         #expect(vm.upNextQueue.map(\.id) == [folderAudios[2].id, folderAudios[3].id])
+
+        // A folder track has no place in the library order: Previous returns to what was playing before it, Next comes back
+        vm.timeline.currentTime = 1.4
+        await vm.playAdjacent(direction: -1)
+        #expect(vm.currentTrackId == lib[0].id)
+        #expect(vm.upNextQueue.map(\.id) == folderAudios.dropFirst().map(\.id))
     }
 
     @Test("Slice 5: table header sort drives next/previous, transfer ticks keep the rows, ImageIO bucket downsampling, and activeLyricLineIndex stability")

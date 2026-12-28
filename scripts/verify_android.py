@@ -20,6 +20,18 @@ EM_AARCH64 = 183
 PT_LOAD = 1
 PAGE_ALIGNMENT_16K = 0x4000
 
+# Whole-file match, so any extra domain, nested override or debug-overrides needs a deliberate change here.
+LOOPBACK_ONLY_NSC = [
+    "E: network-security-config",
+    "E: base-config",
+    "A: cleartextTrafficPermitted=false",
+    "E: domain-config",
+    "A: cleartextTrafficPermitted=true",
+    "E: domain",
+    "A: includeSubdomains=false",
+    "T: '127.0.0.1'",
+]
+
 
 def run_tool(*args: str | Path) -> str:
     return subprocess.check_output([str(a) for a in args], text=True, stderr=subprocess.STDOUT)
@@ -81,262 +93,19 @@ def verify_merged_manifest_xmltree(xmltree_text: str) -> str:
     return res_id
 
 
-def _parse_xmltree_bool(raw_value: str) -> bool | None:
-    val = raw_value.strip().lower()
-    if val == "true" or val.endswith("0xffffffff") or val.endswith("0x1"):
-        return True
-    if val == "false" or val.endswith("0x0"):
-        return False
-    return None
-
-
-def resolve_network_security_config_paths(
-    apk_path: Path,
-    manifest_res_id: str | None,
-    resources_text: str | None = None,
-) -> list[str]:
-    if not manifest_res_id:
-        raise ValueError("merged AndroidManifest.xml missing resolvable android:networkSecurityConfig resource id")
-    if not resources_text:
-        raise ValueError("missing aapt2 resources dump required to resolve android:networkSecurityConfig")
-    with zipfile.ZipFile(apk_path) as package:
-        names = set(package.namelist())
-
-    lines = resources_text.splitlines()
-    blocks_by_id: dict[str, list[str]] = {}
-    package_by_id: dict[str, str] = {}
-    id_by_qualified_name: dict[str, str] = {}
-    ids_by_short_name: dict[str, list[str]] = {}
-    current_id: str | None = None
-    current_package: str | None = None
-    package_header_re = re.compile(r"^package\s+name=([^\s]+)", re.IGNORECASE)
-    resource_header_re = re.compile(r"^resource\s+(0x[0-9a-fA-F]+)(?:\s+([^\s]+))?")
-
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        lowered = stripped.lower()
-        pkg_match = package_header_re.match(stripped)
-        if pkg_match:
-            current_package = pkg_match.group(1).lower()
-            current_id = None
-            continue
-        if lowered.startswith(("type ", "package ", "binary apk")):
-            current_id = None
-            continue
-        header_match = resource_header_re.match(stripped)
-        if header_match:
-            current_id = header_match.group(1).lower()
-            blocks_by_id.setdefault(current_id, [])
-            if current_package:
-                package_by_id[current_id] = current_package
-            sym_name = header_match.group(2)
-            if sym_name:
-                sym_lower = sym_name.lower()
-                if ":" in sym_lower:
-                    pkg_part, short_part = sym_lower.split(":", 1)
-                    id_by_qualified_name[sym_lower] = current_id
-                    if current_id not in package_by_id:
-                        package_by_id[current_id] = pkg_part
-                    ids_by_short_name.setdefault(short_part, [])
-                    if current_id not in ids_by_short_name[short_part]:
-                        ids_by_short_name[short_part].append(current_id)
-                else:
-                    if current_package:
-                        id_by_qualified_name[f"{current_package}:{sym_lower}"] = current_id
-                    ids_by_short_name.setdefault(sym_lower, [])
-                    if current_id not in ids_by_short_name[sym_lower]:
-                        ids_by_short_name[sym_lower].append(current_id)
-            continue
-        if current_id is not None:
-            blocks_by_id[current_id].append(stripped)
-
-    resolved: list[str] = []
-    visiting: set[str] = set()
-    visited: set[str] = set()
-
-    def resolve_symbolic_target(sym_target: str, owner_id: str) -> str | None:
-        if ":" in sym_target:
-            return id_by_qualified_name.get(sym_target)
-        owner_pkg = package_by_id.get(owner_id)
-        if owner_pkg:
-            scoped = id_by_qualified_name.get(f"{owner_pkg}:{sym_target}")
-            if scoped:
-                return scoped
-        candidates = ids_by_short_name.get(sym_target, [])
-        if len(candidates) == 1:
-            return candidates[0]
-        return None
-
-    def resolve_id(res_id: str) -> None:
-        normalized = res_id.lower()
-        if normalized in visiting:
-            raise ValueError(
-                f"cyclic android:networkSecurityConfig resource alias involving {normalized}"
-            )
-        if normalized in visited:
-            return
-        entries = blocks_by_id.get(normalized)
-        if entries is None:
-            raise ValueError(
-                f"failed to resolve android:networkSecurityConfig resource {normalized} in APK resource table"
-            )
-        visiting.add(normalized)
-        for entry in entries:
-            file_match = re.search(r"\(file\)\s+([^\s]+)", entry)
-            if file_match:
-                candidate = file_match.group(1)
-                if candidate not in names:
-                    raise ValueError(
-                        f"android:networkSecurityConfig resource {normalized} points to missing APK entry {candidate}"
-                    )
-                if candidate not in resolved:
-                    resolved.append(candidate)
-                continue
-            hex_alias_match = re.search(r"@(0x[0-9a-fA-F]+)\b", entry)
-            if hex_alias_match:
-                resolve_id(hex_alias_match.group(1))
-                continue
-            sym_alias_match = re.search(r"@((?:[a-zA-Z0-9_.-]+:)?[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.$]+)", entry)
-            if sym_alias_match:
-                sym_target = sym_alias_match.group(1).lower()
-                target_id = resolve_symbolic_target(sym_target, normalized)
-                if not target_id:
-                    raise ValueError(
-                        f"failed to resolve android:networkSecurityConfig alias @{sym_target} from {normalized}"
-                    )
-                resolve_id(target_id)
-                continue
-            raise ValueError(
-                f"unsupported android:networkSecurityConfig resource entry for {normalized}: {entry!r}"
-            )
-        visiting.remove(normalized)
-        visited.add(normalized)
-
-    resolve_id(manifest_res_id)
-    if not resolved:
-        raise ValueError(
-            f"failed to resolve android:networkSecurityConfig resource {manifest_res_id} in APK resource table"
-        )
-    return resolved
-
-
-def resolve_network_security_config_path(
-    apk_path: Path,
-    manifest_res_id: str | None,
-    resources_text: str | None = None,
-) -> str:
-    return resolve_network_security_config_paths(apk_path, manifest_res_id, resources_text)[0]
+def resolve_network_security_config_paths(res_id: str, resources_text: str) -> list[str]:
+    """Return the packaged file behind every configuration variant; aliases and unknown entries fail."""
+    block = re.search(rf"^( *)resource {res_id} .*\n((?:\1 +.*\n?)*)", resources_text, re.MULTILINE)
+    variants = [re.search(r"\(file\) (\S+)", line) for line in block.group(2).splitlines()] if block else []
+    if not variants or not all(variants):
+        raise ValueError(f"failed to resolve android:networkSecurityConfig {res_id} to packaged files")
+    return [variant.group(1) for variant in variants]
 
 
 def verify_network_security_config_xmltree(nsc_xmltree: str) -> None:
-    """Verify packaged network_security_config.xml denies cleartext globally and only exempts 127.0.0.1."""
-    stack: list[tuple[int, str, dict[str, str]]] = []
-    saw_root = False
-    base_config_count = 0
-    base_config_cleartext: bool | None = None
-    cleartext_domains: list[tuple[str, bool | None]] = []
-    domain_config_cleartext_stack: list[bool] = []
-    current_domain_include_subdomains: bool | None = None
-    in_domain_element = False
-    saw_domain_text_in_current = False
-
-    def current_domain_allows_cleartext() -> bool:
-        return bool(domain_config_cleartext_stack and domain_config_cleartext_stack[-1])
-
-    def close_element(tag: str) -> None:
-        nonlocal in_domain_element, current_domain_include_subdomains, saw_domain_text_in_current
-        if tag == "domain" and in_domain_element:
-            if current_domain_allows_cleartext() and not saw_domain_text_in_current:
-                raise ValueError("network_security_config cleartext <domain> element is empty")
-            in_domain_element = False
-            current_domain_include_subdomains = None
-            saw_domain_text_in_current = False
-        elif tag == "domain-config" and domain_config_cleartext_stack:
-            domain_config_cleartext_stack.pop()
-
-    for raw_line in nsc_xmltree.splitlines():
-        if not raw_line.strip():
-            continue
-        indent = len(raw_line) - len(raw_line.lstrip(" "))
-        stripped = raw_line.strip()
-
-        if stripped.startswith("E:"):
-            while stack and stack[-1][0] >= indent:
-                _, closed_tag, _ = stack.pop()
-                close_element(closed_tag)
-            tag_match = re.match(r"E:\s*([^\s(]+)", stripped)
-            if not tag_match:
-                continue
-            tag = tag_match.group(1).split(":")[-1]
-            stack.append((indent, tag, {}))
-            if tag == "network-security-config":
-                saw_root = True
-            elif tag == "base-config":
-                base_config_count += 1
-                if base_config_count > 1:
-                    raise ValueError("network_security_config must not contain multiple <base-config> elements")
-            elif tag == "debug-overrides":
-                raise ValueError("network_security_config must not contain <debug-overrides>")
-            elif tag == "domain-config":
-                inherited = domain_config_cleartext_stack[-1] if domain_config_cleartext_stack else False
-                domain_config_cleartext_stack.append(inherited)
-            elif tag == "domain":
-                in_domain_element = True
-                current_domain_include_subdomains = None
-                saw_domain_text_in_current = False
-        elif stripped.startswith("A:") and stack:
-            attr_match = re.match(r"A:\s*([^=(]+)(?:\([^)]*\))?=(.+)$", stripped)
-            if not attr_match:
-                continue
-            attr_name = attr_match.group(1).strip().split(":")[-1]
-            attr_val = attr_match.group(2).strip()
-            cur_tag = stack[-1][1]
-            stack[-1][2][attr_name] = attr_val
-            if cur_tag == "base-config" and attr_name == "cleartextTrafficPermitted":
-                parsed_bool = _parse_xmltree_bool(attr_val)
-                if parsed_bool is None:
-                    raise ValueError(f"unparseable base-config cleartextTrafficPermitted={attr_val!r}")
-                if parsed_bool:
-                    raise ValueError("network_security_config must explicitly set <base-config cleartextTrafficPermitted=\"false\">")
-                base_config_cleartext = parsed_bool
-            elif cur_tag == "domain-config" and attr_name == "cleartextTrafficPermitted":
-                parsed_bool = _parse_xmltree_bool(attr_val)
-                if parsed_bool is None:
-                    raise ValueError(f"unparseable domain-config cleartextTrafficPermitted={attr_val!r}")
-                if domain_config_cleartext_stack:
-                    domain_config_cleartext_stack[-1] = parsed_bool
-            elif cur_tag == "domain" and attr_name == "includeSubdomains":
-                parsed_bool = _parse_xmltree_bool(attr_val)
-                if parsed_bool is None:
-                    raise ValueError(f"unparseable domain includeSubdomains={attr_val!r}")
-                current_domain_include_subdomains = parsed_bool
-        elif stripped.startswith("T:") and in_domain_element:
-            text_match = re.match(r"T:\s*'([^']*)'", stripped)
-            if not text_match:
-                text_match = re.match(r'T:\s*"([^"]*)"', stripped)
-            if text_match:
-                domain_text = text_match.group(1).strip()
-                saw_domain_text_in_current = True
-                if current_domain_allows_cleartext():
-                    cleartext_domains.append((domain_text, current_domain_include_subdomains))
-
-    while stack:
-        _, closed_tag, _ = stack.pop()
-        close_element(closed_tag)
-
-    if not saw_root:
-        raise ValueError("network_security_config XML missing <network-security-config> root")
-    if base_config_cleartext is not False:
-        raise ValueError("network_security_config must explicitly set <base-config cleartextTrafficPermitted=\"false\">")
-    if not cleartext_domains:
-        raise ValueError("network_security_config must explicitly allow loopback 127.0.0.1 only")
-    for domain_host, include_subdomains in cleartext_domains:
-        if domain_host != "127.0.0.1":
-            raise ValueError(f"network_security_config must only allow cleartext for 127.0.0.1, found {domain_host!r}")
-        if include_subdomains is True:
-            raise ValueError("network_security_config 127.0.0.1 exemption must set includeSubdomains=\"false\"")
+    nodes = [re.sub(r" \(line=\d+\)$", "", line.strip()) for line in nsc_xmltree.splitlines()]
+    if nodes != LOOPBACK_ONLY_NSC:
+        raise ValueError(f"network_security_config must allow cleartext for 127.0.0.1 only, got {nodes}")
 
 
 def verify_apk_archive_and_manifest(
@@ -344,7 +113,6 @@ def verify_apk_archive_and_manifest(
     badging_text: str,
     xmltree_text: str | None = None,
     *,
-    nsc_xmltree_text: str | None = None,
     check_dex_privacy: bool = True,
 ) -> int:
     if not re.search(r"^(?:minSdkVersion|sdkVersion):'31'$", badging_text, re.MULTILINE):
@@ -353,8 +121,6 @@ def verify_apk_archive_and_manifest(
         raise ValueError("expected targetSdkVersion:'36' in APK manifest")
     if xmltree_text is not None:
         verify_merged_manifest_xmltree(xmltree_text)
-    if nsc_xmltree_text is not None:
-        verify_network_security_config_xmltree(nsc_xmltree_text)
 
     native_code_lines = re.findall(r"^(?:alt-)?native-code:\s*(.+)$", badging_text, re.MULTILINE)
     declared_abis = [abi for line in native_code_lines for abi in re.findall(r"'([^']+)'", line)]
@@ -416,15 +182,13 @@ def verify(
     xmltree = runner(build_tools / "aapt2", "dump", "xmltree", apk, "--file", "AndroidManifest.xml")
     nsc_res_id = verify_merged_manifest_xmltree(xmltree)
     resources_text = runner(build_tools / "aapt2", "dump", "resources", apk)
-    nsc_paths = resolve_network_security_config_paths(apk, nsc_res_id, resources_text)
-    for nsc_path in nsc_paths:
+    for nsc_path in resolve_network_security_config_paths(nsc_res_id, resources_text):
         nsc_xmltree = runner(build_tools / "aapt2", "dump", "xmltree", apk, "--file", nsc_path)
         verify_network_security_config_xmltree(nsc_xmltree)
     so_count = verify_apk_archive_and_manifest(
         apk,
         manifest,
         xmltree,
-        nsc_xmltree_text=None,
         check_dex_privacy=not allow_debug,
     )
     mode = f"{so_count} arm64-v8a native libraries (16 KB ELF)" if so_count else "pure DEX (0 native libraries)"

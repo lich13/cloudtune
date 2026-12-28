@@ -8,6 +8,7 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
 
 /**
  * Observes Android default network connectivity & active network handle switches (Wi-Fi <-> 5G).
@@ -180,6 +181,17 @@ class CloudTuneNetworkMonitor(
 
     fun removeListener(id: UUID) {
         listeners.removeAll { it.first == id }
+    }
+
+    /** Returns at once while online; otherwise suspends until the network is back. */
+    suspend fun awaitOnline() {
+        val online = CompletableDeferred<Unit>()
+        val id = addListener { snap, _ -> if (snap.isOnline) online.complete(Unit) }
+        try {
+            if (!isOnline) online.await()
+        } finally {
+            removeListener(id)
+        }
     }
 
     /** Deterministic hook for unit testing offline -> online recovery and Wi-Fi <-> Cellular handoff. */

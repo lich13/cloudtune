@@ -249,73 +249,20 @@ object AppUpdateChecker {
 
                     try {
                         call.execute().use { response ->
-                            val status = response.code
-                            if (status != 200) {
-                                val reason = "HTTP_$status"
-                                CloudTuneDiagLog.record(
-                                    level = CloudTuneDiagLog.Level.WARN,
-                                    stage = "update",
-                                    urlForHost = apiUrl,
-                                    httpStatus = status,
-                                    reasonCode = reason
-                                )
-                                val msg = when (status) {
-                                    403, 429 -> "GitHub 请求受限 (HTTP $status)，请稍后再试或直接打开 Releases 页面"
-                                    404 -> "暂未发布公开版本，可打开 Releases 页面查看"
-                                    else -> "检查更新失败 (HTTP $status)"
+                            val bodyText = if (response.code == 200) response.body?.string().orEmpty() else ""
+                            val state = evaluateResponse(cleanCurrent, response.code, bodyText)
+                            CloudTuneDiagLog.record(
+                                level = if (state is UpdateCheckState.Failed) CloudTuneDiagLog.Level.WARN else CloudTuneDiagLog.Level.INFO,
+                                stage = "update",
+                                urlForHost = apiUrl,
+                                httpStatus = response.code,
+                                reasonCode = when (state) {
+                                    is UpdateCheckState.Failed -> state.reasonCode
+                                    is UpdateCheckState.UpdateAvailable -> "UPDATE_AVAILABLE"
+                                    else -> "UP_TO_DATE"
                                 }
-                                return@withContext UpdateCheckState.Failed(
-                                    reasonCode = reason,
-                                    userMessage = msg,
-                                    releasePageUrl = RELEASES_FALLBACK_URL
-                                )
-                            }
-                            val bodyText = response.body?.string().orEmpty()
-                            val parsed = parseLatestReleaseJson(bodyText)
-                            if (parsed == null) {
-                                CloudTuneDiagLog.record(
-                                    level = CloudTuneDiagLog.Level.WARN,
-                                    stage = "update",
-                                    urlForHost = apiUrl,
-                                    httpStatus = status,
-                                    reasonCode = "INVALID_RELEASE_JSON"
-                                )
-                                return@withContext UpdateCheckState.Failed(
-                                    reasonCode = "INVALID_RELEASE_JSON",
-                                    userMessage = "无法解析版本信息，请打开 Releases 页面查看",
-                                    releasePageUrl = RELEASES_FALLBACK_URL
-                                )
-                            }
-                            if (isNewerVersion(parsed.normalizedVersion, cleanCurrent)) {
-                                CloudTuneDiagLog.record(
-                                    level = CloudTuneDiagLog.Level.INFO,
-                                    stage = "update",
-                                    urlForHost = apiUrl,
-                                    httpStatus = 200,
-                                    reasonCode = "UPDATE_AVAILABLE"
-                                )
-                                UpdateCheckState.UpdateAvailable(
-                                    currentVersion = cleanCurrent,
-                                    latestVersion = parsed.normalizedVersion,
-                                    releasePageUrl = parsed.releasePageUrl,
-                                    downloadUrl = parsed.apkDownloadUrl ?: parsed.releasePageUrl,
-                                    apkAssetName = parsed.apkAssetName,
-                                    apkSizeBytes = parsed.apkSizeBytes
-                                )
-                            } else {
-                                CloudTuneDiagLog.record(
-                                    level = CloudTuneDiagLog.Level.INFO,
-                                    stage = "update",
-                                    urlForHost = apiUrl,
-                                    httpStatus = 200,
-                                    reasonCode = "UP_TO_DATE"
-                                )
-                                UpdateCheckState.UpToDate(
-                                    currentVersion = cleanCurrent,
-                                    latestVersion = parsed.normalizedVersion,
-                                    releasePageUrl = parsed.releasePageUrl
-                                )
-                            }
+                            )
+                            state
                         }
                     } finally {
                         activeCall.compareAndSet(call, null)
@@ -331,13 +278,46 @@ object AppUpdateChecker {
                 level = CloudTuneDiagLog.Level.WARN,
                 stage = "update",
                 urlForHost = apiUrl,
-                reasonCode = reason
+                reasonCode = reason,
+                err = t
             )
             UpdateCheckState.Failed(
                 reasonCode = reason,
-                userMessage = "检查更新失败 [$reason]，可打开 Releases 页面查看",
-                releasePageUrl = RELEASES_FALLBACK_URL
+                userMessage = "检查更新失败 [$reason]，可打开 Releases 页面查看"
             )
         }
+    }
+
+    private fun evaluateResponse(currentVersion: String, status: Int, bodyText: String): UpdateCheckState {
+        if (status != 200) {
+            return UpdateCheckState.Failed(
+                reasonCode = "HTTP_$status",
+                userMessage = when (status) {
+                    403, 429 -> "GitHub 请求受限 (HTTP $status)，请稍后再试或直接打开 Releases 页面"
+                    404 -> "暂未发布公开版本，可打开 Releases 页面查看"
+                    else -> "检查更新失败 (HTTP $status)"
+                }
+            )
+        }
+        val parsed = parseLatestReleaseJson(bodyText)
+            ?: return UpdateCheckState.Failed(
+                reasonCode = "INVALID_RELEASE_JSON",
+                userMessage = "无法解析版本信息，请打开 Releases 页面查看"
+            )
+        if (!isNewerVersion(parsed.normalizedVersion, currentVersion)) {
+            return UpdateCheckState.UpToDate(
+                currentVersion = currentVersion,
+                latestVersion = parsed.normalizedVersion,
+                releasePageUrl = parsed.releasePageUrl
+            )
+        }
+        return UpdateCheckState.UpdateAvailable(
+            currentVersion = currentVersion,
+            latestVersion = parsed.normalizedVersion,
+            releasePageUrl = parsed.releasePageUrl,
+            downloadUrl = parsed.apkDownloadUrl ?: parsed.releasePageUrl,
+            apkAssetName = parsed.apkAssetName,
+            apkSizeBytes = parsed.apkSizeBytes
+        )
     }
 }

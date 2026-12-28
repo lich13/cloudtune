@@ -14,7 +14,6 @@ from verify_android import (
     PT_LOAD,
     verify as verify_android_apk,
     verify_apk_archive_and_manifest,
-    verify_network_security_config_xmltree,
 )
 from verify_icons import (
     PNG_SIGNATURE,
@@ -148,35 +147,14 @@ class VerifierSuiteTests(unittest.TestCase):
 
     def test_verify_android_checks_16k_elf_manifest_security_and_abi(self):
         good_xmltree = "E: application\n  A: android:networkSecurityConfig(0x01010527)=@0x7f0e0001\n"
-        good_nsc_xmltree = (
-            "E: network-security-config (line=2)\n"
-            "  E: base-config (line=3)\n"
-            "    A: cleartextTrafficPermitted=false\n"
-            "  E: domain-config (line=4)\n"
-            "    A: cleartextTrafficPermitted=true\n"
-            "    E: domain (line=5)\n"
-            "      A: includeSubdomains=false\n"
-            "      T: '127.0.0.1'\n"
-        )
         badging = "sdkVersion:'31'\ntargetSdkVersion:'36'\nnative-code: 'arm64-v8a'\n"
 
         apk_ok = self._build_zip(".apk", {
             "classes.dex": b"dex\n039\x00clean-bytecode",
             "lib/arm64-v8a/libandroidx.graphics.path.so": make_elf64_so(0x4000),
             "res/mipmap-hdpi-v4/ic_launcher.png": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 72, 72) + b"\x08\x06\x00\x00\x00",
-            "res/xml/network_security_config.xml": b"binary-xml-placeholder",
         })
-        self.assertEqual(verify_apk_archive_and_manifest(apk_ok, badging, good_xmltree, nsc_xmltree_text=good_nsc_xmltree), 1)
-
-        # Reject non-127.0.0.1 cleartext domains, cleartext base-config, includeSubdomains=true, or debug-overrides
-        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
-            verify_network_security_config_xmltree(good_nsc_xmltree.replace("127.0.0.1", "cloud.189.cn"))
-        with self.assertRaisesRegex(ValueError, "base-config"):
-            verify_network_security_config_xmltree(good_nsc_xmltree.replace("cleartextTrafficPermitted=false", "cleartextTrafficPermitted=true"))
-        with self.assertRaisesRegex(ValueError, "includeSubdomains"):
-            verify_network_security_config_xmltree(good_nsc_xmltree.replace("includeSubdomains=false", "includeSubdomains=true"))
-        with self.assertRaisesRegex(ValueError, "debug-overrides"):
-            verify_network_security_config_xmltree(good_nsc_xmltree + "  E: debug-overrides (line=8)\n")
+        self.assertEqual(verify_apk_archive_and_manifest(apk_ok, badging, good_xmltree), 1)
 
         apk_bad_hdpi = self._build_zip(".apk", {
             "classes.dex": b"dex\n039\x00clean-bytecode",
@@ -204,254 +182,81 @@ class VerifierSuiteTests(unittest.TestCase):
             "classes.dex": b"dex\n039\x00/home/fixture-secret/workspace/MainActivity.kt\x00",
             "lib/arm64-v8a/libandroidx.graphics.path.so": make_elf64_so(0x4000),
             "res/mipmap-hdpi-v4/ic_launcher.png": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 72, 72) + b"\x08\x06\x00\x00\x00",
-            "res/xml/network_security_config.xml": b"binary-xml-placeholder",
         })
         with self.assertRaisesRegex(ValueError, "home path"):
             verify_apk_archive_and_manifest(apk_debug_dex_path, badging, good_xmltree)
+        self.assertEqual(verify_apk_archive_and_manifest(apk_debug_dex_path, badging, good_xmltree, check_dex_privacy=False), 1)
 
-        # Verify resource table resolution for both unobfuscated and obfuscated paths,
-        # plus rejection of decoy res/xml/network_security_config.xml when manifest points elsewhere.
-        apk_obfuscated_nsc = self._build_zip(".apk", {
-            "classes.dex": b"dex\n039\x00clean-bytecode",
-            "lib/arm64-v8a/libandroidx.graphics.path.so": make_elf64_so(0x4000),
-            "res/8G.xml": b"binary-xml-placeholder",
-        })
-        apk_decoy_nsc = self._build_zip(".apk", {
-            "classes.dex": b"dex\n039\x00clean-bytecode",
-            "lib/arm64-v8a/libandroidx.graphics.path.so": make_elf64_so(0x4000),
-            "res/xml/network_security_config.xml": b"benign-decoy-placeholder",
-            "res/xml/real_evil_nsc.xml": b"evil-nsc-placeholder",
-        })
-        evil_manifest_xmltree = "E: application\n  A: android:networkSecurityConfig(0x01010527)=@0x7f0e0002\n"
-        unresolvable_manifest_xmltree = "E: application\n  A: android:networkSecurityConfig(0x01010527)=@0x7f0e9999\n"
-        evil_nsc_xmltree = good_nsc_xmltree.replace("127.0.0.1", "cloud.189.cn")
+    def test_verify_android_allows_cleartext_only_for_loopback(self):
+        # Shapes match aapt2 37.0.0 on the release APK, where resource shrinking renames the packaged file.
+        manifest = "      E: application (line=24)\n        A: http://schemas.android.com/apk/res/android:networkSecurityConfig(0x01010527)=@0x7f0c0002\n"
+        resources = (
+            "Binary APK\n"
+            "Package name=com.gosu.cloudtune id=7f\n"
+            "  type xml id=0c entryCount=3\n"
+            "    resource 0x7f0c0001 xml/file_paths\n"
+            "      () (file) res/8K.xml type=XML\n"
+            "    resource 0x7f0c0002 xml/network_security_config\n"
+            "      () (file) res/8G.xml type=XML\n"
+        )
+        loopback_only = (
+            "E: network-security-config (line=2)\n"
+            "    E: base-config (line=3)\n"
+            "      A: cleartextTrafficPermitted=false\n"
+            "    E: domain-config (line=4)\n"
+            "      A: cleartextTrafficPermitted=true\n"
+            "        E: domain (line=5)\n"
+            "          A: includeSubdomains=false\n"
+            "            T: '127.0.0.1'\n"
+        )
+        apk = self._build_zip(".apk", {"classes.dex": b"dex\n039\x00clean-bytecode"})
 
-        resources_by_apk = {
-            apk_ok: "  resource 0x7f0e0001 xml/network_security_config\n    () (file) res/xml/network_security_config.xml type=XML\n",
-            apk_debug_dex_path: "  resource 0x7f0e0001 xml/network_security_config\n    () (file) res/xml/network_security_config.xml type=XML\n",
-            apk_obfuscated_nsc: "  resource 0x7f0e0001 xml/network_security_config\n    () (file) res/8G.xml type=XML\n",
-            apk_decoy_nsc: (
-                "  resource 0x7f0e0001 xml/network_security_config\n"
-                "    () (file) res/xml/network_security_config.xml type=XML\n"
-                "  resource 0x7f0e0002 xml/real_evil_nsc\n"
-                "    () (file) res/xml/real_evil_nsc.xml type=XML\n"
-            ),
-        }
+        def verify_with(manifest=manifest, resources=resources, allow_debug=False, **files: str) -> list[str]:
+            tools: list[str] = []
 
-        invoked_tools: list[str] = []
-        manifest_override: dict[Path, str] = {}
-
-        def fake_runner(tool: Path, *args: object) -> str:
-            invoked_tools.append(Path(tool).name)
-            if Path(tool).name == "aapt2" and args and args[0] == "dump":
-                target_apk = Path(str(args[2]))
+            def fake_runner(tool: Path, *args: object) -> str:
+                tools.append(tool.name)
+                if tool.name != "aapt2":
+                    return ""
                 if args[1] == "badging":
-                    return badging
+                    return "sdkVersion:'31'\ntargetSdkVersion:'36'\n"
                 if args[1] == "resources":
-                    return resources_by_apk[target_apk]
-                if args[1] == "xmltree":
-                    if "--file" in args:
-                        file_arg = str(args[args.index("--file") + 1])
-                        if file_arg == "AndroidManifest.xml":
-                            return manifest_override.get(target_apk, good_xmltree)
-                        if file_arg in ("res/xml/network_security_config.xml", "res/8G.xml"):
-                            return good_nsc_xmltree
-                        if file_arg == "res/xml/real_evil_nsc.xml":
-                            return evil_nsc_xmltree
-            return ""
+                    return resources
+                name = str(args[-1])
+                return manifest if name == "AndroidManifest.xml" else {"res/8G.xml": loopback_only, **files}[name]
 
-        verify_android_apk(apk_ok, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=False)
-        self.assertEqual(invoked_tools, ["apksigner", "zipalign", "aapt2", "aapt2", "aapt2", "aapt2"])
+            verify_android_apk(apk, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=allow_debug)
+            return tools
 
-        invoked_tools.clear()
-        verify_android_apk(apk_obfuscated_nsc, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=False)
-        self.assertEqual(invoked_tools, ["apksigner", "zipalign", "aapt2", "aapt2", "aapt2", "aapt2"])
+        self.assertEqual(verify_with(), ["apksigner", "zipalign", "aapt2", "aapt2", "aapt2", "aapt2"])
+        self.assertEqual(verify_with(allow_debug=True), ["aapt2", "aapt2", "aapt2", "aapt2"])
 
-        invoked_tools.clear()
-        verify_android_apk(apk_debug_dex_path, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=True)
-        self.assertEqual(invoked_tools, ["aapt2", "aapt2", "aapt2", "aapt2"])
+        for bad_config in (
+            loopback_only.replace("127.0.0.1", "cloud.189.cn"),
+            loopback_only.replace("Permitted=false", "Permitted=true"),
+            loopback_only.replace("includeSubdomains=false", "includeSubdomains=true"),
+            loopback_only + "        E: domain (line=6)\n          A: includeSubdomains=false\n            T: 'evil.example.invalid'\n",
+            loopback_only + "    E: debug-overrides (line=8)\n",
+            "",
+        ):
+            with self.subTest(bad_config), self.assertRaisesRegex(ValueError, "127.0.0.1 only"):
+                verify_with(**{"res/8G.xml": bad_config})
 
-        # Decoy res/xml/network_security_config.xml must NOT bypass manifest @0x7f0e0002 -> res/xml/real_evil_nsc.xml
-        manifest_override[apk_decoy_nsc] = evil_manifest_xmltree
-        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
-            verify_android_apk(apk_decoy_nsc, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=False)
-
-        # Unresolvable manifest resource ID must fail even when decoy res/xml/network_security_config.xml exists
-        manifest_override[apk_decoy_nsc] = unresolvable_manifest_xmltree
-        with self.assertRaisesRegex(ValueError, "failed to resolve"):
-            verify_android_apk(apk_decoy_nsc, sdk_root=Path("/tmp/fake-sdk"), runner=fake_runner, allow_debug=False)
-
-        # Multi-config resource table: benign default () plus permissive (v24) must be caught
-        apk_multiconfig = self._build_zip(".apk", {
-            "classes.dex": b"dex\n039\x00clean-bytecode",
-            "lib/arm64-v8a/libandroidx.graphics.path.so": make_elf64_so(0x4000),
-            "res/xml/network_security_config.xml": b"benign",
-            "res/xml-v24/network_security_config.xml": b"evil",
-        })
-        resources_by_apk[apk_multiconfig] = (
-            "  resource 0x7f0e0001 xml/network_security_config\n"
-            "    () (file) res/xml/network_security_config.xml type=XML\n"
-            "    (v24) (file) res/xml-v24/network_security_config.xml type=XML\n"
-        )
-        manifest_override[apk_multiconfig] = good_xmltree
-
-        # Resource aliases (hex @0x... and symbolic @xml/...), extensionless obfuscated paths, cycles, and unsupported entries
-        apk_alias_and_extless = self._build_zip(".apk", {
-            "classes.dex": b"dex\n039\x00clean-bytecode",
-            "lib/arm64-v8a/libandroidx.graphics.path.so": make_elf64_so(0x4000),
-            "res/xml/network_security_config.xml": b"benign",
-            "res/xml/real_evil_nsc.xml": b"evil",
-            "res/8G": b"extensionless-good",
-        })
-
-        def extended_runner(tool: Path, *args: object) -> str:
-            if Path(tool).name == "aapt2" and len(args) >= 3 and args[0] == "dump" and args[1] == "xmltree" and "--file" in args:
-                file_arg = str(args[args.index("--file") + 1])
-                if file_arg == "res/xml-v24/network_security_config.xml":
-                    return evil_nsc_xmltree
-                if file_arg == "res/8G":
-                    return good_nsc_xmltree
-            return fake_runner(tool, *args)
-
-        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
-            verify_android_apk(apk_multiconfig, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
-
-        # Hex alias under (v28) pointing to permissive XML must NOT be silently ignored
-        resources_by_apk[apk_alias_and_extless] = (
-            "  resource 0x7f0e0001 xml/network_security_config\n"
-            "    () (file) res/xml/network_security_config.xml type=XML\n"
-            "    (v28) @0x7f0e0002\n"
-            "  resource 0x7f0e0002 xml/real_evil_nsc\n"
-            "    () (file) res/xml/real_evil_nsc.xml type=XML\n"
-        )
-        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
-            verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
-
-        # Symbolic alias @xml/real_evil_nsc must be resolved and caught
-        resources_by_apk[apk_alias_and_extless] = (
-            "  resource 0x7f0e0001 xml/network_security_config\n"
-            "    () @xml/real_evil_nsc\n"
-            "  resource 0x7f0e0002 com.gosu.cloudtune:xml/real_evil_nsc\n"
-            "    () (file) res/xml/real_evil_nsc.xml type=XML\n"
-        )
-        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
-            verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
-
-        # Cyclic resource alias must fail closed
-        resources_by_apk[apk_alias_and_extless] = (
-            "  resource 0x7f0e0001 xml/a\n"
-            "    () @0x7f0e0002\n"
-            "  resource 0x7f0e0002 xml/b\n"
-            "    () @0x7f0e0001\n"
-        )
-        with self.assertRaisesRegex(ValueError, "cyclic"):
-            verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
-
-        # Unsupported non-file entry under matched resource must fail closed
-        resources_by_apk[apk_alias_and_extless] = (
-            "  resource 0x7f0e0001 xml/network_security_config\n"
-            "    () (file) res/xml/network_security_config.xml type=XML\n"
-            "    (v28) (null)\n"
-        )
-        with self.assertRaisesRegex(ValueError, "unsupported"):
-            verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
-
-        # Extensionless obfuscated resource path res/8G resolves and validates
-        resources_by_apk[apk_alias_and_extless] = (
-            "  resource 0x7f0e0001 xml/network_security_config\n"
-            "    () (file) res/8G type=XML\n"
-        )
-        verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
-
-        # Real aapt2 Package header + package-qualified alias @com.gosu.cloudtune:xml/real_evil_nsc
-        resources_by_apk[apk_alias_and_extless] = (
-            "Binary APK\n"
-            "Package name=android id=01\n"
-            "  type xml id=0e entryCount=1\n"
-            "    resource 0x010e0002 xml/real_evil_nsc\n"
-            "      () (file) res/8G type=XML\n"
-            "Package name=com.gosu.cloudtune id=7f\n"
-            "  type xml id=0e entryCount=2\n"
-            "    resource 0x7f0e0001 xml/network_security_config\n"
-            "      () @com.gosu.cloudtune:xml/real_evil_nsc\n"
-            "    resource 0x7f0e0002 xml/real_evil_nsc\n"
-            "      () (file) res/xml/real_evil_nsc.xml type=XML\n"
-        )
-        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
-            verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
-
-        # Unqualified @xml/real_evil_nsc inside com.gosu.cloudtune must resolve to its own package, not android's benign resource
-        resources_by_apk[apk_alias_and_extless] = (
-            "Binary APK\n"
-            "Package name=android id=01\n"
-            "  type xml id=0e entryCount=1\n"
-            "    resource 0x010e0002 xml/real_evil_nsc\n"
-            "      () (file) res/8G type=XML\n"
-            "Package name=com.gosu.cloudtune id=7f\n"
-            "  type xml id=0e entryCount=2\n"
-            "    resource 0x7f0e0001 xml/network_security_config\n"
-            "      () @xml/real_evil_nsc\n"
-            "    resource 0x7f0e0002 xml/real_evil_nsc\n"
-            "      () (file) res/xml/real_evil_nsc.xml type=XML\n"
-        )
-        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
-            verify_android_apk(apk_alias_and_extless, sdk_root=Path("/tmp/fake-sdk"), runner=extended_runner, allow_debug=False)
-
-        # Nested <domain-config cleartextTrafficPermitted="false"> must not clear outer cleartext=true scope
-        nested_trailing_evil_xmltree = (
-            "E: network-security-config (line=2)\n"
-            "  E: base-config (line=3)\n"
-            "    A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0x0\n"
-            "  E: domain-config (line=4)\n"
-            "    A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0xffffffff\n"
-            "    E: domain (line=5)\n"
-            "      A: includeSubdomains(0x010104ed)=(type 0x12)0x0\n"
-            "      T: '127.0.0.1'\n"
-            "    E: domain-config (line=6)\n"
-            "      A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0x0\n"
-            "      E: domain (line=7)\n"
-            "        A: includeSubdomains(0x010104ed)=(type 0x12)0x0\n"
-            "        T: 'safe.example.invalid'\n"
-            "    E: domain (line=9)\n"
-            "      A: includeSubdomains(0x010104ed)=(type 0x12)0x0\n"
-            "      T: 'evil.example.invalid'\n"
-        )
-        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
-            verify_network_security_config_xmltree(nested_trailing_evil_xmltree)
-
-        # Nested <domain-config> omitting cleartextTrafficPermitted inherits parent's true
-        nested_inherited_evil_xmltree = (
-            "E: network-security-config (line=2)\n"
-            "  E: base-config (line=3)\n"
-            "    A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0x0\n"
-            "  E: domain-config (line=4)\n"
-            "    A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0xffffffff\n"
-            "    E: domain (line=5)\n"
-            "      A: includeSubdomains(0x010104ed)=(type 0x12)0x0\n"
-            "      T: '127.0.0.1'\n"
-            "    E: domain-config (line=6)\n"
-            "      E: domain (line=7)\n"
-            "        A: includeSubdomains(0x010104ed)=(type 0x12)0x0\n"
-            "        T: 'inherited.example.invalid'\n"
-        )
-        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
-            verify_network_security_config_xmltree(nested_inherited_evil_xmltree)
-
-        # Duplicate <base-config> must fail closed even if a later <base-config> sets false
-        duplicate_base_xmltree = (
-            "E: network-security-config (line=2)\n"
-            "  E: base-config (line=3)\n"
-            "    A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0xffffffff\n"
-            "  E: base-config (line=4)\n"
-            "    A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0x0\n"
-            "  E: domain-config (line=5)\n"
-            "    A: cleartextTrafficPermitted(0x010104ec)=(type 0x12)0xffffffff\n"
-            "    E: domain (line=6)\n"
-            "      A: includeSubdomains(0x010104ed)=(type 0x12)0x0\n"
-            "      T: '127.0.0.1'\n"
-        )
-        with self.assertRaisesRegex(ValueError, "base-config"):
-            verify_network_security_config_xmltree(duplicate_base_xmltree)
+        # Every configuration variant is checked, not just the default one.
+        with self.assertRaisesRegex(ValueError, "127.0.0.1 only"):
+            verify_with(
+                resources=resources + "      (v28) (file) res/Zz.xml type=XML\n",
+                **{"res/Zz.xml": loopback_only.replace("127.0.0.1", "cloud.189.cn")},
+            )
+        for unresolved in (
+            resources.replace("0x7f0c0002", "0x7f0c0003"),
+            resources.replace("(file) res/8G.xml type=XML", "@0x7f0c0001"),
+            resources + "      (v28) @0x7f0c0001\n",
+        ):
+            with self.subTest(unresolved), self.assertRaisesRegex(ValueError, "failed to resolve"):
+                verify_with(resources=unresolved)
+        with self.assertRaisesRegex(ValueError, "missing android:networkSecurityConfig"):
+            verify_with(manifest="      E: application (line=24)\n")
 
     def _write_temp_file(self, suffix: str, content: bytes) -> Path:
         tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)

@@ -6,9 +6,15 @@ import java.time.Instant
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -325,6 +331,67 @@ class AuthAndRecoveryTest {
     }
 
     @Test
+    fun verifyRenewalSurvivesCancelledOwnerAndReloginIsNotReportedAsExpired() = runBlocking {
+        fun staleSessionTransport(onRenew: suspend () -> Unit) = ScriptedHttpTransport { url, _, headers, _, _ ->
+            val body = when {
+                url.contains("redirectURL=") ->
+                    """{"res_code":0,"loginName":"own@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk_stale","sessionSecret":"ss"}"""
+                url.contains("accessToken=at") -> {
+                    onRenew()
+                    """{"res_code":0,"loginName":"own@example.invalid","sessionKey":"sk_renewed","sessionSecret":"ss"}"""
+                }
+                headers["SessionKey"] == "sk_stale" -> "InvalidSessionKey"
+                else -> """{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/ok.flac"}"""
+            }
+            CloudHttpResponse(200, emptyMap(), body.toByteArray())
+        }
+
+        // 1) The caller that started the renewal is cancelled (track switch): the other waiter still succeeds, one renewal only.
+        val renewalEntered = CompletableDeferred<Unit>()
+        val releaseRenewal = CompletableDeferred<Unit>()
+        val transport = staleSessionTransport {
+            renewalEntered.complete(Unit)
+            releaseRenewal.await()
+        }
+        val client = Cloud189Client(transport)
+        client.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=own")
+        val owner = launch(Dispatchers.Default) { client.listRemoteFolder(null) }
+        renewalEntered.await()
+        val waiter = async(Dispatchers.Default) { client.resolveDownloadUrl("track-waiter") }
+        while (transport.countContaining("getFileDownloadUrl.action") == 0) delay(5L)
+        owner.cancelAndJoin()
+        releaseRenewal.complete(Unit)
+        assertEquals("https://media.example.invalid/ok.flac", withTimeout(5_000L) { waiter.await() })
+        assertEquals(1, transport.countContaining("accessToken=at"))
+
+        // 2) Signing in again mid-renewal aborts the stale request; its caller gets a retryable error, not a re-login prompt.
+        val staleEntered = CompletableDeferred<Unit>()
+        val staleAborted = CompletableDeferred<Unit>()
+        val reloginClient = Cloud189Client(
+            staleSessionTransport {
+                staleEntered.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    staleAborted.complete(Unit)
+                }
+            }
+        )
+        reloginClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=first")
+        val staleCall = async(Dispatchers.Default) {
+            runCatching { reloginClient.listRemoteFolder(null) }.exceptionOrNull()
+        }
+        staleEntered.await()
+        reloginClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=second")
+        val staleErr = withTimeout(5_000L) {
+            staleAborted.await()
+            staleCall.await()
+        }
+        assertTrue("Expected SESSION_CHANGED, got $staleErr", (staleErr as? CloudTuneException)?.reasonCode == "SESSION_CHANGED")
+        assertFalse((staleErr as CloudTuneException).isSessionExpired)
+    }
+
+    @Test
     fun verifyMultiPageSidecarsMetadataMergeAccountStoreAndSkipPreviousThreshold() = runBlocking {
         val pageTransport = ScriptedHttpTransport { url, _, _, _, _ ->
             when {
@@ -352,6 +419,8 @@ class AuthAndRecoveryTest {
                         .put(JSONObject().put("id", "img-solo").put("name", "solo.png").put("size", 800))
                         .put(JSONObject().put("id", "img-folder").put("name", "folder.png").put("size", 900))
                         .put(JSONObject().put("id", "img-cover").put("name", "Cover.JPG").put("size", 950))
+                        // Shifted across the page boundary by a concurrent cloud change
+                        .put(JSONObject().put("id", "aud-3").put("name", "Solo.flac").put("size", 7000))
                     val root = JSONObject()
                         .put("res_code", 0)
                         .put("fileListAO", JSONObject().put("count", 1005).put("folderList", JSONArray()).put("fileList", fileArr))
@@ -363,6 +432,8 @@ class AuthAndRecoveryTest {
         client.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=1")
         val browse = client.listRemoteFolder("album-dir", "Chopin", "我的云盘/Classical/Chopin")
         val byId = browse.audioFiles.associateBy { it.id }
+        assertEquals("Entries repeated across pages must be listed once", listOf("aud-1", "aud-2", "aud-3"), browse.audioFiles.map { it.id }.sorted())
+        assertEquals(3, client.scanMusicLibrary("album-dir", "Chopin").size)
 
         val t1 = byId.getValue("aud-1")
         assertEquals("lrc-1", t1.lyricsFileId)
@@ -425,9 +496,9 @@ class AuthAndRecoveryTest {
         assertNull(merged[1].artist)
 
         val benignListBody = """{"res_code":0,"fileListAO":{"count":1,"fileList":[{"id":1,"name":"InvalidSessionKey.txt","size":12}]}}"""
-        assertFalse(Cloud189Protocol.isInvalidSessionKeyResponse(200, benignListBody))
+        assertFalse(Cloud189Protocol.isInvalidSessionKeyResponse(benignListBody))
         val realInvalidSessionBody = """{"errorCode":"InvalidSessionKey","errorMsg":"Invalid Session Key"}"""
-        assertTrue(Cloud189Protocol.isInvalidSessionKeyResponse(400, realInvalidSessionBody))
+        assertTrue(Cloud189Protocol.isInvalidSessionKeyResponse(realInvalidSessionBody))
 
         val tempRoot = Files.createTempDirectory("cloudtune-lib-v13").toFile()
         try {
@@ -435,6 +506,8 @@ class AuthAndRecoveryTest {
             store.saveLibrary("alice@example.invalid", merged)
             val loaded = store.loadLibrary("alice@example.invalid")
             assertEquals(merged, loaded)
+            store.saveLibrary("alice@example.invalid", merged + merged[0].copy(folderPath = "Duplicate"))
+            assertEquals("Duplicate ids already on disk keep only the first entry", merged, store.loadLibrary("alice@example.invalid"))
         } finally {
             tempRoot.deleteRecursively()
         }
@@ -501,7 +574,7 @@ class AuthAndRecoveryTest {
         assertTrue(resolvedForExport.startsWith("https://media.example.invalid/shared.m4a"))
         assertEquals("Coalesced request must execute once", 1, apiCalls.get())
 
-        // 2) When the ONLY waiter cancels, HttpUrlConnectionTransport immediately aborts the blocked socket (< 3000ms, never 20s timeout)
+        // 2) When the ONLY waiter cancels, OkHttpCloudTransport immediately aborts the blocked socket (< 3000ms, never 20s timeout)
         val hangServer = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
         val accepted = java.util.concurrent.CountDownLatch(1)
         val socketClosedByClientOrServer = java.util.concurrent.CountDownLatch(1)

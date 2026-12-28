@@ -36,7 +36,6 @@ object Cloud189Constants {
     const val PC_CLIENT = "TELEPC"
     const val VERSION = "6.2"
     const val CHANNEL_ID = "web_cloud.189.cn"
-    const val USER_AGENT = "CloudTune/1.0.0"
     const val DESKTOP_BROWSER_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
     const val REFERER = "https://cloud.189.cn/"
     const val AUTH_ORIGIN = "https://open.e.189.cn"
@@ -237,10 +236,10 @@ object Cloud189Protocol {
             return ParsedSessionPayload(active, persisted)
         }
 
-        extractApiErrorMessage(cleaned)?.let { throw CloudTuneException(it) }
-        val json = runCatching { JSONObject(cleaned) }.getOrElse {
+        val json = parseJsonBody(cleaned).getOrElse {
             throw CloudTuneException("会话接口返回非预期响应，HTTP $statusCode")
         }
+        extractApiErrorMessage(json)?.let { throw CloudTuneException(it) }
         val accessToken = optNonBlank(json, "accessToken") ?: fallbackAccessToken
         val refreshToken = optNonBlank(json, "refreshToken") ?: fallbackRefreshToken
         val loginName = optNonBlank(json, "loginName")
@@ -311,18 +310,7 @@ object Cloud189Protocol {
     }
 
     fun deriveFallbackAccountKey(
-        refreshToken: String? = null,
-        accessToken: String? = null,
-        sessionKey: String
-    ): String = deriveFallbackAccountKey(
-        userId = null,
-        refreshToken = refreshToken,
-        accessToken = accessToken,
-        sessionKey = sessionKey
-    )
-
-    fun deriveFallbackAccountKey(
-        userId: String?,
+        userId: String? = null,
         refreshToken: String? = null,
         accessToken: String? = null,
         sessionKey: String
@@ -366,8 +354,14 @@ object Cloud189Protocol {
         return AccountIdentity(storageKey = derived, displayName = Cloud189Constants.DEFAULT_ACCOUNT_DISPLAY_NAME)
     }
 
-    fun extractApiErrorMessage(body: String): String? {
-        val json = runCatching { JSONObject(normalizeBody(body)) }.getOrNull() ?: return null
+    /** Listing pages reach 1000 entries, so callers parse once and pass the object to every response check. */
+    internal fun parseJsonBody(body: String): Result<JSONObject> =
+        runCatching { JSONObject(normalizeBody(body)) }
+
+    fun extractApiErrorMessage(body: String): String? =
+        parseJsonBody(body).getOrNull()?.let(::extractApiErrorMessage)
+
+    fun extractApiErrorMessage(json: JSONObject): String? {
         if (json.has("res_code") && !json.isNull("res_code")) {
             val raw = json.get("res_code").toString().trim()
             if (raw.isNotEmpty() && raw != "0") {
@@ -412,9 +406,6 @@ object Cloud189Protocol {
         }
         return null
     }
-
-    fun parseRetryAfterSeconds(headerValue: String?, now: java.util.Date): Double? =
-        parseRetryAfterSeconds(headerValue, now.toInstant())
 
     fun parseRetryAfterSeconds(headerValue: String?, now: Instant = Instant.now()): Double? {
         val raw = headerValue?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -462,71 +453,22 @@ object Cloud189Protocol {
         return true
     }
 
+    private val INVALID_SESSION_FIELDS =
+        listOf("errorCode", "code", "res_message", "errorMsg", "msg", "message", "error")
+
     private const val MIN_VALID_EXPIRATION_EPOCH_SECONDS: Long = 946_684_800L
 
+    /** Upgrades non-loopback links (including protocol-relative ones) to https; unparseable input is returned as is. */
     fun normalizeMediaStreamUrl(rawUrl: String): String {
         val cleaned = rawUrl.trim().replace("&amp;", "&")
-        if (cleaned.isEmpty()) return cleaned
-        if (cleaned.startsWith("//")) {
-            val rest = cleaned.substring(2)
-            val pathIdx = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
-            val authority = if (pathIdx >= 0) rest.substring(0, pathIdx) else rest
-            val suffix = if (pathIdx >= 0) rest.substring(pathIdx) else ""
-            val hostPort = authority.substringAfterLast('@')
-            val hostOnly = if (hostPort.startsWith("[")) {
-                hostPort.substringBefore(']', "").trimStart('[')
-            } else {
-                hostPort.substringBefore(':')
-            }
-            if (hostOnly.isEmpty()) return cleaned
-            if (isLoopbackHost(hostOnly)) {
-                return "http://$authority$suffix"
-            }
-            val normalizedAuthority = if (
-                (!hostPort.startsWith("[") && hostPort.endsWith(":80")) ||
-                hostPort.endsWith("]:80")
-            ) {
-                authority.removeSuffix(":80")
-            } else {
-                authority
-            }
-            return "https://$normalizedAuthority$suffix"
-        }
-        val httpUrl = cleaned.toHttpUrlOrNull()
-        if (httpUrl != null) {
-            if (httpUrl.scheme == "http" && !isLoopbackHost(httpUrl.host)) {
-                val builder = httpUrl.newBuilder().scheme("https")
-                if (httpUrl.port == 80) {
-                    builder.port(443)
-                }
-                return builder.build().toString()
-            }
-            return cleaned
-        }
-        if (cleaned.regionMatches(0, "http://", 0, 7, ignoreCase = true)) {
-            val rest = cleaned.substring(7)
-            val pathIdx = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
-            val authority = if (pathIdx >= 0) rest.substring(0, pathIdx) else rest
-            val suffix = if (pathIdx >= 0) rest.substring(pathIdx) else ""
-            val hostPort = authority.substringAfterLast('@')
-            val hostOnly = if (hostPort.startsWith("[")) {
-                hostPort.substringBefore(']', "").trimStart('[')
-            } else {
-                hostPort.substringBefore(':')
-            }
-            if (!isLoopbackHost(hostOnly)) {
-                val normalizedAuthority = if (
-                    (!hostPort.startsWith("[") && hostPort.endsWith(":80")) ||
-                    hostPort.endsWith("]:80")
-                ) {
-                    authority.removeSuffix(":80")
-                } else {
-                    authority
-                }
-                return "https://$normalizedAuthority$suffix"
-            }
-        }
-        return cleaned
+        // OkHttp would read the first path segment of "///path" as the host.
+        val isProtocolRelative = cleaned.startsWith("//") && !cleaned.startsWith("///")
+        val absolute = if (isProtocolRelative) "http:$cleaned" else cleaned
+        val httpUrl = absolute.toHttpUrlOrNull() ?: return cleaned
+        if (httpUrl.isHttps || isLoopbackHost(httpUrl.host)) return absolute
+        val builder = httpUrl.newBuilder().scheme("https")
+        if (httpUrl.port == 80) builder.port(443)
+        return builder.build().toString()
     }
 
     fun parseLinkExpirationEpochMillis(
@@ -608,36 +550,20 @@ object Cloud189Protocol {
         return runCatching { fmt.parse(trimmed)?.time }.getOrNull()
     }
 
-    fun isInvalidSessionKeyResponse(statusCode: Int, body: String): Boolean {
-        @Suppress("UNUSED_PARAMETER")
-        val unused = statusCode
-        val cleaned = normalizeBody(body)
-        if (cleaned.isEmpty()) return false
-        if (cleaned.startsWith("{")) {
-            val json = runCatching { JSONObject(cleaned) }.getOrNull()
-            if (json != null) {
-                if (json.optJSONObject("fileListAO") != null || json.has("fileDownloadUrl")) {
-                    return false
-                }
-                val errorFields = listOf(
-                    optNonBlank(json, "errorCode"),
-                    optNonBlank(json, "code"),
-                    optNonBlank(json, "res_message"),
-                    optNonBlank(json, "errorMsg"),
-                    optNonBlank(json, "msg"),
-                    optNonBlank(json, "message"),
-                    optNonBlank(json, "error")
-                )
-                return errorFields.any { field ->
-                    field != null && (
-                        field.contains("InvalidSessionKey", ignoreCase = true) ||
-                            field.contains("userSessionBO is null", ignoreCase = true)
-                        )
-                }
-            }
+    fun isInvalidSessionKeyResponse(
+        body: String,
+        json: JSONObject? = parseJsonBody(body).getOrNull()
+    ): Boolean {
+        fun mentionsInvalidKey(text: String): Boolean =
+            text.contains("InvalidSessionKey", ignoreCase = true) ||
+                text.contains("userSessionBO is null", ignoreCase = true)
+
+        if (json == null) return mentionsInvalidKey(body)
+        // A payload may legitimately contain a file named "InvalidSessionKey".
+        if (json.optJSONObject("fileListAO") != null || json.has("fileDownloadUrl")) return false
+        return INVALID_SESSION_FIELDS.any { field ->
+            optNonBlank(json, field)?.let(::mentionsInvalidKey) == true
         }
-        return cleaned.contains("InvalidSessionKey", ignoreCase = true) ||
-            cleaned.contains("userSessionBO is null", ignoreCase = true)
     }
 
     fun isInvalidOpenTokenError(bodyOrMessage: String): Boolean {

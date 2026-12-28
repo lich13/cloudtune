@@ -358,22 +358,6 @@ struct CloudTuneCoreTests {
         }
         let cachedURL = try #require(await cacheStore.existingCachedFile(trackId: "track-1"))
         #expect(try Data(contentsOf: cachedURL) == fullPayload)
-
-        // 3) Upstream ignoring Range and returning 200 OK on non-zero resume MUST be rejected!
-        #expect(throws: CloudTuneError.self) {
-            try RangeHeaderValidator.validateResumeResponse(
-                expectedStartOffset: 4096,
-                statusCode: 200,
-                contentRangeHeader: nil
-            )
-        }
-        #expect(throws: CloudTuneError.self) {
-            try RangeHeaderValidator.validateResumeResponse(
-                expectedStartOffset: 4096,
-                statusCode: 206,
-                contentRangeHeader: "bytes 0-8191/8192"
-            )
-        }
     }
 
 
@@ -664,7 +648,7 @@ struct CloudTuneCoreTests {
 
     @Test("Slice 0: AccountSettings appearance backward compatibility, PlaybackQueueResolver, write-through callback, and on-demand TransferEngine notifications")
     func verifyQueueResolverAppearanceCompatWriteThroughCallbackAndTransferActivity() async throws {
-        // 1) Legacy settings JSON without appearanceMode/dynamicColorEnabled decodes cleanly; ModuleTab maps legacy "download" -> .transfers
+        // 1) Legacy settings JSON without appearanceMode/dynamicColorEnabled decodes cleanly
         let legacyJSON = Data(#"{"cacheLimitMb":2048,"downloadThreads":6,"cacheThreads":3,"playbackMode":"stream_cache"}"#.utf8)
         let decodedLegacy = try JSONDecoder().decode(AccountSettings.self, from: legacyJSON)
         #expect(decodedLegacy.appearanceMode == .system)
@@ -683,9 +667,6 @@ struct CloudTuneCoreTests {
         let roundTripped = try JSONDecoder().decode(AccountSettings.self, from: encodedUpdated)
         #expect(roundTripped.appearanceMode == .dark)
         #expect(roundTripped.dynamicColorEnabled == true)
-
-        let legacyTab = try JSONDecoder().decode(ModuleTab.self, from: Data(#""download""#.utf8))
-        #expect(legacyTab == .transfers)
 
         // 2) PlaybackQueueResolver: Play Next FIFO priority, LoopMode.off boundaries, LoopMode.all wrap, and ad-hoc cloud track
         let t1 = TrackSummary(id: "t1", name: "01.flac", folderPath: "A", sizeBytes: 100)

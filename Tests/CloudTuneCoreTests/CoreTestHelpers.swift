@@ -265,21 +265,16 @@ func drainSocketRemaining(fd: Int32, prefix: Data) async throws -> Data {
     }
     }
 
-func fetchRawHTTPWireResponse(url: URL, receiveTimeoutMs: Int = 10_000) async throws -> Data {
+func fetchRawHTTPWireResponse(url: URL) async throws -> Data {
     try await withCheckedThrowingContinuation { continuation in
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
                 guard fd >= 0 else { throw CloudTuneError.storageError("socket failed") }
                 defer { Darwin.close(fd) }
-                let clampedMs = max(1, receiveTimeoutMs)
-                var rcvTimeout = timeval(
-                    tv_sec: clampedMs / 1000,
-                    tv_usec: __darwin_suseconds_t((clampedMs % 1000) * 1000)
-                )
-                var sndTimeout = timeval(tv_sec: 10, tv_usec: 0)
-                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
-                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
+                var ioTimeout = timeval(tv_sec: 10, tv_usec: 0)
+                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &ioTimeout, socklen_t(MemoryLayout<timeval>.size))
+                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &ioTimeout, socklen_t(MemoryLayout<timeval>.size))
                 var noSigPipe: Int32 = 1
                 _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
                 var addr = sockaddr_in()

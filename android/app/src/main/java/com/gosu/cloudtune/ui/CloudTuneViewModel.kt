@@ -90,6 +90,7 @@ import com.gosu.cloudtune.core.TransferSnapshotPayload
 import com.gosu.cloudtune.core.TransferStatus
 import com.gosu.cloudtune.core.openWithCancelAbort
 import com.gosu.cloudtune.core.useWithCancelAbort
+import com.gosu.cloudtune.data.AccountPaths
 import com.gosu.cloudtune.data.AccountStore
 import com.gosu.cloudtune.data.CredentialStore
 import com.gosu.cloudtune.data.EncryptedCredentialStore
@@ -354,6 +355,7 @@ class CloudTuneAppRuntime(
     var shuffleOrderIds by mutableStateOf<List<String>>(emptyList())
         internal set
     var isShowingNowPlayingSheet by mutableStateOf(false)
+    // Unused here; can go once the player screens stop writing it.
     var isUserScrubbing by mutableStateOf(false)
 
     // Lifecycle-safe Video player state
@@ -560,6 +562,9 @@ class CloudTuneAppRuntime(
     private var lastPersistedResumeTrackId: String? = null
     private var lastPersistedResumePositionMs: Long = -1L
     private var resumedAccountBucketHash: String? = null
+
+    /** Library read for a cold resumption, kept by account hash until the sign-in that follows takes it over. */
+    @Volatile private var resumedLibrary: Pair<String, List<TrackSummary>>? = null
     internal var resumePersistIntervalMs: Long = 10_000L
     internal var resumeClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
     internal var stablePlaybackConfirmWindowMs: Long = 2_000L
@@ -982,10 +987,6 @@ class CloudTuneAppRuntime(
         !(currentTrack == null && upNextQueue.isEmpty() && tracks.isEmpty())
     }
 
-    val downloadTransfers: List<TransferStatus> by derivedStateOf {
-        transferSnapshot.items.filter { it.kind == "download" }
-    }
-
     val hasUncommittedCacheDraft: Boolean by derivedStateOf {
         cacheLimitDraft.trim() != committedSettings.cacheLimitMb.toString()
     }
@@ -1170,7 +1171,9 @@ class CloudTuneAppRuntime(
             val cachedFile = cache?.existingCachedFile(savedTrackId) ?: return@reader null
             val track = library[savedTrackId]?.takeIf { activeHash == savedHash }
                 ?: runCatching {
-                    accountStore.loadLibraryForBucketHash(savedHash).firstOrNull { it.id == savedTrackId }
+                    accountStore.loadLibraryForBucketHash(savedHash)
+                        .also { resumedLibrary = savedHash to it }
+                        .firstOrNull { it.id == savedTrackId }
                 }.getOrNull()
                 ?: trackFromCachedFile(savedTrackId, cachedFile)
             ResumptionPoint(
@@ -1298,26 +1301,15 @@ class CloudTuneAppRuntime(
     }
 
     private fun applyDraftSync(scopeTarget: DraftSyncScope) {
-        when (scopeTarget) {
-            DraftSyncScope.NONE -> return
-            DraftSyncScope.CACHE_LIMIT_ONLY -> {
-                cacheLimitDraft = committedSettings.cacheLimitMb.toString()
-            }
-            DraftSyncScope.THREADS_ONLY -> {
-                downloadThreadsDraft = committedSettings.downloadThreads.toString()
-                cacheThreadsDraft = committedSettings.cacheThreads.toString()
-            }
-            DraftSyncScope.ALL -> {
-                cacheLimitDraft = committedSettings.cacheLimitMb.toString()
-                downloadThreadsDraft = committedSettings.downloadThreads.toString()
-                cacheThreadsDraft = committedSettings.cacheThreads.toString()
-            }
+        if (scopeTarget == DraftSyncScope.NONE) return
+        if (scopeTarget != DraftSyncScope.THREADS_ONLY) {
+            cacheLimitDraft = committedSettings.cacheLimitMb.toString()
         }
-        val prevErr = settingsValidationError
-        if (prevErr != null && statusMessage == prevErr) {
-            setStatus(null, StatusKind.INFO)
+        if (scopeTarget != DraftSyncScope.CACHE_LIMIT_ONLY) {
+            downloadThreadsDraft = committedSettings.downloadThreads.toString()
+            cacheThreadsDraft = committedSettings.cacheThreads.toString()
         }
-        settingsValidationError = null
+        noteDraftEdited()
     }
 
     fun noteDraftEdited() {
@@ -1372,14 +1364,27 @@ class CloudTuneAppRuntime(
         }
     }
 
+    private fun rejectDraft(message: String): Nothing? {
+        settingsValidationError = message
+        setStatus(message, StatusKind.ERROR)
+        return null
+    }
+
+    private fun validCacheLimitDraft(): Long? =
+        cacheLimitDraft.trim().toLongOrNull()?.takeIf { it >= AccountSettings.MIN_CACHE_LIMIT_MB }
+            ?: rejectDraft("缓存上限至少设为 256 MB。")
+
+    /** Download threads to cache threads. */
+    private fun validThreadDrafts(): Pair<Int, Int>? {
+        val download = downloadThreadsDraft.trim().toIntOrNull()?.takeIf { it in 1..AccountSettings.MAX_DOWNLOAD_THREADS }
+            ?: return rejectDraft("下载线程范围是 1-${AccountSettings.MAX_DOWNLOAD_THREADS}")
+        val cache = cacheThreadsDraft.trim().toIntOrNull()?.takeIf { it in 1..AccountSettings.MAX_CACHE_THREADS }
+            ?: return rejectDraft("缓存线程范围是 1-${AccountSettings.MAX_CACHE_THREADS}")
+        return download to cache
+    }
+
     suspend fun commitCacheLimitDraftAsync(): Boolean {
-        val parsed = cacheLimitDraft.trim().toLongOrNull()
-        if (parsed == null || parsed < AccountSettings.MIN_CACHE_LIMIT_MB) {
-            val msg = "缓存上限至少设为 256 MB。"
-            settingsValidationError = msg
-            setStatus(msg, StatusKind.ERROR)
-            return false
-        }
+        val parsed = validCacheLimitDraft() ?: return false
         val expectedAccount = activeAccountKey
         val cm = cacheManager
         val ok = mutateAccountSettings(
@@ -1412,20 +1417,7 @@ class CloudTuneAppRuntime(
     }
 
     suspend fun commitTransferThreadsDraftAsync(): Boolean {
-        val dl = downloadThreadsDraft.trim().toIntOrNull()
-        if (dl == null || dl !in 1..AccountSettings.MAX_DOWNLOAD_THREADS) {
-            val msg = "下载线程范围是 1-${AccountSettings.MAX_DOWNLOAD_THREADS}"
-            settingsValidationError = msg
-            setStatus(msg, StatusKind.ERROR)
-            return false
-        }
-        val ct = cacheThreadsDraft.trim().toIntOrNull()
-        if (ct == null || ct !in 1..AccountSettings.MAX_CACHE_THREADS) {
-            val msg = "缓存线程范围是 1-${AccountSettings.MAX_CACHE_THREADS}"
-            settingsValidationError = msg
-            setStatus(msg, StatusKind.ERROR)
-            return false
-        }
+        val (dl, ct) = validThreadDrafts() ?: return false
         return mutateAccountSettings(
             expectedAccount = activeAccountKey,
             successMessage = "传输参数已更新",
@@ -1451,40 +1443,12 @@ class CloudTuneAppRuntime(
             activeModule = targetModule
             return true
         }
-        if (cacheDirty) {
-            val parsed = cacheLimitDraft.trim().toLongOrNull()
-            if (parsed == null || parsed < AccountSettings.MIN_CACHE_LIMIT_MB) {
-                val msg = "缓存上限至少设为 256 MB。"
-                settingsValidationError = msg
-                setStatus(msg, StatusKind.ERROR)
-                return false
-            }
-        }
-        if (threadsDirty) {
-            val dl = downloadThreadsDraft.trim().toIntOrNull()
-            if (dl == null || dl !in 1..AccountSettings.MAX_DOWNLOAD_THREADS) {
-                val msg = "下载线程范围是 1-${AccountSettings.MAX_DOWNLOAD_THREADS}"
-                settingsValidationError = msg
-                setStatus(msg, StatusKind.ERROR)
-                return false
-            }
-            val ct = cacheThreadsDraft.trim().toIntOrNull()
-            if (ct == null || ct !in 1..AccountSettings.MAX_CACHE_THREADS) {
-                val msg = "缓存线程范围是 1-${AccountSettings.MAX_CACHE_THREADS}"
-                settingsValidationError = msg
-                setStatus(msg, StatusKind.ERROR)
-                return false
-            }
-        }
+        if (cacheDirty && validCacheLimitDraft() == null) return false
+        if (threadsDirty && validThreadDrafts() == null) return false
         settingsValidationError = null
         scope.launch {
-            var ok = true
-            if (cacheDirty) {
-                ok = commitCacheLimitDraftAsync()
-            }
-            if (ok && threadsDirty) {
-                ok = commitTransferThreadsDraftAsync()
-            }
+            val ok = (!cacheDirty || commitCacheLimitDraftAsync()) &&
+                (!threadsDirty || commitTransferThreadsDraftAsync())
             if (ok && activeModule == ModuleTab.SETTINGS) {
                 activeModule = targetModule
             }
@@ -1962,7 +1926,9 @@ class CloudTuneAppRuntime(
                     appearanceMode = fallbackAppearance,
                     dynamicColorEnabled = fallbackDynamicColor
                 )
-            val savedTracks = accountStore.loadLibrary(storageKey)
+            val savedTracks = resumedLibrary?.takeIf { it.first == Cloud189Protocol.accountBucketHash(storageKey) }?.second
+                ?: accountStore.loadLibrary(storageKey)
+            resumedLibrary = null
             transferEngine.restorePersistedDownloads(storageKey, paths.stagingDir, paths.transfersFile)
             val snap = transferEngine.snapshot()
             LoadedAccountState(cm, usage, savedSettings, savedTracks, snap)
@@ -2233,10 +2199,6 @@ class CloudTuneAppRuntime(
         withContext(Dispatchers.IO) {
             runCatching { cookieMgr.flush() }
         }
-    }
-
-    fun browseTo(folderId: String?, nextCrumbs: List<BreadcrumbItem>, showBusy: Boolean = true) {
-        browseTo(BrowserScope.CLOUD, folderId, nextCrumbs, showBusy)
     }
 
     fun browseTo(
@@ -3976,7 +3938,7 @@ class CloudTuneAppRuntime(
         lastExternalVideoJob = null
         pendingExternalVideoAction = null
         val vidGen = inAppVideoGeneration
-        val expectedAccount = activeAccountKey
+        val expectedAccount = activeAccountKey ?: return
         recoveryAttempts = 0
         scheduledPrefetchJob?.cancel()
         scheduledPrefetchJob = null
@@ -3996,11 +3958,9 @@ class CloudTuneAppRuntime(
         isVideoPlaying = false
         updateUiProgressClock()
 
-        var selfVideoJob: Job? = null
-        val videoJob = scope.launch {
-            if (!isActive || vidGen != inAppVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount) {
-                return@launch
-            }
+        val videoJob = scope.launch(start = CoroutineStart.LAZY) {
+            val selfJob = coroutineContext.job
+            fun stale() = !isActive || vidGen != inAppVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount
             val assignedBusy = "准备视频播放 ${video.name}..."
             inAppVideoBusyLabel = assignedBusy
             busyLabel = assignedBusy
@@ -4009,21 +3969,19 @@ class CloudTuneAppRuntime(
                 val cached = withContext(ioDispatcher) {
                     cm?.existingCachedFile(video.id, expectedSizeBytes = video.sizeBytes.takeIf { it > 0L })
                 }
-                if (!isActive || vidGen != inAppVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount) return@launch
+                if (stale()) return@launch
                 var registeredToken: String? = null
-                val resolvedPlayUrl = if (cached != null && cm === cacheManager) {
+                val resolvedPlayUrl = if (cached != null) {
                     Uri.fromFile(cached)?.toString() ?: cached.toURI().toString()
                 } else {
                     val remoteUrl = cloudClient.resolveDownloadUrl(video.id)
-                    if (!isActive || vidGen != inAppVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount) return@launch
-                    val acct = activeAccountKey
-                    val currentCm = cacheManager
+                    if (stale()) return@launch
                     val server = streamServer
-                    if (server != null && currentCm != null && acct != null && acct == expectedAccount) {
-                        val dest = withContext(ioDispatcher) { currentCm.cacheFile(video.id, video.name) }
-                        if (!isActive || vidGen != inAppVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount || cacheManager !== currentCm) return@launch
+                    if (server != null && cm != null) {
+                        val dest = withContext(ioDispatcher) { cm.cacheFile(video.id, video.name) }
+                        if (stale()) return@launch
                         val reg = StreamSourceRegistration(
-                            accountHash = Cloud189Protocol.accountBucketHash(acct),
+                            accountHash = Cloud189Protocol.accountBucketHash(expectedAccount),
                             trackId = video.id,
                             remoteUrl = remoteUrl,
                             cacheDestination = dest,
@@ -4033,12 +3991,12 @@ class CloudTuneAppRuntime(
                             cacheThreads = committedSettings.cacheThreads
                         )
                         registeredToken = reg.token
-                        server.registerInProcessSource(reg, cacheManager = currentCm)
+                        server.registerInProcessSource(reg, cacheManager = cm)
                     } else {
                         remoteUrl
                     }
                 }
-                if (!isActive || vidGen != inAppVideoGeneration || !isAuthenticated || activeAccountKey != expectedAccount) {
+                if (stale()) {
                     registeredToken?.let { streamServer?.revokeSource(it) }
                     return@launch
                 }
@@ -4054,31 +4012,18 @@ class CloudTuneAppRuntime(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
-                if (vidGen == inAppVideoGeneration && isAuthenticated && activeAccountKey == expectedAccount) {
+                if (!stale()) {
                     val detail = e.message?.takeIf { it.isNotBlank() } ?: CloudTuneDiagLog.classifyThrowableReason(e)
                     setStatus(detail, StatusKind.ERROR)
                 }
             } finally {
-                if (selfVideoJob != null && activeInAppVideoJob === selfVideoJob) {
-                    activeInAppVideoJob = null
-                }
-                if (vidGen == inAppVideoGeneration) {
-                    if (inAppVideoBusyLabel == assignedBusy) {
-                        inAppVideoBusyLabel = null
-                    }
-                    if (busyLabel == assignedBusy) {
-                        busyLabel = null
-                    }
-                }
+                if (activeInAppVideoJob === selfJob) activeInAppVideoJob = null
+                if (vidGen == inAppVideoGeneration) clearInAppVideoBusyLabelIfOwned()
             }
         }
-        if (vidGen == inAppVideoGeneration) {
-            lastInAppVideoJob = videoJob
-        }
-        if (!videoJob.isCompleted) {
-            selfVideoJob = videoJob
-            activeInAppVideoJob = videoJob
-        }
+        lastInAppVideoJob = videoJob
+        activeInAppVideoJob = videoJob
+        videoJob.start()
     }
 
     internal fun acquireInProcessStreamLease(
@@ -4088,15 +4033,6 @@ class CloudTuneAppRuntime(
         val acct = activeAccountKey ?: return null
         if (!isAuthenticated || Cloud189Protocol.accountBucketHash(acct) != accountHash) return null
         return streamServer?.acquireInProcessLease(accountHash, token)
-    }
-
-    internal fun resolveInProcessStream(
-        accountHash: String,
-        token: String
-    ): Triple<StreamSourceRegistration, CacheManager, MediaCacheSession>? {
-        val acct = activeAccountKey ?: return null
-        if (!isAuthenticated || Cloud189Protocol.accountBucketHash(acct) != accountHash) return null
-        return streamServer?.resolveInProcessSource(accountHash, token)
     }
 
     @OptIn(UnstableApi::class)
@@ -4333,14 +4269,7 @@ class CloudTuneAppRuntime(
                     uncommittedToken = null
                     uncommittedServer?.revokeSource(token)
                 }
-                if (extGen == externalVideoGeneration) {
-                    if (externalVideoBusyLabel == assignedBusy) {
-                        externalVideoBusyLabel = null
-                    }
-                    if (busyLabel == assignedBusy) {
-                        busyLabel = null
-                    }
-                }
+                if (extGen == externalVideoGeneration) clearExternalVideoBusyLabelIfOwned()
             }
         }
     }
@@ -4415,14 +4344,7 @@ class CloudTuneAppRuntime(
                     setStatus("缓存视频失败：$detail", StatusKind.ERROR)
                 }
             } finally {
-                if (extGen == externalVideoGeneration) {
-                    if (externalVideoBusyLabel == assignedBusy) {
-                        externalVideoBusyLabel = null
-                    }
-                    if (busyLabel == assignedBusy) {
-                        busyLabel = null
-                    }
-                }
+                if (extGen == externalVideoGeneration) clearExternalVideoBusyLabelIfOwned()
             }
         }
     }
@@ -4493,23 +4415,46 @@ class CloudTuneAppRuntime(
         }
     }
 
-    private fun buildSafStagedExporter(
-        appContextRef: Context,
-        accountKey: String,
-        explicitTreeUri: String?,
-        fallbackTreeUri: String?
-    ): StagedFileExporter = StagedFileExporter { stagedFile, relativeSubpath, _, exportTreeUri ->
-        val effectiveTreeUri = explicitTreeUri
-            ?: exportTreeUri?.takeIf { it.isNotBlank() }
-            ?: accountStore.loadSettingsOrNull(accountKey)?.exportTreeUri
-            ?: fallbackTreeUri
-        SafExporter.exportToSafTree(
-            context = appContextRef,
-            treeUriString = effectiveTreeUri,
-            stagedFile = stagedFile,
-            relativeSubpath = relativeSubpath,
-            mimeType = Cloud189Protocol.guessMimeType(relativeSubpath)
-        )
+    /** Exports to the folder pinned when the download was queued, or the one chosen since if there was none. */
+    private fun safExporter(context: Context, accountKey: String): StagedFileExporter {
+        val appContext = context.applicationContext ?: context
+        return StagedFileExporter { stagedFile, relativeSubpath, _, exportTreeUri ->
+            SafExporter.exportToSafTree(
+                context = appContext,
+                treeUriString = exportTreeUri?.takeIf { it.isNotBlank() }
+                    ?: accountStore.loadSettingsOrNull(accountKey)?.exportTreeUri,
+                stagedFile = stagedFile,
+                relativeSubpath = relativeSubpath,
+                mimeType = Cloud189Protocol.guessMimeType(relativeSubpath)
+            )
+        }
+    }
+
+    /** Runs [action] on the transfer engine off the main thread and shows the result while the account stays signed in. */
+    private fun runTransferAction(
+        account: String,
+        errorPrefix: String,
+        successText: String? = null,
+        action: suspend (AccountPaths) -> Unit
+    ) {
+        val expectedEpoch = authEpoch
+        fun current() = authEpoch == expectedEpoch && isAuthenticated && activeAccountKey == account
+        scope.launch {
+            if (!current()) return@launch
+            try {
+                val snap = withContext(ioDispatcher) {
+                    action(accountStore.paths(account))
+                    transferEngine.snapshot()
+                }
+                if (!current()) return@launch
+                transferSnapshot = snap
+                if (successText != null) setStatus(successText, StatusKind.INFO)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                if (current()) setStatus("$errorPrefix：${err.message ?: "磁盘写入异常"}", StatusKind.ERROR)
+            }
+        }
     }
 
     fun enqueueDownload(
@@ -4517,16 +4462,12 @@ class CloudTuneAppRuntime(
         track: TrackSummary,
         treeUriString: String? = null
     ) {
-        val appContextRef = context.applicationContext ?: context
         val acct = activeAccountKey ?: return
-        val explicitTreeUri = treeUriString?.takeIf { it.isNotBlank() }
-        val fallbackTreeUri = committedSettings.exportTreeUri
-        val pinnedTreeUri = explicitTreeUri ?: fallbackTreeUri?.takeIf { it.isNotBlank() }
         enqueueDownloadWithExporter(
             track = track,
             expectedAccount = acct,
-            exportTreeUri = pinnedTreeUri,
-            exporter = buildSafStagedExporter(appContextRef, acct, explicitTreeUri, fallbackTreeUri)
+            exportTreeUri = treeUriString,
+            exporter = safExporter(context, acct)
         )
     }
 
@@ -4537,32 +4478,19 @@ class CloudTuneAppRuntime(
         exporter: StagedFileExporter
     ) {
         val acct = expectedAccount ?: return
-        val expectedEpoch = authEpoch
         val threads = committedSettings.downloadThreads
-        val inMemoryTreeUri = committedSettings.exportTreeUri
-        scope.launch {
-            if (authEpoch != expectedEpoch || !isAuthenticated || activeAccountKey != acct) return@launch
-            val snap = withContext(ioDispatcher) {
-                val paths = accountStore.paths(acct)
-                val resolvedTreeUri = exportTreeUri?.takeIf { it.isNotBlank() }
-                    ?: accountStore.loadSettingsOrNull(acct)?.exportTreeUri?.takeIf { it.isNotBlank() }
-                    ?: inMemoryTreeUri?.takeIf { it.isNotBlank() }
-                transferEngine.enqueueExportDownload(
-                    accountId = acct,
-                    track = track,
-                    relativeSubpath = track.name,
-                    parallelThreads = threads,
-                    stagingRootDir = paths.stagingDir,
-                    manifestsFile = paths.transfersFile,
-                    exportTreeUri = resolvedTreeUri,
-                    exporter = exporter
-                )
-                transferEngine.snapshot()
-            }
-            if (authEpoch == expectedEpoch && isAuthenticated && activeAccountKey == acct) {
-                transferSnapshot = snap
-                setStatus("已添加下载任务《${track.name}》", StatusKind.INFO)
-            }
+        val treeUri = exportTreeUri?.takeIf { it.isNotBlank() } ?: committedSettings.exportTreeUri
+        runTransferAction(acct, errorPrefix = "添加下载任务失败", successText = "已添加下载任务《${track.name}》") { paths ->
+            transferEngine.enqueueExportDownload(
+                accountId = acct,
+                track = track,
+                relativeSubpath = track.name,
+                parallelThreads = threads,
+                stagingRootDir = paths.stagingDir,
+                manifestsFile = paths.transfersFile,
+                exportTreeUri = treeUri,
+                exporter = exporter
+            )
         }
     }
 
@@ -4571,16 +4499,12 @@ class CloudTuneAppRuntime(
         pane: BrowserPaneState = cloudBrowser,
         treeUriString: String? = null
     ) {
-        val appContextRef = context.applicationContext ?: context
         val acct = activeAccountKey ?: return
-        val explicitTreeUri = treeUriString?.takeIf { it.isNotBlank() }
-        val fallbackTreeUri = committedSettings.exportTreeUri
-        val pinnedTreeUri = explicitTreeUri ?: fallbackTreeUri?.takeIf { it.isNotBlank() }
         enqueueCurrentFolderDownloadWithExporter(
             pane = pane,
             expectedAccount = acct,
-            exportTreeUri = pinnedTreeUri,
-            exporter = buildSafStagedExporter(appContextRef, acct, explicitTreeUri, fallbackTreeUri)
+            exportTreeUri = treeUriString,
+            exporter = safExporter(context, acct)
         )
     }
 
@@ -4593,7 +4517,7 @@ class CloudTuneAppRuntime(
         val b = pane.payload ?: return
         val acct = expectedAccount ?: return
         val threads = committedSettings.downloadThreads
-        val inMemoryTreeUri = committedSettings.exportTreeUri
+        val treeUri = exportTreeUri?.takeIf { it.isNotBlank() } ?: committedSettings.exportTreeUri
         val nonRootCrumbs = pane.breadcrumbs.filter { it.id != null && it.id != Cloud189Constants.ROOT_FOLDER_ID }
         val crumbPath = if (!b.isRoot && nonRootCrumbs.lastOrNull()?.id == b.currentFolderId) {
             nonRootCrumbs.map { it.name }.filter { it.isNotEmpty() }.joinToString("/").takeIf { it.isNotEmpty() }
@@ -4626,16 +4550,13 @@ class CloudTuneAppRuntime(
                         return@withContext transferEngine.snapshot()
                     }
                     val paths = accountStore.paths(acct)
-                    val resolvedTreeUri = exportTreeUri?.takeIf { it.isNotBlank() }
-                        ?: accountStore.loadSettingsOrNull(acct)?.exportTreeUri?.takeIf { it.isNotBlank() }
-                        ?: inMemoryTreeUri?.takeIf { it.isNotBlank() }
                     transferEngine.enqueueExportDownloads(
                         accountId = acct,
                         items = batchItems,
                         parallelThreads = threads,
                         stagingRootDir = paths.stagingDir,
                         manifestsFile = paths.transfersFile,
-                        exportTreeUri = resolvedTreeUri,
+                        exportTreeUri = treeUri,
                         exporter = exporter
                     )
                     transferEngine.snapshot()
@@ -4659,24 +4580,8 @@ class CloudTuneAppRuntime(
     }
 
     fun pauseTransfer(id: String) {
-        if (!isAuthenticated) return
-        val acct = activeAccountKey ?: return
-        scope.launch {
-            try {
-                val snap = withContext(ioDispatcher) {
-                    transferEngine.pauseTransfer(id, accountStore.paths(acct).transfersFile)
-                    transferEngine.snapshot()
-                }
-                if (isAuthenticated && activeAccountKey == acct) {
-                    transferSnapshot = snap
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (err: Throwable) {
-                if (isAuthenticated && activeAccountKey == acct) {
-                    setStatus("暂停传输失败：${err.message ?: "磁盘写入异常"}", StatusKind.ERROR)
-                }
-            }
+        runTransferAction(activeAccountKey ?: return, errorPrefix = "暂停传输失败") { paths ->
+            transferEngine.pauseTransfer(id, paths.transfersFile)
         }
     }
 
@@ -4685,58 +4590,21 @@ class CloudTuneAppRuntime(
         id: String,
         treeUriString: String? = null
     ) {
-        if (!isAuthenticated) return
-        val appContextRef = context.applicationContext ?: context
         val acct = activeAccountKey ?: return
-        val explicitTreeUri = treeUriString?.takeIf { it.isNotBlank() }
-        val fallbackTreeUri = committedSettings.exportTreeUri
-        val safExporter = buildSafStagedExporter(appContextRef, acct, explicitTreeUri, fallbackTreeUri)
-        scope.launch {
-            try {
-                val snap = withContext(ioDispatcher) {
-                    val paths = accountStore.paths(acct)
-                    transferEngine.resumeTransfer(
-                        id = id,
-                        stagingRootDir = paths.stagingDir,
-                        manifestsFile = paths.transfersFile,
-                        updatedExportTreeUri = explicitTreeUri,
-                        exporter = safExporter
-                    )
-                    transferEngine.snapshot()
-                }
-                if (isAuthenticated && activeAccountKey == acct) {
-                    transferSnapshot = snap
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (err: Throwable) {
-                if (isAuthenticated && activeAccountKey == acct) {
-                    setStatus("恢复传输失败：${err.message ?: "磁盘写入异常"}", StatusKind.ERROR)
-                }
-            }
+        runTransferAction(acct, errorPrefix = "恢复传输失败") { paths ->
+            transferEngine.resumeTransfer(
+                id = id,
+                stagingRootDir = paths.stagingDir,
+                manifestsFile = paths.transfersFile,
+                updatedExportTreeUri = treeUriString,
+                exporter = safExporter(context, acct)
+            )
         }
     }
 
     fun deleteTransfer(id: String) {
-        if (!isAuthenticated) return
-        val acct = activeAccountKey ?: return
-        scope.launch {
-            try {
-                val snap = withContext(ioDispatcher) {
-                    val paths = accountStore.paths(acct)
-                    transferEngine.deleteTransfer(id, paths.stagingDir, paths.transfersFile)
-                    transferEngine.snapshot()
-                }
-                if (isAuthenticated && activeAccountKey == acct) {
-                    transferSnapshot = snap
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (err: Throwable) {
-                if (isAuthenticated && activeAccountKey == acct) {
-                    setStatus("删除传输任务失败：${err.message ?: "磁盘写入异常"}", StatusKind.ERROR)
-                }
-            }
+        runTransferAction(activeAccountKey ?: return, errorPrefix = "删除传输任务失败") { paths ->
+            transferEngine.deleteTransfer(id, paths.stagingDir, paths.transfersFile)
         }
     }
 
@@ -4781,40 +4649,22 @@ class CloudTuneAppRuntime(
      * immediately when playback pauses, stops, or tears down.
      */
     private fun updateResumePersistenceTicker() {
-        val activePlayer = boundRawServicePlayer?.takeIf { runCatching { it.isPlaying }.getOrDefault(false) }
-            ?: mediaController?.takeIf { runCatching { it.isPlaying }.getOrDefault(false) }
-        val shouldRun = enableLiveLoops && activePlayer != null && currentTrack != null
-        if (!shouldRun) {
+        if (!enableLiveLoops || playingPlayer() == null || currentTrack == null) {
             resumePersistTickerJob?.cancel()
             resumePersistTickerJob = null
             return
         }
         if (resumePersistTickerJob?.isActive == true) return
-        var selfTickerJob: Job? = null
-        val launched = scope.launch {
-            try {
-                while (isActive) {
-                    val intervalMs = resumePersistIntervalMs.coerceAtLeast(20L)
-                    delay(intervalMs)
-                    val player = boundRawServicePlayer?.takeIf { runCatching { it.isPlaying }.getOrDefault(false) }
-                        ?: mediaController?.takeIf { runCatching { it.isPlaying }.getOrDefault(false) }
-                        ?: break
-                    if (!isPlayerReadyForResumptionSnapshot(player)) continue
-                    val track = currentTrack ?: break
-                    val posMs = runCatching { player.currentPosition }.getOrNull()?.coerceAtLeast(0L) ?: continue
-                    persistResumptionPoint(track, posMs)
-                }
-            } finally {
-                if (selfTickerJob != null && resumePersistTickerJob === selfTickerJob) {
-                    resumePersistTickerJob = null
-                }
+        resumePersistTickerJob = scope.launch {
+            while (true) {
+                delay(resumePersistIntervalMs)
+                persistActiveResumptionFromPlayer(playingPlayer() ?: break)
             }
         }
-        if (!launched.isCompleted) {
-            selfTickerJob = launched
-            resumePersistTickerJob = launched
-        }
     }
+
+    private fun playingPlayer(): Player? =
+        listOf(boundRawServicePlayer, mediaController).firstOrNull { runCatching { it?.isPlaying }.getOrNull() == true }
 
     /**
      * Zero-polling lockscreen-safe next-track prefetch scheduler:
@@ -4911,8 +4761,10 @@ class CloudTuneAppRuntime(
         prefetchingTrackId = next.id
         val protectedIds = currentTrack?.let(::protectedCacheIds).orEmpty() + next.id
         val accountHash = Cloud189Protocol.accountBucketHash(expectedAcct)
-        var selfPrefetchJob: Job? = null
-        val launchedJob = scope.launch {
+        val launchedJob = scope.launch(start = CoroutineStart.LAZY) {
+            val selfJob = coroutineContext.job
+            fun stale() = !isActive || !isAuthenticated || authEpoch != expectedEpoch ||
+                playbackGeneration != expectedPlayGen || activeAccountKey != expectedAcct || cacheManager !== cm
             try {
                 val alreadyCached = withContext(ioDispatcher) {
                     if (isAuthenticated && authEpoch == expectedEpoch && activeAccountKey == expectedAcct && cacheManager === cm) {
@@ -4922,7 +4774,7 @@ class CloudTuneAppRuntime(
                         false
                     }
                 }
-                if (!isActive || !isAuthenticated || authEpoch != expectedEpoch || playbackGeneration != expectedPlayGen || activeAccountKey != expectedAcct || cacheManager !== cm) {
+                if (stale()) {
                     return@launch
                 }
                 if (alreadyCached) {
@@ -4936,7 +4788,7 @@ class CloudTuneAppRuntime(
                     next.sizeBytes >= MediaCacheSession.MULTI_CONNECTION_THRESHOLD_BYTES
                 ) {
                     val remoteUrl = cloudClient.resolveDownloadUrl(next.id)
-                    if (!isActive || !isAuthenticated || authEpoch != expectedEpoch || playbackGeneration != expectedPlayGen || activeAccountKey != expectedAcct || cacheManager !== cm) {
+                    if (stale()) {
                         return@launch
                     }
                     val dest = withContext(ioDispatcher) { cm.cacheFile(next.id, next.name) }
@@ -4976,26 +4828,20 @@ class CloudTuneAppRuntime(
                     )
                     prefetchSucceeded = true
                 }
-                if (prefetchSucceeded && isActive && isAuthenticated && authEpoch == expectedEpoch && playbackGeneration == expectedPlayGen && activeAccountKey == expectedAcct && cacheManager === cm) {
-                    prefetchedTrackId = next.id
-                }
+                if (prefetchSucceeded && !stale()) prefetchedTrackId = next.id
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
                 // Best-effort background prefetch
             } finally {
-                if (prefetchingTrackId == next.id) {
-                    prefetchingTrackId = null
-                }
-                if (selfPrefetchJob != null && activePrefetchJob === selfPrefetchJob) {
+                if (activePrefetchJob === selfJob) {
                     activePrefetchJob = null
+                    prefetchingTrackId = null
                 }
             }
         }
-        if (!launchedJob.isCompleted) {
-            selfPrefetchJob = launchedJob
-            activePrefetchJob = launchedJob
-        }
+        activePrefetchJob = launchedJob
+        launchedJob.start()
     }
 
     private fun extractEventOrigin(item: MediaItem?): PlaybackEventOrigin? {

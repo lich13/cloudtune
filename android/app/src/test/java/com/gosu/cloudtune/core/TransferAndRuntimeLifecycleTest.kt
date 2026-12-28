@@ -504,19 +504,19 @@ class TransferAndRuntimeLifecycleTest {
             assertTrue("Account 2 library must be empty, got ${runtime.tracks}", runtime.tracks.isEmpty())
 
             // 2) Real subfolder names & distinct relative export subpaths
-            runtime.browseTo("cd1", listOf(BreadcrumbItem.ROOT, BreadcrumbItem("cd1", "CD 1")))
+            runtime.browseTo(BrowserScope.CLOUD, "cd1", listOf(BreadcrumbItem.ROOT, BreadcrumbItem("cd1", "CD 1")))
             awaitUntil { runtime.cloudBrowser.payload?.currentFolderId == "cd1" }
             assertEquals("CD 1", runtime.cloudBrowser.payload?.currentFolderName)
             assertEquals("CD 1", runtime.cloudBrowser.payload?.audioFiles?.firstOrNull()?.folderPath)
 
             runtime.enqueueCurrentFolderDownloadWithExporter { _, subpath, _, _ -> subpath }
-            awaitUntil { runtime.downloadTransfers.any { it.path == "CD 1/01. Song.flac" } }
-            runtime.browseTo("cd2", listOf(BreadcrumbItem.ROOT, BreadcrumbItem("cd2", "CD 2")))
+            awaitUntil { runtime.transferSnapshot.items.any { it.path == "CD 1/01. Song.flac" } }
+            runtime.browseTo(BrowserScope.CLOUD, "cd2", listOf(BreadcrumbItem.ROOT, BreadcrumbItem("cd2", "CD 2")))
             awaitUntil { runtime.cloudBrowser.payload?.currentFolderId == "cd2" }
             assertEquals("CD 2", runtime.cloudBrowser.payload?.currentFolderName)
             runtime.enqueueCurrentFolderDownloadWithExporter { _, subpath, _, _ -> subpath }
-            awaitUntil { runtime.downloadTransfers.any { it.path == "CD 2/01. Song.flac" } }
-            val queuedPaths = runtime.downloadTransfers.mapNotNull { it.path }.toSet()
+            awaitUntil { runtime.transferSnapshot.items.any { it.path == "CD 2/01. Song.flac" } }
+            val queuedPaths = runtime.transferSnapshot.items.mapNotNull { it.path }.toSet()
             assertTrue("Expected CD 1 subpath in $queuedPaths", queuedPaths.contains("CD 1/01. Song.flac"))
             assertTrue("Expected CD 2 subpath in $queuedPaths", queuedPaths.contains("CD 2/01. Song.flac"))
 

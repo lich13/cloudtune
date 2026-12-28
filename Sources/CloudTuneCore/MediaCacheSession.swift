@@ -86,6 +86,11 @@ package final class MediaCacheSession: @unchecked Sendable {
         let epoch: UInt64
     }
 
+    private struct StatusPush {
+        let seq: UInt64
+        let status: TransferStatus?
+    }
+
     private struct WindowPlan: Equatable {
         let cursorGrid: UInt64
         let endExclusive: UInt64
@@ -187,7 +192,7 @@ package final class MediaCacheSession: @unchecked Sendable {
     private var windowBytesTransferred: UInt64 = 0
     private var lastSpeedSampleInstant: ContinuousClock.Instant = .now
     private var emaSpeedBps: Double = 0
-    private var didPublishRunningStatus = false
+    private var publishedStatus: TransferStatus?
     private var statusSeq: UInt64 = 0
 
     private var nextEarlyMetadataThreshold: UInt64 = MediaCacheSession.earlyMetadataInitialBytes
@@ -692,7 +697,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         var refreshWaitersToFail: [CheckedContinuation<URL, Error>] = []
         var tasksToCancel: [Task<Void, Never>] = []
         var earlyTask: Task<Void, Never>?
-        var clearStatusSeq: UInt64?
+        var clearedStatus: StatusPush?
         var wasOversized = false
         var revokeSeq: UInt64 = 0
 
@@ -736,11 +741,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             inFlightRefreshEntries.removeAll()
             earlyTask = earlyMetadataTask
             earlyMetadataTask = nil
-            if didPublishRunningStatus {
-                didPublishRunningStatus = false
-                statusSeq &+= 1
-                clearStatusSeq = statusSeq
-            }
+            clearedStatus = settledStatusLocked()
             return nil
         }
         if let existingRevokeTask {
@@ -780,7 +781,6 @@ package final class MediaCacheSession: @unchecked Sendable {
         let sem = semaphore
         let ownerKey = "session:\(acct):\(tid)"
         let tailKey = "\(ownerKey):tail"
-        let statusCB = onStatusUpdate
         let ledgerTask = Task {
             if allocated > 0 {
                 await store.markSessionInactive(trackId: tid, allocatedBytes: allocated, transitionSeq: seq)
@@ -789,9 +789,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
             await sem.clearPromotedOwner(ownerKey, transitionSeq: seq)
             await sem.clearPromotedOwner(tailKey, transitionSeq: seq)
-            if clearStatusSeq != nil, let statusCB {
-                await statusCB("stream:\(tid)", acct, nil)
-            }
+            await self.publish(clearedStatus)
         }
         lock.withLock {
             revokeLedgerTask = ledgerTask
@@ -851,7 +849,7 @@ package final class MediaCacheSession: @unchecked Sendable {
     package func detachReader() {
         var idleWindowTasks: [Task<Void, Never>] = []
         var seqTaskToCancel: Task<Void, Never>?
-        var clearStatusSeq: UInt64?
+        var clearedStatus: StatusPush?
         var idleInfo: (allocated: UInt64?, seq: UInt64, oversized: Bool, grace: Duration)?
         var wasRevoked = false
         var idleToWake: [CheckedContinuation<Void, Never>] = []
@@ -877,11 +875,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                     sequentialFallbackTask = nil
                     sequentialFallbackToken = 0
                 }
-                if inFlightSlices.isEmpty && didPublishRunningStatus {
-                    didPublishRunningStatus = false
-                    statusSeq &+= 1
-                    clearStatusSeq = statusSeq
-                }
+                clearedStatus = settledStatusLocked()
                 idleToWake = drainIdleWaitersLocked()
                 let seq = Self.nextTransitionSeq()
                 activityTransitionSeq = seq
@@ -954,19 +948,14 @@ package final class MediaCacheSession: @unchecked Sendable {
         } else {
             persistMetadataIfNeeded(force: true)
         }
-        if let expectedStatusSeq = clearStatusSeq, let onStatusUpdate {
-            let tid = trackId
-            let acct = accountHash
-            Task { [weak self] in
-                guard let self, self.lock.withLock({ self.statusSeq == expectedStatusSeq }) else { return }
-                await onStatusUpdate("stream:\(tid)", acct, nil)
-            }
+        if let clearedStatus {
+            Task { await self.publish(clearedStatus) }
         }
     }
 
     package func deactivateIfIdle() async {
         var tasksToCancel: [Task<Void, Never>] = []
-        var clearStatusSeq: UInt64?
+        var clearedStatus: StatusPush?
         var idleInfo: (allocated: UInt64, seq: UInt64, oversized: Bool)?
 
         lock.withLock {
@@ -987,11 +976,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                 tasksToCancel.append(grace)
                 oversizedIdlePurgeTask = nil
             }
-            if didPublishRunningStatus {
-                didPublishRunningStatus = false
-                statusSeq &+= 1
-                clearStatusSeq = statusSeq
-            }
+            clearedStatus = settledStatusLocked()
             let seq = Self.nextTransitionSeq()
             activityTransitionSeq = seq
             idleInfo = (intervals.totalCoveredBytes, seq, isOversizedBlockPool)
@@ -1015,10 +1000,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             allocatedBytes: idleInfo.allocated,
             transitionSeq: idleInfo.seq
         )
-        if let expectedStatusSeq = clearStatusSeq, let onStatusUpdate {
-            guard lock.withLock({ statusSeq == expectedStatusSeq }) else { return }
-            await onStatusUpdate("stream:\(trackId)", accountHash, nil)
-        }
+        await publish(clearedStatus)
     }
 
     package func runNextTrackPrefetch() async -> Bool {
@@ -1066,7 +1048,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
 
         var tasksToCancel: [Task<Void, Never>] = []
-        var clearStatusSeq: UInt64?
+        var clearedStatus: StatusPush?
         var idleInfo: (allocated: UInt64, seq: UInt64, oversized: Bool)?
         var wasRevoked = false
         lock.withLock {
@@ -1085,11 +1067,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                     sequentialFallbackTask = nil
                     sequentialFallbackToken = 0
                 }
-                if didPublishRunningStatus {
-                    didPublishRunningStatus = false
-                    statusSeq &+= 1
-                    clearStatusSeq = statusSeq
-                }
+                clearedStatus = settledStatusLocked()
                 if !isPromoted {
                     let seq = Self.nextTransitionSeq()
                     activityTransitionSeq = seq
@@ -1126,11 +1104,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                 persistMetadataIfNeeded(force: true)
             }
         }
-        if let expectedStatusSeq = clearStatusSeq, let onStatusUpdate {
-            if lock.withLock({ statusSeq == expectedStatusSeq }) {
-                await onStatusUpdate("stream:\(trackId)", accountHash, nil)
-            }
-        }
+        await publish(clearedStatus)
         return lock.withLock {
             !isRevoked && (
                 isPromoted ||
@@ -1803,6 +1777,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             var waitersToWake: [ReaderWaiter] = []
             var idleToWake: [CheckedContinuation<Void, Never>] = []
             var shouldNotify = false
+            var clearedStatus: StatusPush?
             withStorageWriteLock {
                 let (oldFD, closeExtra) = lock.withLock { () -> (Int32, Bool) in
                     isPromoting = false
@@ -1816,6 +1791,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                     waitersToWake = Array(waiters.values)
                     waiters.removeAll()
                     idleToWake = drainIdleWaitersLocked()
+                    clearedStatus = settledStatusLocked()
                     var extra = false
                     if readFD >= 0 && !isRevoked {
                         promotedFD = readFD
@@ -1839,6 +1815,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             for c in idleToWake {
                 c.resume()
             }
+            await publish(clearedStatus)
             if let onWriteThroughCompleted, shouldNotify {
                 await onWriteThroughCompleted(accountHash, trackId, cacheDestinationURL)
             }
@@ -2203,30 +2180,32 @@ package final class MediaCacheSession: @unchecked Sendable {
     }
 
     private func recordTransferredWindowBytes(_ count: UInt64, currentOffset: UInt64) {
-        guard count > 0, let onStatusUpdate else { return }
-        let payloadAndSeq: (TransferStatus, UInt64)? = lock.withLock {
-            guard !isRevoked else { return nil }
-            windowBytesTransferred += count
+        guard count > 0, onStatusUpdate != nil else { return }
+        let push: StatusPush? = lock.withLock {
+            guard !isRevoked, !isPromoted else { return nil }
             let now = ContinuousClock.now
+            let isRunning = (publishedStatus?.bytesPerSecond ?? 0) > 0
+            if !isRunning {
+                // The gap since the last download is idle time, not transfer time.
+                windowBytesTransferred = 0
+                lastSpeedSampleInstant = now
+            }
+            windowBytesTransferred += count
             let elapsed = lastSpeedSampleInstant.duration(to: now)
-            let secs = EMARateMeter.durationSeconds(elapsed)
-            guard !didPublishRunningStatus || elapsed >= .milliseconds(200) else {
+            guard !isRunning || elapsed >= .milliseconds(200) else {
                 return nil
             }
-            let effectiveSecs = secs > 0.02 ? secs : 0.2
+            let secs = EMARateMeter.durationSeconds(elapsed)
             emaSpeedBps = EMARateMeter.updateEMA(
                 previousEMA: emaSpeedBps,
                 windowBytes: windowBytesTransferred,
-                elapsedSeconds: effectiveSecs,
+                elapsedSeconds: secs > 0.02 ? secs : 0.2,
                 tauSeconds: EMARateMeter.defaultTauSeconds
             )
-            didPublishRunningStatus = true
-            statusSeq &+= 1
-            let seq = statusSeq
             windowBytesTransferred = 0
             lastSpeedSampleInstant = now
             let covered = isOversizedBlockPool ? min(currentOffset, totalSize ?? currentOffset) : intervals.totalCoveredBytes
-            let payload = TransferStatus(
+            return replaceStatusLocked(with: TransferStatus(
                 id: "stream:\(trackId)",
                 label: fileName,
                 kind: "stream",
@@ -2234,17 +2213,38 @@ package final class MediaCacheSession: @unchecked Sendable {
                 bytesPerSecond: UInt64(max(0, emaSpeedBps.rounded())),
                 transferredBytes: totalSize.map { min(covered, $0) } ?? covered,
                 totalBytes: totalSize
-            )
-            return (payload, seq)
+            ))
         }
-        if let (payloadToPublish, expectedSeq) = payloadAndSeq {
-            let acct = accountHash
-            let tid = trackId
-            Task { [weak self] in
-                guard let self, self.lock.withLock({ !self.isRevoked && self.statusSeq == expectedSeq }) else { return }
-                await onStatusUpdate("stream:\(tid)", acct, payloadToPublish)
-            }
+        if let push {
+            Task { await self.publish(push) }
         }
+    }
+
+    private func replaceStatusLocked(with status: TransferStatus?) -> StatusPush {
+        publishedStatus = status
+        statusSeq &+= 1
+        return StatusPush(seq: statusSeq, status: status)
+    }
+
+    private func zeroSpeedStatusLocked() -> StatusPush? {
+        guard var status = publishedStatus, status.bytesPerSecond > 0 else { return nil }
+        status.bytesPerSecond = 0
+        return replaceStatusLocked(with: status)
+    }
+
+    /// What to publish once transfers stop: nothing left to show when the session is finished or unused,
+    /// speed 0 (not the last sample) while a reader keeps playing from the buffer.
+    private func settledStatusLocked() -> StatusPush? {
+        guard publishedStatus != nil else { return nil }
+        if isRevoked || isPromoted { return replaceStatusLocked(with: nil) }
+        guard inFlightSlices.isEmpty, activeWindowWorkers.isEmpty, sequentialFallbackTask == nil else { return nil }
+        if activeReaderCount == 0 && !isPrefetching { return replaceStatusLocked(with: nil) }
+        return zeroSpeedStatusLocked()
+    }
+
+    private func publish(_ push: StatusPush?) async {
+        guard let push, let onStatusUpdate, lock.withLock({ statusSeq == push.seq }) else { return }
+        await onStatusUpdate("stream:\(trackId)", accountHash, push.status)
     }
 
     package func ensureMetadataProbed(priority: TransferPriority = .urgentPlayback) async throws {
@@ -2672,25 +2672,15 @@ package final class MediaCacheSession: @unchecked Sendable {
     private func runWindowWorkerLoop(workerID: Int) async {
         let ownerKey = "session:\(accountHash):\(trackId)"
         defer {
-            var clearStatusSeq: UInt64?
             var idleToWake: [CheckedContinuation<Void, Never>] = []
-            lock.withLock {
+            let settled: StatusPush? = lock.withLock {
                 activeWindowWorkers.removeValue(forKey: workerID)
                 idleToWake = drainIdleWaitersLocked()
-                if activeReaderCount == 0 && !isPrefetching && activeWindowWorkers.isEmpty && inFlightSlices.isEmpty && sequentialFallbackTask == nil && didPublishRunningStatus {
-                    didPublishRunningStatus = false
-                    statusSeq &+= 1
-                    clearStatusSeq = statusSeq
-                }
+                return settledStatusLocked()
             }
             for c in idleToWake { c.resume() }
-            if let expectedSeq = clearStatusSeq, let onStatusUpdate {
-                let tid = trackId
-                let acct = accountHash
-                Task { [weak self] in
-                    guard let self, self.lock.withLock({ self.statusSeq == expectedSeq }) else { return }
-                    await onStatusUpdate("stream:\(tid)", acct, nil)
-                }
+            if let settled {
+                Task { await self.publish(settled) }
             }
         }
 
@@ -2733,7 +2723,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             var waitersToFail: [(ReaderWaiter, Error)] = []
             var idleToWake: [CheckedContinuation<Void, Never>] = []
             var retryWaiters: [ReaderWaiter] = []
-            var clearStatusSeq: UInt64?
+            var settled: StatusPush?
             lock.withLock {
                 guard inFlightSliceTokens[slice] == sliceToken else { return }
                 inFlightSliceTokens.removeValue(forKey: slice)
@@ -2758,13 +2748,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                         }
                     }
                 }
-                if inFlightSlices.isEmpty && activeWindowWorkers.isEmpty && sequentialFallbackTask == nil {
-                    if activeReaderCount == 0 && !isPrefetching && didPublishRunningStatus {
-                        didPublishRunningStatus = false
-                        statusSeq &+= 1
-                        clearStatusSeq = statusSeq
-                    }
-                }
+                settled = settledStatusLocked()
             }
             for (w, err) in waitersToFail {
                 w.continuation.resume(throwing: err)
@@ -2775,13 +2759,8 @@ package final class MediaCacheSession: @unchecked Sendable {
             for c in idleToWake {
                 c.resume()
             }
-            if let expectedSeq = clearStatusSeq, let onStatusUpdate {
-                let tid = trackId
-                let acct = accountHash
-                Task { [weak self] in
-                    guard let self, self.lock.withLock({ self.statusSeq == expectedSeq }) else { return }
-                    await onStatusUpdate("stream:\(tid)", acct, nil)
-                }
+            if let settled {
+                Task { await self.publish(settled) }
             }
         }
 
@@ -3015,10 +2994,12 @@ package final class MediaCacheSession: @unchecked Sendable {
             var parkedReaders: [ReaderWaiter] = []
             var failError: Error?
             var idleToWake: [CheckedContinuation<Void, Never>] = []
+            var settled: StatusPush?
             lock.withLock {
                 guard sequentialFallbackToken == fallbackToken else { return }
                 sequentialFallbackToken = 0
                 sequentialFallbackTask = nil
+                settled = settledStatusLocked()
                 idleToWake = drainIdleWaitersLocked()
                 if let err = scopedWorkerError, err.epoch == storageEpoch, err.range == nil {
                     failError = err.error
@@ -3034,6 +3015,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                 } else {
                     w.continuation.resume(returning: ())
                 }
+            }
+            if let settled {
+                Task { await self.publish(settled) }
             }
         }
 
@@ -3110,6 +3094,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                         return sequentialStreamMayAdvanceLocked()
                     }
                     if !mayAdvance {
+                        await publish(lock.withLock { zeroSpeedStatusLocked() })
                         await releaseHeldPermit()
                         await waitUntilSequentialStreamMayAdvance()
                     }

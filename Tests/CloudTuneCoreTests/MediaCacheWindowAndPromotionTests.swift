@@ -81,7 +81,8 @@ struct MediaCacheWindowAndPromotionTests {
             size: Int,
             threads: Int = 6,
             limitBytes: UInt64 = 512 * 1024 * 1024,
-            fetcher: MockUpstreamFetcher
+            fetcher: MockUpstreamFetcher,
+            onStatusUpdate: (@Sendable (String, String, TransferStatus?) async -> Void)? = nil
         ) async throws -> MediaCacheSession {
             try await MediaCacheSession(
                 registration: await registration(
@@ -92,7 +93,7 @@ struct MediaCacheWindowAndPromotionTests {
                 fetcher: fetcher,
                 urlRefresher: nil,
                 onEdgeURLResolved: nil,
-                onStatusUpdate: nil,
+                onStatusUpdate: onStatusUpdate,
                 onWriteThroughCompleted: nil,
                 onEarlyMetadata: nil
             )
@@ -314,6 +315,37 @@ struct MediaCacheWindowAndPromotionTests {
         #expect(session.isSessionRevoked)
         #expect(await server.hasActiveOrWarmSession(accountHash: "acctWindow", trackId: "rel1") == false)
         await server.shutdown()
+    }
+
+    @Test("Transfer status drops to zero speed while playing from the buffer and disappears once the track is cached")
+    func statusSettlesWhenDownloadsDrain() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let origin = RecordingOrigin(asset: makePeriodicData(count: 28 * 1_048_576, mul: 53, add: 3))
+        let total = UInt64(origin.asset.count)
+        let statuses = LockedBox<[TransferStatus?]>([])
+        let session = try await harness.makeSession(
+            trackId: "stat1", fileName: "stat1.flac", size: origin.asset.count, fetcher: origin.fetcher,
+            onStatusUpdate: { _, _, status in statuses.withValue { $0.append(status) } }
+        )
+        func waitForLastStatus(_ matches: (TransferStatus?) -> Bool) async throws -> Bool {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while ContinuousClock.now < deadline {
+                if let last = statuses.withValue({ $0.last }), matches(last) { return true }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            return false
+        }
+        session.attachReader(initialOffset: 0)
+        _ = try await readThrough(session, from: 0, to: 65_536, settlingDownloadsBetweenReads: true)
+        #expect(session.pendingPromotion == nil)
+        #expect(try await waitForLastStatus { $0 != nil && $0?.bytesPerSecond == 0 })
+        #expect(statuses.withValue { $0.contains { ($0?.bytesPerSecond ?? 0) > 0 } })
+
+        _ = try await readThrough(session, from: 65_536, to: total)
+        #expect(try await waitForLastStatus { $0 == nil })
+        session.detachReader()
+        await session.revokeAndCancelAll().value
     }
 
     @Test("A 200-only upstream feeding the block pool is paced by the reader instead of stranding it")

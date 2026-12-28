@@ -14,6 +14,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsProvider
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -40,9 +41,15 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import com.gosu.cloudtune.MainActivity
 import com.gosu.cloudtune.core.AppearanceMode
+import com.gosu.cloudtune.core.BreadcrumbItem
+import com.gosu.cloudtune.core.BrowserPaneState
 import com.gosu.cloudtune.core.CloudTuneException
+import com.gosu.cloudtune.core.FolderBrowsePayload
+import com.gosu.cloudtune.core.ModuleTab
+import com.gosu.cloudtune.core.RemoteFolder
 import com.gosu.cloudtune.core.RepresentativeFixture
 import com.gosu.cloudtune.core.SnapshotScene
+import com.gosu.cloudtune.core.TrackSummary
 import com.gosu.cloudtune.data.SafExporter
 import com.gosu.cloudtune.media.AudioMetadataHelper
 import java.io.ByteArrayOutputStream
@@ -60,6 +67,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -477,35 +485,26 @@ class CloudTuneSnapshotTest {
             rt.nowPlayingPaneTab = NowPlayingPaneTab.LYRICS
             rt.currentTime = 10.0
             val vm = CloudTuneViewModel(runtime = rt)
+            val driver = CompositionDriver(activity.window.decorView, 1080, 2400)
             activity.setContent {
                 CloudTuneRootApp(viewModel = vm)
             }
-            val decor = activity.window.decorView
-            repeat(3) {
-                Shadows.shadowOf(Looper.getMainLooper()).idle()
-                decor.measure(
-                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.EXACTLY)
-                )
-                decor.layout(0, 0, 1080, 2400)
-            }
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            driver.advance(1_000)
 
             nowPlayingSheetRecomposeCountForTesting = 0
             for (tick in 1..30) {
                 rt.currentTime = 10.0 + tick * 0.15
-                Shadows.shadowOf(Looper.getMainLooper()).idle()
-                decor.measure(
-                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.EXACTLY)
-                )
-                decor.layout(0, 0, 1080, 2400)
+                driver.advance(40)
             }
             assertEquals(
                 "NowPlayingFullSheetContent must not recompose during 30 currentTime ticks",
                 0,
                 nowPlayingSheetRecomposeCountForTesting
             )
+            rt.nowPlayingPaneTab = NowPlayingPaneTab.QUEUE
+            driver.advance(40)
+            assertTrue("The counter must see real recompositions", nowPlayingSheetRecomposeCountForTesting > 0)
+            driver.close()
 
             // 3) Settings dirty-draft leave guard, LibrarySortOption, and PiP aspect ratio clamping
             rt.activeModule = com.gosu.cloudtune.core.ModuleTab.SETTINGS
@@ -873,9 +872,20 @@ class CloudTuneSnapshotTest {
                 val topBarLum = meanRegionLuminance(bmp, 40, 12, widthPx - 40, 140)
                 assertTrue("Light-mode InAppVideoOverlay top bar must stay dark gradient, not white bar (lum=$topBarLum)", topBarLum < 0.25)
                 // Verify bottom disabled slider track stays clearly visible against black video backdrop in Light mode
-                val sliderBandLum = meanRegionLuminance(bmp, 120, heightPx - 460, widthPx - 120, heightPx - 360)
+                val sliderBounds = findSemanticsNodes(decor)
+                    .first { it.config.contains(SemanticsProperties.ProgressBarRangeInfo) }
+                    .boundsInWindow
+                val trackY = sliderBounds.center.y.toInt()
+                val sliderBandLum = meanRegionLuminance(bmp, 120, trackY - 6, widthPx - 120, trackY + 6)
                 assertTrue("Light-mode InAppVideoOverlay bottom slider track must remain legible on black (lum=$sliderBandLum)", sliderBandLum > 0.015)
                 bmp.recycle()
+
+                fun findSurfaceView(view: View): SurfaceView? = when (view) {
+                    is SurfaceView -> view
+                    is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { findSurfaceView(view.getChildAt(it)) }
+                    else -> null
+                }
+                val fullScreenSurface = requireNotNull(findSurfaceView(decor))
 
                 // Entering PiP while video stays active in Light mode must restore Light-mode system bar icons
                 pipState.value = true
@@ -893,6 +903,7 @@ class CloudTuneSnapshotTest {
                 Shadows.shadowOf(Looper.getMainLooper()).idle()
                 assertTrue("PiP mode in Light theme must restore light status bars", ctrl.isAppearanceLightStatusBars)
                 assertTrue("PiP mode in Light theme must restore light nav bars", ctrl.isAppearanceLightNavigationBars)
+                assertSame("Entering PiP must keep the video surface alive", fullScreenSurface, findSurfaceView(decor))
 
                 // Exiting PiP back to full-screen video overlay switches system bars back to dark
                 pipState.value = false
@@ -910,6 +921,7 @@ class CloudTuneSnapshotTest {
                 Shadows.shadowOf(Looper.getMainLooper()).idle()
                 assertFalse("Exiting PiP back to full-screen video must restore dark status bars", ctrl.isAppearanceLightStatusBars)
                 assertFalse("Exiting PiP back to full-screen video must restore dark nav bars", ctrl.isAppearanceLightNavigationBars)
+                assertSame("Leaving PiP must keep the video surface alive", fullScreenSurface, findSurfaceView(decor))
 
                 // Dismiss video overlay -> light mode system bar polarity restores cleanly
                 rt.activeVideoUrl = null
@@ -1427,6 +1439,48 @@ class CloudTuneSnapshotTest {
         }
     }
 
+    /**
+     * Drives recomposition, animations and `delay`s of one window. The default window recomposer never
+     * ticks here: Compose caches a Choreographer that Robolectric replaces between tests.
+     */
+    private class CompositionDriver(private val root: View, private val widthPx: Int, private val heightPx: Int) {
+        private val clock = BroadcastFrameClock()
+        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + clock)
+        private val recomposer = Recomposer(scope.coroutineContext)
+        private var frameNanos = 1_000_000_000L
+
+        init {
+            scope.launch { recomposer.runRecomposeAndApplyChanges() }
+            root.compositionContext = recomposer
+        }
+
+        fun advance(millis: Long) {
+            repeat((millis / 20).toInt()) {
+                Snapshot.sendApplyNotifications()
+                clock.sendFrame(frameNanos)
+                frameNanos += 20_000_000L
+                Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20))
+                root.measure(
+                    View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                )
+                root.layout(0, 0, widthPx, heightPx)
+                layoutComposition(root)
+            }
+        }
+
+        // Compose defers relayout of an already laid-out view to its next draw pass, which never comes here.
+        private fun layoutComposition(view: View) {
+            if (view is RootForTest) view.measureAndLayoutForTest()
+            if (view is ViewGroup) for (i in 0 until view.childCount) layoutComposition(view.getChildAt(i))
+        }
+
+        fun close() {
+            recomposer.cancel()
+            scope.cancel()
+        }
+    }
+
     private fun clickSemanticsNode(node: SemanticsNode): Boolean {
         var cur: SemanticsNode? = node
         while (cur != null) {
@@ -1449,6 +1503,129 @@ class CloudTuneSnapshotTest {
             decor.layout(0, 0, widthPx, heightPx)
         }
         Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-xhdpi")
+    fun verifyNoticesRaisedAfterFirstFrameStayVisibleAndInfoNoticesExpire() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val rt = CloudTuneAppRuntime.fixture(SnapshotScene.MUSIC, locateFixture(), appearanceMode = AppearanceMode.LIGHT)
+            rt.setStatus(null)
+            val decor = activity.window.decorView
+            val driver = CompositionDriver(decor, 824, 1830)
+            activity.setContent { CloudTuneRootApp(viewModel = CloudTuneViewModel(runtime = rt)) }
+            driver.advance(100)
+
+            rt.setStatus("网络不可用", StatusKind.ERROR)
+            driver.advance(1_000)
+            val nodes = findSemanticsNodes(decor)
+            val banner = requireNotNull(findNodeByExactText(nodes, "网络不可用")).boundsInRoot
+            val header = requireNotNull(findNodeByExactText(nodes, "曲库")).boundsInRoot
+            assertTrue("Notice must sit fully below the header, bounds=$banner header=$header", banner.top >= header.bottom && banner.height > 0f)
+            driver.advance(6_000)
+            assertNotNull("Error notices stay until dismissed", findNodeByExactText(findSemanticsNodes(decor), "网络不可用"))
+
+            rt.setStatus("已加入待播队列", StatusKind.INFO)
+            driver.advance(1_000)
+            assertNotNull(findNodeByExactText(findSemanticsNodes(decor), "已加入待播队列"))
+            driver.advance(4_000)
+            assertNull("Info notices must clear themselves", rt.statusMessage)
+            driver.close()
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-xhdpi")
+    fun verifyVideoControlsHideDuringPlaybackAndReturnOnTap() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val rt = CloudTuneAppRuntime.fixture(SnapshotScene.VIDEO, locateFixture(), appearanceMode = AppearanceMode.LIGHT)
+            rt.activeVideoUrl = "http://127.0.0.1:18080/live-concert.mp4"
+            val decor = activity.window.decorView
+            val driver = CompositionDriver(decor, 824, 1830)
+            activity.setContent { CloudTuneRootApp(viewModel = CloudTuneViewModel(runtime = rt)) }
+            fun controlsShown() = findNodeByContentDescription(findSemanticsNodes(decor), "关闭视频") != null
+
+            driver.advance(5_000)
+            assertTrue("Controls stay while paused", controlsShown())
+
+            rt.isVideoPlaying = true
+            driver.advance(4_000)
+            assertFalse("Controls hide after three seconds of playback", controlsShown())
+
+            val tapTarget = findSemanticsNodes(decor).first {
+                it.config.getOrNull(SemanticsActions.OnClick)?.label == "显示控制栏"
+            }
+            assertTrue(clickSemanticsNode(tapTarget))
+            driver.advance(500)
+            assertTrue("A tap brings the controls back", controlsShown())
+            driver.close()
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-xhdpi")
+    fun verifyScrollPositionsSurviveTabSwitchesAndFoldersStartAtTheTop() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val rt = CloudTuneAppRuntime.fixture(SnapshotScene.MUSIC, locateFixture(), appearanceMode = AppearanceMode.LIGHT)
+            rt.tracks = List(60) { TrackSummary("lib-$it", "Library $it.flac", "Music", 1024L, title = "Library $it") }
+            fun folder(id: String?) = BrowserPaneState(
+                breadcrumbs = listOfNotNull(BreadcrumbItem.ROOT, id?.let { BreadcrumbItem(it, it) }),
+                payload = FolderBrowsePayload(
+                    currentFolderId = id ?: "-11",
+                    currentFolderName = id ?: "root",
+                    parentFolderId = null,
+                    isRoot = id == null,
+                    folders = List(60) { RemoteFolder("${id ?: "root"}-$it", "Folder ${id ?: "root"} $it") },
+                    audioFiles = emptyList(),
+                    videoFiles = emptyList(),
+                    otherFiles = emptyList()
+                )
+            )
+            rt.cloudBrowser = folder(null)
+            val decor = activity.window.decorView
+            val driver = CompositionDriver(decor, 824, 1830)
+            activity.setContent { CloudTuneRootApp(viewModel = CloudTuneViewModel(runtime = rt)) }
+            driver.advance(100)
+            fun shows(text: String) = findNodeByExactText(findSemanticsNodes(decor), text) != null
+            fun scrollPageTo(index: Int) {
+                val page = findSemanticsNodes(decor).last {
+                    it.config.getOrNull(SemanticsActions.ScrollToIndex) != null && it.boundsInRoot.height > 600f
+                }
+                page.config[SemanticsActions.ScrollToIndex].action!!.invoke(index)
+                driver.advance(100)
+            }
+
+            scrollPageTo(40)
+            assertTrue(shows("Library 40"))
+            rt.activeModule = ModuleTab.CLOUD
+            driver.advance(100)
+            scrollPageTo(40)
+            assertTrue(shows("Folder root 42"))
+
+            rt.cloudBrowser = folder("child")
+            driver.advance(100)
+            assertTrue("A newly opened folder starts at the top", shows("Folder child 0"))
+            rt.cloudBrowser = folder(null)
+            driver.advance(100)
+            assertTrue("Going back returns to where the parent folder was left", shows("Folder root 42"))
+
+            rt.activeModule = ModuleTab.MUSIC
+            driver.advance(100)
+            assertTrue("The library keeps its position across tab switches", shows("Library 40"))
+            driver.close()
+        } finally {
+            controller.pause().stop().destroy()
+        }
     }
 
     @Test
@@ -1544,7 +1721,7 @@ class CloudTuneSnapshotTest {
                     it.config.getOrNull(SemanticsActions.ScrollToIndex) != null
                 }
                 assertNotNull("Settings LazyColumn must expose ScrollToIndex", scrollNode)
-                scrollNode!!.config.getOrNull(SemanticsActions.ScrollToIndex)!!.action!!.invoke(4)
+                scrollNode!!.config.getOrNull(SemanticsActions.ScrollToIndex)!!.action!!.invoke(3)
                 pumpSettings(decor, 6)
 
                 val nodes = findSemanticsNodes(decor)
@@ -1664,6 +1841,22 @@ class CloudTuneSnapshotTest {
                 assertTrue(
                     "LazyColumn must auto-scroll to latest appended entry (gen=99 attempt=40)",
                     liveNodes.any { n -> n.allTexts().any { it.contains("gen=99") && it.contains("attempt=40") } }
+                )
+
+                findSemanticsNodes(dialogDecor).last { it.config.contains(SemanticsActions.ScrollToIndex) }
+                    .config[SemanticsActions.ScrollToIndex].action!!.invoke(0)
+                pumpSettings(dialogDecor, 4)
+                com.gosu.cloudtune.core.CloudTuneDiagLog.record(
+                    level = com.gosu.cloudtune.core.CloudTuneDiagLog.Level.INFO,
+                    stage = "prep"
+                )
+                rt.refreshDiagLogs()
+                pumpSettings(dialogDecor, 4)
+                val readingNodes = findSemanticsNodes(dialogDecor)
+                assertNotNull(findNodeByExactText(readingNodes, "诊断日志 (44)"))
+                assertTrue(
+                    "New entries must not pull a reader who scrolled up back to the end",
+                    readingNodes.any { n -> n.allTexts().any { it.contains("reason=HANDOFF") } }
                 )
                 diagDialog.dismiss()
                 rt.scope.cancel()
@@ -1812,9 +2005,10 @@ class CloudTuneSnapshotTest {
                 }
 
                 val tabNodes = findSemanticsNodes(decor)
-                assertTrue(
-                    "TabletNowPlayingQueuePane must render StatusNoticeBanner in BUFFERING_RETRY",
-                    tabNodes.count { n -> n.allTexts().any { it == retryBannerText } } >= 1
+                assertEquals(
+                    "Tablet workspace must render exactly one StatusNoticeBanner in BUFFERING_RETRY",
+                    1,
+                    tabNodes.count { n -> n.allTexts().any { it == retryBannerText } }
                 )
                 val tabBmp = Bitmap.createBitmap(tabletWidth, tabletHeight, Bitmap.Config.ARGB_8888)
                 decor.draw(Canvas(tabBmp))

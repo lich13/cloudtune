@@ -67,7 +67,7 @@ val LightCloudTuneColors = CloudTuneColors(
     accentForeground = Color(0xFFFFFFFF),
     inkPrimary = Color(0xFF16191D),
     inkSecondary = Color(0xFF4E5661),
-    inkTertiary = Color(0xFF7B8491),
+    inkTertiary = Color(0xFF626B77),
     destructive = Color(0xFFC93B3B),
     noticeBackground = Color(0x142A6F5B)
 )
@@ -86,7 +86,7 @@ val DarkCloudTuneColors = CloudTuneColors(
     accentForeground = Color(0xFF0E1D18),
     inkPrimary = Color(0xFFF1F3F5),
     inkSecondary = Color(0xFFAAB2BD),
-    inkTertiary = Color(0xFF78818E),
+    inkTertiary = Color(0xFF949DAA),
     destructive = Color(0xFFE56B6F),
     noticeBackground = Color(0x2458A88F)
 )
@@ -160,12 +160,12 @@ private fun deriveDynamicCloudTuneColors(scheme: ColorScheme, isDark: Boolean): 
         accentForeground = scheme.onPrimary,
         inkPrimary = scheme.onSurface,
         inkSecondary = scheme.onSurfaceVariant,
-        inkTertiary = scheme.onSurfaceVariant.copy(alpha = 0.72f),
+        inkTertiary = scheme.onSurfaceVariant.copy(alpha = 0.88f),
         noticeBackground = scheme.secondaryContainer.copy(alpha = if (isDark) 0.45f else 0.65f)
     )
 }
 
-private tailrec fun Context.findActivity(): Activity? = when (this) {
+internal tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null

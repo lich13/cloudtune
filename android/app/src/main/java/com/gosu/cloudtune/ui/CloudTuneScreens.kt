@@ -5,13 +5,13 @@ import android.content.Intent
 import android.media.MediaRouter2
 import android.os.Build
 import android.provider.Settings
-import androidx.activity.compose.PredictiveBackHandler
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -54,14 +54,17 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.SaveableStateHolder
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -75,12 +78,27 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.gosu.cloudtune.core.AppearanceMode
 import com.gosu.cloudtune.core.CloudTuneFormatters
 import com.gosu.cloudtune.core.ModuleTab
-import kotlinx.coroutines.CancellationException
 
 internal var nowPlayingSheetRecomposeCountForTesting: Int = 0
 
 internal fun shouldUseTabletThreePaneLayout(screenWidthDp: Int, screenHeightDp: Int): Boolean =
     screenWidthDp >= 840 && screenHeightDp >= 500
+
+private val PageNoticePadding = PaddingValues(start = 14.dp, end = 14.dp, top = 10.dp)
+
+private val ModuleTab.icon: ImageVector
+    get() = when (this) {
+        ModuleTab.MUSIC -> AppIcons.Music
+        ModuleTab.VIDEO -> AppIcons.Video
+        ModuleTab.CLOUD -> AppIcons.Cloud
+        ModuleTab.TRANSFERS -> AppIcons.Transfers
+        ModuleTab.SETTINGS -> AppIcons.Settings
+    }
+
+@Composable
+private fun NavigationLabel(tab: ModuleTab) {
+    Text(tab.title, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+}
 
 private val PhonePrimaryTabs = listOf(ModuleTab.MUSIC, ModuleTab.VIDEO, ModuleTab.CLOUD, ModuleTab.TRANSFERS)
 
@@ -154,6 +172,9 @@ fun CloudTuneRootApp(
         isInPipMode = isInPipMode
     )
 
+    // Scroll positions per tab. Held above the PiP branch, and rebuilt when the account changes.
+    val pageStates = key(runtime.accountStorageKey) { rememberSaveableStateHolder() }
+
     CloudTuneTheme(
         darkTheme = useDark,
         dynamicColor = runtime.dynamicColorEnabled,
@@ -165,19 +186,12 @@ fun CloudTuneRootApp(
                 .fillMaxSize()
                 .background(colors.canvas)
         ) {
-            if (isInPipMode && runtime.activeVideoUrl != null) {
-                InAppVideoOverlay(
-                    runtime = runtime,
-                    isInPipMode = true,
-                    onRequestPip = onRequestVideoPip
-                )
-            } else {
-                if (!runtime.isAuthenticated) {
-                    LoginStageScreen(runtime)
-                } else if (isTablet) {
-                    TabletWorkspaceScaffold(runtime)
-                } else {
-                    PhoneWorkspaceScaffold(runtime)
+            if (!isInPipMode || runtime.activeVideoUrl == null) {
+                when {
+                    !runtime.isAuthenticated && runtime.isBootstrapping -> SessionRestoreScreen()
+                    !runtime.isAuthenticated -> LoginStageScreen(runtime)
+                    isTablet -> TabletWorkspaceScaffold(runtime, pageStates)
+                    else -> PhoneWorkspaceScaffold(runtime, pageStates)
                 }
 
                 if (runtime.isShowingNowPlayingSheet && runtime.isAuthenticated) {
@@ -221,14 +235,6 @@ fun CloudTuneRootApp(
                     TianyiOfficialWebLoginDialog(runtime)
                 }
 
-                if (runtime.activeVideoUrl != null) {
-                    InAppVideoOverlay(
-                        runtime = runtime,
-                        isInPipMode = false,
-                        onRequestPip = onRequestVideoPip
-                    )
-                }
-
                 runtime.pendingExternalVideoAction?.let { pending ->
                     AlertDialog(
                         onDismissRequest = { runtime.pendingExternalVideoAction = null },
@@ -260,29 +266,24 @@ fun CloudTuneRootApp(
                     )
                 }
             }
+            // One call site for both modes: separate ones would rebuild the SurfaceView on every PiP transition.
+            if (runtime.activeVideoUrl != null) {
+                InAppVideoOverlay(runtime = runtime, isInPipMode = isInPipMode, onRequestPip = onRequestVideoPip)
+            }
         }
     }
 }
 
 @Composable
-private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
+private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime, pageStates: SaveableStateHolder) {
     val colors = LocalCloudTuneColors.current
-    var settingsBackProgress by remember { mutableFloatStateOf(0f) }
-
-    PredictiveBackHandler(
+    var settingsReturnTab by rememberSaveable { mutableStateOf(ModuleTab.MUSIC) }
+    val settingsBackProgress = rememberPredictiveBackProgress(
         enabled = runtime.activeModule == ModuleTab.SETTINGS &&
             runtime.activeVideoUrl == null &&
             !runtime.isShowingNowPlayingSheet
-    ) { progress ->
-        try {
-            progress.collect { event ->
-                settingsBackProgress = event.progress
-            }
-            settingsBackProgress = 0f
-            runtime.tryLeaveSettingsModule(ModuleTab.MUSIC)
-        } catch (_: CancellationException) {
-            settingsBackProgress = 0f
-        }
+    ) {
+        runtime.tryLeaveSettingsModule(settingsReturnTab)
     }
 
     Scaffold(
@@ -304,7 +305,7 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
                 ) {
                     if (runtime.activeModule == ModuleTab.SETTINGS) {
                         IconButton(
-                            onClick = { runtime.tryLeaveSettingsModule(ModuleTab.MUSIC) },
+                            onClick = { runtime.tryLeaveSettingsModule(settingsReturnTab) },
                             modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         ) {
                             Icon(AppIcons.ArrowBack, contentDescription = "返回", tint = colors.inkPrimary)
@@ -327,7 +328,7 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
                             ModuleTab.MUSIC -> "${runtime.committedSettings.musicFolder?.name ?: "未设曲库"} · ${runtime.tracks.size} 首"
                             ModuleTab.VIDEO -> runtime.videoBrowser.payload?.currentFolderName ?: "我的云盘"
                             ModuleTab.CLOUD -> runtime.cloudBrowser.payload?.currentFolderName ?: "我的云盘"
-                            ModuleTab.TRANSFERS -> "${CloudTuneFormatters.formatBytes(runtime.transferSnapshot.totalSpeedBytesPerSecond)}/s"
+                            ModuleTab.TRANSFERS -> "${runtime.transferSnapshot.items.size} 个任务"
                             ModuleTab.SETTINGS -> runtime.accountName ?: "已连接"
                         }
                         Text(
@@ -342,7 +343,10 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
 
                     if (runtime.activeModule != ModuleTab.SETTINGS) {
                         IconButton(
-                            onClick = { runtime.activeModule = ModuleTab.SETTINGS },
+                            onClick = {
+                                settingsReturnTab = runtime.activeModule
+                                runtime.activeModule = ModuleTab.SETTINGS
+                            },
                             modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         ) {
                             Icon(AppIcons.Settings, contentDescription = "设置", tint = colors.inkSecondary)
@@ -374,26 +378,11 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
                     windowInsets = WindowInsets(0, 0, 0, 0)
                 ) {
                     PhonePrimaryTabs.forEach { tab ->
-                        val icon = when (tab) {
-                            ModuleTab.MUSIC -> AppIcons.Music
-                            ModuleTab.VIDEO -> AppIcons.Video
-                            ModuleTab.CLOUD -> AppIcons.Cloud
-                            ModuleTab.TRANSFERS -> AppIcons.Transfers
-                            ModuleTab.SETTINGS -> AppIcons.Settings
-                        }
                         NavigationBarItem(
                             selected = runtime.activeModule == tab,
                             onClick = { runtime.tryLeaveSettingsModule(tab) },
-                            icon = { Icon(icon, contentDescription = tab.title) },
-                            label = {
-                                Text(
-                                    tab.title,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            },
+                            icon = { Icon(tab.icon, contentDescription = null) },
+                            label = { NavigationLabel(tab) },
                             colors = NavigationBarItemDefaults.colors(
                                 selectedIconColor = colors.accent,
                                 selectedTextColor = colors.accent,
@@ -407,26 +396,27 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
             }
         }
     ) { innerPadding ->
-        Box(
+        Column(
             modifier = Modifier
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding)
                 .fillMaxSize()
                 .imePadding()
-                .graphicsLayer {
-                    if (runtime.activeModule == ModuleTab.SETTINGS) {
-                        translationX = settingsBackProgress * 28.dp.toPx()
-                        alpha = 1f - settingsBackProgress * 0.08f
-                    }
-                }
         ) {
-            ActiveModuleContent(runtime)
+            StatusNoticeSlot(runtime, PageNoticePadding)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .predictiveBackPreview(settingsBackProgress)
+            ) {
+                ActiveModuleContent(runtime, pageStates)
+            }
         }
     }
 }
 
 @Composable
-private fun TabletWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
+private fun TabletWorkspaceScaffold(runtime: CloudTuneAppRuntime, pageStates: SaveableStateHolder) {
     val colors = LocalCloudTuneColors.current
     val safeInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
     val railInsets = safeInsets.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)
@@ -441,26 +431,11 @@ private fun TabletWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
         ) {
             Spacer(Modifier.height(12.dp))
             ModuleTab.entries.forEach { tab ->
-                val icon = when (tab) {
-                    ModuleTab.MUSIC -> AppIcons.Music
-                    ModuleTab.VIDEO -> AppIcons.Video
-                    ModuleTab.CLOUD -> AppIcons.Cloud
-                    ModuleTab.TRANSFERS -> AppIcons.Transfers
-                    ModuleTab.SETTINGS -> AppIcons.Settings
-                }
                 NavigationRailItem(
                     selected = runtime.activeModule == tab,
                     onClick = { runtime.tryLeaveSettingsModule(tab) },
-                    icon = { Icon(icon, contentDescription = tab.title) },
-                    label = {
-                        Text(
-                            tab.title,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    },
+                    icon = { Icon(tab.icon, contentDescription = null) },
+                    label = { NavigationLabel(tab) },
                     colors = NavigationRailItemDefaults.colors(
                         selectedIconColor = colors.accent,
                         selectedTextColor = colors.accent,
@@ -525,12 +500,13 @@ private fun TabletWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
                     }
                     HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
                 }
+                StatusNoticeSlot(runtime, PageNoticePadding)
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .windowInsetsPadding(centerBottomInsets)
                 ) {
-                    ActiveModuleContent(runtime)
+                    ActiveModuleContent(runtime, pageStates)
                 }
             }
 
@@ -553,12 +529,15 @@ private fun TabletWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
 }
 
 @Composable
-private fun ActiveModuleContent(runtime: CloudTuneAppRuntime) {
-    when (runtime.activeModule) {
-        ModuleTab.MUSIC -> MusicLibraryContent(runtime)
-        ModuleTab.VIDEO -> VideoWorkspaceContent(runtime)
-        ModuleTab.CLOUD -> CloudBrowserContent(runtime)
-        ModuleTab.TRANSFERS -> TransfersWorkspaceContent(runtime)
-        ModuleTab.SETTINGS -> SettingsWorkspaceContent(runtime)
+private fun ActiveModuleContent(runtime: CloudTuneAppRuntime, pageStates: SaveableStateHolder) {
+    val module = runtime.activeModule
+    pageStates.SaveableStateProvider(module.name) {
+        when (module) {
+            ModuleTab.MUSIC -> MusicLibraryContent(runtime)
+            ModuleTab.VIDEO -> VideoWorkspaceContent(runtime)
+            ModuleTab.CLOUD -> CloudBrowserContent(runtime)
+            ModuleTab.TRANSFERS -> TransfersWorkspaceContent(runtime)
+            ModuleTab.SETTINGS -> SettingsWorkspaceContent(runtime)
+        }
     }
 }

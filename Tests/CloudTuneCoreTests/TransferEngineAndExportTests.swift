@@ -261,6 +261,38 @@ struct TransferEngineAndExportTests {
         #expect(try Data(contentsOf: replacedURL) == newContent)
         let children = try FileManager.default.contentsOfDirectory(atPath: exportDir.path)
         #expect(!children.contains { $0.contains(".tmp") })
+        #expect(try Data(contentsOf: staged) == newContent)
+
+        // A cached track keeps its private mode in the cache but not in the exported copy; a wrong size is refused
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staged.path)
+        let copiedURL = try await store.exportStagedParts(
+            partURLs: [staged],
+            expectedTotalBytes: UInt64(newContent.count),
+            relativeSubpath: "Copied.flac",
+            explicitDirectoryURL: exportDir,
+            for: "alice@example.invalid"
+        )
+        #expect(try Data(contentsOf: copiedURL) == newContent)
+        #expect(try FileManager.default.attributesOfItem(atPath: copiedURL.path)[.posixPermissions] as? Int == 0o644)
+        #expect(try FileManager.default.attributesOfItem(atPath: staged.path)[.posixPermissions] as? Int == 0o600)
+        await #expect(throws: CloudTuneError.self) {
+            _ = try await store.exportStagedParts(
+                partURLs: [staged],
+                expectedTotalBytes: UInt64(newContent.count) + 1,
+                relativeSubpath: "WrongSize.flac",
+                explicitDirectoryURL: exportDir,
+                for: "alice@example.invalid"
+            )
+        }
+        #expect(!FileManager.default.fileExists(atPath: exportDir.appendingPathComponent("WrongSize.flac").path))
+
+        // An explicitly chosen folder that cannot be bookmarked is reported instead of silently using the default one
+        await #expect(throws: CloudTuneError.self) {
+            _ = try await store.captureExportBookmarkData(
+                explicitDirectoryURL: root.appendingPathComponent("missing-folder", isDirectory: true),
+                for: "alice@example.invalid"
+            )
+        }
 
         // 4) Path traversal segments (".." / ".") are neutralized and NEVER escape exportDir
         #expect(Cloud189Protocol.sanitizeFileName("..") == "_")
@@ -542,12 +574,21 @@ struct TransferEngineAndExportTests {
           null,
           {"id":99999,"name":"WrongIdType.flac","folderPath":"Disc1","sizeBytes":10},
           {"id":"","name":"","folderPath":"Empty"},
+          {"id":"ok-1","name":"First again.flac","folderPath":"Disc1","sizeBytes":1024},
           {"id":"ok-2","name":"Second.wav","folderPath":"Disc2","sizeBytes":2048}
         ]
         """
         try Data(mixedLibraryJSON.utf8).write(to: paths.libraryURL, options: .atomic)
         let loadedTracks = try await store.loadLibrary(for: accountId)
-        #expect(loadedTracks.map(\.id) == ["ok-1", "ok-2"])
+        #expect(loadedTracks.map(\.name) == ["First.flac", "Second.wav"])
+        try await store.saveLibrary(loadedTracks + loadedTracks, for: accountId)
+        #expect(try await store.loadLibrary(for: accountId) == loadedTracks)
+
+        // Re-downloadable media must not fill the user's backups; the account's own JSON files still belong there
+        for (dir, excluded) in [(paths.cacheDir, true), (paths.stagingDir, true), (paths.accountDir, false)] {
+            let freshURL = URL(fileURLWithPath: dir.path, isDirectory: true)
+            #expect(try freshURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == excluded)
+        }
 
         // (c) Corrupt index.json rebuilds valid <trackId>-<name> entries, deletes temp files, and throttles flush until 16 hits
         let cacheDir = root.appendingPathComponent("corrupt-cache-test", isDirectory: true)

@@ -972,3 +972,11 @@ package enum CloudTuneFormatters {
         return min(100.0, (Double(transferred) / Double(total)) * 100.0)
     }
 }
+
+package extension Array where Element: Identifiable {
+    /// Keeps the first element for each id. Listings can shift between page requests and repeat an entry.
+    func uniquedByID() -> [Element] {
+        var seen = Set<Element.ID>(minimumCapacity: count)
+        return filter { seen.insert($0.id).inserted }
+    }
+}

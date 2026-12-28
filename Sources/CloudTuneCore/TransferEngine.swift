@@ -1023,7 +1023,7 @@ package actor TransferEngine {
         guard !items.isEmpty else { return [] }
         let partCount = min(max(1, parallelThreads), AccountSettings.maxDownloadThreads)
         let accountHash = Cloud189Protocol.accountBucketHash(for: accountId)
-        let exportBookmarkData = await accountStore.captureExportBookmarkData(
+        let exportBookmarkData = try await accountStore.captureExportBookmarkData(
             explicitDirectoryURL: explicitDirectoryURL,
             for: accountId
         )
@@ -1170,7 +1170,7 @@ package actor TransferEngine {
         let startEpoch = cancelEpochs[initialManifest.accountHash, default: 0]
         var refreshedBookmark: Data?
         if let explicitDirectoryURL {
-            refreshedBookmark = await accountStore.captureExportBookmarkData(
+            refreshedBookmark = try? await accountStore.captureExportBookmarkData(
                 explicitDirectoryURL: explicitDirectoryURL,
                 for: accountKey
             )

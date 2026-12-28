@@ -91,6 +91,13 @@ package actor AccountScopedStore {
         for dir in [resolved.accountDir, resolved.cacheDir, resolved.stagingDir] {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
+        // Both directories can be downloaded again and grow to gigabytes, so they stay out of iCloud and Time Machine backups.
+        for var dir in [resolved.cacheDir, resolved.stagingDir]
+        where (try? dir.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup != true {
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? dir.setResourceValues(values)
+        }
         return resolved
     }
 
@@ -100,7 +107,12 @@ package actor AccountScopedStore {
               let data = try? Data(contentsOf: p.settingsURL) else {
             return nil
         }
-        return try? JSONDecoder().decode(AccountSettings.self, from: data)
+        do {
+            return try JSONDecoder().decode(AccountSettings.self, from: data)
+        } catch {
+            CoreDiagLog.ioWarning("AccountScopedStore.loadSettings", error: error)
+            return nil
+        }
     }
 
     package func saveSettings(_ settings: AccountSettings, for accountId: String) throws {
@@ -129,7 +141,7 @@ package actor AccountScopedStore {
         }
         if let decoded = try? JSONDecoder().decode([TrackSummary].self, from: data),
            decoded.allSatisfy({ !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
-            return decoded
+            return decoded.uniquedByID()
         }
         guard let rawArray = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
             return []
@@ -148,7 +160,7 @@ package actor AccountScopedStore {
             }
             recovered.append(track)
         }
-        return recovered
+        return recovered.uniquedByID()
     }
 
     package func saveLibrary(_ tracks: [TrackSummary], for accountId: String) throws {
@@ -164,22 +176,7 @@ package actor AccountScopedStore {
         for accountId: String
     ) throws -> (displayName: String, settings: AccountSettings, sequence: UInt64) {
         let p = try paths(for: accountId)
-        let didStart = folderURL.startAccessingSecurityScopedResource()
-        defer {
-            if didStart { folderURL.stopAccessingSecurityScopedResource() }
-        }
-        #if os(macOS)
-        let options: URL.BookmarkCreationOptions = [.withSecurityScope]
-        #else
-        // On iOS, standard bookmarks created while accessing a security-scoped resource
-        // implicitly embed security scope, whereas `.minimalBookmark` strips security scope.
-        let options: URL.BookmarkCreationOptions = []
-        #endif
-        let bookmarkData = try folderURL.bookmarkData(
-            options: options,
-            includingResourceValuesForKeys: nil,
-            relativeTo: nil
-        )
+        let bookmarkData = try Self.makeBookmarkData(for: folderURL)
         try bookmarkData.write(to: p.exportBookmarkURL, options: .atomic)
         let displayName = folderURL.lastPathComponent
         let mutated = try mutateSettings(for: accountId, base: baseSettings ?? AccountSettings()) { settings in
@@ -188,32 +185,42 @@ package actor AccountScopedStore {
         return (displayName, mutated.settings, mutated.sequence)
     }
 
+    /// Bookmark an export task is pinned to: the explicitly chosen directory, or the account default when none is given.
     package func captureExportBookmarkData(
         explicitDirectoryURL: URL? = nil,
         for accountId: String
-    ) -> Data? {
-        if let explicitDirectoryURL {
-            let didStart = explicitDirectoryURL.startAccessingSecurityScopedResource()
-            defer {
-                if didStart { explicitDirectoryURL.stopAccessingSecurityScopedResource() }
-            }
-            #if os(macOS)
-            let options: URL.BookmarkCreationOptions = [.withSecurityScope]
-            #else
-            let options: URL.BookmarkCreationOptions = []
-            #endif
-            if let data = try? explicitDirectoryURL.bookmarkData(
-                options: options,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            ) {
-                return data
-            }
+    ) throws -> Data? {
+        guard let explicitDirectoryURL else {
+            return try? Data(contentsOf: paths(for: accountId).exportBookmarkURL)
         }
-        guard let p = try? paths(for: accountId) else {
-            return nil
+        do {
+            return try Self.makeBookmarkData(for: explicitDirectoryURL)
+        } catch {
+            // Falling back to the default folder would send the files elsewhere once the app restarts.
+            throw CloudTuneError.exportPermissionRevoked("无法保存所选导出文件夹的授权，请重新选择。")
         }
-        return try? Data(contentsOf: p.exportBookmarkURL)
+    }
+
+    #if os(macOS)
+    private static let bookmarkCreationOptions: URL.BookmarkCreationOptions = [.withSecurityScope]
+    private static let bookmarkResolutionOptions: URL.BookmarkResolutionOptions = [.withSecurityScope]
+    #else
+    // On iOS, standard bookmarks created while accessing a security-scoped resource
+    // implicitly embed security scope, whereas `.minimalBookmark` strips security scope.
+    private static let bookmarkCreationOptions: URL.BookmarkCreationOptions = []
+    private static let bookmarkResolutionOptions: URL.BookmarkResolutionOptions = []
+    #endif
+
+    private static func makeBookmarkData(for folderURL: URL) throws -> Data {
+        let didStart = folderURL.startAccessingSecurityScopedResource()
+        defer {
+            if didStart { folderURL.stopAccessingSecurityScopedResource() }
+        }
+        return try folderURL.bookmarkData(
+            options: bookmarkCreationOptions,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
     }
 
     /// Exports ordered staged part files (or moves a single ephemeral staged file on same-volume exports)
@@ -265,36 +272,16 @@ package actor AccountScopedStore {
             throw CloudTuneError.exportPermissionRevoked("尚未选择导出目录或目录授权已失效，请重新选择导出文件夹。")
         }
         var isStale = false
-        #if os(macOS)
-        let resolveOptions: URL.BookmarkResolutionOptions = [.withSecurityScope]
-        #else
-        let resolveOptions: URL.BookmarkResolutionOptions = []
-        #endif
         guard let resolved = try? URL(
             resolvingBookmarkData: bookmarkData,
-            options: resolveOptions,
+            options: Self.bookmarkResolutionOptions,
             relativeTo: nil,
             bookmarkDataIsStale: &isStale
         ) else {
             throw CloudTuneError.exportPermissionRevoked("导出文件夹权限已撤销，请重新授权下载目录。")
         }
-        if isStale && usedAccountDefaultBookmark {
-            let refreshedAccess = resolved.startAccessingSecurityScopedResource()
-            defer {
-                if refreshedAccess { resolved.stopAccessingSecurityScopedResource() }
-            }
-            #if os(macOS)
-            let refreshCreationOptions: URL.BookmarkCreationOptions = [.withSecurityScope]
-            #else
-            let refreshCreationOptions: URL.BookmarkCreationOptions = []
-            #endif
-            if let refreshedData = try? resolved.bookmarkData(
-                options: refreshCreationOptions,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            ) {
-                try? refreshedData.write(to: p.exportBookmarkURL, options: .atomic)
-            }
+        if isStale, usedAccountDefaultBookmark, let refreshedData = try? Self.makeBookmarkData(for: resolved) {
+            try? refreshedData.write(to: p.exportBookmarkURL, options: .atomic)
         }
         return resolved
     }
@@ -329,6 +316,40 @@ package actor AccountScopedStore {
         } onCancel: {
             token.cancel()
         }
+    }
+
+    /// Writes the concatenated parts to a new file at `tempURL` and returns its size.
+    nonisolated private static func copyParts(
+        _ partURLs: [URL],
+        to tempURL: URL,
+        cancellationToken: ExportCancellationToken
+    ) throws -> UInt64 {
+        // A cached track on the same APFS volume costs neither time nor space to clone.
+        if partURLs.count == 1, Darwin.clonefile(partURLs[0].path, tempURL.path, 0) == 0 {
+            _ = Darwin.chmod(tempURL.path, 0o644)
+            _ = Darwin.utimes(tempURL.path, nil)
+            let attributes = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+            return (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+        }
+        guard FileManager.default.createFile(atPath: tempURL.path, contents: nil) else {
+            throw CloudTuneError.exportPermissionRevoked("无法在导出目录中创建临时文件")
+        }
+        let outHandle = try FileHandle(forWritingTo: tempURL)
+        defer { try? outHandle.close() }
+        var totalWritten: UInt64 = 0
+        for partURL in partURLs {
+            let inHandle = try FileHandle(forReadingFrom: partURL)
+            defer { try? inHandle.close() }
+            while let chunk = try inHandle.read(upToCount: 131_072), !chunk.isEmpty {
+                if cancellationToken.isCancelled {
+                    throw CancellationError()
+                }
+                try outHandle.write(contentsOf: chunk)
+                totalWritten += UInt64(chunk.count)
+            }
+        }
+        try outHandle.close()
+        return totalWritten
     }
 
     nonisolated private static func performCoordinatedPartExport(
@@ -441,32 +462,7 @@ package actor AccountScopedStore {
                 }
 
                 if !linkedSingleFileDirectly && !movedSingleFileDirectly {
-                    guard fm.createFile(atPath: tempURL.path, contents: nil) else {
-                        throw CloudTuneError.exportPermissionRevoked("无法在导出目录中创建临时文件")
-                    }
-                    let outHandle = try FileHandle(forWritingTo: tempURL)
-                    var totalWritten: UInt64 = 0
-                    do {
-                        for partURL in partURLs {
-                            if cancellationToken.isCancelled {
-                                throw CancellationError()
-                            }
-                            let inHandle = try FileHandle(forReadingFrom: partURL)
-                            defer { try? inHandle.close() }
-                            while let chunk = try inHandle.read(upToCount: 131_072), !chunk.isEmpty {
-                                if cancellationToken.isCancelled {
-                                    throw CancellationError()
-                                }
-                                try outHandle.write(contentsOf: chunk)
-                                totalWritten += UInt64(chunk.count)
-                            }
-                        }
-                        try outHandle.close()
-                    } catch {
-                        try? outHandle.close()
-                        throw error
-                    }
-
+                    let totalWritten = try copyParts(partURLs, to: tempURL, cancellationToken: cancellationToken)
                     if cancellationToken.isCancelled {
                         throw CancellationError()
                     }

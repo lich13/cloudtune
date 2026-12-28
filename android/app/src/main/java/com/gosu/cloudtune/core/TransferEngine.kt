@@ -1204,7 +1204,9 @@ class TransferEngine(
             )
 
             var knownIntervals = manifest.completedIntervals
-            if (!supportsRange && !DisjointByteIntervals(knownIntervals).isComplete(totalSize)) {
+            // A different remote length means a different file; bytes staged from the old one must not be spliced in.
+            val lengthChanged = manifest.totalSize > 0L && manifest.totalSize != totalSize
+            if (lengthChanged || (!supportsRange && !DisjointByteIntervals(knownIntervals).isComplete(totalSize))) {
                 knownIntervals = emptyList()
                 stagedFile.delete()
                 sidecarFile.delete()
@@ -1214,13 +1216,14 @@ class TransferEngine(
                 activeStagingFiles[id] = staging
                 try {
                     val initialIntervals = staging.currentIntervalsSnapshot()
-                    // Memory only: a restart re-probes the size and takes its progress from the sidecar.
+                    // Written to disk only when the length changed: progress comes from the sidecar after a restart.
                     manifests.computeIfPresent(id) { _, latest ->
                         latest.copy(
                             totalSize = totalSize,
                             completedIntervals = initialIntervals.intervals
                         )
                     }
+                    if (lengthChanged) persistManifestsBestEffort(manifest.accountHash, manifestsFile)
                     val resumedCompleted = if (totalSize > 0L) {
                         minOf(initialIntervals.totalCoveredBytes, totalSize)
                     } else {
@@ -1286,7 +1289,7 @@ class TransferEngine(
                     bytesPerSecond = 0L
                 )
             }
-            persistFinishedExport(manifest.accountHash, manifestsFile)
+            persistManifestsBestEffort(manifest.accountHash, manifestsFile)
         } finally {
             speedCounters.remove(id)
         }
@@ -1307,11 +1310,11 @@ class TransferEngine(
                 totalBytes = totalBytes.takeIf { it > 0L }
             )
         }
-        persistFinishedExport(manifest.accountHash, manifestsFile)
+        persistManifestsBestEffort(manifest.accountHash, manifestsFile)
     }
 
-    /** The outcome is already in memory; a full disk must neither hide it nor turn a success into a failure. */
-    private fun persistFinishedExport(accountHash: String, manifestsFile: File) {
+    /** The state is already in memory; a full disk must neither hide it nor turn a success into a failure. */
+    private fun persistManifestsBestEffort(accountHash: String, manifestsFile: File) {
         try {
             persistManifests(accountHash, manifestsFile)
         } catch (err: IOException) {
@@ -1362,7 +1365,7 @@ class TransferEngine(
                             )
                             ?: fallbackSize
                         if (!abortedFlag.get()) url.adoptRedirect(requestUrl, opened.finalUrl)
-                        maxOf(total, fallbackSize) to opened.supportsRange
+                        total to opened.supportsRange
                     }
                 }
             }

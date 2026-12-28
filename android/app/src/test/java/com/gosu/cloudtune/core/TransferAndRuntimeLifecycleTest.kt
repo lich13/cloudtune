@@ -21,6 +21,7 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -1586,6 +1587,56 @@ class TransferAndRuntimeLifecycleTest {
         engine.updateExternalTransferStatus("stream:t1", streaming.copy(bytesPerSecond = 800L))
         engine.updateExternalTransferStatus("stream:t1", streaming.copy(bytesPerSecond = 0L))
         assertEquals("Only the final zero may bypass the 200 ms throttle", listOf(900L, 0L), pushedSpeeds)
+    }
+
+    @Test
+    fun verifyResumedExportStartsOverWhenTheRemoteFileChanged(): Unit = runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-export-replaced").toFile()
+        try {
+            val oldBytes = ByteArray(300_000) { 1 }
+            val newBytes = ByteArray(260_000) { 2 }
+            val remote = AtomicReference(oldBytes)
+            val engine = TransferEngine(
+                limiter = GlobalTransferLimiter(8),
+                opener = { _, rangeHeader ->
+                    val body = remote.get()
+                    val range = RangeHeaderValidator.parseRequestRange(rangeHeader)!!
+                    val start = range.start.toInt()
+                    val end = minOf(range.end ?: Long.MAX_VALUE, body.size - 1L).toInt()
+                    OpenedUpstreamStream(
+                        statusCode = 206,
+                        headers = mapOf(
+                            "content-range" to "bytes $start-$end/${body.size}",
+                            "content-length" to (end - start + 1).toString()
+                        ),
+                        bodyStream = ByteArrayInputStream(body, start, end - start + 1)
+                    )
+                },
+                urlResolver = { "https://media.example.invalid/replaced.flac" }
+            )
+            val paths = AccountStore(tempRoot).paths("replaced@example.invalid")
+            val id = engine.enqueueExportDownload(
+                accountId = "replaced@example.invalid",
+                track = TrackSummary("replaced", "Replaced.flac", "Q", oldBytes.size.toLong()),
+                relativeSubpath = "Q/Replaced.flac",
+                parallelThreads = 2,
+                stagingRootDir = paths.stagingDir,
+                manifestsFile = paths.transfersFile
+            ) { _, _, _, _ -> throw CloudTuneException("导出目录授权已失效") }
+            fun state() = engine.snapshot().items.first { it.id == id }.state
+            awaitUntil { state().startsWith("failed") }
+
+            remote.set(newBytes)
+            val exported = AtomicReference<ByteArray>()
+            engine.resumeTransfer(id, paths.stagingDir, paths.transfersFile) { staged, _, _, _ ->
+                exported.set(staged.readBytes())
+                "ok"
+            }
+            awaitUntil { state() == "completed" }
+            assertArrayEquals(newBytes, exported.get())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
     }
 
     @Test

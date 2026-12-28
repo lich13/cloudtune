@@ -815,14 +815,40 @@ object AudioMetadataHelper {
         return clean.trim().takeIf { it.isNotEmpty() }
     }
 
-    // Old Chinese taggers wrote raw GBK (or UTF-8) under the Latin-1 marker. Adjacent high bytes are
-    // required so lone accented letters ("Beyoncé", "Amélie") keep decoding as Latin-1.
+    // ID3 encoding 0 means Latin-1, but older Chinese taggers wrote GBK (and some wrote UTF-8) under that marker.
     private fun decodeLegacyID3Text(b: ByteArray, start: Int, len: Int): String {
-        if ((start until start + len - 1).any { b[it] < 0 && b[it + 1] < 0 }) {
+        if ((start until start + len).any { b[it] < 0 }) {
             tryStrictDecode(b, start, len, Charsets.UTF_8)?.let { return it }
-            tryStrictDecode(b, start, len, Charset.forName("GB18030"))?.let { return it }
+            if (looksLikeGbk(b, start, len)) {
+                tryStrictDecode(b, start, len, Charset.forName("GB18030"))?.let { return it }
+            }
         }
         return String(b, start, len, Charsets.ISO_8859_1)
+    }
+
+    // Accented Latin-1 letters also form valid GBK pairs ("ÇÃ" in "CANÇÃO"), so a common Chinese character alone
+    // is not enough: something Western text rarely has must back it up. Keep in step with the Swift reader.
+    private fun looksLikeGbk(b: ByteArray, start: Int, len: Int): Boolean {
+        val end = start + len
+        var hasCommonHanzi = false
+        var hasAdjacentPairs = false
+        var previousPairEnd = -1
+        var i = start
+        while (i + 1 < end) {
+            val lead = u8(b, i)
+            val trail = u8(b, i + 1)
+            if (lead < 0x81 || trail < 0x40) {
+                i += 1
+                continue
+            }
+            if (lead in 0xB0..0xD7 && trail >= 0xA1) hasCommonHanzi = true
+            if (previousPairEnd == i) hasAdjacentPairs = true
+            i += 2
+            previousPairEnd = i
+        }
+        if (!hasCommonHanzi) return false
+        val bytes = (start until end).map { u8(b, it) }
+        return hasAdjacentPairs || bytes.any { it in 0x80..0xBF } || bytes.none { it in 0x41..0x5A || it in 0x61..0x7A }
     }
 
     private class Id3Accumulator(

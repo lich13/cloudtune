@@ -1334,10 +1334,17 @@ class LocalStreamServer(
                     } catch (t: Throwable) {
                         return refuse(out, "502 Bad Gateway", CloudTuneDiagLog.classifyThrowableReason(t), fileName, cause = t)
                     }
+                    val total = mediaSession.knownTotalSize
                     var servedEpoch: Long? = null
-                    respond(out, session, fileName, req, mediaSession.knownTotalSize) { offset, buf, maxLength ->
-                        // A new version of the file must not continue a response that began with the old one.
-                        mediaSession.readThroughSession(offset, buf, 0, maxLength, expectedDeliveredEpoch = servedEpoch) { servedEpoch = it }
+                    respond(out, session, fileName, req, total) { offset, buf, maxLength ->
+                        // A new version of the file must neither continue a response that began with the old one nor be
+                        // cut to the old length, which may only turn out to be outdated once the first bytes arrive.
+                        mediaSession.readThroughSession(offset, buf, 0, maxLength, expectedDeliveredEpoch = servedEpoch) {
+                            if (servedEpoch == null && total != null && mediaSession.knownTotalSize != total) {
+                                throw IOException("媒体资源长度已变更，需重新打开流")
+                            }
+                            servedEpoch = it
+                        }
                     }
                 } finally {
                     if (!req.isHead) mediaSession.detachReader()

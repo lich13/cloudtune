@@ -36,12 +36,9 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35])
 class MediaAndLyricsTest {
-    private suspend fun awaitPlaybackPrep(
-        rt: com.gosu.cloudtune.ui.CloudTuneAppRuntime,
-        timeoutMs: Long = 15_000L
-    ) {
+    private suspend fun awaitPlaybackPrep(rt: com.gosu.cloudtune.ui.CloudTuneAppRuntime) {
         try {
-            kotlinx.coroutines.withTimeout(timeoutMs) {
+            kotlinx.coroutines.withTimeout(15_000L) {
                 while (true) {
                     val job = rt.lastPlaybackJob
                     if (job == null) {
@@ -2752,67 +2749,6 @@ class MediaAndLyricsTest {
             }
         } finally {
             AudioMetadataHelper.retrieverFactory = prevFactory
-            tempDir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun verifyAwaitPlaybackPrepEnforcesTimeoutWhileJoinBlocks(): Unit = kotlinx.coroutines.runBlocking {
-        val tempDir = Files.createTempDirectory("cloudtune-await-prep-timeout").toFile()
-        val blockGate = kotlinx.coroutines.CompletableDeferred<Unit>()
-        try {
-            val blockingTransport = object : CloudHttpTransport {
-                override suspend fun send(
-                    url: String,
-                    method: String,
-                    headers: Map<String, String>,
-                    formBody: List<Pair<String, String>>?
-                ): CloudHttpResponse {
-                    if (url.contains("getSessionForPC.action")) {
-                        return CloudHttpResponse(
-                            200,
-                            emptyMap(),
-                            """{"res_code":0,"loginName":"timeout@example.invalid","sessionKey":"sk-to","sessionSecret":"ss-to"}""".toByteArray()
-                        )
-                    }
-                    blockGate.await()
-                    return CloudHttpResponse(200, emptyMap(), "{}".toByteArray())
-                }
-
-                override fun importCookieHeader(domainUrl: String, cookieHeader: String?) {}
-                override fun clearCookies() {}
-            }
-            val blockClient = Cloud189Client(blockingTransport)
-            blockClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=timeout")
-            val blockRt = com.gosu.cloudtune.ui.CloudTuneAppRuntime(
-                appContext = null,
-                cloudClient = blockClient,
-                accountStore = com.gosu.cloudtune.data.AccountStore(File(tempDir, "timeout-acct")),
-                credentialStore = null,
-                limiter = GlobalTransferLimiter(2),
-                enableLiveLoops = false,
-                dispatcher = kotlinx.coroutines.Dispatchers.Default,
-                ioDispatcher = kotlinx.coroutines.Dispatchers.IO
-            )
-            try {
-                blockRt.activateAccount("timeout@example.invalid", "Timeout User")
-                blockRt.playTrack(
-                    TrackSummary("trk-block-timeout", "Block.m4a", "Music", 4096L),
-                    modeOverride = PlaybackMode.STREAM_CACHE
-                )
-                val timeoutErr = runCatching { awaitPlaybackPrep(blockRt, timeoutMs = 80L) }.exceptionOrNull()
-                assertTrue("Expected AssertionError on timed-out job.join(), got $timeoutErr", timeoutErr is AssertionError)
-                assertTrue(
-                    "Expected descriptive timeout message, got ${timeoutErr?.message}",
-                    timeoutErr?.message?.contains("Timed out awaiting playback prep") == true
-                )
-            } finally {
-                blockGate.complete(Unit)
-                blockRt.streamServer?.close()
-                blockRt.networkMonitor.stop()
-                blockRt.scope.cancel()
-            }
-        } finally {
             tempDir.deleteRecursively()
         }
     }

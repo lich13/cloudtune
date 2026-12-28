@@ -36,7 +36,6 @@ object Cloud189Constants {
     const val PC_CLIENT = "TELEPC"
     const val VERSION = "6.2"
     const val CHANNEL_ID = "web_cloud.189.cn"
-    const val USER_AGENT = "CloudTune/1.0.0"
     const val DESKTOP_BROWSER_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
     const val REFERER = "https://cloud.189.cn/"
     const val AUTH_ORIGIN = "https://open.e.189.cn"
@@ -311,18 +310,7 @@ object Cloud189Protocol {
     }
 
     fun deriveFallbackAccountKey(
-        refreshToken: String? = null,
-        accessToken: String? = null,
-        sessionKey: String
-    ): String = deriveFallbackAccountKey(
-        userId = null,
-        refreshToken = refreshToken,
-        accessToken = accessToken,
-        sessionKey = sessionKey
-    )
-
-    fun deriveFallbackAccountKey(
-        userId: String?,
+        userId: String? = null,
         refreshToken: String? = null,
         accessToken: String? = null,
         sessionKey: String
@@ -419,9 +407,6 @@ object Cloud189Protocol {
         return null
     }
 
-    fun parseRetryAfterSeconds(headerValue: String?, now: java.util.Date): Double? =
-        parseRetryAfterSeconds(headerValue, now.toInstant())
-
     fun parseRetryAfterSeconds(headerValue: String?, now: Instant = Instant.now()): Double? {
         val raw = headerValue?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         raw.toDoubleOrNull()?.let { numeric ->
@@ -473,69 +458,17 @@ object Cloud189Protocol {
 
     private const val MIN_VALID_EXPIRATION_EPOCH_SECONDS: Long = 946_684_800L
 
+    /** Upgrades non-loopback links (including protocol-relative ones) to https; unparseable input is returned as is. */
     fun normalizeMediaStreamUrl(rawUrl: String): String {
         val cleaned = rawUrl.trim().replace("&amp;", "&")
-        if (cleaned.isEmpty()) return cleaned
-        if (cleaned.startsWith("//")) {
-            val rest = cleaned.substring(2)
-            val pathIdx = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
-            val authority = if (pathIdx >= 0) rest.substring(0, pathIdx) else rest
-            val suffix = if (pathIdx >= 0) rest.substring(pathIdx) else ""
-            val hostPort = authority.substringAfterLast('@')
-            val hostOnly = if (hostPort.startsWith("[")) {
-                hostPort.substringBefore(']', "").trimStart('[')
-            } else {
-                hostPort.substringBefore(':')
-            }
-            if (hostOnly.isEmpty()) return cleaned
-            if (isLoopbackHost(hostOnly)) {
-                return "http://$authority$suffix"
-            }
-            val normalizedAuthority = if (
-                (!hostPort.startsWith("[") && hostPort.endsWith(":80")) ||
-                hostPort.endsWith("]:80")
-            ) {
-                authority.removeSuffix(":80")
-            } else {
-                authority
-            }
-            return "https://$normalizedAuthority$suffix"
-        }
-        val httpUrl = cleaned.toHttpUrlOrNull()
-        if (httpUrl != null) {
-            if (httpUrl.scheme == "http" && !isLoopbackHost(httpUrl.host)) {
-                val builder = httpUrl.newBuilder().scheme("https")
-                if (httpUrl.port == 80) {
-                    builder.port(443)
-                }
-                return builder.build().toString()
-            }
-            return cleaned
-        }
-        if (cleaned.regionMatches(0, "http://", 0, 7, ignoreCase = true)) {
-            val rest = cleaned.substring(7)
-            val pathIdx = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
-            val authority = if (pathIdx >= 0) rest.substring(0, pathIdx) else rest
-            val suffix = if (pathIdx >= 0) rest.substring(pathIdx) else ""
-            val hostPort = authority.substringAfterLast('@')
-            val hostOnly = if (hostPort.startsWith("[")) {
-                hostPort.substringBefore(']', "").trimStart('[')
-            } else {
-                hostPort.substringBefore(':')
-            }
-            if (!isLoopbackHost(hostOnly)) {
-                val normalizedAuthority = if (
-                    (!hostPort.startsWith("[") && hostPort.endsWith(":80")) ||
-                    hostPort.endsWith("]:80")
-                ) {
-                    authority.removeSuffix(":80")
-                } else {
-                    authority
-                }
-                return "https://$normalizedAuthority$suffix"
-            }
-        }
-        return cleaned
+        // OkHttp would read the first path segment of "///path" as the host.
+        val isProtocolRelative = cleaned.startsWith("//") && !cleaned.startsWith("///")
+        val absolute = if (isProtocolRelative) "http:$cleaned" else cleaned
+        val httpUrl = absolute.toHttpUrlOrNull() ?: return cleaned
+        if (httpUrl.isHttps || isLoopbackHost(httpUrl.host)) return absolute
+        val builder = httpUrl.newBuilder().scheme("https")
+        if (httpUrl.port == 80) builder.port(443)
+        return builder.build().toString()
     }
 
     fun parseLinkExpirationEpochMillis(

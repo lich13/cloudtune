@@ -97,6 +97,15 @@ struct MediaCacheWindowAndPromotionTests {
         return out
     }
 
+    private func waitForCachedFile(_ harness: Harness, trackId: String) async throws -> URL {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if let file = await harness.store.peekCachedFile(trackId: trackId) { return file }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        return try #require(await harness.store.peekCachedFile(trackId: trackId))
+    }
+
     @Test("Sequential playback of a 60 MiB track costs about one upstream request per MiB")
     func sequentialReadKeepsUpstreamRequestCountBounded() async throws {
         let harness = try Harness()
@@ -130,6 +139,26 @@ struct MediaCacheWindowAndPromotionTests {
         )
         #expect(await session.runNextTrackPrefetch())
         #expect(session.hasCachedSpan(start: 0, endExclusive: UInt64(origin.asset.count)))
+        await session.revokeAndCancelAll().value
+    }
+
+    @Test("Audio played from the middle is backfilled and promoted to a complete cache entry")
+    func seekHoleIsBackfilledAndPromoted() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let origin = RecordingOrigin(asset: makePeriodicData(count: 20 * 1_048_576 + 777, mul: 23, add: 7))
+        let total = UInt64(origin.asset.count)
+        let session = try await harness.makeSession(
+            trackId: "seek1", fileName: "seek1.flac", size: origin.asset.count, fetcher: origin.fetcher
+        )
+        let start: UInt64 = 12 * 1_048_576 + 4096
+        session.attachReader(initialOffset: start)
+        let tail = try await readThrough(session, from: start, to: total)
+        #expect(tail == origin.asset.suffix(from: Int(start)))
+
+        let cached = try await waitForCachedFile(harness, trackId: "seek1")
+        #expect(try Data(contentsOf: cached) == origin.asset)
+        session.detachReader()
         await session.revokeAndCancelAll().value
     }
 

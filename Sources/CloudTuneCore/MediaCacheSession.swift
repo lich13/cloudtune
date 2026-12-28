@@ -89,6 +89,7 @@ package final class MediaCacheSession: @unchecked Sendable {
     private struct WindowPlan: Equatable {
         let cursorGrid: UInt64
         let endExclusive: UInt64
+        let fillsSeekHoles: Bool
     }
 
     private static let memoryChunkBytes: UInt64 = 65_536
@@ -2580,8 +2581,7 @@ package final class MediaCacheSession: @unchecked Sendable {
     }
 
     private func scheduleSlidingWindowLocked(around cursor: UInt64) {
-        guard !isRevoked, !isPromoted, supportsRange == true else { return }
-        guard let total = totalSize, total >= Self.multiConnectionThresholdBytes else { return }
+        guard !isRevoked, !isPromoted, supportsRange == true, let total = totalSize else { return }
         guard activeReaderCount > 0 || isPrefetching else { return }
 
         if !tailWarmupScheduled && !memoryPassthroughMode && Self.isSeekTableTailContainer(fileName) && total >= 2 * Self.windowSliceBytes {
@@ -2600,19 +2600,36 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
         }
 
-        let windowEnd = windowEndLocked(for: cursor)
-        guard windowEnd > cursor else { return }
+        // A single seek hole would keep the finished track from ever becoming a complete cache entry, so once the
+        // rest is on disk go back for what was skipped. Video is not backfilled: that is a lot of unwatched data.
+        let fillsSeekHoles = !isOversizedBlockPool && !memoryPassthroughMode
+            && Cloud189Protocol.isAudioFile(fileName)
+            && intervals.contains(start: cursor, endExclusive: total)
+        let span: ByteInterval
+        if fillsSeekHoles {
+            span = ByteInterval(start: 0, endExclusive: total)
+        } else if total >= Self.multiConnectionThresholdBytes {
+            span = ByteInterval(start: cursor, endExclusive: windowEndLocked(for: cursor))
+        } else {
+            return
+        }
 
         // Re-slice only when the window itself moves. A failed window slice is therefore not retried until
         // the reader advances to the next grid cell or an urgent slice proves the upstream is back.
-        let plan = WindowPlan(cursorGrid: cursor / Self.windowSliceBytes, endExclusive: windowEnd)
+        let plan = WindowPlan(
+            cursorGrid: cursor / Self.windowSliceBytes,
+            endExclusive: span.endExclusive,
+            fillsSeekHoles: fillsSeekHoles
+        )
         if plan != lastWindowPlan {
             lastWindowPlan = plan
             var effectiveCovered = memoryPassthroughMode ? memoryIntervals : intervals
-            for span in inFlightSlices.keys {
-                effectiveCovered.insert(start: span.start, endExclusive: span.endExclusive)
+            for inFlight in inFlightSlices.keys {
+                effectiveCovered.insert(start: inFlight.start, endExclusive: inFlight.endExclusive)
             }
-            pendingWindowSlices = Self.gridSlices(of: effectiveCovered.missingRanges(in: cursor, endExclusive: windowEnd))
+            pendingWindowSlices = Self.gridSlices(
+                of: effectiveCovered.missingRanges(in: span.start, endExclusive: span.endExclusive)
+            )
         }
         startWindowWorkersLocked()
     }

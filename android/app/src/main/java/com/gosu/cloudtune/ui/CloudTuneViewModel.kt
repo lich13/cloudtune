@@ -570,7 +570,6 @@ class CloudTuneAppRuntime(
         val generation: Int
     )
 
-    private val diagRefreshPending = AtomicBoolean(false)
 
     private data class ExtractedPlaybackErrorInfo(
         val diagnosticDetail: String,
@@ -1003,36 +1002,10 @@ class CloudTuneAppRuntime(
         }
         transferEngine.setOnActivityChange { snapshot, hasActive ->
             scope.launch {
-                handleTransferActivityChange(snapshot, hasActive)
+                // Running numbers have no viewer while the app is hidden; becoming visible reads a fresh snapshot.
+                if (!hasActive || isUiForegroundVisible) transferSnapshot = snapshot
+                if (!hasActive) refreshCacheUsage()
             }
-        }
-        val selfRef = java.lang.ref.WeakReference(this)
-        val diagListenerIdRef = java.util.concurrent.atomic.AtomicReference<UUID?>(null)
-        val diagRefreshErrorHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, _ ->
-            selfRef.get()?.diagRefreshPending?.set(false)
-            diagListenerIdRef.getAndSet(null)?.let { CloudTuneDiagLog.removeListener(it) }
-        }
-        val listenerId = CloudTuneDiagLog.addListener {
-            val rt = selfRef.get()
-            if (rt == null || !rt.scope.isActive) {
-                diagListenerIdRef.getAndSet(null)?.let { CloudTuneDiagLog.removeListener(it) }
-            } else if (rt.diagRefreshPending.compareAndSet(false, true)) {
-                val launchRes = runCatching {
-                    rt.scope.launch(diagRefreshErrorHandler) {
-                        rt.diagRefreshPending.set(false)
-                        rt.diagLogs = CloudTuneDiagLog.snapshot()
-                    }
-                }
-                if (launchRes.isFailure) {
-                    rt.diagRefreshPending.set(false)
-                    diagListenerIdRef.getAndSet(null)?.let { CloudTuneDiagLog.removeListener(it) }
-                }
-            }
-        }
-        diagListenerIdRef.set(listenerId)
-        scope.coroutineContext[Job]?.invokeOnCompletion {
-            diagListenerIdRef.getAndSet(null)?.let { CloudTuneDiagLog.removeListener(it) }
-            CloudTuneDiagLog.removeListener(listenerId)
         }
         networkMonitor.addListener { snap, epochAdvanced ->
             val transitionedOnline = !lastObservedNetworkOnline && snap.isOnline
@@ -1115,9 +1088,6 @@ class CloudTuneAppRuntime(
 
     private fun persistResumptionPoint(track: TrackSummary, positionMs: Long, force: Boolean = false) {
         val prefs = uiPrefs ?: return
-        val bucketHash = activeAccountKey?.let { Cloud189Protocol.accountBucketHash(it) }
-            ?: resumedAccountBucketHash
-            ?: return
         val clampedPosMs = positionMs.coerceAtLeast(0L)
         val nowMs = resumeClockMs()
         val trackChanged = (lastPersistedResumeTrackId != track.id)
@@ -1135,6 +1105,9 @@ class CloudTuneAppRuntime(
             lastPersistedResumeMs = nowMs
             return
         }
+        val bucketHash = activeAccountKey?.let { Cloud189Protocol.accountBucketHash(it) }
+            ?: resumedAccountBucketHash
+            ?: return
         lastPersistedResumeMs = nowMs
         lastPersistedResumeTrackId = track.id
         lastPersistedResumePositionMs = clampedPosMs
@@ -1944,31 +1917,8 @@ class CloudTuneAppRuntime(
         if (!preserveColdResumedPlayback) {
             playbackGeneration += 1
             if (hadMismatchedColdResume) {
-                resumePersistTickerJob?.cancel()
-                resumePersistTickerJob = null
-                activeTrack = null
-                currentTrackId = null
-                nowPlayingTitle = null
-                nowPlayingArtist = null
-                nowPlayingAlbum = null
-                nowPlayingArtwork = null
-                nowPlayingQualityBadge = null
-                artworkPalette = ArtworkPalette.emeraldStudioDefault
-                isPlaying = false
-                isBuffering = false
-                recoveryState = PlaybackRecoveryState.IDLE
-                currentTime = 0.0
-                duration = 0.0
-                lastPersistedResumeMs = 0L
-                lastPersistedResumeTrackId = null
-                lastPersistedResumePositionMs = -1L
-                uiPrefs?.edit()
-                    ?.remove(KEY_RESUME_ACCOUNT_HASH)
-                    ?.remove(KEY_RESUME_TRACK_ID)
-                    ?.remove(KEY_RESUME_POSITION_MS)
-                    ?.remove(KEY_LEGACY_RESUME_ACCOUNT)
-                    ?.remove(KEY_LEGACY_RESUME_TRACK_NAME)
-                    ?.apply()
+                clearNowPlaying()
+                clearResumptionPoint()
                 stopAndClearAttachedPlayers()
             }
         }
@@ -2004,7 +1954,37 @@ class CloudTuneAppRuntime(
             updateUiProgressClock()
             updateResumePersistenceTicker()
         }
-        handleTransferActivityChange(loaded.snapshot, loaded.snapshot.hasActiveItems)
+    }
+
+    private fun clearNowPlaying() {
+        activeTrack = null
+        currentTrackId = null
+        nowPlayingTitle = null
+        nowPlayingArtist = null
+        nowPlayingAlbum = null
+        nowPlayingArtwork = null
+        nowPlayingQualityBadge = null
+        artworkPalette = ArtworkPalette.emeraldStudioDefault
+        isPlaying = false
+        isBuffering = false
+        recoveryState = PlaybackRecoveryState.IDLE
+        currentTime = 0.0
+        duration = 0.0
+    }
+
+    private fun clearResumptionPoint() {
+        resumePersistTickerJob?.cancel()
+        resumePersistTickerJob = null
+        lastPersistedResumeMs = 0L
+        lastPersistedResumeTrackId = null
+        lastPersistedResumePositionMs = -1L
+        uiPrefs?.edit()
+            ?.remove(KEY_RESUME_ACCOUNT_HASH)
+            ?.remove(KEY_RESUME_TRACK_ID)
+            ?.remove(KEY_RESUME_POSITION_MS)
+            ?.remove(KEY_LEGACY_RESUME_ACCOUNT)
+            ?.remove(KEY_LEGACY_RESUME_TRACK_NAME)
+            ?.apply()
     }
 
     private fun stopAndClearPlayerSafely(player: Player?) {
@@ -2077,8 +2057,6 @@ class CloudTuneAppRuntime(
         qrPollJob = null
         uiProgressClockJob?.cancel()
         uiProgressClockJob = null
-        resumePersistTickerJob?.cancel()
-        resumePersistTickerJob = null
         stablePlaybackConfirmJob?.cancel()
         stablePlaybackConfirmJob = null
         activePlaybackJob?.cancel()
@@ -2110,21 +2088,10 @@ class CloudTuneAppRuntime(
         cloudBrowserIdleGeneration = cloudBrowserGeneration
         videoBrowserIdleGeneration = videoBrowserGeneration
         recoveryAttempts = 0
-        recoveryState = PlaybackRecoveryState.IDLE
-        isBuffering = false
         userPausedOrInterrupted = false
         clearPendingMediaItem(revokePendingToken = true)
         resumedAccountBucketHash = null
-        lastPersistedResumeMs = 0L
-        lastPersistedResumeTrackId = null
-        lastPersistedResumePositionMs = -1L
-        uiPrefs?.edit()
-            ?.remove(KEY_RESUME_ACCOUNT_HASH)
-            ?.remove(KEY_RESUME_TRACK_ID)
-            ?.remove(KEY_RESUME_POSITION_MS)
-            ?.remove(KEY_LEGACY_RESUME_ACCOUNT)
-            ?.remove(KEY_LEGACY_RESUME_TRACK_NAME)
-            ?.apply()
+        clearResumptionPoint()
         prefetchedTrackId = null
         hasSidecarLyricsForCurrentTrack = false
         hasEmbeddedArtworkForCurrentTrack = false
@@ -2137,8 +2104,7 @@ class CloudTuneAppRuntime(
             streamServer?.revokeSource(token)
         }
         closeVideoPlayer()
-        activeTrack = null
-        currentTrackId = null
+        clearNowPlaying()
         stopAndClearAttachedPlayers()
         previousAccountKey?.let { key ->
             streamServer?.revokeAllSources(Cloud189Protocol.accountBucketHash(key))
@@ -2163,21 +2129,10 @@ class CloudTuneAppRuntime(
         librarySortOption = LibrarySortOption.DEFAULT
         upNextQueue = emptyList()
         shuffleOrderIds = emptyList()
-        activeTrack = null
-        currentTrackId = null
-        nowPlayingTitle = null
-        nowPlayingArtist = null
-        nowPlayingAlbum = null
-        nowPlayingArtwork = null
-        nowPlayingQualityBadge = null
         nowPlayingPaneTab = NowPlayingPaneTab.QUEUE
         lyricsDocument = LyricsDocument.empty
         isLoadingLyrics = false
-        artworkPalette = ArtworkPalette.emeraldStudioDefault
-        isPlaying = false
         loadingTrackId = null
-        currentTime = 0.0
-        duration = 0.0
         isShowingNowPlayingSheet = false
         isShowingWebLoginDialog = false
         activeModule = ModuleTab.MUSIC
@@ -3206,10 +3161,7 @@ class CloudTuneAppRuntime(
 
     /** The whole file is on disk: refresh the cache usage and, for the track being played, whatever tags are missing. */
     private suspend fun applyCompletedFile(account: String, trackId: String, gen: Int, file: File) {
-        val cm = cacheManager ?: return
-        val usage = withContext(ioDispatcher) { cm.usageBytes() }
-        if (!isAuthenticated || activeAccountKey != account || cacheManager !== cm) return
-        cacheUsageBytes = usage
+        refreshCacheUsage()
         invalidateCachedArtworkMiss(trackId)
         if (fullyTaggedGeneration == gen) return
         val track = currentTrack?.takeIf { it.id == trackId } ?: return
@@ -5013,18 +4965,10 @@ class CloudTuneAppRuntime(
 
     // MARK: - Event-Driven Transfer Push, Foreground UI Clock & One-Shot Prefetch Scheduler
 
-    private fun handleTransferActivityChange(snapshot: TransferSnapshotPayload, hasActive: Boolean) {
-        scope.launch {
-            transferSnapshot = snapshot
-            if (!hasActive) {
-                cacheManager?.let { cm ->
-                    val bytes = withContext(ioDispatcher) { cm.usageBytes() }
-                    if (cm === cacheManager) {
-                        cacheUsageBytes = bytes
-                    }
-                }
-            }
-        }
+    private suspend fun refreshCacheUsage() {
+        val cm = cacheManager ?: return
+        val bytes = withContext(ioDispatcher) { cm.usageBytes() }
+        if (cm === cacheManager) cacheUsageBytes = bytes
     }
 
     private fun updateUiProgressClock() {
@@ -5046,9 +4990,7 @@ class CloudTuneAppRuntime(
                     if (mc.duration > 0L) {
                         duration = mc.duration / 1000.0
                     }
-                    val posMs = mc.currentPosition.coerceAtLeast(0L)
-                    updateCurrentTimeAndSyncThreshold(posMs / 1000.0)
-                    persistActiveResumptionFromPlayer(mc, force = false)
+                    updateCurrentTimeAndSyncThreshold(mc.currentPosition.coerceAtLeast(0L) / 1000.0)
                 }
                 delay(150L)
             }
@@ -5609,13 +5551,9 @@ class CloudTuneAppRuntime(
                     isBuffering = false
                     recoveryState = PlaybackRecoveryState.PLAYING
                     scheduleStablePlaybackConfirmation(controller)
-                    persistActiveResumptionFromPlayer(controller, force = false)
                 } else {
                     stablePlaybackConfirmJob?.cancel()
                     stablePlaybackConfirmJob = null
-                    if (controller.playbackState == Player.STATE_READY || controller.playbackState == Player.STATE_BUFFERING) {
-                        persistActiveResumptionFromPlayer(controller, force = true)
-                    }
                 }
                 updateUiProgressClock()
                 updateResumePersistenceTicker()
@@ -5652,7 +5590,6 @@ class CloudTuneAppRuntime(
                         if (controller.duration > 0L) {
                             duration = controller.duration / 1000.0
                         }
-                        persistActiveResumptionFromPlayer(controller, force = false)
                         scheduleUpcomingPrefetch()
                     }
                     Player.STATE_ENDED -> {
@@ -5670,11 +5607,6 @@ class CloudTuneAppRuntime(
             ) {
                 if (!isCurrentPlaybackMediaItem(newPosition.mediaItem ?: controller.currentMediaItem)) return
                 updateCurrentTimeAndSyncThreshold(newPosition.positionMs.coerceAtLeast(0L) / 1000.0)
-                if (reason == Player.DISCONTINUITY_REASON_SEEK ||
-                    reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
-                ) {
-                    currentTrack?.let { persistResumptionPoint(it, newPosition.positionMs, force = true) }
-                }
                 scheduleUpcomingPrefetch()
             }
 

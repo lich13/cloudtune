@@ -261,6 +261,11 @@ private struct TableContentID: Hashable {
     let searchQuery: String
 }
 
+private struct TableRowsRevision: Equatable {
+    let generation: UInt64
+    let searchQuery: String
+}
+
 package struct MacWorkspaceView: View {
     @Bindable package var viewModel: CloudTuneViewModel
     @Environment(\.colorScheme) private var colorScheme
@@ -1309,8 +1314,9 @@ private struct MacMusicTablePane: View {
                     .allowsHitTesting(false)
                 )
                 .onChange(of: sortOrder, initial: true) { syncLibraryOrder() }
-                .onChange(of: viewModel.visibleTracksGeneration) {
-                    guard rows.count == viewModel.tracks.count else { return }
+                .onChange(of: TableRowsRevision(generation: viewModel.visibleTracksGeneration, searchQuery: viewModel.searchQuery)) { old, new in
+                    // Typing only changes which rows show; tags read while a search is active still move them.
+                    guard old.searchQuery == new.searchQuery else { return }
                     syncLibraryOrder()
                 }
                 .onAppear {

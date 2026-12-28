@@ -1870,6 +1870,15 @@ struct CloudTuneUITests {
         settle()
         vm.currentTrackId = "sort-track-249"
         #expect(nextTitles() == ["Sonata No. 002", "Sonata No. 003"])
+        // Tags read while a search narrows the table move the track in the play order as well.
+        vm.searchQuery = "Sonata No. 00"
+        settle()
+        vm.tracks[249].title = "Sonata No. 005 bis"
+        settle()
+        #expect(nextTitles() == ["Sonata No. 006", "Sonata No. 007"])
+        vm.tracks[249].title = "Sonata No. 001"
+        vm.searchQuery = ""
+        settle()
 
         libraryTable()?.sortDescriptors = [try #require(titleSort.reversedSortDescriptor as? NSSortDescriptor)]
         settle()

@@ -3,6 +3,7 @@ package com.gosu.cloudtune.ui
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -22,6 +23,7 @@ import com.gosu.cloudtune.core.TrackSummary
 import com.gosu.cloudtune.core.advancePlayer
 import com.gosu.cloudtune.core.awaitUntil
 import com.gosu.cloudtune.data.AccountStore
+import com.gosu.cloudtune.media.ExtractedAudioMetadata
 import com.gosu.cloudtune.media.PlaybackService
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -45,8 +47,10 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -380,11 +384,11 @@ class PlaybackRuntimeBehaviorTest {
         rt.closeVideoPlayer()
     }
 
-    private val coverJpeg by lazy {
-        ByteArrayOutputStream().also {
-            Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.JPEG, 80, it)
-        }.toByteArray()
-    }
+    private val coverJpeg by lazy { jpeg(32) }
+
+    private fun jpeg(size: Int): ByteArray = ByteArrayOutputStream().also {
+        Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.JPEG, 80, it)
+    }.toByteArray()
 
     /** Puts [entries] (cache id to file body) on disk and reloads the account so the runtime sees them. */
     private suspend fun seedCache(vararg entries: Pair<String, ByteArray>): CacheManager {
@@ -421,6 +425,31 @@ class PlaybackRuntimeBehaviorTest {
         assertNotNull(rt.nowPlayingArtwork)
         assertEquals("Tagged Title", controller.item?.mediaMetadata?.title?.toString())
         assertNotNull(controller.item?.mediaMetadata?.artworkData)
+    }
+
+    @Test
+    fun embeddedCoverReplacesTheSidecarCoverInTheNotification() = runBlocking {
+        restartWithAndroidContext()
+        rt.attachAudioPlayer(controller)
+        upstream = HeldUpstream(coverJpeg).apply { release.countDown() }
+        rt.playTrack(trackA.copy(coverFileId = "trk-held-cover"), modeOverride = PlaybackMode.STREAM_CACHE)
+        rt.lastPlaybackJob?.join()
+        fun shownCover() = controller.item?.mediaMetadata?.artworkUri
+        fun bytesOf(uri: Uri) = RuntimeEnvironment.getApplication().contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+        holdUrl.complete(Unit)
+        awaitUntil { shownCover() != null }
+        val sidecar = shownCover()!!
+        assertArrayEquals(coverJpeg, bytesOf(sidecar))
+
+        val embedded = jpeg(48)
+        rt.handleEarlyMetadata(
+            accountHash,
+            trackA.id,
+            rt.currentPlaybackGenerationForTest,
+            ExtractedAudioMetadata("Alpha", artist = null, album = "CloudTune", artworkBytes = embedded)
+        )
+        assertNotEquals("The media session caches the bitmap by Uri", sidecar, shownCover())
+        assertArrayEquals(embedded, bytesOf(shownCover()!!))
     }
 
     @Test

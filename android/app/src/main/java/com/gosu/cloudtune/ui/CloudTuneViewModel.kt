@@ -2886,10 +2886,12 @@ class CloudTuneAppRuntime(
         val ctx = appCtx ?: return null
         return runCatching {
             val dir = File(ctx.cacheDir, "media_art").apply { mkdirs() }
-            val safeId = Cloud189Protocol.sanitizeFileName("${trackId}_$generation")
-            val target = File(dir, "$safeId.jpg")
+            // A file per cover: the sidecar and the embedded one may be written at the same time, and the media
+            // session keeps showing the bitmap it once loaded from a Uri.
+            val prefix = Cloud189Protocol.sanitizeFileName("${trackId}_$generation") + "-"
+            val target = File(dir, "$prefix${Integer.toHexString(artworkBytes.contentHashCode())}.jpg")
             dir.listFiles()?.forEach { f ->
-                if (f.name != target.name) runCatching { f.delete() }
+                if (prefix !in f.name) runCatching { f.delete() }
             }
             AtomicFileIO.writeBytes(target, artworkBytes, syncToDisk = false)
             FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", target)

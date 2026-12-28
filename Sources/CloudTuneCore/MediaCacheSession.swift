@@ -765,9 +765,10 @@ package final class MediaCacheSession: @unchecked Sendable {
         lock.withLock { isPrefetching = false }
         await deactivateIfIdle()
         return lock.withLock {
-            !isRevoked && (
-                isPromoted ||
-                    (probeSucceeded && (intervals.totalCoveredBytes > 1 || (totalSize == 1 && intervals.totalCoveredBytes == 1)))
+            // A session that finished its track may already have been closed for having nothing left to do.
+            isPromoted || (
+                !isRevoked && probeSucceeded &&
+                    (intervals.totalCoveredBytes > 1 || (totalSize == 1 && intervals.totalCoveredBytes == 1))
             )
         }
     }

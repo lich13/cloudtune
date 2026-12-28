@@ -976,6 +976,7 @@ internal class Pcm16FallbackAudioSink(
     private val fallback16: AudioSink
 ) : AudioSink {
     private var usingFallback: Boolean = false
+    private var playing: Boolean = false
     private var lastConfiguredConfig: AudioSink.AudioSinkConfig? = null
     private var listenerRef: AudioSink.Listener? = null
     private var scratchPcm16: ByteArray = ByteArray(0)
@@ -1033,12 +1034,18 @@ internal class Pcm16FallbackAudioSink(
             primary.configure(config)
         } catch (cfgErr: AudioSink.ConfigurationException) {
             if (config.format.pcmEncoding == C.ENCODING_PCM_24BIT || config.format.pcmEncoding == C.ENCODING_PCM_32BIT) {
-                usingFallback = true
-                configureFallback16(config)
+                switchToFallback16(config)
             } else {
                 throw cfgErr
             }
         }
+    }
+
+    // The renderer pre-rolls buffers while paused, so the fallback must inherit the current play state.
+    private fun switchToFallback16(config: AudioSink.AudioSinkConfig) {
+        usingFallback = true
+        configureFallback16(config)
+        if (playing) fallback16.play()
     }
 
     private fun configureFallback16(config: AudioSink.AudioSinkConfig) {
@@ -1054,7 +1061,10 @@ internal class Pcm16FallbackAudioSink(
         fallback16.configure(builder.build())
     }
 
-    override fun play() = active.play()
+    override fun play() {
+        playing = true
+        active.play()
+    }
 
     override fun handleDiscontinuity() = active.handleDiscontinuity()
 
@@ -1072,9 +1082,7 @@ internal class Pcm16FallbackAudioSink(
                 if (cfg != null && fmt != null && (fmt.pcmEncoding == C.ENCODING_PCM_24BIT || fmt.pcmEncoding == C.ENCODING_PCM_32BIT)) {
                     runCatching { primary.reset() }
                     clearPendingDownConverted()
-                    usingFallback = true
-                    configureFallback16(cfg)
-                    fallback16.play()
+                    switchToFallback16(cfg)
                     handleDownConvertedBuffer(buffer, fmt.pcmEncoding, presentationTimeUs, encodedAccessUnitCount)
                 } else {
                     throw initErr
@@ -1184,7 +1192,10 @@ internal class Pcm16FallbackAudioSink(
         primary.setVolume(volume)
         fallback16.setVolume(volume)
     }
-    override fun pause() = active.pause()
+    override fun pause() {
+        playing = false
+        active.pause()
+    }
     override fun getAudioTrackBufferSizeUs(): Long = active.audioTrackBufferSizeUs
     override fun flush() {
         clearPendingDownConverted()
@@ -1194,6 +1205,7 @@ internal class Pcm16FallbackAudioSink(
     override fun reset() {
         clearPendingDownConverted()
         usingFallback = false
+        playing = false
         primary.reset()
         fallback16.reset()
     }

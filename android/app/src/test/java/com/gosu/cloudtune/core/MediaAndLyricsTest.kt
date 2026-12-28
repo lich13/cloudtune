@@ -424,6 +424,17 @@ class MediaAndLyricsTest {
         assertNotNull(mp3Meta.hiResArtworkBytes)
         assertEquals("320 kbps · MP3", mp3Meta.qualityBadge)
 
+        // Encoding byte 0 (nominally Latin-1) carrying raw GBK vs. genuine Latin-1 accents
+        fun latin1TaggedTitle(raw: ByteArray): String {
+            val payload = byteArrayOf(0) + raw
+            val frame = "TIT2".toByteArray() + byteArrayOf(0, 0, 0, payload.size.toByte(), 0, 0) + payload
+            val tag = "ID3".toByteArray() + byteArrayOf(3, 0, 0, 0, 0, 0, frame.size.toByte()) + frame
+            return AudioMetadataHelper.parsePrefixBytes(tag + ByteArray(64), "fallback.mp3").title
+        }
+        assertEquals("月亮代表我的心", latin1TaggedTitle("月亮代表我的心".toByteArray(Charset.forName("GBK"))))
+        assertEquals("Beyoncé", latin1TaggedTitle("Beyoncé".toByteArray(Charsets.ISO_8859_1)))
+        assertEquals("Amélie", latin1TaggedTitle("Amélie".toByteArray(Charsets.ISO_8859_1)))
+
         // WAV & M4A (ALAC + AAC)
         val wavBytes = makeSyntheticWav(96_000L, 2, 24, 312, id3Title = "Clair de Lune")
         val wavMeta = AudioMetadataHelper.parsePrefixBytes(wavBytes, "04. Clair.wav")
@@ -448,6 +459,8 @@ class MediaAndLyricsTest {
             assertEquals("Waltz for Debby", extracted.title)
             assertEquals("24-bit / 96 kHz · FLAC", extracted.qualityBadge)
             assertNotNull(extracted.hiResArtworkBytes)
+            org.junit.Assert.assertArrayEquals(largeCrimsonPng, AudioMetadataHelper.extractCoverBytes(flacFile))
+            assertNull(AudioMetadataHelper.extractCoverBytes(File(tempDir, "missing.flac")))
         } finally {
             tempDir.deleteRecursively()
         }
@@ -1320,9 +1333,9 @@ class MediaAndLyricsTest {
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     @Test
     fun verifyLoadErrorPolicyAndPlaybackRecoveryP1P2P3P4Invariants() = kotlinx.coroutines.runBlocking {
-        // === 1) CloudTuneLoadErrorHandlingPolicy fail-fast & MAX_LOAD_RETRIES == 1 ===
+        // === 1) CloudTuneLoadErrorHandlingPolicy fail-fast & bounded retries regardless of load duration ===
         val policy = com.gosu.cloudtune.media.CloudTuneLoadErrorHandlingPolicy()
-        assertEquals(1, policy.getMinimumLoadableRetryCount(androidx.media3.common.C.DATA_TYPE_MEDIA))
+        assertEquals(2, policy.getMinimumLoadableRetryCount(androidx.media3.common.C.DATA_TYPE_MEDIA))
         val streamUri = android.net.Uri.parse("cloudtune://stream/h/t/a.flac")
         @Suppress("DEPRECATION")
         val dummyLoadEvent = androidx.media3.exoplayer.source.LoadEventInfo(
@@ -1330,8 +1343,8 @@ class MediaAndLyricsTest {
             androidx.media3.datasource.DataSpec(streamUri),
             streamUri,
             emptyMap(),
-            0L,
-            0L,
+            60_000L,
+            60_000L, // a progressive load task keeps running for minutes during playback
             0L
         )
         val dummyMediaLoad = androidx.media3.exoplayer.source.MediaLoadData(androidx.media3.common.C.DATA_TYPE_MEDIA)
@@ -1381,8 +1394,10 @@ class MediaAndLyricsTest {
             androidx.media3.common.C.TIME_UNSET,
             retryDelay(java.io.IOException("wrapped", CloudTuneException("main", reasonCode = "NETWORK_ON_MAIN")))
         )
-        assertTrue("First transient IO error may retry once", retryDelay(java.io.IOException("transient reset"), count = 1) != androidx.media3.common.C.TIME_UNSET)
-        assertEquals("Second transient IO error exceeds MAX_LOAD_RETRIES=1", androidx.media3.common.C.TIME_UNSET, retryDelay(java.io.IOException("transient reset"), count = 2))
+        for (count in 1..2) {
+            assertTrue("Transient IO error #$count must retry", retryDelay(java.io.IOException("transient reset"), count) != androidx.media3.common.C.TIME_UNSET)
+        }
+        assertEquals("Third transient IO error exceeds the retry cap", androidx.media3.common.C.TIME_UNSET, retryDelay(java.io.IOException("transient reset"), count = 3))
 
         val tempDir = Files.createTempDirectory("cloudtune-p1-p4").toFile()
         try {

@@ -98,6 +98,17 @@ internal data class StreamingPrefixParseResult(
     val hasArtwork: Boolean
 )
 
+private fun tryStrictDecode(bytes: ByteArray, offset: Int, length: Int, charset: Charset): String? =
+    try {
+        charset.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes, offset, length))
+            .toString()
+    } catch (_: Throwable) {
+        null
+    }
+
 object AudioMetadataHelper {
     const val MAX_ARTWORK_DIMENSION_PX = 512
     const val MAX_INLINE_ARTWORK_BYTES = 131_072
@@ -451,55 +462,7 @@ object AudioMetadataHelper {
             return ExtractedAudioMetadata(resolvedFallbackTitle, fallbackArtist, resolvedFallbackAlbum, null)
         }
 
-        var raw = MutableParsedAudio()
-        runCatching {
-            RandomAccessFile(localFile, "r").use { raf ->
-                val fileLen = raf.length()
-                val readCap = minOf(fileLen, RICH_PREFIX_READ_CAP_BYTES.toLong()).toInt()
-                val initialRead = minOf(readCap, INITIAL_PREFIX_READ_BYTES)
-                if (initialRead > 0) {
-                    val initBuf = ByteArray(initialRead)
-                    var off = 0
-                    while (off < initialRead) {
-                        val n = raf.read(initBuf, off, initialRead - off)
-                        if (n <= 0) break
-                        off += n
-                    }
-                    var trimmedPrefix = if (off == initBuf.size) initBuf else initBuf.copyOf(off)
-                    if (fileLen > trimmedPrefix.size && readCap > trimmedPrefix.size) {
-                        val estimated = estimateMetadataPrefixEnd(trimmedPrefix, readCap)
-                        val desiredRead = when {
-                            estimated == null -> readCap
-                            estimated > trimmedPrefix.size -> minOf(readCap, estimated)
-                            else -> trimmedPrefix.size
-                        }
-                        if (desiredRead > trimmedPrefix.size) {
-                            val expanded = ByteArray(desiredRead)
-                            System.arraycopy(trimmedPrefix, 0, expanded, 0, trimmedPrefix.size)
-                            var expOff = trimmedPrefix.size
-                            while (expOff < desiredRead) {
-                                val n = raf.read(expanded, expOff, desiredRead - expOff)
-                                if (n <= 0) break
-                                expOff += n
-                            }
-                            trimmedPrefix = if (expOff == expanded.size) expanded else expanded.copyOf(expOff)
-                        }
-                    }
-                    raw = parseRawBytes(trimmedPrefix, localFile.name)
-                    if (fileLen > trimmedPrefix.size &&
-                        isMP4Header(trimmedPrefix) &&
-                        (raw.qualityBadge == null || raw.title == null || raw.rawArtwork == null || raw.durationSeconds == null)
-                    ) {
-                        val moovBytes = readTrailingMP4Moov(raf, fileLen)
-                        if (moovBytes != null) {
-                            val moovParsed = MutableParsedAudio()
-                            parseMP4MoovPayload(moovBytes, 0, moovBytes.size, moovParsed)
-                            raw.mergeFrom(moovParsed)
-                        }
-                    }
-                }
-            }
-        }
+        val raw = readRawMetadata(localFile)
 
         val containerHeaderComplete = raw.qualityBadge != null &&
             raw.durationSeconds != null &&
@@ -574,6 +537,75 @@ object AudioMetadataHelper {
             channels = raw.channels,
             codecLabel = raw.codecLabel
         )
+    }
+
+    /** Embedded cover exactly as stored in the file; skips the text fallbacks and re-encoding done by [extract]. */
+    fun extractCoverBytes(file: File): ByteArray? {
+        if (!file.isFile || file.length() <= 0L) return null
+        readRawMetadata(file).rawArtwork?.let { return it }
+        var retriever: MediaMetadataRetriever? = null
+        return try {
+            retriever = retrieverFactory()
+            retriever.setDataSource(file.absolutePath)
+            retriever.embeddedPicture?.takeIf { it.isNotEmpty() }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever?.release() }
+        }
+    }
+
+    private fun readRawMetadata(localFile: File): MutableParsedAudio {
+        var raw = MutableParsedAudio()
+        runCatching {
+            RandomAccessFile(localFile, "r").use { raf ->
+                val fileLen = raf.length()
+                val readCap = minOf(fileLen, RICH_PREFIX_READ_CAP_BYTES.toLong()).toInt()
+                val initialRead = minOf(readCap, INITIAL_PREFIX_READ_BYTES)
+                if (initialRead > 0) {
+                    val initBuf = ByteArray(initialRead)
+                    var off = 0
+                    while (off < initialRead) {
+                        val n = raf.read(initBuf, off, initialRead - off)
+                        if (n <= 0) break
+                        off += n
+                    }
+                    var trimmedPrefix = if (off == initBuf.size) initBuf else initBuf.copyOf(off)
+                    if (fileLen > trimmedPrefix.size && readCap > trimmedPrefix.size) {
+                        val estimated = estimateMetadataPrefixEnd(trimmedPrefix, readCap)
+                        val desiredRead = when {
+                            estimated == null -> readCap
+                            estimated > trimmedPrefix.size -> minOf(readCap, estimated)
+                            else -> trimmedPrefix.size
+                        }
+                        if (desiredRead > trimmedPrefix.size) {
+                            val expanded = ByteArray(desiredRead)
+                            System.arraycopy(trimmedPrefix, 0, expanded, 0, trimmedPrefix.size)
+                            var expOff = trimmedPrefix.size
+                            while (expOff < desiredRead) {
+                                val n = raf.read(expanded, expOff, desiredRead - expOff)
+                                if (n <= 0) break
+                                expOff += n
+                            }
+                            trimmedPrefix = if (expOff == expanded.size) expanded else expanded.copyOf(expOff)
+                        }
+                    }
+                    raw = parseRawBytes(trimmedPrefix, localFile.name)
+                    if (fileLen > trimmedPrefix.size &&
+                        isMP4Header(trimmedPrefix) &&
+                        (raw.qualityBadge == null || raw.title == null || raw.rawArtwork == null || raw.durationSeconds == null)
+                    ) {
+                        val moovBytes = readTrailingMP4Moov(raf, fileLen)
+                        if (moovBytes != null) {
+                            val moovParsed = MutableParsedAudio()
+                            parseMP4MoovPayload(moovBytes, 0, moovBytes.size, moovParsed)
+                            raw.mergeFrom(moovParsed)
+                        }
+                    }
+                }
+            }
+        }
+        return raw
     }
 
     private fun parseRawBytes(bytes: ByteArray, fileName: String): MutableParsedAudio {
@@ -879,7 +911,7 @@ object AudioMetadataHelper {
         if (end <= start) return null
         val len = end - start
         val decoded = when (encoding) {
-            0 -> String(b, start, len, Charsets.ISO_8859_1)
+            0 -> decodeLegacyID3Text(b, start, len)
             1 -> {
                 if (len >= 2) {
                     val b0 = u8(b, start)
@@ -905,6 +937,16 @@ object AudioMetadataHelper {
             clean.replace("\u0000", "")
         }
         return clean.trim().takeIf { it.isNotEmpty() }
+    }
+
+    // Old Chinese taggers wrote raw GBK (or UTF-8) under the Latin-1 marker. Adjacent high bytes are
+    // required so lone accented letters ("Beyoncé", "Amélie") keep decoding as Latin-1.
+    private fun decodeLegacyID3Text(b: ByteArray, start: Int, len: Int): String {
+        if ((start until start + len - 1).any { b[it] < 0 && b[it + 1] < 0 }) {
+            tryStrictDecode(b, start, len, Charsets.UTF_8)?.let { return it }
+            tryStrictDecode(b, start, len, Charset.forName("GB18030"))?.let { return it }
+        }
+        return String(b, start, len, Charsets.ISO_8859_1)
     }
 
     private class Id3Accumulator(
@@ -1670,20 +1712,21 @@ class CloudTuneLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
         if (loadErrorInfo.errorCount > MAX_LOAD_RETRIES) {
             return C.TIME_UNSET
         }
-        val elapsedMs = loadErrorInfo.loadEventInfo.loadDurationMs.coerceAtLeast(0L)
-        val remainingMs = RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS - elapsedMs
+        // No deadline from loadDurationMs: one progressive load task spans the whole track and its
+        // clock is never reset by retries, so any elapsed-time cap turns late blips into fatal errors.
         return RecoveryRetryPolicy.backoffDelayMillis(
             attempt = loadErrorInfo.errorCount,
             baseMs = 300L,
             maxMs = 3_000L,
-            remainingDeadlineMs = remainingMs
+            remainingDeadlineMs = Long.MAX_VALUE
         ) ?: C.TIME_UNSET
     }
 
     override fun getMinimumLoadableRetryCount(dataType: Int): Int = MAX_LOAD_RETRIES
 
     companion object {
-        private const val MAX_LOAD_RETRIES = 1
+        // Media3 resets the error count to 1 (not 0) after a retry that made progress.
+        private const val MAX_LOAD_RETRIES = 2
     }
 }
 
@@ -2125,18 +2168,6 @@ object LyricsParser {
             return g1 * 60.0 + g2 + parseFrac(g6)
         }
         return g1 * 60.0 + g2
-    }
-
-    private fun tryStrictDecode(bytes: ByteArray, offset: Int, length: Int, charset: Charset): String? {
-        return try {
-            charset.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes, offset, length))
-                .toString()
-        } catch (_: Throwable) {
-            null
-        }
     }
 
     private fun decodeLyricsBytes(bytes: ByteArray): String {

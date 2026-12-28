@@ -319,6 +319,23 @@ class PlaybackRuntimeBehaviorTest {
     }
 
     @Test
+    fun longStablePlaybackRestoresTheNetworkLossBudget() = runBlocking {
+        rt.stablePlaybackConfirmWindowMs = 10L
+        rt.networkBudgetRestoreMs = 40L
+        startPlaying(trackA)
+        repeat(4) { cycle ->
+            rt.networkMonitor.simulateNetworkTransitionForTest(online = false, transportKey = "offline", networkHandle = null)
+            controller.fail(networkDrop())
+            assertEquals("cycle $cycle", PlaybackRecoveryState.WAITING_FOR_NETWORK, rt.recoveryState)
+            rt.networkMonitor.simulateNetworkTransitionForTest(online = true, transportKey = "wifi", networkHandle = 10L + cycle)
+            awaitUntil { rt.loadingTrackId == null && controller.state == Player.STATE_BUFFERING }
+            controller.moveTo(Player.STATE_READY)
+            controller.positionMs += 30_000L
+            delay(300L)
+        }
+    }
+
+    @Test
     fun firstTapPlaysAgainAfterQueueEndAndAfterPermanentFailure() = runBlocking {
         rt.tracks = listOf(trackA)
         rt.loopMode = LoopMode.OFF

@@ -12,11 +12,8 @@ public struct IOSRootView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isShowingFolderPicker = false
+    @State private var exportRequest: IOSExportRequest?
     @State private var isShowingShareSheet = false
-    @State private var pendingExportTrack: TrackSummary?
-    @State private var pendingExportPane: BrowserPaneState?
-    @State private var pendingResumeTransferId: String?
     @State private var splitVisibility: NavigationSplitViewVisibility = .all
     @State private var hapticCounter: Int = 0
     @State private var pendingIPadSearchFocus: Bool = false
@@ -136,31 +133,7 @@ public struct IOSRootView: View {
             .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
             .interactiveDismissDisabled(viewModel.hasUnsavedSettingsDrafts)
         }
-        .sheet(isPresented: $isShowingFolderPicker, onDismiss: {
-            pendingExportTrack = nil
-            pendingExportPane = nil
-            pendingResumeTransferId = nil
-        }) {
-            IOSFolderPicker { pickedURL in
-                let trackToExport = pendingExportTrack
-                let paneToExport = pendingExportPane
-                let resumeId = pendingResumeTransferId
-                pendingExportTrack = nil
-                pendingExportPane = nil
-                pendingResumeTransferId = nil
-                Task {
-                    guard await viewModel.saveExportDirectoryBookmark(pickedURL) else { return }
-                    if let trackToExport {
-                        await viewModel.enqueueTrackDownload(trackToExport, explicitDirectoryURL: pickedURL)
-                    } else if let paneToExport {
-                        await viewModel.enqueueFolderDownload(from: paneToExport, explicitDirectoryURL: pickedURL)
-                    } else if let resumeId {
-                        await viewModel.resumeTransfer(resumeId, explicitDirectoryURL: pickedURL)
-                    }
-                }
-            }
-            .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
-        }
+        .modifier(IOSExportFolderSheet(viewModel: viewModel, request: $exportRequest))
         .fullScreenCover(isPresented: Binding(
             get: { viewModel.activeVideoURL != nil },
             set: { if !$0 { viewModel.activeVideoURL = nil } }
@@ -181,7 +154,7 @@ public struct IOSRootView: View {
         .onChange(of: viewModel.isAuthenticated) { _, authenticated in
             if !authenticated {
                 isShowingShareSheet = false
-                isShowingFolderPicker = false
+                exportRequest = nil
                 presentedAlbumGroup = nil
                 pendingIPadSearchFocus = false
                 isIPadSearchFocused = false
@@ -201,9 +174,6 @@ public struct IOSRootView: View {
                 viewModel: viewModel,
                 album: album,
                 palette: palette,
-                onEnqueueDownload: { track in
-                    enqueueTrackWithPickerIfNeeded(track)
-                },
                 onClose: { presentedAlbumGroup = nil }
             )
             .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
@@ -596,21 +566,10 @@ public struct IOSRootView: View {
 
     @ViewBuilder
     private func iosStatusRow(palette: CloudTunePalette) -> some View {
-        if let status = viewModel.settingsValidationError ?? viewModel.busyLabel ?? viewModel.statusMessage,
-           !status.isEmpty {
-            let isErr = viewModel.settingsValidationError != nil
-                || (viewModel.busyLabel == nil && viewModel.statusKind == .error)
-            SubtleStatusBanner(
-                message: status,
-                isError: isErr,
-                busyLabel: viewModel.busyLabel,
-                palette: palette,
-                onDismiss: { viewModel.statusMessage = nil }
-            )
+        WorkspaceStatusBanner(viewModel: viewModel, palette: palette)
             .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
             .listRowSeparator(.hidden)
             .listRowBackground(Color.clear)
-        }
     }
 
     @ViewBuilder
@@ -897,18 +856,7 @@ public struct IOSRootView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if let status = viewModel.settingsValidationError ?? viewModel.busyLabel ?? viewModel.statusMessage,
-                   !status.isEmpty {
-                    let isErr = viewModel.settingsValidationError != nil
-                        || (viewModel.busyLabel == nil && viewModel.statusKind == .error)
-                    SubtleStatusBanner(
-                        message: status,
-                        isError: isErr,
-                        busyLabel: viewModel.busyLabel,
-                        palette: palette,
-                        onDismiss: { viewModel.statusMessage = nil }
-                    )
-                }
+                WorkspaceStatusBanner(viewModel: viewModel, palette: palette)
 
                 iosMusicControlToolbar(palette: palette, includeModePicker: !usesRegularSplitLayout)
 
@@ -936,7 +884,10 @@ public struct IOSRootView: View {
                         spacing: 16
                     ) {
                         ForEach(albums) { album in
-                            iosAlbumGridCard(album: album, palette: palette)
+                            AlbumGridCard(viewModel: viewModel, album: album, palette: palette) {
+                                hapticCounter += 1
+                                presentedAlbumGroup = album
+                            }
                         }
                     }
                 }
@@ -948,116 +899,6 @@ public struct IOSRootView: View {
         .background(palette.canvasBackground)
         .refreshable {
             await viewModel.scanMusicLibrary(showBusy: false)
-        }
-    }
-
-    @ViewBuilder
-    private func iosAlbumGridCard(album: AlbumGroup, palette: CloudTunePalette) -> some View {
-        let isCurrentAlbum = viewModel.currentTrackId.map { album.containsTrack(id: $0) } ?? false
-
-        Button {
-            hapticCounter += 1
-            presentedAlbumGroup = album
-        } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                Color.clear
-                    .aspectRatio(1, contentMode: .fit)
-                    .overlay {
-                        GeometryReader { geo in
-                            let side = max(64, min(geo.size.width, geo.size.height))
-                            ZStack(alignment: .bottomTrailing) {
-                                CachedTrackArtworkView(
-                                    explicitArtworkData: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                                    explicitArtworkDigest: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
-                                    cacheKey: "ios-album:\(album.leadTrack.id)|\(album.leadTrack.coverFileId ?? "")",
-                                    seedText: album.title,
-                                    size: side,
-                                    cornerRadius: 14,
-                                    palette: palette,
-                                    loadCachedThumbnail: {
-                                        await viewModel.loadCachedArtworkThumbnail(
-                                            trackId: album.leadTrack.id,
-                                            coverFileId: album.leadTrack.coverFileId
-                                        )
-                                    }
-                                )
-                                Button {
-                                    hapticCounter += 1
-                                    Task {
-                                        if isCurrentAlbum {
-                                            await viewModel.togglePlayback()
-                                        } else {
-                                            await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks)
-                                        }
-                                    }
-                                } label: {
-                                    Image(systemName: isCurrentAlbum && viewModel.isPlaying ? "pause.fill" : "play.fill")
-                                        .font(.system(size: 11.5, weight: .bold))
-                                        .foregroundStyle(palette.primaryForeground)
-                                        .frame(width: 32, height: 32)
-                                        .background(Circle().fill(palette.accent))
-                                        .shadow(color: Color.black.opacity(palette.isDark ? 0.35 : 0.14), radius: 5, x: 0, y: 2)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 16))
-                                .padding(8)
-                                .accessibilityLabel("播放专辑 \(album.title)")
-                            }
-                            .frame(width: geo.size.width, height: geo.size.height)
-                        }
-                    }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(album.title)
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(isCurrentAlbum ? palette.accent : palette.inkPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    HStack(spacing: 6) {
-                        Text(album.subtitle)
-                            .font(.system(size: 12).monospacedDigit())
-                            .foregroundStyle(palette.inkSecondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        QualitySpecBadge(
-                            qualityBadge: album.leadTrack.qualityBadge,
-                            track: album.leadTrack,
-                            compact: true,
-                            palette: palette
-                        )
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(isCurrentAlbum ? palette.rowActiveSurface : palette.surfacePrimary)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(isCurrentAlbum ? palette.rowActiveBorder : palette.cardBorder, lineWidth: 1)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 16, pressScale: 0.985))
-        .contextMenu {
-            Button {
-                Task {
-                    await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks)
-                }
-            } label: {
-                Label("按序播放整张专辑", systemImage: "play.fill")
-            }
-            Button {
-                for item in album.tracks {
-                    viewModel.appendToQueue(item)
-                }
-            } label: {
-                Label("全部加入待播队列", systemImage: "text.append")
-            }
         }
     }
 
@@ -1083,19 +924,12 @@ public struct IOSRootView: View {
         } label: {
             HStack(spacing: 12) {
                 CachedTrackArtworkView(
-                    explicitArtworkData: isCurrent ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                    explicitArtworkDigest: isCurrent ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
-                    cacheKey: "ios-track:\(track.id)|\(track.coverFileId ?? "")",
-                    seedText: track.displayTitle,
+                    viewModel: viewModel,
+                    track: track,
+                    isCurrent: isCurrent,
                     size: 40,
                     cornerRadius: 8,
-                    palette: palette,
-                    loadCachedThumbnail: {
-                        await viewModel.loadCachedArtworkThumbnail(
-                            trackId: track.id,
-                            coverFileId: track.coverFileId
-                        )
-                    }
+                    palette: palette
                 )
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -1143,7 +977,7 @@ public struct IOSRootView: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button {
-                enqueueTrackWithPickerIfNeeded(track)
+                viewModel.export(.track(track), pending: $exportRequest)
             } label: {
                 Label("导出", systemImage: "arrow.down.circle")
             }
@@ -1166,7 +1000,7 @@ public struct IOSRootView: View {
             }
             Divider()
             Button {
-                enqueueTrackWithPickerIfNeeded(track)
+                viewModel.export(.track(track), pending: $exportRequest)
             } label: {
                 Label("导出到本地文件夹", systemImage: "arrow.down.circle")
             }
@@ -1373,7 +1207,7 @@ public struct IOSRootView: View {
                 Section {
                     ForEach(others) { item in
                         Button {
-                            enqueueTrackWithPickerIfNeeded(item)
+                            viewModel.export(.track(item), pending: $exportRequest)
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: "doc")
@@ -1422,13 +1256,10 @@ public struct IOSRootView: View {
             exportFolderDisplayName: viewModel.committedSettings.exportFolderDisplayName,
             palette: palette,
             statusRow: { iosStatusRow(palette: palette) },
-            onPickExportFolder: { isShowingFolderPicker = true },
+            onPickExportFolder: { exportRequest = .chooseFolder },
             onPause: { id in Task { await viewModel.pauseTransfer(id) } },
             onResume: { id in Task { await viewModel.resumeTransfer(id) } },
-            onPickDirectoryAndResume: { id in
-                pendingResumeTransferId = id
-                isShowingFolderPicker = true
-            },
+            onPickDirectoryAndResume: { exportRequest = .resume(id: $0) },
             onDelete: { id in Task { await viewModel.deleteTransfer(id) } }
         )
     }
@@ -1478,7 +1309,7 @@ public struct IOSRootView: View {
                     }
                     if showMusicActions {
                         SecondaryActionButton("下载目录", systemImage: "arrow.down.doc", palette: palette, isDisabled: pane.payload == nil) {
-                            triggerFolderDownload(from: pane)
+                            viewModel.export(.folder(pane), pending: $exportRequest)
                         }
                         PrimaryActionButton("设为音乐库", systemImage: "checkmark.circle", palette: palette, isDisabled: pane.payload == nil) {
                             Task { await viewModel.setFolderAsMusicLibrary(from: pane) }
@@ -1504,7 +1335,7 @@ public struct IOSRootView: View {
                     if showMusicActions {
                         HStack(spacing: 8) {
                             SecondaryActionButton("下载目录", systemImage: "arrow.down.doc", palette: palette, isDisabled: pane.payload == nil) {
-                                triggerFolderDownload(from: pane)
+                                viewModel.export(.folder(pane), pending: $exportRequest)
                             }
                             .fixedSize(horizontal: true, vertical: false)
                             PrimaryActionButton("设为音乐库", systemImage: "checkmark.circle", palette: palette, isDisabled: pane.payload == nil) {
@@ -1520,24 +1351,6 @@ public struct IOSRootView: View {
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.surfacePrimary))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
-    }
-
-    private func triggerFolderDownload(from pane: BrowserPaneState) {
-        if viewModel.committedSettings.exportFolderDisplayName == nil {
-            pendingExportPane = pane
-            isShowingFolderPicker = true
-        } else {
-            Task { await viewModel.enqueueFolderDownload(from: pane) }
-        }
-    }
-
-    private func enqueueTrackWithPickerIfNeeded(_ track: TrackSummary) {
-        if viewModel.committedSettings.exportFolderDisplayName == nil {
-            pendingExportTrack = track
-            isShowingFolderPicker = true
-        } else {
-            Task { await viewModel.enqueueTrackDownload(track) }
-        }
     }
 
     nonisolated private static func saveQRToPhotoLibrary(
@@ -1594,6 +1407,60 @@ struct IOSAVPlayerContainer: UIViewControllerRepresentable {
         uiViewController.player?.replaceCurrentItem(with: nil)
         uiViewController.player = nil
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
+    }
+}
+
+/// Work that needs an export folder and may have to wait for the user to pick one.
+private enum IOSExportRequest: Identifiable {
+    case chooseFolder
+    case track(TrackSummary)
+    case folder(BrowserPaneState)
+    case resume(id: String)
+
+    var id: String {
+        switch self {
+        case .chooseFolder: "choose"
+        case let .track(track): "track:\(track.id)"
+        case let .folder(pane): "folder:\(pane.breadcrumbs.last?.id ?? "")"
+        case let .resume(id): "resume:\(id)"
+        }
+    }
+}
+
+private extension CloudTuneViewModel {
+    /// Starts right away when an export folder is set, otherwise parks the request until one has been picked.
+    func export(_ request: IOSExportRequest, pending: Binding<IOSExportRequest?>) {
+        if committedSettings.exportFolderDisplayName == nil {
+            pending.wrappedValue = request
+        } else {
+            Task { await performExport(request, in: nil) }
+        }
+    }
+
+    func performExport(_ request: IOSExportRequest, in directory: URL?) async {
+        switch request {
+        case .chooseFolder: break
+        case let .track(track): await enqueueTrackDownload(track, explicitDirectoryURL: directory)
+        case let .folder(pane): await enqueueFolderDownload(from: pane, explicitDirectoryURL: directory)
+        case let .resume(id): await resumeTransfer(id, explicitDirectoryURL: directory)
+        }
+    }
+}
+
+private struct IOSExportFolderSheet: ViewModifier {
+    let viewModel: CloudTuneViewModel
+    @Binding var request: IOSExportRequest?
+
+    func body(content: Content) -> some View {
+        content.sheet(item: $request) { request in
+            IOSFolderPicker { pickedURL in
+                Task {
+                    guard await viewModel.saveExportDirectoryBookmark(pickedURL) else { return }
+                    await viewModel.performExport(request, in: pickedURL)
+                }
+            }
+            .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
+        }
     }
 }
 
@@ -1682,19 +1549,24 @@ private struct IOSAlbumDetailSheetView: View {
     @Bindable var viewModel: CloudTuneViewModel
     let album: AlbumGroup
     let palette: CloudTunePalette
-    let onEnqueueDownload: (TrackSummary) -> Void
     let onClose: () -> Void
+    @State private var exportRequest: IOSExportRequest?
 
     var body: some View {
         let isCurrentAlbum = viewModel.currentTrackId.map { album.containsTrack(id: $0) } ?? false
         NavigationStack {
             List {
+                WorkspaceStatusBanner(viewModel: viewModel, palette: palette)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+
                 Section {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 14) {
-                            ArtworkView(
-                                artworkData: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                                artworkDigest: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
+                            CachedTrackArtworkView(
+                                viewModel: viewModel,
+                                track: album.leadTrack,
+                                isCurrent: isCurrentAlbum,
                                 seedText: album.title,
                                 size: 84,
                                 cornerRadius: 14,
@@ -1705,7 +1577,7 @@ private struct IOSAlbumDetailSheetView: View {
                                     .font(.system(size: 17, weight: .bold))
                                     .foregroundStyle(palette.inkPrimary)
                                     .lineLimit(2)
-                                Text("\(album.subtitle) · 共 \(album.tracks.count) 首")
+                                Text(album.artistAndCountText)
                                     .font(.system(size: 13).monospacedDigit())
                                     .foregroundStyle(palette.inkSecondary)
                                     .lineLimit(1)
@@ -1793,7 +1665,7 @@ private struct IOSAlbumDetailSheetView: View {
                         .listRowBackground(isCurrent ? palette.rowActiveSurface : palette.surfacePrimary)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button {
-                                onEnqueueDownload(track)
+                                viewModel.export(.track(track), pending: $exportRequest)
                             } label: {
                                 Label("导出", systemImage: "arrow.down.circle")
                             }
@@ -1820,6 +1692,8 @@ private struct IOSAlbumDetailSheetView: View {
                 }
             }
         }
+        // This sheet covers the root view, so it has to present the folder picker itself.
+        .modifier(IOSExportFolderSheet(viewModel: viewModel, request: $exportRequest))
     }
 }
 
@@ -1955,16 +1829,7 @@ package struct IOSSettingsFormView: View {
     package var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if let status = viewModel.settingsValidationError ?? viewModel.busyLabel ?? viewModel.statusMessage,
-                   !status.isEmpty {
-                    SubtleStatusBanner(
-                        message: status,
-                        isError: viewModel.settingsValidationError != nil
-                            || (viewModel.busyLabel == nil && viewModel.statusKind == .error),
-                        busyLabel: viewModel.busyLabel,
-                        palette: palette
-                    )
-                }
+                WorkspaceStatusBanner(viewModel: viewModel, palette: palette)
 
                 VStack(alignment: .leading, spacing: 12) {
                     Text("界面外观与播放策略")

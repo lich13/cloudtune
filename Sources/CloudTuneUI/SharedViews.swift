@@ -191,6 +191,31 @@ package struct InteractiveSurfaceButtonStyle: ButtonStyle {
     }
 }
 
+/// Shows whichever matters most: a validation error, the running operation, or the last status.
+package struct WorkspaceStatusBanner: View {
+    package let viewModel: CloudTuneViewModel
+    package let palette: CloudTunePalette
+
+    package init(viewModel: CloudTuneViewModel, palette: CloudTunePalette) {
+        self.viewModel = viewModel
+        self.palette = palette
+    }
+
+    package var body: some View {
+        if let message = viewModel.settingsValidationError ?? viewModel.busyLabel ?? viewModel.statusMessage,
+           !message.isEmpty {
+            SubtleStatusBanner(
+                message: message,
+                isError: viewModel.settingsValidationError != nil
+                    || (viewModel.busyLabel == nil && viewModel.statusKind == .error),
+                busyLabel: viewModel.busyLabel,
+                palette: palette,
+                onDismiss: { viewModel.statusMessage = nil }
+            )
+        }
+    }
+}
+
 package struct SubtleStatusBanner: View {
     package let message: String
     package let isError: Bool
@@ -458,58 +483,207 @@ package struct ArtworkView: View {
     }
 }
 
-/// Async bounded-LRU cover thumbnail view for locally cached library tracks / albums.
+/// Cover for a library track: the live artwork while it plays, otherwise a thumbnail from files already on disk.
 /// Never triggers network requests — uncached items stay on the crisp mineral placeholder.
 package struct CachedTrackArtworkView: View {
-    package let explicitArtworkData: Data?
-    package let explicitArtworkDigest: SHA256Digest?
-    package let cacheKey: String
+    package let viewModel: CloudTuneViewModel
+    package let track: TrackSummary
+    package let isCurrent: Bool
     package let seedText: String
     package let size: CGFloat
     package let cornerRadius: CGFloat
     package let palette: CloudTunePalette
-    package let loadCachedThumbnail: (@MainActor () async -> (Data, SHA256Digest)?)?
 
     @State private var loadedThumbnail: (Data, SHA256Digest)?
 
     package init(
-        explicitArtworkData: Data?,
-        explicitArtworkDigest: SHA256Digest? = nil,
-        cacheKey: String,
-        seedText: String,
+        viewModel: CloudTuneViewModel,
+        track: TrackSummary,
+        isCurrent: Bool,
+        seedText: String? = nil,
         size: CGFloat,
         cornerRadius: CGFloat = 10,
-        palette: CloudTunePalette,
-        loadCachedThumbnail: (@MainActor () async -> (Data, SHA256Digest)?)? = nil
+        palette: CloudTunePalette
     ) {
-        self.explicitArtworkData = explicitArtworkData
-        self.explicitArtworkDigest = explicitArtworkDigest
-        self.cacheKey = cacheKey
-        self.seedText = seedText
+        self.viewModel = viewModel
+        self.track = track
+        self.isCurrent = isCurrent
+        self.seedText = seedText ?? track.displayTitle
         self.size = size
         self.cornerRadius = cornerRadius
         self.palette = palette
-        self.loadCachedThumbnail = loadCachedThumbnail
     }
 
     package var body: some View {
-        let resolvedData = explicitArtworkData ?? loadedThumbnail?.0
-        let resolvedDigest = explicitArtworkData != nil ? explicitArtworkDigest : loadedThumbnail?.1
+        let playing = isCurrent ? viewModel.nowPlayingMetadata : nil
+        let usesLiveArtwork = playing?.artworkData != nil
         ArtworkView(
-            artworkData: resolvedData,
-            artworkDigest: resolvedDigest,
+            artworkData: playing?.artworkData ?? loadedThumbnail?.0,
+            artworkDigest: usesLiveArtwork ? playing?.artworkDigest : loadedThumbnail?.1,
             seedText: seedText,
             size: size,
             cornerRadius: cornerRadius,
             palette: palette
         )
-        .task(id: "\(cacheKey)|\(explicitArtworkData == nil)") {
-            guard explicitArtworkData == nil, let loadCachedThumbnail else {
+        .task(id: "\(track.id)|\(track.coverFileId ?? "")|\(usesLiveArtwork)") {
+            guard !usesLiveArtwork else {
                 loadedThumbnail = nil
                 return
             }
-            loadedThumbnail = await loadCachedThumbnail()
+            let thumbnail = await viewModel.loadCachedArtworkThumbnail(trackId: track.id, coverFileId: track.coverFileId)
+            guard !Task.isCancelled else { return }
+            loadedThumbnail = thumbnail
         }
+    }
+}
+
+package extension AlbumGroup {
+    /// `subtitle` already falls back to the track count, so appending the count to it would repeat it.
+    var artistAndCountText: String {
+        let count = "\(tracks.count) 首"
+        return tracks.lazy.compactMap(\.displayArtist).first.map { "\($0) · \(count)" } ?? count
+    }
+}
+
+/// One album in the library grid. The play button overlays the card instead of living inside its label,
+/// so VoiceOver and the keyboard can reach both.
+package struct AlbumGridCard: View {
+    package let viewModel: CloudTuneViewModel
+    package let album: AlbumGroup
+    package let isSelected: Bool
+    package let palette: CloudTunePalette
+    package let onOpen: () -> Void
+
+    @State private var isHovered = false
+
+    package init(
+        viewModel: CloudTuneViewModel,
+        album: AlbumGroup,
+        isSelected: Bool = false,
+        palette: CloudTunePalette,
+        onOpen: @escaping () -> Void
+    ) {
+        self.viewModel = viewModel
+        self.album = album
+        self.isSelected = isSelected
+        self.palette = palette
+        self.onOpen = onOpen
+    }
+
+    package var body: some View {
+        let isCurrent = viewModel.currentTrackId.map { album.containsTrack(id: $0) } ?? false
+        Button(action: onOpen) {
+            VStack(alignment: .leading, spacing: 8) {
+                GeometryReader { geo in
+                    CachedTrackArtworkView(
+                        viewModel: viewModel,
+                        track: album.leadTrack,
+                        isCurrent: isCurrent,
+                        seedText: album.title,
+                        size: geo.size.width,
+                        cornerRadius: 14,
+                        palette: palette
+                    )
+                }
+                .aspectRatio(1, contentMode: .fit)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(isSelected ? palette.accent : Color.clear, lineWidth: 2)
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(album.title)
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(isCurrent ? palette.accent : palette.inkPrimary)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(album.artistAndCountText)
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(palette.inkSecondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        QualitySpecBadge(
+                            qualityBadge: album.leadTrack.qualityBadge,
+                            track: album.leadTrack,
+                            compact: true,
+                            palette: palette
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+            }
+            .padding(8)
+            .background(cardBackground(isCurrent: isCurrent))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 16, pressScale: 0.985))
+        .overlay(alignment: .top) {
+            Color.clear
+                .aspectRatio(1, contentMode: .fit)
+                .overlay(alignment: .bottomTrailing) { playButton(isCurrent: isCurrent) }
+                .padding(8)
+        }
+        .onHover { isHovered = $0 }
+        .contextMenu {
+            Button {
+                Task { await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks) }
+            } label: {
+                Label("按序播放整张专辑", systemImage: "play.fill")
+            }
+            Button {
+                album.tracks.forEach(viewModel.appendToQueue)
+            } label: {
+                Label("全部加入待播队列", systemImage: "text.append")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func cardBackground(isCurrent: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        #if os(iOS)
+        shape.fill(isCurrent ? palette.rowActiveSurface : palette.surfacePrimary)
+            .overlay(shape.strokeBorder(isCurrent ? palette.rowActiveBorder : palette.cardBorder, lineWidth: 1))
+        #else
+        shape.fill(isHovered || isSelected ? palette.rowHoverSurface : Color.clear)
+        #endif
+    }
+
+    @ViewBuilder
+    private func playButton(isCurrent: Bool) -> some View {
+        let isPlaying = isCurrent && viewModel.isPlaying
+        #if os(iOS)
+        let isVisible = true
+        let diameter: CGFloat = 32
+        #else
+        let isVisible = isHovered || isPlaying
+        let diameter: CGFloat = 36
+        #endif
+        Button {
+            Task {
+                if isCurrent {
+                    await viewModel.togglePlayback()
+                } else {
+                    await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks)
+                }
+            }
+        } label: {
+            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(palette.primaryForeground)
+                .frame(width: diameter, height: diameter)
+                .background(Circle().fill(palette.accent))
+                .shadow(color: Color.black.opacity(palette.isDark ? 0.35 : 0.16), radius: 6, x: 0, y: 2)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 22))
+        .padding(4)
+        .opacity(isVisible ? 1 : 0)
+        .allowsHitTesting(isVisible)
+        .animation(.easeOut(duration: 0.16), value: isVisible)
+        .help(isPlaying ? "暂停播放" : "播放整张专辑")
+        .accessibilityLabel(isPlaying ? "暂停播放专辑 \(album.title)" : "播放专辑 \(album.title)")
     }
 }
 
@@ -1496,9 +1670,10 @@ package struct UpcomingQueueListView: View {
                 Task { await viewModel.playFromUpcomingQueue(item) }
             } label: {
                 HStack(spacing: isTheater ? 12 : (style == .iosFullPlayer ? 10 : 8)) {
-                    ArtworkView(
-                        artworkData: nil,
-                        seedText: item.displayTitle,
+                    CachedTrackArtworkView(
+                        viewModel: viewModel,
+                        track: item,
+                        isCurrent: false,
                         size: artworkSize,
                         cornerRadius: isTheater ? 8 : (style == .iosFullPlayer ? 7 : 6),
                         palette: palette
@@ -1578,9 +1753,10 @@ package struct UpcomingQueueListView: View {
             Task { await viewModel.playTrack(item) }
         } label: {
             HStack(spacing: isTheater ? 12 : 8) {
-                ArtworkView(
-                    artworkData: nil,
-                    seedText: item.displayTitle,
+                CachedTrackArtworkView(
+                    viewModel: viewModel,
+                    track: item,
+                    isCurrent: item.id == viewModel.currentTrackId,
                     size: isTheater ? 34 : 28,
                     cornerRadius: isTheater ? 7 : 6,
                     palette: palette

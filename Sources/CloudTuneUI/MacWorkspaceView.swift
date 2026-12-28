@@ -562,20 +562,9 @@ package struct MacWorkspaceView: View {
                     VStack(spacing: 0) {
                         detailHeaderBar(palette: palette)
                         Divider().overlay(palette.separator)
-                        if let status = viewModel.settingsValidationError ?? viewModel.busyLabel ?? viewModel.statusMessage,
-                           !status.isEmpty {
-                            let isErr = viewModel.settingsValidationError != nil
-                                || (viewModel.busyLabel == nil && viewModel.statusKind == .error)
-                            SubtleStatusBanner(
-                                message: status,
-                                isError: isErr,
-                                busyLabel: viewModel.busyLabel,
-                                palette: palette,
-                                onDismiss: { viewModel.statusMessage = nil }
-                            )
+                        WorkspaceStatusBanner(viewModel: viewModel, palette: palette)
                             .padding(.horizontal, 18)
                             .padding(.top, 10)
-                        }
                         detailModuleContent(palette: palette)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -1053,19 +1042,12 @@ package struct MacWorkspaceView: View {
                         let isCurrent = track.id == viewModel.currentTrackId
                         HStack(spacing: 10) {
                             CachedTrackArtworkView(
-                                explicitArtworkData: isCurrent ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                                explicitArtworkDigest: isCurrent ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
-                                cacheKey: "track:\(track.id)|\(track.coverFileId ?? "")",
-                                seedText: track.displayTitle,
+                                viewModel: viewModel,
+                                track: track,
+                                isCurrent: isCurrent,
                                 size: 28,
                                 cornerRadius: 6,
-                                palette: palette,
-                                loadCachedThumbnail: {
-                                    await viewModel.loadCachedArtworkThumbnail(
-                                        trackId: track.id,
-                                        coverFileId: track.coverFileId
-                                    )
-                                }
+                                palette: palette
                             )
                             if isCurrent {
                                 Image(systemName: viewModel.isPlaying ? "speaker.wave.2.fill" : "pause.fill")
@@ -1245,38 +1227,16 @@ package struct MacWorkspaceView: View {
                     spacing: 20
                 ) {
                     ForEach(albums) { album in
-                        let isCurrentAlbum = viewModel.currentTrackId.map { album.containsTrack(id: $0) } ?? false
-                        MacAlbumGridCard(
+                        AlbumGridCard(
+                            viewModel: viewModel,
                             album: album,
-                            artworkData: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                            artworkDigest: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
-                            isPlayingAlbum: isCurrentAlbum && viewModel.isPlaying,
-                            isExpanded: expandedAlbumID == album.id,
-                            palette: palette,
-                            loadCachedThumbnail: {
-                                await viewModel.loadCachedArtworkThumbnail(
-                                    trackId: album.leadTrack.id,
-                                    coverFileId: album.leadTrack.coverFileId
-                                )
-                            },
-                            onPlayAlbum: {
-                                Task {
-                                    if isCurrentAlbum {
-                                        await viewModel.togglePlayback()
-                                    } else {
-                                        await viewModel.playTrackFromCloudFolder(
-                                            album.leadTrack,
-                                            folderAudioFiles: album.tracks
-                                        )
-                                    }
-                                }
-                            },
-                            onToggleExpand: {
-                                withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
-                                    expandedAlbumID = (expandedAlbumID == album.id) ? nil : album.id
-                                }
+                            isSelected: expandedAlbumID == album.id,
+                            palette: palette
+                        ) {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                                expandedAlbumID = (expandedAlbumID == album.id) ? nil : album.id
                             }
-                        )
+                        }
                     }
                 }
             }
@@ -1296,21 +1256,14 @@ package struct MacWorkspaceView: View {
     private func expandedAlbumTrackSheet(album: AlbumGroup, palette: CloudTunePalette) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 14) {
-                let isCurrentExpandedAlbum = album.tracks.contains(where: { $0.id == viewModel.currentTrackId })
                 CachedTrackArtworkView(
-                    explicitArtworkData: isCurrentExpandedAlbum ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                    explicitArtworkDigest: isCurrentExpandedAlbum ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
-                    cacheKey: "album-sheet:\(album.leadTrack.id)|\(album.leadTrack.coverFileId ?? "")",
+                    viewModel: viewModel,
+                    track: album.leadTrack,
+                    isCurrent: viewModel.currentTrackId.map { album.containsTrack(id: $0) } ?? false,
                     seedText: album.title,
                     size: 68,
                     cornerRadius: 12,
-                    palette: palette,
-                    loadCachedThumbnail: {
-                        await viewModel.loadCachedArtworkThumbnail(
-                            trackId: album.leadTrack.id,
-                            coverFileId: album.leadTrack.coverFileId
-                        )
-                    }
+                    palette: palette
                 )
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -1318,7 +1271,7 @@ package struct MacWorkspaceView: View {
                         .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(palette.inkPrimary)
                         .lineLimit(1)
-                    Text("\(album.subtitle) · 共 \(album.tracks.count) 首曲目")
+                    Text(album.artistAndCountText)
                         .font(.system(size: 12.5).monospacedDigit())
                         .foregroundStyle(palette.inkSecondary)
                         .lineLimit(1)
@@ -2113,91 +2066,6 @@ package struct MacNowPlayingBarView: View {
         .opacity(isDisabled ? 0.4 : 1.0)
         .help(help)
         .accessibilityLabel(help.isEmpty ? systemImage : help)
-    }
-}
-
-private struct MacAlbumGridCard: View {
-    let album: AlbumGroup
-    let artworkData: Data?
-    let artworkDigest: SHA256Digest?
-    let isPlayingAlbum: Bool
-    let isExpanded: Bool
-    let palette: CloudTunePalette
-    let loadCachedThumbnail: (@MainActor () async -> (Data, SHA256Digest)?)?
-    let onPlayAlbum: () -> Void
-    let onToggleExpand: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ZStack(alignment: .bottomTrailing) {
-                Button(action: onToggleExpand) {
-                    GeometryReader { geo in
-                        let side = max(120, geo.size.width)
-                        CachedTrackArtworkView(
-                            explicitArtworkData: artworkData,
-                            explicitArtworkDigest: artworkDigest,
-                            cacheKey: "album:\(album.leadTrack.id)|\(album.leadTrack.coverFileId ?? "")",
-                            seedText: album.title,
-                            size: side,
-                            cornerRadius: 14,
-                            palette: palette,
-                            loadCachedThumbnail: loadCachedThumbnail
-                        )
-                    }
-                    .aspectRatio(1, contentMode: .fit)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(isExpanded ? palette.accent : Color.clear, lineWidth: 2)
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 14, pressScale: 0.985))
-
-                Button(action: onPlayAlbum) {
-                    Image(systemName: isPlayingAlbum ? "pause.fill" : "play.fill")
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(palette.primaryForeground)
-                        .frame(width: 36, height: 36)
-                        .background(Circle().fill(palette.accent))
-                        .shadow(color: Color.black.opacity(0.26), radius: 8, x: 0, y: 3)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.12), cornerRadius: 18))
-                .padding(10)
-                .opacity((isHovered || isPlayingAlbum) ? 1.0 : 0.0)
-                .allowsHitTesting(isHovered || isPlayingAlbum)
-                .animation(.easeOut(duration: 0.16), value: isHovered)
-                .help(isPlayingAlbum ? "暂停播放" : "播放整张专辑")
-            }
-
-            Button(action: onToggleExpand) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(album.title)
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(palette.inkPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Text("\(album.subtitle) · \(album.tracks.count) 首")
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(palette.inkSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 6))
-        }
-        .padding(8)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(isHovered || isExpanded ? palette.rowHoverSurface : Color.clear)
-        )
-        .onHover { hovering in
-            isHovered = hovering
-        }
     }
 }
 

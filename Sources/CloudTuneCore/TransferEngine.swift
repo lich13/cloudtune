@@ -515,7 +515,6 @@ package actor TransferEngine {
     }
 
     private static let maxConcurrentExportJobs = 3
-    private static let emaTauSeconds: Double = 2.0
     private static let minSampleWindow: Duration = .milliseconds(200)
 
     private struct PendingExportWork {
@@ -526,12 +525,24 @@ package actor TransferEngine {
         let accountStore: AccountScopedStore
     }
 
-    private struct TaskSpeedSample {
-        var monotonicBytes: UInt64
-        var lastSampleBytes: UInt64
-        var lastSampleInstant: ContinuousClock.Instant
-        var emaBytesPerSecond: Double
-        var bytesPerSecond: UInt64
+    private struct SpeedSample {
+        var meter = EMARateMeter()
+        var pendingBytes: UInt64 = 0
+
+        mutating func record(_ bytes: UInt64, now: ContinuousClock.Instant = .now) {
+            pendingBytes += bytes
+            if meter.recordWindow(bytes: pendingBytes, now: now, minWindow: TransferEngine.minSampleWindow) {
+                pendingBytes = 0
+            }
+        }
+
+        mutating func decayIfStalled(now: ContinuousClock.Instant) {
+            guard meter.lastSampleInstant.duration(to: now) >= .milliseconds(1500) else { return }
+            record(0, now: now)
+            if meter.bytesPerSecond < 1024 {
+                self = SpeedSample(meter: EMARateMeter(now: now))
+            }
+        }
     }
 
     private let semaphore: GlobalTransferSemaphore
@@ -558,12 +569,8 @@ package actor TransferEngine {
 
     private var inFlightCacheDownloads: [String: InFlightCacheDownload] = [:]
     private let trackRefreshCoalescer = SingleFlightCoalescer<TrackRefreshKey, URL>()
-    private var speedSamples: [String: TaskSpeedSample] = [:]
-    private var aggregateMonotonicBytes: UInt64 = 0
-    private var aggregateLastSampleBytes: UInt64 = 0
-    private var aggregateLastSampleInstant: ContinuousClock.Instant = .now
-    private var aggregateEmaBytesPerSecond: Double = 0
-    private var aggregateBytesPerSecond: UInt64 = 0
+    private var speedSamples: [String: SpeedSample] = [:]
+    private var stallRefreshTask: Task<Void, Never>?
     private var lastPushInstant: ContinuousClock.Instant = .now
     private var onActivityChange: (@Sendable (TransferSnapshotPayload, Bool) -> Void)?
     private let fm = FileManager.default
@@ -681,177 +688,37 @@ package actor TransferEngine {
         }
     }
 
-    private static func durationSeconds(_ duration: Duration) -> Double {
-        EMARateMeter.durationSeconds(duration)
-    }
-
-    private static func updateEmaRate(previousEma: Double, windowBytes: UInt64, elapsedSeconds: Double) -> Double {
-        EMARateMeter.updateEMA(
-            previousEMA: previousEma,
-            windowBytes: windowBytes,
-            elapsedSeconds: elapsedSeconds,
-            tauSeconds: emaTauSeconds
-        )
-    }
-
-    private func ensureSpeedTrackingStarted(for taskId: String, initialBytes: UInt64 = 0, initialSpeed: UInt64 = 0) {
-        let now = ContinuousClock.now
-        if speedSamples.isEmpty {
-            aggregateLastSampleBytes = aggregateMonotonicBytes
-            aggregateLastSampleInstant = now
-            aggregateEmaBytesPerSecond = 0
-            aggregateBytesPerSecond = 0
-        }
-        if speedSamples[taskId] == nil {
-            speedSamples[taskId] = TaskSpeedSample(
-                monotonicBytes: initialBytes,
-                lastSampleBytes: initialBytes,
-                lastSampleInstant: now,
-                emaBytesPerSecond: Double(initialSpeed),
-                bytesPerSecond: initialSpeed
-            )
-        }
-    }
-
-    private func clearSpeedTracking(for taskId: String) {
-        speedSamples.removeValue(forKey: taskId)
-        if speedSamples.isEmpty {
-            aggregateEmaBytesPerSecond = 0
-            aggregateBytesPerSecond = 0
-            aggregateLastSampleBytes = aggregateMonotonicBytes
-            aggregateLastSampleInstant = .now
-        }
-    }
-
     package func snapshot() -> TransferSnapshotPayload {
         let now = ContinuousClock.now
         for (id, var sample) in speedSamples {
-            guard var status = statuses[id], status.state == "running" || status.state == "streaming" else {
+            guard statuses[id]?.state == "running" else {
                 speedSamples.removeValue(forKey: id)
                 continue
             }
-            let elapsed = sample.lastSampleInstant.duration(to: now)
-            let secs = Self.durationSeconds(elapsed)
-            let pendingDelta = sample.monotonicBytes >= sample.lastSampleBytes
-                ? (sample.monotonicBytes - sample.lastSampleBytes)
-                : 0
-            if pendingDelta > 0 && elapsed >= Self.minSampleWindow && secs > 0 {
-                sample.emaBytesPerSecond = Self.updateEmaRate(
-                    previousEma: sample.emaBytesPerSecond,
-                    windowBytes: pendingDelta,
-                    elapsedSeconds: secs
-                )
-                sample.bytesPerSecond = UInt64(max(0, sample.emaBytesPerSecond.rounded()))
-                sample.lastSampleBytes = sample.monotonicBytes
-                sample.lastSampleInstant = now
-                speedSamples[id] = sample
-                status.bytesPerSecond = sample.bytesPerSecond
-                statuses[id] = status
-            } else if pendingDelta == 0 && elapsed >= .milliseconds(1500) && sample.monotonicBytes > 0 {
-                let decayed = sample.emaBytesPerSecond * Foundation.exp(-secs / Self.emaTauSeconds)
-                sample.emaBytesPerSecond = decayed < 1024.0 ? 0 : decayed
-                sample.bytesPerSecond = UInt64(sample.emaBytesPerSecond.rounded())
-                sample.lastSampleInstant = now
-                speedSamples[id] = sample
-                status.bytesPerSecond = sample.bytesPerSecond
-                statuses[id] = status
-            }
+            sample.decayIfStalled(now: now)
+            speedSamples[id] = sample
+            statuses[id]?.bytesPerSecond = sample.meter.bytesPerSecond
         }
-
         let items = statuses.values.sorted { $0.id < $1.id }
-        let activeItems = items.filter { $0.state == "running" || $0.state == "streaming" }
-        guard !activeItems.isEmpty else {
-            aggregateEmaBytesPerSecond = 0
-            aggregateBytesPerSecond = 0
-            aggregateLastSampleBytes = aggregateMonotonicBytes
-            aggregateLastSampleInstant = now
-            return TransferSnapshotPayload(totalSpeedBytesPerSecond: 0, items: items)
-        }
-
-        let aggElapsed = aggregateLastSampleInstant.duration(to: now)
-        let aggSecs = Self.durationSeconds(aggElapsed)
-        let aggDelta = aggregateMonotonicBytes >= aggregateLastSampleBytes
-            ? (aggregateMonotonicBytes - aggregateLastSampleBytes)
-            : 0
-        if aggDelta > 0 && aggElapsed >= Self.minSampleWindow && aggSecs > 0 {
-            aggregateEmaBytesPerSecond = Self.updateEmaRate(
-                previousEma: aggregateEmaBytesPerSecond,
-                windowBytes: aggDelta,
-                elapsedSeconds: aggSecs
-            )
-            aggregateBytesPerSecond = UInt64(max(0, aggregateEmaBytesPerSecond.rounded()))
-            aggregateLastSampleBytes = aggregateMonotonicBytes
-            aggregateLastSampleInstant = now
-        } else if aggDelta == 0 && aggElapsed >= .milliseconds(1500) {
-            let decayed = aggregateEmaBytesPerSecond * Foundation.exp(-aggSecs / Self.emaTauSeconds)
-            aggregateEmaBytesPerSecond = decayed < 1024.0 ? 0 : decayed
-            aggregateBytesPerSecond = UInt64(aggregateEmaBytesPerSecond.rounded())
-            aggregateLastSampleInstant = now
-        }
-
-        let summedTaskSpeed = activeItems.reduce(UInt64(0)) { $0 + $1.bytesPerSecond }
-        let resolvedTotalSpeed = aggregateBytesPerSecond > 0 ? aggregateBytesPerSecond : summedTaskSpeed
-        return TransferSnapshotPayload(totalSpeedBytesPerSecond: resolvedTotalSpeed, items: items)
+        let totalSpeed = items
+            .filter { $0.state == "running" || $0.state == "streaming" }
+            .reduce(UInt64(0)) { $0 + $1.bytesPerSecond }
+        return TransferSnapshotPayload(totalSpeedBytesPerSecond: totalSpeed, items: items)
     }
 
+    /// Mirrors a transfer owned by a media session, which measures its own speed.
     package func updateExternalTransferStatus(id: String, accountHash: String? = nil, status: TransferStatus?) {
         let previous = statuses[id]
-        if var status {
-            if status.state == "running" || status.state == "streaming" {
-                let now = ContinuousClock.now
-                if var sample = speedSamples[id] {
-                    let delta = status.transferredBytes > sample.monotonicBytes
-                        ? (status.transferredBytes - sample.monotonicBytes)
-                        : 0
-                    if delta > 0 {
-                        sample.monotonicBytes &+= delta
-                        aggregateMonotonicBytes &+= delta
-                        let elapsed = sample.lastSampleInstant.duration(to: now)
-                        let secs = Self.durationSeconds(elapsed)
-                        let windowDelta = sample.monotonicBytes - sample.lastSampleBytes
-                        if elapsed >= Self.minSampleWindow && secs > 0 {
-                            sample.emaBytesPerSecond = Self.updateEmaRate(
-                                previousEma: sample.emaBytesPerSecond,
-                                windowBytes: windowDelta,
-                                elapsedSeconds: secs
-                            )
-                            sample.bytesPerSecond = UInt64(max(0, sample.emaBytesPerSecond.rounded()))
-                            sample.lastSampleBytes = sample.monotonicBytes
-                            sample.lastSampleInstant = now
-                        } else if sample.bytesPerSecond == 0 && secs > 0.005 {
-                            let initial = Double(windowDelta) / secs
-                            sample.emaBytesPerSecond = initial
-                            sample.bytesPerSecond = UInt64(initial.rounded())
-                        }
-                        status.bytesPerSecond = sample.bytesPerSecond
-                    } else if status.bytesPerSecond > 0 {
-                        sample.bytesPerSecond = status.bytesPerSecond
-                    }
-                    speedSamples[id] = sample
-                } else {
-                    ensureSpeedTrackingStarted(
-                        for: id,
-                        initialBytes: status.transferredBytes,
-                        initialSpeed: status.bytesPerSecond
-                    )
-                }
-            } else {
-                clearSpeedTracking(for: id)
-            }
-            statuses[id] = status
-            if let accountHash {
-                statusAccountHashes[id] = accountHash
-            }
-            let forceNotify = (previous == nil) || (previous?.state != status.state)
-            notifyActivityChanged(force: forceNotify)
-        } else {
-            clearSpeedTracking(for: id)
-            let removed = statuses.removeValue(forKey: id) != nil
+        guard previous != nil || status != nil else { return }
+        statuses[id] = status
+        if status == nil {
             statusAccountHashes.removeValue(forKey: id)
-            if removed {
-                notifyActivityChanged(force: true)
-            }
+        } else if let accountHash {
+            statusAccountHashes[id] = accountHash
         }
+        // A drained stream reports zero once and then goes quiet, so throttling that push would freeze the old speed.
+        let becameIdle = (previous?.bytesPerSecond ?? 0) > 0 && status?.bytesPerSecond == 0
+        notifyActivityChanged(force: previous?.state != status?.state || becameIdle)
     }
 
     package func cancelAll(forAccountId accountId: String) {
@@ -862,7 +729,7 @@ package actor TransferEngine {
             runningTasks[id]?.cancel()
             runningTasks.removeValue(forKey: id)
             runningTaskTokens.removeValue(forKey: id)
-            clearSpeedTracking(for: id)
+            speedSamples.removeValue(forKey: id)
             statuses.removeValue(forKey: id)
             statusAccountHashes.removeValue(forKey: id)
             manifests.removeValue(forKey: id)
@@ -871,7 +738,7 @@ package actor TransferEngine {
         for (cacheKey, inFlight) in inFlightCacheDownloads where inFlight.accountHash == nil || inFlight.accountHash == targetHash {
             inFlight.task.cancel()
             inFlightCacheDownloads.removeValue(forKey: cacheKey)
-            clearSpeedTracking(for: inFlight.statusId)
+            speedSamples.removeValue(forKey: inFlight.statusId)
             statuses.removeValue(forKey: inFlight.statusId)
             statusAccountHashes.removeValue(forKey: inFlight.statusId)
         }
@@ -879,13 +746,13 @@ package actor TransferEngine {
             runningTasks[id]?.cancel()
             runningTasks.removeValue(forKey: id)
             runningTaskTokens.removeValue(forKey: id)
-            clearSpeedTracking(for: id)
+            speedSamples.removeValue(forKey: id)
             statuses.removeValue(forKey: id)
             statusAccountHashes.removeValue(forKey: id)
         }
         for key in Array(statuses.keys) where key.hasPrefix("stream:") || key.hasPrefix("prefetch:") || key.hasPrefix("playback:") {
             if statusAccountHashes[key] == nil || statusAccountHashes[key] == targetHash {
-                clearSpeedTracking(for: key)
+                speedSamples.removeValue(forKey: key)
                 statuses.removeValue(forKey: key)
                 statusAccountHashes.removeValue(forKey: key)
             }
@@ -953,7 +820,7 @@ package actor TransferEngine {
         if let accountHash {
             statusAccountHashes[statusId] = accountHash
         }
-        ensureSpeedTrackingStarted(for: statusId)
+        speedSamples[statusId] = SpeedSample()
         notifyActivityChanged(force: true)
 
         let worker = Task<URL, Error> {
@@ -997,7 +864,7 @@ package actor TransferEngine {
         inFlight.waiterIDs.remove(waiterID)
         if inFlight.waiterIDs.isEmpty {
             inFlightCacheDownloads.removeValue(forKey: cacheKey)
-            clearSpeedTracking(for: inFlight.statusId)
+            speedSamples.removeValue(forKey: inFlight.statusId)
             statuses.removeValue(forKey: inFlight.statusId)
             statusAccountHashes.removeValue(forKey: inFlight.statusId)
             inFlight.task.cancel()
@@ -1029,7 +896,7 @@ package actor TransferEngine {
             if inFlightCacheDownloads[cacheKey]?.workerID == workerID {
                 inFlightCacheDownloads.removeValue(forKey: cacheKey)
             }
-            clearSpeedTracking(for: statusId)
+            speedSamples.removeValue(forKey: statusId)
             statuses.removeValue(forKey: statusId)
             statusAccountHashes.removeValue(forKey: statusId)
             try? fm.removeItem(at: stagedFileURL)
@@ -1130,7 +997,7 @@ package actor TransferEngine {
         if let accountHash, !accountHash.isEmpty {
             statusAccountHashes[statusId] = accountHash
         }
-        ensureSpeedTrackingStarted(for: statusId)
+        speedSamples[statusId] = SpeedSample()
         notifyActivityChanged(force: true)
 
         let parentDir = destinationURL.deletingLastPathComponent()
@@ -1140,7 +1007,7 @@ package actor TransferEngine {
             isDirectory: false
         )
         defer {
-            clearSpeedTracking(for: statusId)
+            speedSamples.removeValue(forKey: statusId)
             statuses.removeValue(forKey: statusId)
             statusAccountHashes.removeValue(forKey: statusId)
             try? fm.removeItem(at: stagedFileURL)
@@ -1248,7 +1115,7 @@ package actor TransferEngine {
                 transferredBytes: 0,
                 totalBytes: entry.track.sizeBytes > 0 ? entry.track.sizeBytes : nil
             )
-            ensureSpeedTrackingStarted(for: taskId)
+            speedSamples[taskId] = SpeedSample()
             createdManifests.append(manifest)
             taskIds.append(taskId)
         }
@@ -1257,7 +1124,7 @@ package actor TransferEngine {
             try await persistManifestsChecked(forAccountKey: accountId, accountHash: accountHash, accountStore: accountStore)
         } catch {
             for taskId in taskIds {
-                clearSpeedTracking(for: taskId)
+                speedSamples.removeValue(forKey: taskId)
                 manifests.removeValue(forKey: taskId)
                 manifestAccountKeys.removeValue(forKey: taskId)
                 statusAccountHashes.removeValue(forKey: taskId)
@@ -1308,7 +1175,7 @@ package actor TransferEngine {
         runningTasks[id]?.cancel()
         runningTasks.removeValue(forKey: id)
         runningTaskTokens.removeValue(forKey: id)
-        clearSpeedTracking(for: id)
+        speedSamples.removeValue(forKey: id)
         if var m = manifests[id] {
             let startEpoch = cancelEpochs[m.accountHash, default: 0]
             m.state = "paused"
@@ -1377,14 +1244,13 @@ package actor TransferEngine {
             writePersistedManifestsBestEffort(accountHash: m.accountHash, to: paths.transfersURL, context: "TransferEngine.updateManifest")
         }
         statusAccountHashes[id] = m.accountHash
-        let initialCompleted = statuses[id]?.transferredBytes ?? m.completedIntervals.totalCoveredBytes
         if var s = statuses[id] {
             s.state = "running"
             s.canPause = true
             s.canResume = false
             statuses[id] = s
         }
-        ensureSpeedTrackingStarted(for: id, initialBytes: initialCompleted)
+        speedSamples[id] = SpeedSample()
         notifyActivityChanged(force: true)
         pendingExportQueue.removeAll { $0.taskId == id }
         pendingExportQueue.append(
@@ -1404,7 +1270,7 @@ package actor TransferEngine {
         runningTasks[id]?.cancel()
         runningTasks.removeValue(forKey: id)
         runningTaskTokens.removeValue(forKey: id)
-        clearSpeedTracking(for: id)
+        speedSamples.removeValue(forKey: id)
         let manifest = manifests.removeValue(forKey: id)
         let accountKey = manifestAccountKeys.removeValue(forKey: id)
         let startEpoch = manifest.map { cancelEpochs[$0.accountHash, default: 0] }
@@ -1509,12 +1375,12 @@ package actor TransferEngine {
                     for: accountKey
                 )
                 guard isActiveExportRun(id: id, runToken: runToken) else {
-                    clearSpeedTracking(for: id)
+                    speedSamples.removeValue(forKey: id)
                     return
                 }
                 try? fm.removeItem(at: stagedFileURL)
                 try? fm.removeItem(at: sidecarURL)
-                clearSpeedTracking(for: id)
+                speedSamples.removeValue(forKey: id)
                 manifests.removeValue(forKey: id)
                 manifestAccountKeys.removeValue(forKey: id)
                 writePersistedManifestsBestEffort(accountHash: manifest.accountHash, to: paths.transfersURL, context: "TransferEngine.manifestTransition")
@@ -1550,7 +1416,7 @@ package actor TransferEngine {
                 : 1
 
             guard isActiveExportRun(id: id, runToken: runToken) else {
-                clearSpeedTracking(for: id)
+                speedSamples.removeValue(forKey: id)
                 return
             }
             var updatedManifest = manifests[id] ?? manifest
@@ -1612,7 +1478,7 @@ package actor TransferEngine {
             }
 
             guard isActiveExportRun(id: id, runToken: runToken) else {
-                clearSpeedTracking(for: id)
+                speedSamples.removeValue(forKey: id)
                 return
             }
             // If the export below fails, resuming must find the whole file already downloaded.
@@ -1628,13 +1494,13 @@ package actor TransferEngine {
                 for: accountKey
             )
             guard isActiveExportRun(id: id, runToken: runToken) else {
-                clearSpeedTracking(for: id)
+                speedSamples.removeValue(forKey: id)
                 return
             }
             try? fm.removeItem(at: stagedFileURL)
             try? fm.removeItem(at: sidecarURL)
 
-            clearSpeedTracking(for: id)
+            speedSamples.removeValue(forKey: id)
             manifests.removeValue(forKey: id)
             manifestAccountKeys.removeValue(forKey: id)
             writePersistedManifestsBestEffort(accountHash: manifest.accountHash, to: paths.transfersURL, context: "TransferEngine.manifestTransition")
@@ -1655,12 +1521,12 @@ package actor TransferEngine {
             notifyActivityChanged(force: true)
         } catch is CancellationError {
             if runningTaskTokens[id] == runToken {
-                clearSpeedTracking(for: id)
+                speedSamples.removeValue(forKey: id)
             }
             return
         } catch {
             guard isActiveExportRun(id: id, runToken: runToken) else { return }
-            clearSpeedTracking(for: id)
+            speedSamples.removeValue(forKey: id)
             if var m = manifests[id] {
                 m.state = "paused"
                 if let paths = resolvedPaths {
@@ -2070,39 +1936,30 @@ package actor TransferEngine {
     }
 
     private func recordProgressDelta(taskId: String, deltaBytes: UInt64) {
-        guard deltaBytes > 0, var status = statuses[taskId] else { return }
+        guard var status = statuses[taskId], status.state == "running" else { return }
         status.transferredBytes += deltaBytes
         if let total = status.totalBytes, status.transferredBytes > total {
             status.transferredBytes = total
         }
-
-        let now = ContinuousClock.now
-        ensureSpeedTrackingStarted(for: taskId)
-        aggregateMonotonicBytes &+= deltaBytes
-        if var sample = speedSamples[taskId] {
-            sample.monotonicBytes &+= deltaBytes
-            let elapsed = sample.lastSampleInstant.duration(to: now)
-            let secs = Self.durationSeconds(elapsed)
-            let windowDelta = sample.monotonicBytes - sample.lastSampleBytes
-            if elapsed >= Self.minSampleWindow && secs > 0 {
-                sample.emaBytesPerSecond = Self.updateEmaRate(
-                    previousEma: sample.emaBytesPerSecond,
-                    windowBytes: windowDelta,
-                    elapsedSeconds: secs
-                )
-                sample.bytesPerSecond = UInt64(max(0, sample.emaBytesPerSecond.rounded()))
-                sample.lastSampleBytes = sample.monotonicBytes
-                sample.lastSampleInstant = now
-            } else if sample.bytesPerSecond == 0 && secs >= 0.01 {
-                let initial = Double(windowDelta) / secs
-                sample.emaBytesPerSecond = initial
-                sample.bytesPerSecond = UInt64(initial.rounded())
-            }
-            speedSamples[taskId] = sample
-            status.bytesPerSecond = sample.bytesPerSecond
-        }
+        var sample = speedSamples[taskId] ?? SpeedSample()
+        sample.record(deltaBytes)
+        speedSamples[taskId] = sample
+        status.bytesPerSecond = sample.meter.bytesPerSecond
         statuses[taskId] = status
-        notifyActivityChanged(force: false)
+        notifyActivityChanged()
+        scheduleStallRefresh()
+    }
+
+    /// Progress events stop when a connection stalls, so the shown speed only decays if something keeps pushing.
+    private func scheduleStallRefresh() {
+        guard stallRefreshTask == nil else { return }
+        stallRefreshTask = Task {
+            try? await Task.sleep(for: .seconds(1))
+            stallRefreshTask = nil
+            guard speedSamples.values.contains(where: { $0.meter.bytesPerSecond > 0 }) else { return }
+            notifyActivityChanged()
+            scheduleStallRefresh()
+        }
     }
 
     private func loadEffectiveIntervalsForManifest(_ manifest: StagedDownloadManifest, stagingDir: URL) -> DisjointByteIntervals {

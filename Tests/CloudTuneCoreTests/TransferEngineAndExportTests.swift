@@ -1472,4 +1472,65 @@ struct TransferEngineAndExportTests {
         let mode = try FileManager.default.attributesOfItem(atPath: exported.path)[.posixPermissions] as? NSNumber
         #expect(mode?.intValue == 0o644)
     }
+
+    @Test("A drained stream pushes its zero speed inside the throttle window without clearing a concurrent export's speed")
+    func verifyDrainedStreamSpeedResetsImmediately() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-speed-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try AccountScopedStore(rootDirectory: root.appendingPathComponent("store", isDirectory: true))
+        let hold = CoreAsyncGate()
+        let chunk = Data(repeating: 0x5A, count: 300_000)
+        let pushes = LockedBox<[TransferSnapshotPayload]>([])
+        let engine = TransferEngine(
+            semaphore: GlobalTransferSemaphore(maxPermits: 4),
+            fetcher: MockUpstreamFetcher { _, rangeHeader in
+                if rangeHeader == "bytes=0-0" {
+                    return (200, [:], AsyncThrowingStream { $0.finish() })
+                }
+                return (200, [:], AsyncThrowingStream { cont in
+                    let producer = Task {
+                        for _ in 0..<2 {
+                            try? await Task.sleep(for: .milliseconds(220))
+                            cont.yield(chunk)
+                        }
+                        await hold.enterAndWaitIfClosed()
+                        cont.finish()
+                    }
+                    cont.onTermination = { _ in producer.cancel() }
+                })
+            },
+            onActivityChange: { snapshot, _ in pushes.withValue { $0.append(snapshot) } },
+            urlResolver: { _ in URL(string: "https://media.example.invalid/speed.flac")! }
+        )
+        func push(speed: UInt64) async {
+            await engine.updateExternalTransferStatus(
+                id: "stream:t1",
+                accountHash: "hashA",
+                status: TransferStatus(id: "stream:t1", label: "01.flac", kind: "stream", state: "streaming", bytesPerSecond: speed, transferredBytes: 4096)
+            )
+        }
+
+        await push(speed: 2_000_000)
+        #expect(pushes.withValue { $0.last }?.totalSpeedBytesPerSecond == 2_000_000)
+        await push(speed: 0)
+        #expect(pushes.withValue { $0.last }?.totalSpeedBytesPerSecond == 0)
+
+        _ = try await engine.enqueueExportDownload(
+            accountId: "speed@example.invalid",
+            track: TrackSummary(id: "t-speed", name: "Speed.flac", folderPath: "M", sizeBytes: 900_000),
+            relativeExportSubpath: "Speed.flac",
+            parallelThreads: 1,
+            explicitDirectoryURL: root,
+            accountStore: store
+        )
+        await hold.waitUntilEntered()
+        await push(speed: 2_000_000)
+        await push(speed: 0)
+        let latest = try #require(pushes.withValue { $0.last })
+        let exportSpeed = try #require(latest.items.first { $0.kind == "download" }).bytesPerSecond
+        #expect(exportSpeed > 0)
+        #expect(latest.totalSpeedBytesPerSecond == exportSpeed)
+        await engine.cancelAll(forAccountId: "speed@example.invalid")
+        await hold.open()
+    }
 }

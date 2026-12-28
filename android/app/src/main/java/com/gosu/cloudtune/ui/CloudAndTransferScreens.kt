@@ -563,9 +563,10 @@ internal fun InAppVideoOverlay(
     onRequestPip: () -> Unit
 ) {
     var showControls by remember { mutableStateOf(true) }
-    var isScrubbingVideo by remember { mutableStateOf(false) }
     var videoPositionSec by remember { mutableDoubleStateOf(0.0) }
     var videoDurationSec by remember { mutableDoubleStateOf(0.0) }
+    // While buffering the player is not "playing" yet, but the button must already offer pause.
+    val isPlaybackActive = runtime.isVideoPlaying || (runtime.videoPlayWhenReady && runtime.isVideoBuffering)
     val surfaceBinding = remember {
         object {
             var attachedPlayer: androidx.media3.exoplayer.ExoPlayer? = null
@@ -581,9 +582,7 @@ internal fun InAppVideoOverlay(
         if (isInPipMode || !showControls) return@LaunchedEffect
         fun samplePlayerPosition() {
             val p = runtime.videoPlayer ?: return
-            if (!isScrubbingVideo) {
-                videoPositionSec = (p.currentPosition.coerceAtLeast(0L)).toDouble() / 1000.0
-            }
+            videoPositionSec = (p.currentPosition.coerceAtLeast(0L)).toDouble() / 1000.0
             val durMs = p.duration
             if (durMs > 0L) {
                 videoDurationSec = durMs.toDouble() / 1000.0
@@ -633,12 +632,12 @@ internal fun InAppVideoOverlay(
                         modifier = videoModifier,
                         factory = { ctx ->
                             SurfaceView(ctx).apply {
-                                keepScreenOn = true
                                 surfaceBinding.attachedPlayer = runtime.videoPlayer
                                 runtime.videoPlayer?.setVideoSurfaceView(this)
                             }
                         },
                         update = { surfaceView ->
+                            surfaceView.keepScreenOn = isPlaybackActive
                             val nextPlayer = runtime.videoPlayer
                             if (surfaceBinding.attachedPlayer !== nextPlayer) {
                                 surfaceBinding.attachedPlayer?.clearVideoSurfaceView(surfaceView)
@@ -651,6 +650,20 @@ internal fun InAppVideoOverlay(
                             surfaceBinding.attachedPlayer = null
                         }
                     )
+
+                    val videoError = runtime.videoError
+                    if (!isInPipMode && videoError != null) {
+                        Column(
+                            modifier = Modifier.padding(32.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(videoError, color = Color.White, fontSize = 14.sp, textAlign = TextAlign.Center)
+                            PineActionButton("重试") { runtime.toggleVideoPlayback() }
+                        }
+                    } else if (runtime.isVideoBuffering) {
+                        CircularProgressIndicator(modifier = Modifier.size(40.dp), color = Color.White, strokeWidth = 3.dp)
+                    }
 
                     if (!isInPipMode && showControls) {
                         val topOverlayInsets = WindowInsets.statusBars
@@ -696,9 +709,9 @@ internal fun InAppVideoOverlay(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             InteractivePlayerSlider(
+                                itemKey = runtime.activeVideoUrl,
                                 currentTimeProvider = { videoPositionSec },
                                 durationProvider = { videoDurationSec },
-                                onScrubStateChanged = { isScrubbingVideo = it },
                                 onSeekCommitted = { sec ->
                                     val targetMs = (sec * 1000.0).toLong().coerceAtLeast(0L)
                                     videoPositionSec = sec
@@ -731,8 +744,8 @@ internal fun InAppVideoOverlay(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = if (runtime.isVideoPlaying) AppIcons.Pause else AppIcons.Play,
-                                        contentDescription = if (runtime.isVideoPlaying) "暂停" else "播放",
+                                        imageVector = if (isPlaybackActive) AppIcons.Pause else AppIcons.Play,
+                                        contentDescription = if (isPlaybackActive) "暂停" else "播放",
                                         tint = theaterColors.accentForeground,
                                         modifier = Modifier.size(22.dp)
                                     )

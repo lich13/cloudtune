@@ -840,9 +840,9 @@ internal fun NowPlayingFullSheetContent(
                     }
 
                     InteractivePlayerSlider(
+                        itemKey = runtime.currentTrackId,
                         currentTimeProvider = { runtime.currentTime },
                         durationProvider = { runtime.duration },
-                        onScrubStateChanged = { runtime.isUserScrubbing = it },
                         onSeekCommitted = { runtime.seekTo(it) }
                     )
 
@@ -986,9 +986,9 @@ internal fun NowPlayingFullSheetContent(
             }
 
             InteractivePlayerSlider(
+                itemKey = runtime.currentTrackId,
                 currentTimeProvider = { runtime.currentTime },
                 durationProvider = { runtime.duration },
-                onScrubStateChanged = { runtime.isUserScrubbing = it },
                 onSeekCommitted = { runtime.seekTo(it) }
             )
 
@@ -1116,9 +1116,9 @@ internal fun TabletNowPlayingQueuePane(
         }
 
         InteractivePlayerSlider(
+            itemKey = runtime.currentTrackId,
             currentTimeProvider = { runtime.currentTime },
             durationProvider = { runtime.duration },
-            onScrubStateChanged = { runtime.isUserScrubbing = it },
             onSeekCommitted = { runtime.seekTo(it) }
         )
 

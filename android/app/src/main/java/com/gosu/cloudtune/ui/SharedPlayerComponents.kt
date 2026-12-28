@@ -52,6 +52,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.FloatState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -599,16 +600,16 @@ internal fun PlaybackTransportControlsBar(
 
 @Composable
 internal fun InteractivePlayerSlider(
+    itemKey: Any?,
     currentTimeProvider: () -> Double,
     durationProvider: () -> Double,
-    onScrubStateChanged: (Boolean) -> Unit,
     onSeekCommitted: (Double) -> Unit
 ) {
     val colors = LocalCloudTuneColors.current
     val currentTime = currentTimeProvider()
     val duration = durationProvider()
     val safeDuration = duration.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
-    var scrubbingValue by remember { mutableStateOf<Float?>(null) }
+    var scrubbingValue by remember(itemKey) { mutableStateOf<Float?>(null) }
     var showRemainingTime by remember { mutableStateOf(true) }
     val shownSeconds = scrubbingValue?.toDouble() ?: currentTime.coerceIn(0.0, maxOf(0.0, safeDuration))
     val rightClockText = if (showRemainingTime && safeDuration > 0.0) {
@@ -620,33 +621,34 @@ internal fun InteractivePlayerSlider(
     val clockStyle = MaterialTheme.typography.labelSmall.tabularNums()
 
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Slider(
-            value = if (safeDuration > 0.0) shownSeconds.toFloat().coerceIn(0f, safeDuration.toFloat()) else 0f,
-            onValueChange = { next ->
-                if (safeDuration > 0.0) {
-                    scrubbingValue = next
-                    onScrubStateChanged(true)
-                }
-            },
-            onValueChangeFinished = {
-                val target = scrubbingValue?.toDouble()
-                scrubbingValue = null
-                onScrubStateChanged(false)
-                if (target != null && safeDuration > 0.0) {
-                    onSeekCommitted(target)
-                }
-            },
-            valueRange = 0f..(if (safeDuration > 0.0) safeDuration.toFloat() else 1f),
-            enabled = safeDuration > 0.0,
-            colors = SliderDefaults.colors(
-                thumbColor = colors.accent,
-                activeTrackColor = colors.accent,
-                inactiveTrackColor = colors.inkPrimary.copy(alpha = 0.16f),
-                disabledThumbColor = colors.inkTertiary.copy(alpha = 0.72f),
-                disabledActiveTrackColor = colors.accent.copy(alpha = 0.45f),
-                disabledInactiveTrackColor = colors.inkPrimary.copy(alpha = 0.16f)
+        // Keyed: when the item changes mid-drag the gesture is dropped instead of seeking the next item.
+        key(itemKey) {
+            Slider(
+                value = if (safeDuration > 0.0) shownSeconds.toFloat().coerceIn(0f, safeDuration.toFloat()) else 0f,
+                onValueChange = { next ->
+                    if (safeDuration > 0.0) {
+                        scrubbingValue = next
+                    }
+                },
+                onValueChangeFinished = {
+                    val target = scrubbingValue?.toDouble()
+                    scrubbingValue = null
+                    if (target != null && safeDuration > 0.0) {
+                        onSeekCommitted(target)
+                    }
+                },
+                valueRange = 0f..(if (safeDuration > 0.0) safeDuration.toFloat() else 1f),
+                enabled = safeDuration > 0.0,
+                colors = SliderDefaults.colors(
+                    thumbColor = colors.accent,
+                    activeTrackColor = colors.accent,
+                    inactiveTrackColor = colors.inkPrimary.copy(alpha = 0.16f),
+                    disabledThumbColor = colors.inkTertiary.copy(alpha = 0.72f),
+                    disabledActiveTrackColor = colors.accent.copy(alpha = 0.45f),
+                    disabledInactiveTrackColor = colors.inkPrimary.copy(alpha = 0.16f)
+                )
             )
-        )
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,

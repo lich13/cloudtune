@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <files-path name="account_files" path="." />
-    <cache-path name="shared_cache" path="." />
+    <files-path name="accounts" path="accounts/" />
+    <cache-path name="media_art" path="media_art/" />
 </paths>

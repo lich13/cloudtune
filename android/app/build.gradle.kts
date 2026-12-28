@@ -94,7 +94,10 @@ android {
                 "META-INF/*.version",
                 "DebugProbesKt.bin",
                 "kotlin-tooling-metadata.json",
-                "META-INF/com.android.tools/**"
+                "META-INF/com.android.tools/**",
+                "META-INF/**/LICENSE.txt",
+                "kotlin/**",
+                "okhttp3/internal/publicsuffix/**"
             )
         }
     }

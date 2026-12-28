@@ -546,10 +546,8 @@ class SafExportAndMediaRuntimeTest {
     fun verifySafFirstExportAndDecoupledExternalVideoGeneration(): Unit = kotlinx.coroutines.runBlocking {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val activity = controller.get()
-        val scopedFilesRoot = File(activity.applicationContext.filesDir, "saf-ext-test").apply {
-            deleteRecursively()
-            mkdirs()
-        }
+        // Same root as production, because file_paths.xml only shares filesDir/accounts.
+        val scopedFilesRoot = activity.applicationContext.filesDir
         val mediaBytes = ByteArray(64) { 0x42 }
         try {
             val store = com.gosu.cloudtune.data.AccountStore(scopedFilesRoot)

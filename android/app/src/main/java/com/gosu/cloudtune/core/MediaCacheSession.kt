@@ -896,10 +896,7 @@ class MediaCacheSession(
             settleIfIdle()
         }
         return synchronized(lock) {
-            !isRevoked && (
-                isPromoted ||
-                    (windowSucceeded && (intervals.totalCoveredBytes > 1L || (totalSize == 1L && intervals.totalCoveredBytes == 1L)))
-                )
+            !isRevoked && (isPromoted || (windowSucceeded && !intervals.isEmpty))
         }
     }
 
@@ -1857,19 +1854,13 @@ class MediaCacheSession(
                         if (cr == null || cr.start != 0L) {
                             throw CloudTuneException("上游 206 Content-Range 响应无效", reasonCode = "BAD_CONTENT_RANGE")
                         }
-                        val probeEpoch = applyUpstreamMetadata(
+                        // Only the headers count: storing the single byte could tie the session to a version that the
+                        // first slice does not confirm.
+                        applyUpstreamMetadata(
                             newTotal = cr.totalLength ?: opened.totalSize,
                             newSupportsRange = true,
                             incomingValidator = opened.validator
                         )
-                        val probeHasWeakEtag = AssetVersionValidator.isWeakEtag(opened.validator?.etag)
-                        val one = ByteArray(1)
-                        val n = opened.bodyStream.read(one, 0, 1)
-                        // RFC 9110 §15.3.7.3: Weak-ETag probes establish metadata only; do NOT expose
-                        // byte 0 from the probe response before the live sequential GET establishes a single stream.
-                        if (n == 1 && !probeHasWeakEtag) {
-                            runCatching { writeBytesToStorage(one, 0, 1, 0L, probeEpoch) }
-                        }
                     } else if (opened.statusCode == 200) {
                         val fullLen = opened.headers["content-length"]?.trim()?.toLongOrNull()?.takeIf { it > 0L }
                             ?: opened.totalSize

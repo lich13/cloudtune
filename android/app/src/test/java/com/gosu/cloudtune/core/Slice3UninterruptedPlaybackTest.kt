@@ -285,6 +285,24 @@ class Slice3UninterruptedPlaybackTest {
                 assertArrayEquals(makePeriodicBytes(total.toInt(), mul = 29L), cm.peekCachedFile("late-etag")!!.readBytes())
                 sess.detachReader()
             }
+
+            // A probe that names no version leaves nothing behind, so the first tagged slice does not cut playback short.
+            MediaCacheSession(
+                registration = trackRegistration(cm, "untagged-probe", "untagged.flac", total),
+                cacheManager = cm,
+                limiter = GlobalTransferLimiter(),
+                opener = { _, rangeHeader ->
+                    val answer = rangeAssetStream(rangeHeader, total)
+                    if (rangeHeader == "bytes=0-0") answer else answer.copy(validator = AssetVersionValidator(etag = "\"v1\""))
+                }
+            ).use { sess ->
+                sess.attachReader(0L)
+                sess.ensureMetadataProbed()
+                val epoch = sess.currentStorageEpoch
+                assertArrayEquals(makePeriodicBytes(4096, mul = 17L), readExact(sess, 0L, 4096))
+                assertEquals(epoch, sess.currentStorageEpoch)
+                sess.detachReader()
+            }
         } finally {
             root.deleteRecursively()
         }

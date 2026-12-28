@@ -384,9 +384,8 @@ class Cloud189ProtocolAndProxyTest {
                 fun request(range: String) = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
                     setRequestProperty("Range", range)
                 }
-                val probe = request("bytes=0-0")
-                assertEquals("bytes 0-0/10000", probe.getHeaderField("Content-Range"))
-                probe.inputStream.use { it.readBytes() }
+                val lengthOnly = request("bytes=0-").apply { requestMethod = "HEAD" }
+                assertEquals("bytes 0-9999/10000", lengthOnly.getHeaderField("Content-Range"))
 
                 current.set(replaced)
                 val tail = request("bytes=-512")

@@ -63,7 +63,9 @@ data class StagedDownloadManifest(
     val partCount: Int,
     val state: String,
     val exportTreeUri: String? = null,
-    val completedIntervals: List<ByteInterval> = emptyList()
+    val completedIntervals: List<ByteInterval> = emptyList(),
+    /** Queue position; persisted as the array order of transfers.json. */
+    val order: Long = 0L
 ) {
     companion object {
         const val CURRENT_SCHEMA_VERSION = 2
@@ -451,6 +453,7 @@ class TransferEngine(
     private val activeStagingFiles = ConcurrentHashMap<String, PositionedStagingFile>()
     private val speedCounters = ConcurrentHashMap<String, TaskSpeedCounter>()
     private val exportTaskSemaphore = Semaphore(MAX_CONCURRENT_EXPORT_JOBS)
+    private val exportOrder = AtomicLong(0L)
     private val inFlightCacheDownloads = HashMap<String, InFlightCacheDownload>()
     @Volatile private var onActivityChange: ((TransferSnapshotPayload, Boolean) -> Unit)? = onActivityChangeInitial
     private var lastNotifiedHasActive: Boolean = false
@@ -512,7 +515,7 @@ class TransferEngine(
                 }
             }
         }
-        val list = statuses.values.sortedBy { it.id }
+        val list = statuses.values.sortedWith(compareBy({ it.state == "completed" }, { it.order }, { it.id }))
         val speed = list.filter { it.state == "running" || it.state == "streaming" }
             .sumOf { it.bytesPerSecond }
         return TransferSnapshotPayload(speed, list)
@@ -576,7 +579,8 @@ class TransferEngine(
                             partCount = o.optInt("partCount", 1).coerceAtLeast(1),
                             state = restoredState,
                             exportTreeUri = o.optString("exportTreeUri").takeIf { it.isNotEmpty() },
-                            completedIntervals = TransferIntervalCodec.fromJsonArray(o.optJSONArray("completedIntervals"))
+                            completedIntervals = TransferIntervalCodec.fromJsonArray(o.optJSONArray("completedIntervals")),
+                            order = exportOrder.incrementAndGet()
                         )
                         val resolvedIntervals = loadEffectiveIntervalsForManifest(baseManifest, stagingRootDir)
                         val manifest = baseManifest.copy(completedIntervals = resolvedIntervals.intervals)
@@ -599,7 +603,8 @@ class TransferEngine(
                             canDelete = true,
                             bytesPerSecond = 0L,
                             transferredBytes = completed,
-                            totalBytes = manifest.totalSize.takeIf { it > 0L }
+                            totalBytes = manifest.totalSize.takeIf { it > 0L },
+                            order = manifest.order
                         )
                     }
                 }
@@ -1001,7 +1006,8 @@ class TransferEngine(
                 totalSize = entry.track.sizeBytes,
                 partCount = partCount,
                 state = "running",
-                exportTreeUri = normalizedTreeUri
+                exportTreeUri = normalizedTreeUri,
+                order = exportOrder.incrementAndGet()
             )
             manifests[taskId] = manifest
             manifestAccountKeys[taskId] = accountId
@@ -1015,7 +1021,8 @@ class TransferEngine(
                 canPause = true,
                 canResume = false,
                 canDelete = true,
-                totalBytes = entry.track.sizeBytes.takeIf { it > 0L }
+                totalBytes = entry.track.sizeBytes.takeIf { it > 0L },
+                order = manifest.order
             )
             taskIds.add(taskId)
         }
@@ -1625,7 +1632,7 @@ class TransferEngine(
     private fun persistManifests(accountHash: String, manifestsFile: File) {
         synchronized(persistLock) {
             val arr = JSONArray()
-            manifests.values.filter { it.accountHash == accountHash }.sortedBy { it.taskId }.forEach { m ->
+            manifests.values.filter { it.accountHash == accountHash }.sortedBy { it.order }.forEach { m ->
                 val obj = JSONObject()
                     .put("schemaVersion", StagedDownloadManifest.CURRENT_SCHEMA_VERSION)
                     .put("taskId", m.taskId)

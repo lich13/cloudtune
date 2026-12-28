@@ -1617,6 +1617,10 @@ class TransferAndRuntimeLifecycleTest {
             // 1) Offline: every queued task parks without touching the network, then resumes on its own
             val offlineIds = enqueue((1..5).map { "off-$it" })
             awaitUntil { statesOf(offlineIds) == List(5) { "waiting_network" } }
+            assertEquals("Items keep enqueue order", offlineIds, engine.snapshot().items.map { it.id })
+            val afterRestart = TransferEngine(limiter = GlobalTransferLimiter(1), urlResolver = { "" })
+            afterRestart.restorePersistedDownloads("queue@example.invalid", paths.stagingDir, paths.transfersFile)
+            assertEquals("Order survives a restart", offlineIds, afterRestart.snapshot().items.map { it.id })
             assertEquals(0, opens.get())
             assertEquals("等待网络", engine.snapshot().items.first().localizedStateLabel)
             assertTrue("Waiting tasks are unfinished", engine.snapshot().hasActiveItems)

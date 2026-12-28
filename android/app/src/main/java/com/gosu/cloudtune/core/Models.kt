@@ -260,7 +260,9 @@ data class TransferStatus(
     val canDelete: Boolean = false,
     val bytesPerSecond: Long = 0L,
     val transferredBytes: Long = 0L,
-    val totalBytes: Long? = null
+    val totalBytes: Long? = null,
+    /** Queue position of an export; 0 for playback and cache activity, which lists first. */
+    val order: Long = 0L
 ) {
     /** Unfinished and not stopped by the user, including tasks that are queued or waiting for the network. */
     val isActive: Boolean

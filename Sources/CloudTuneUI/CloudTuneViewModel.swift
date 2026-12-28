@@ -2187,6 +2187,8 @@ public final class CloudTuneViewModel {
                 durationSeconds: track.durationSeconds
             )
             artworkPalette = .emeraldStudioDefault
+            // The outgoing item is already detached, so its pause is not reported; the system would still show it playing.
+            publishNowPlaying()
             if Self.isKnownUndecodable(track) {
                 loadingTrackId = nil
                 isLoadingLyrics = false
@@ -2461,6 +2463,8 @@ public final class CloudTuneViewModel {
             isPlaying = true
             recoveryState = .playing
         }
+        // The player has taken over; reading tags below is not loading and must not hold back a resume.
+        loadingTrackId = nil
         setStatus(audioSessionWarning, kind: .error)
         publishNowPlaying()
 
@@ -2800,16 +2804,16 @@ public final class CloudTuneViewModel {
         if Task.isCancelled || error is CancellationError {
             return
         }
+        isPlaying = false
+        publishNowPlaying()
         let nsError = error as NSError
         let lower = error.localizedDescription.lowercased()
         if case .sessionExpired = error as? CloudTuneError {
-            isPlaying = false
             recoveryState = .failedPermanent
             setStatus("天翼云盘登录会话已失效，请重新登录", kind: .error)
             return
         }
         if case .unauthenticated = error as? CloudTuneError {
-            isPlaying = false
             recoveryState = .failedPermanent
             setStatus("请先登录天翼云盘", kind: .error)
             return
@@ -2879,7 +2883,6 @@ public final class CloudTuneViewModel {
         )
         recoveryAttempts += 1
         lastFailurePosition = currentTime
-        isPlaying = false
         if case let .stopImmediatelyUnsupportedCodec(message) = action {
             recoveryState = .failedPermanent
             setStatus(message, kind: .error)

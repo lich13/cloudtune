@@ -1,4 +1,5 @@
 import Foundation
+import MediaPlayer
 import Testing
 @testable import CloudTuneCore
 @testable import CloudTuneUI
@@ -337,6 +338,45 @@ struct Slice3PlaybackRecoveryUITests {
         #expect(vm.player.currentItem === loadedItem)
         #expect(vm.timeline.displaySecond == 0)
         #expect(vm.isPlaying)
+    }
+
+    @MainActor
+    @Test("Once started, a track no longer counts as loading, and the media center never keeps showing the previous one", .timeLimit(.minutes(1)))
+    func verifyStartedTrackState() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-started-\(UUID().uuidString)")
+        let suiteName = root.appendingPathComponent("Preferences").path
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let wav = makeSilentWAV(pcmBytes: 1_500_000)
+        let vm = try await makeLoggedInLiveViewModel(root: root, defaults: defaults, payload: wav)
+        defer { vm.shutdownForTermination() }
+        await vm.updatePlaybackMode(.streamCache)
+        let first = TrackSummary(id: "t-started-1", name: "started1.wav", folderPath: "Music", sizeBytes: UInt64(wav.count))
+
+        await vm.playTrack(first)
+        while vm.cacheUsageBytes < UInt64(wav.count) { try await Task.sleep(for: .milliseconds(5)) }
+
+        // The cached file starts at once; an interruption while its tags are still being read must resume it.
+        let streamedItem = vm.player.currentItem
+        let replaying = Task { @MainActor in await vm.playTrack(first) }
+        while !vm.isPlaying || vm.player.currentItem === streamedItem {
+            try Task.checkCancellation()
+            await Task.yield()
+        }
+        #expect(vm.loadingTrackId == nil)
+        vm.handleAudioInterruptionBegan()
+        #expect(vm.isPlaying == false)
+        await vm.handleAudioInterruptionEnded(shouldResume: true)
+        #expect(vm.isPlaying)
+        await replaying.value
+
+        await vm.playTrack(TrackSummary(id: "t-started-ape", name: "Archive.ape", folderPath: "Music", sizeBytes: 1024))
+        let published = MPNowPlayingInfoCenter.default().nowPlayingInfo
+        #expect(published?[MPMediaItemPropertyTitle] as? String == "Archive")
+        #expect(published?[MPNowPlayingInfoPropertyPlaybackRate] as? Double == 0)
     }
 
     @MainActor

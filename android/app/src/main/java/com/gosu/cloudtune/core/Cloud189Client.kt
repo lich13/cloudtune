@@ -9,12 +9,9 @@ import java.util.Collections
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.math.roundToLong
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -23,13 +20,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -394,22 +389,13 @@ class Cloud189Client(
         fun matches(url: String): Boolean = gatewayUrl == url || edgeUrl == url
     }
 
-    private class InFlightLinkResolution(
-        val key: ResolvedLinkKey,
-        val waiterIds: HashSet<UUID> = HashSet(),
-        val deferred: CompletableDeferred<String> = CompletableDeferred()
-    ) {
-        @Volatile var job: Job? = null
+    private class InFlightLinkResolution(val deferred: Deferred<String>) {
+        var waiters = 0
     }
 
     private val mutex = Mutex()
     private val sessionLock = Any()
-    private val singleFlightExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, err ->
-        if (err !is CancellationException) {
-            runCatching { android.util.Log.w("CloudTuneCore", "Cloud189Client uncaught: ${err.javaClass.simpleName}") }
-        }
-    }
-    private val singleFlightScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + singleFlightExceptionHandler)
+    private val singleFlightScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile var sessionEpoch: Int = 0
         private set
     @Volatile private var authCycleId: Long = 0L
@@ -425,50 +411,30 @@ class Cloud189Client(
         }
     }
     private val inFlightLinkResolutions = HashMap<ResolvedLinkKey, InFlightLinkResolution>()
-    @Volatile internal var onBeforeSingleFlightAttachJobForTest: (() -> Unit)? = null
-    @Volatile internal var onBeforeSingleFlightStartForTest: (() -> Unit)? = null
-    @Volatile internal var singleFlightDispatcherForTest: CoroutineDispatcher? = null
-    internal fun cancelSingleFlightChildrenForTest() {
-        singleFlightScope.coroutineContext.cancelChildren()
-    }
     internal fun inFlightLinkResolutionCountForTest(): Int = synchronized(sessionLock) { inFlightLinkResolutions.size }
 
     val isAuthenticated: Boolean get() = activeSession != null
     val accountName: String? get() = activeSession?.loginName ?: persistedCredential?.accountName
 
-    private fun clearResolvedLinkStateLocked(): List<InFlightLinkResolution> {
-        val toCancel = inFlightLinkResolutions.values.toList()
-        inFlightLinkResolutions.clear()
-        resolvedLinks.clear()
-        return toCancel
-    }
-
-    private fun cancelResolvedLinkEntries(entries: List<InFlightLinkResolution>) {
-        for (entry in entries) {
-            entry.deferred.cancel()
-            entry.job?.cancel()
-        }
-    }
-
     fun clearSessionImmediate(expectedEpoch: Int? = null) {
-        val linksToCancel: List<InFlightLinkResolution>
-        val renewalToCancel: InFlightRenewal?
+        val abandoned: List<Job>
         synchronized(sessionLock) {
             if (expectedEpoch != null && expectedEpoch != sessionEpoch) {
                 return
             }
             sessionEpoch += 1
             authCycleId += 1L
-            linksToCancel = clearResolvedLinkStateLocked()
-            renewalToCancel = inFlightRenewal
+            abandoned = inFlightLinkResolutions.values.map { it.deferred } + listOfNotNull(inFlightRenewal?.deferred)
+            inFlightLinkResolutions.clear()
+            resolvedLinks.clear()
             inFlightRenewal = null
             activeSession = null
             persistedCredential = null
             pendingQr = null
             transport.clearCookies()
         }
-        cancelResolvedLinkEntries(linksToCancel)
-        renewalToCancel?.deferred?.cancel()
+        // Outside the lock: cancelling resumes waiters, whose cleanup takes it again.
+        abandoned.forEach { it.cancel() }
     }
 
     private fun sessionExpired() = CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
@@ -920,8 +886,7 @@ class Cloud189Client(
         synchronized(sessionLock) {
             if (activeSession == null) return
             val key = ResolvedLinkKey(authCycleId = authCycleId, fileId = fileId)
-            val activeRefresh = inFlightLinkResolutions[key]
-            if (activeRefresh != null && activeRefresh.deferred.isActive) return
+            if (inFlightLinkResolutions[key]?.deferred?.isCompleted == false) return
             val now = nowEpochMillis()
             val expiry = Cloud189Protocol.parseLinkExpirationEpochMillis(normalized) ?: (now + 300_000L)
             if (expiry <= now) return
@@ -934,232 +899,72 @@ class Cloud189Client(
         }
     }
 
-    private fun detachSingleFlightWaiter(
-        key: ResolvedLinkKey,
-        entry: InFlightLinkResolution,
-        waiterId: UUID
-    ) {
-        var jobToCancel: Job? = null
-        var cancelDeferred = false
-        synchronized(sessionLock) {
-            if (entry.waiterIds.remove(waiterId) && entry.waiterIds.isEmpty()) {
-                if (inFlightLinkResolutions[key] === entry) {
+    private suspend fun fetchDownloadUrlSingleFlight(key: ResolvedLinkKey): String {
+        currentCoroutineContext().ensureActive()
+        val entry = synchronized(sessionLock) {
+            requireAuthCycleLocked(key.authCycleId)
+            // !isCompleted, not isActive: a lazy deferred nobody has awaited yet is neither.
+            val shared = inFlightLinkResolutions[key]?.takeIf { !it.deferred.isCompleted }
+                ?: InFlightLinkResolution(
+                    singleFlightScope.async(start = CoroutineStart.LAZY) { fetchDownloadUrl(key) }
+                ).also { inFlightLinkResolutions[key] = it }
+            shared.waiters += 1
+            shared
+        }
+        try {
+            return awaitShared(entry.deferred, key.authCycleId)
+        } finally {
+            val lastWaiterLeft = synchronized(sessionLock) {
+                entry.waiters -= 1
+                if (entry.waiters == 0 && inFlightLinkResolutions[key] === entry) {
                     inFlightLinkResolutions.remove(key)
                 }
-                jobToCancel = entry.job
-                cancelDeferred = true
+                entry.waiters == 0
             }
+            if (lastWaiterLeft) entry.deferred.cancel()
         }
-        if (cancelDeferred) {
-            entry.deferred.cancel()
-        }
-        jobToCancel?.cancel()
     }
 
-    private suspend fun fetchDownloadUrlSingleFlight(key: ResolvedLinkKey): String {
-        val callerContext = currentCoroutineContext()
-        callerContext.ensureActive()
-        val waiterId = UUID.randomUUID()
-        val entry: InFlightLinkResolution
-        val shouldLaunch: Boolean
-        synchronized(sessionLock) {
-            requireAuthCycleLocked(key.authCycleId)
-            val current = inFlightLinkResolutions[key]
-            if (current != null && current.deferred.isActive) {
-                current.waiterIds.add(waiterId)
-                entry = current
-                shouldLaunch = false
-            } else {
-                val created = InFlightLinkResolution(key = key)
-                created.waiterIds.add(waiterId)
-                inFlightLinkResolutions[key] = created
-                entry = created
-                shouldLaunch = true
-            }
-        }
-
-        // Attach a child Job to observe immediate parent cancellation (Cancelling state) before await().
-        // Only detach when callerContext itself is no longer active (ignore callerJob.cancelChildren() on active caller).
-        val cancelObserver = callerContext[Job]?.let { Job(it) }
-        var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
-        var createdJob: Job? = null
-        var jobStarted = false
+    private suspend fun fetchDownloadUrl(key: ResolvedLinkKey): String {
+        val startNs = System.nanoTime()
         try {
-            cancelHandle = cancelObserver?.invokeOnCompletion { cause ->
-                if (cause != null && !callerContext.isActive) {
-                    detachSingleFlightWaiter(key, entry, waiterId)
+            // Callers (CloudTuneViewModel / MediaCacheSession / TransferEngine) manage unified recovery deadlines;
+            // avoid layered retry multiplication on getFileDownloadUrl.action.
+            val json = signedGetJson(
+                path = "/getFileDownloadUrl.action",
+                query = listOf("fileId" to key.fileId, "dt" to "3", "flag" to "1"),
+                maxTransientRetries = 0
+            )
+            val raw = Cloud189Protocol.optNonBlank(json, "fileDownloadUrl")
+                ?: throw CloudTuneException("没有获取到文件下载地址", reasonCode = "EMPTY_DOWNLOAD_URL")
+            val normalized = Cloud189Protocol.normalizeMediaStreamUrl(raw)
+            if (normalized.toHttpUrlOrNull() == null) {
+                throw CloudTuneException("获取到无效的文件下载地址", reasonCode = "INVALID_MEDIA_URL")
+            }
+            val expiry = Cloud189Protocol.parseLinkExpirationEpochMillis(normalized)
+            // An abandoned request that still finishes must not overwrite a newer link.
+            currentCoroutineContext().ensureActive()
+            synchronized(sessionLock) {
+                requireAuthCycleLocked(key.authCycleId)
+                if (expiry != null && expiry > nowEpochMillis()) {
+                    resolvedLinks[key] = ResolvedLinkEntry(gatewayUrl = normalized, effectiveExpiresAtMillis = expiry)
                 }
             }
-            if (shouldLaunch) {
-                val launchedJob = singleFlightScope.launch(
-                    context = singleFlightDispatcherForTest ?: EmptyCoroutineContext,
-                    start = CoroutineStart.LAZY
-                ) {
-                    val resolveStartNs = System.nanoTime()
-                    try {
-                        synchronized(sessionLock) {
-                            if (inFlightLinkResolutions[key] !== entry ||
-                                entry.waiterIds.isEmpty() ||
-                                authCycleId != key.authCycleId ||
-                                activeSession == null
-                            ) {
-                                throw CancellationException("登录会话已变更")
-                            }
-                        }
-                        // Callers (CloudTuneViewModel / MediaCacheSession / TransferEngine) manage unified recovery deadlines;
-                        // avoid layered retry multiplication on getFileDownloadUrl.action.
-                        val json = signedGetJson(
-                            path = "/getFileDownloadUrl.action",
-                            query = listOf("fileId" to key.fileId, "dt" to "3", "flag" to "1"),
-                            maxTransientRetries = 0
-                        )
-                        val raw = Cloud189Protocol.optNonBlank(json, "fileDownloadUrl")
-                            ?: throw CloudTuneException("没有获取到文件下载地址", reasonCode = "EMPTY_DOWNLOAD_URL")
-                        val normalized = Cloud189Protocol.normalizeMediaStreamUrl(raw)
-                        if (normalized.toHttpUrlOrNull() == null) {
-                            throw CloudTuneException("获取到无效的文件下载地址", reasonCode = "INVALID_MEDIA_URL")
-                        }
-                        synchronized(sessionLock) {
-                            val isOwner = (inFlightLinkResolutions[key] === entry)
-                            if (isOwner) {
-                                inFlightLinkResolutions.remove(key)
-                            }
-                            if (authCycleId != key.authCycleId || activeSession == null) {
-                                throw sessionChanged()
-                            }
-                            if (isOwner) {
-                                val now = nowEpochMillis()
-                                val expiry = Cloud189Protocol.parseLinkExpirationEpochMillis(normalized)
-                                if (expiry != null && expiry > now) {
-                                    resolvedLinks[key] = ResolvedLinkEntry(
-                                        gatewayUrl = normalized,
-                                        edgeUrl = null,
-                                        effectiveExpiresAtMillis = expiry
-                                    )
-                                }
-                            }
-                        }
-                        entry.deferred.complete(normalized)
-                    } catch (t: Throwable) {
-                        synchronized(sessionLock) {
-                            if (inFlightLinkResolutions[key] === entry) {
-                                inFlightLinkResolutions.remove(key)
-                            }
-                        }
-                        if (t !is CancellationException) {
-                            val durMs = ((System.nanoTime() - resolveStartNs) / 1_000_000L).coerceAtLeast(0L)
-                            CloudTuneDiagLog.record(
-                                level = CloudTuneDiagLog.Level.WARN,
-                                stage = "api",
-                                op = "url_resolve",
-                                urlForHost = Cloud189Constants.API_URL,
-                                httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
-                                reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
-                                exc = CloudTuneDiagLog.describeExceptionChain(t),
-                                durMs = durMs
-                            )
-                        }
-                        entry.deferred.completeExceptionally(t)
-                    }
-                }
-                createdJob = launchedJob
-                launchedJob.invokeOnCompletion { cause ->
-                    if (cause != null) {
-                        synchronized(sessionLock) {
-                            if (inFlightLinkResolutions[key] === entry) {
-                                inFlightLinkResolutions.remove(key)
-                            }
-                        }
-                        if (!entry.deferred.isCompleted) {
-                            entry.deferred.completeExceptionally(cause)
-                        }
-                    }
-                }
-                onBeforeSingleFlightAttachJobForTest?.invoke()
-                val shouldStart: Boolean
-                synchronized(sessionLock) {
-                    entry.job = launchedJob
-                    if (!callerContext.isActive) {
-                        entry.waiterIds.remove(waiterId)
-                    }
-                    shouldStart = inFlightLinkResolutions[key] === entry &&
-                        authCycleId == key.authCycleId &&
-                        activeSession != null &&
-                        entry.waiterIds.isNotEmpty() &&
-                        entry.deferred.isActive
-                    if (!shouldStart && inFlightLinkResolutions[key] === entry) {
-                        inFlightLinkResolutions.remove(key)
-                    }
-                }
-                if (shouldStart) {
-                    onBeforeSingleFlightStartForTest?.invoke()
-                    val stillShouldStart: Boolean
-                    synchronized(sessionLock) {
-                        if (!callerContext.isActive) {
-                            entry.waiterIds.remove(waiterId)
-                        }
-                        stillShouldStart = inFlightLinkResolutions[key] === entry &&
-                            authCycleId == key.authCycleId &&
-                            activeSession != null &&
-                            entry.waiterIds.isNotEmpty() &&
-                            entry.deferred.isActive
-                        if (!stillShouldStart && inFlightLinkResolutions[key] === entry) {
-                            inFlightLinkResolutions.remove(key)
-                        }
-                    }
-                    if (stillShouldStart) {
-                        jobStarted = true
-                        if (!launchedJob.start()) {
-                            synchronized(sessionLock) {
-                                if (inFlightLinkResolutions[key] === entry) {
-                                    inFlightLinkResolutions.remove(key)
-                                }
-                            }
-                            if (!entry.deferred.isCompleted) {
-                                entry.deferred.cancel()
-                            }
-                        }
-                    } else {
-                        entry.deferred.cancel()
-                        launchedJob.cancel()
-                    }
-                } else {
-                    entry.deferred.cancel()
-                    launchedJob.cancel()
-                }
-            }
-
-            return try {
-                val resolved = entry.deferred.await()
-                synchronized(sessionLock) {
-                    if (authCycleId != key.authCycleId || activeSession == null) {
-                        throw sessionChanged()
-                    }
-                }
-                resolved
-            } catch (ce: CancellationException) {
-                detachSingleFlightWaiter(key, entry, waiterId)
-                callerContext.ensureActive()
-                synchronized(sessionLock) { requireAuthCycleLocked(key.authCycleId) }
-                throw sessionChanged()
-            }
-        } finally {
-            if (shouldLaunch && !jobStarted) {
-                val unstarted = createdJob
-                synchronized(sessionLock) {
-                    if (inFlightLinkResolutions[key] === entry) {
-                        inFlightLinkResolutions.remove(key)
-                    }
-                }
-                if (!entry.deferred.isCompleted) {
-                    entry.deferred.cancel()
-                }
-                if (unstarted != null && !unstarted.isCompleted) {
-                    unstarted.cancel()
-                }
-            }
-            cancelHandle?.dispose()
-            cancelObserver?.complete()
+            return normalized
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "api",
+                op = "url_resolve",
+                urlForHost = Cloud189Constants.API_URL,
+                httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
+                reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
+                exc = CloudTuneDiagLog.describeExceptionChain(t),
+                durMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+            )
+            throw t
         }
     }
 

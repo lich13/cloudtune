@@ -215,6 +215,45 @@ class Slice3UninterruptedPlaybackTest {
     }
 
     @Test
+    fun verifyBytesArrivingAfterTheLastReaderLeftAreCountedAndSaved(): Unit = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-late-bytes").toFile()
+        try {
+            val cm = CacheManager(root)
+            val total = 6L * 1024 * 1024
+            val lookahead = CompletableDeferred<Unit>()
+            val heldBack = AtomicInteger(0)
+            MediaCacheSession(
+                registration = trackRegistration(cm, "late-bytes", "late.flac", total),
+                cacheManager = cm,
+                limiter = GlobalTransferLimiter(),
+                opener = { _, rangeHeader ->
+                    if (RangeHeaderValidator.parseRequestRange(rangeHeader)!!.start >= 1_048_576L) {
+                        heldBack.incrementAndGet()
+                        lookahead.await()
+                    }
+                    rangeAssetStream(rangeHeader, total)
+                }
+            ).use { sess ->
+                sess.attachReader(0L)
+                assertEquals(65_536, readExact(sess, 0L, 65_536).size)
+                awaitUntil { heldBack.get() >= 2 && sess.hasCachedSpan(0L, 1_048_576L) }
+                sess.detachReader()
+                assertFalse(cm.isSessionActive("late-bytes"))
+                lookahead.complete(Unit)
+                awaitUntil { !sess.hasInFlightTransferWork }
+
+                val stored = sess.currentCoveredIntervals().totalCoveredBytes
+                assertTrue(stored >= 3L * 1_048_576L)
+                awaitUntil(timeoutMs = 3_000L) { cm.usageBytes() == stored }
+                assertEquals("The next start must find every stored byte", stored, CacheManager(root).usageBytes())
+                assertFalse(cm.isSessionActive("late-bytes"))
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun verifyBytesOfUnknownVersionNeverJoinAnIdentifiedOne(): Unit = runBlocking {
         val root = Files.createTempDirectory("cloudtune-late-etag").toFile()
         try {

@@ -2767,10 +2767,12 @@ class MediaCacheSession(
                 val idleToWake = ArrayList<CompletableDeferred<Unit>>()
                 val retryWaiters = ArrayList<CoroutineWaiter>()
                 var headForWindowRefill = -1L
+                var isLastSlice = false
                 synchronized(lock) {
                     if (inFlightSliceTokens[slice] != sliceToken) return@synchronized
                     inFlightSliceTokens.remove(slice)
                     inFlightSlices.remove(slice)
+                    isLastSlice = inFlightSlices.isEmpty()
                     if (!sliceFailed && priority == TransferPriority.URGENT_PLAYBACK &&
                         !isRevoked && !isPromoted && supportsRange == true && (activeReaderCount > 0 || isPrefetching)
                     ) {
@@ -2810,6 +2812,9 @@ class MediaCacheSession(
                 if (headForWindowRefill >= 0L) {
                     scheduleSlidingWindowIfNeeded(headForWindowRefill, null)
                 }
+                // Slices kept past the last reader stored bytes the cache has not counted yet. A block pool is never
+                // counted, and its grace period ends the session.
+                if (isLastSlice && !usesOversizedBlockPool) settleIfIdle(keepSlices = true)
                 publishStatusIfDrained()
             }
         }

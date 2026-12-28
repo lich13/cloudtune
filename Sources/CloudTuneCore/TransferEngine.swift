@@ -11,6 +11,8 @@ package struct StagedDownloadManifest: Codable, Equatable, Sendable {
     package var fileName: String
     package var relativeExportSubpath: String
     package var totalSize: UInt64
+    /// Version of the remote file the staged bytes belong to, as far as the server tells.
+    package var validator: AssetVersionValidator? = nil
     package var partCount: Int
     package var state: String
     package var exportBookmarkData: Data? = nil
@@ -25,6 +27,7 @@ package struct StagedDownloadManifest: Codable, Equatable, Sendable {
         case fileName
         case relativeExportSubpath
         case totalSize
+        case validator
         case partCount
         case state
         case exportBookmarkData
@@ -72,6 +75,7 @@ package struct StagedDownloadManifest: Codable, Equatable, Sendable {
         self.fileName = try c.decode(String.self, forKey: .fileName)
         self.relativeExportSubpath = try c.decodeIfPresent(String.self, forKey: .relativeExportSubpath) ?? self.fileName
         self.totalSize = try c.decodeIfPresent(UInt64.self, forKey: .totalSize) ?? 0
+        self.validator = try c.decodeIfPresent(AssetVersionValidator.self, forKey: .validator)
         self.partCount = max(1, try c.decodeIfPresent(Int.self, forKey: .partCount) ?? 1)
         self.state = try c.decodeIfPresent(String.self, forKey: .state) ?? "paused"
         self.exportBookmarkData = try c.decodeIfPresent(Data.self, forKey: .exportBookmarkData)
@@ -89,6 +93,7 @@ package struct StagedDownloadManifest: Codable, Equatable, Sendable {
         try c.encode(fileName, forKey: .fileName)
         try c.encode(relativeExportSubpath, forKey: .relativeExportSubpath)
         try c.encode(totalSize, forKey: .totalSize)
+        try c.encodeIfPresent(validator, forKey: .validator)
         try c.encode(partCount, forKey: .partCount)
         try c.encode(state, forKey: .state)
         try c.encodeIfPresent(exportBookmarkData, forKey: .exportBookmarkData)
@@ -96,6 +101,27 @@ package struct StagedDownloadManifest: Codable, Equatable, Sendable {
             try c.encode(completedIntervals, forKey: .completedIntervals)
         }
     }
+}
+
+private struct RemoteFile: Sendable {
+    var url: URL
+    /// Zero when neither the server nor the library knows it.
+    var totalSize: UInt64
+    var supportsRange: Bool
+    var validator: AssetVersionValidator?
+
+    /// Whether bytes that came with this length and validator may be combined with bytes of this file.
+    /// Without a validator on both sides the length has to decide.
+    func isSameVersion(totalSize otherSize: UInt64, validator otherValidator: AssetVersionValidator?) -> Bool {
+        if otherSize > 0, otherSize != totalSize { return false }
+        guard let validator, let otherValidator else { return true }
+        // `matches` rejects weak ETags even when unchanged, which would throw the progress away on every resume.
+        return validator == otherValidator || validator.matches(otherValidator)
+    }
+}
+
+private struct RemoteFileReplacedError: LocalizedError {
+    var errorDescription: String? { "云端文件在下载期间被替换，请重试。" }
 }
 
 private final class TaskScopedURLBox: @unchecked Sendable {
@@ -899,9 +925,7 @@ package actor TransferEngine {
         let totalSize = try await downloadAndSync(
             taskId: statusId,
             trackId: track.id,
-            initialURL: probe.finalURL,
-            totalSize: probe.totalSize,
-            supportsRange: probe.supportsRange,
+            remote: probe,
             workerCount: workerCount,
             priority: priority,
             ownerKey: cacheKey,
@@ -997,9 +1021,7 @@ package actor TransferEngine {
         let totalSize = try await downloadAndSync(
             taskId: statusId,
             trackId: track.id,
-            initialURL: probe.finalURL,
-            totalSize: probe.totalSize,
-            supportsRange: probe.supportsRange,
+            remote: probe,
             workerCount: workerCount,
             priority: .activeStreamWindow,
             ownerKey: ownerKey,
@@ -1362,80 +1384,20 @@ package actor TransferEngine {
                 return
             }
 
-            let probe = try await resolveAndProbeExport(manifest)
-            let effectiveParts = (probe.supportsRange && probe.totalSize >= 524_288)
-                ? min(max(1, manifest.partCount), AccountSettings.maxDownloadThreads)
-                : 1
-
-            guard isActiveExportRun(id: id, runToken: runToken) else {
-                speedSamples.removeValue(forKey: id)
-                return
+            let totalSize: UInt64
+            do {
+                totalSize = try await downloadToStaging(manifest, runToken: runToken, paths: paths, stagedFileURL: stagedFileURL, sidecarURL: sidecarURL)
+            } catch is RemoteFileReplacedError {
+                // The next probe finds the new version and starts over with an empty staging file.
+                totalSize = try await downloadToStaging(manifest, runToken: runToken, paths: paths, stagedFileURL: stagedFileURL, sidecarURL: sidecarURL)
             }
-            var updatedManifest = manifests[id] ?? manifest
-            updatedManifest.schemaVersion = StagedDownloadManifest.currentSchemaVersion
-            let targetChanged = updatedManifest.totalSize != probe.totalSize || updatedManifest.partCount != effectiveParts
-            // A different remote length means a different file; bytes staged from the old one must not be spliced in.
-            let mustRestart = (updatedManifest.totalSize > 0 && updatedManifest.totalSize != probe.totalSize)
-                || (!probe.supportsRange && !updatedManifest.completedIntervals.isComplete(totalSize: probe.totalSize))
-            updatedManifest.totalSize = probe.totalSize
-            updatedManifest.partCount = effectiveParts
-            if mustRestart {
-                updatedManifest.completedIntervals = DisjointByteIntervals()
-                try? fm.removeItem(at: stagedFileURL)
-                try? fm.removeItem(at: sidecarURL)
-            }
-            let stagingFile = try PositionedStagingFile(
-                fileURL: stagedFileURL,
-                intervalsSidecarURL: sidecarURL,
-                initialIntervals: updatedManifest.completedIntervals
-            )
-            activeStagingFiles[id] = stagingFile
-            defer {
-                if activeStagingFiles[id] === stagingFile {
-                    activeStagingFiles.removeValue(forKey: id)
-                }
-            }
-            updatedManifest.completedIntervals = stagingFile.currentIntervals
-            manifests[id] = updatedManifest
-            if targetChanged || mustRestart {
-                writePersistedManifestsBestEffort(accountHash: manifest.accountHash, to: paths.transfersURL, context: "TransferEngine.manifestTransition")
-            }
-
-            let resumedCompleted = probe.totalSize > 0
-                ? min(updatedManifest.completedIntervals.totalCoveredBytes, probe.totalSize)
-                : updatedManifest.completedIntervals.totalCoveredBytes
-            if var s = statuses[id] {
-                s.transferredBytes = resumedCompleted
-                s.totalBytes = probe.totalSize > 0 ? probe.totalSize : nil
-                statuses[id] = s
-            }
-
-            let totalSize = try await downloadAndSync(
-                taskId: id,
-                trackId: manifest.trackId,
-                initialURL: probe.finalURL,
-                totalSize: probe.totalSize,
-                supportsRange: probe.supportsRange,
-                workerCount: effectiveParts,
-                priority: .userExportDownload,
-                ownerKey: id,
-                stagingFile: stagingFile
-            )
-
-            guard isActiveExportRun(id: id, runToken: runToken) else {
-                speedSamples.removeValue(forKey: id)
-                return
-            }
-            // If the export below fails, resuming must find the whole file already downloaded.
-            manifests[id]?.completedIntervals = stagingFile.currentIntervals
-            manifests[id]?.totalSize = totalSize
 
             let exportedURL = try await accountStore.exportStagedParts(
                 partURLs: [stagedFileURL],
                 expectedTotalBytes: totalSize,
-                relativeSubpath: updatedManifest.relativeExportSubpath,
+                relativeSubpath: manifest.relativeExportSubpath,
                 explicitDirectoryURL: explicitDirectoryURL,
-                manifestBookmarkData: updatedManifest.exportBookmarkData,
+                manifestBookmarkData: manifest.exportBookmarkData,
                 consumeSingleStagedFile: true,
                 for: accountKey
             )
@@ -1497,9 +1459,74 @@ package actor TransferEngine {
         }
     }
 
+    /// Fetches what the staging file still lacks and returns the length of the finished file.
+    private func downloadToStaging(
+        _ manifest: StagedDownloadManifest,
+        runToken: UUID,
+        paths: AccountPaths,
+        stagedFileURL: URL,
+        sidecarURL: URL
+    ) async throws -> UInt64 {
+        let id = manifest.taskId
+        let probe = try await resolveAndProbeExport(manifest)
+        guard isActiveExportRun(id: id, runToken: runToken), let saved = manifests[id] else {
+            throw CancellationError()
+        }
+        var updated = saved
+        updated.schemaVersion = StagedDownloadManifest.currentSchemaVersion
+        updated.totalSize = probe.totalSize
+        updated.validator = probe.validator ?? saved.validator
+        updated.partCount = (probe.supportsRange && probe.totalSize >= 524_288)
+            ? min(max(1, manifest.partCount), AccountSettings.maxDownloadThreads)
+            : 1
+        if !probe.supportsRange || !probe.isSameVersion(totalSize: saved.totalSize, validator: saved.validator) {
+            updated.validator = probe.validator
+            updated.completedIntervals = DisjointByteIntervals()
+            try? fm.removeItem(at: stagedFileURL)
+            try? fm.removeItem(at: sidecarURL)
+        }
+        let stagingFile = try PositionedStagingFile(
+            fileURL: stagedFileURL,
+            intervalsSidecarURL: sidecarURL,
+            initialIntervals: updated.completedIntervals
+        )
+        activeStagingFiles[id] = stagingFile
+        defer {
+            if activeStagingFiles[id] === stagingFile {
+                activeStagingFiles.removeValue(forKey: id)
+            }
+        }
+        updated.completedIntervals = stagingFile.currentIntervals
+        manifests[id] = updated
+        if updated != saved {
+            writePersistedManifestsBestEffort(accountHash: manifest.accountHash, to: paths.transfersURL, context: "TransferEngine.manifestTransition")
+        }
+        if var s = statuses[id] {
+            let staged = updated.completedIntervals.totalCoveredBytes
+            s.transferredBytes = probe.totalSize > 0 ? min(staged, probe.totalSize) : staged
+            s.totalBytes = probe.totalSize > 0 ? probe.totalSize : nil
+            statuses[id] = s
+        }
+
+        let totalSize = try await downloadAndSync(
+            taskId: id,
+            trackId: manifest.trackId,
+            remote: probe,
+            workerCount: updated.partCount,
+            priority: .userExportDownload,
+            ownerKey: id,
+            stagingFile: stagingFile
+        )
+        guard isActiveExportRun(id: id, runToken: runToken) else { throw CancellationError() }
+        // If the export fails, resuming must find the whole file already downloaded.
+        manifests[id]?.completedIntervals = stagingFile.currentIntervals
+        manifests[id]?.totalSize = totalSize
+        return totalSize
+    }
+
     private func resolveAndProbeExport(
         _ manifest: StagedDownloadManifest
-    ) async throws -> (finalURL: URL, totalSize: UInt64, supportsRange: Bool) {
+    ) async throws -> RemoteFile {
         var attempt = 0
         while true {
             do {
@@ -1553,7 +1580,7 @@ package actor TransferEngine {
         fallbackSize: UInt64,
         priority: TransferPriority,
         ownerKey: String?
-    ) async throws -> (finalURL: URL, totalSize: UInt64, supportsRange: Bool) {
+    ) async throws -> RemoteFile {
         var candidateURL = url
         for attempt in 0..<2 {
             let granted = try await semaphore.acquire(priority: priority, ownerKey: ownerKey)
@@ -1581,7 +1608,12 @@ package actor TransferEngine {
                 await edgeURLRecorder?(trackId, resolvedFinal)
             }
             // A server may advertise ranges and still answer this one with the whole file; it cannot serve slices either.
-            return (resolvedFinal, total, opened.statusCode == 206)
+            return RemoteFile(
+                url: resolvedFinal,
+                totalSize: total,
+                supportsRange: opened.statusCode == 206,
+                validator: opened.validator
+            )
         }
         throw CloudTuneError.protocolError("探测媒体长度失败")
     }
@@ -1592,9 +1624,7 @@ package actor TransferEngine {
     private nonisolated func downloadAndSync(
         taskId: String,
         trackId: String,
-        initialURL: URL,
-        totalSize: UInt64,
-        supportsRange: Bool,
+        remote: RemoteFile,
         workerCount: Int,
         priority: TransferPriority,
         ownerKey: String?,
@@ -1604,9 +1634,7 @@ package actor TransferEngine {
             let finalSize = try await downloadWithDynamicLeases(
                 taskId: taskId,
                 trackId: trackId,
-                initialURL: initialURL,
-                totalSize: totalSize,
-                supportsRange: supportsRange,
+                remote: remote,
                 workerCount: workerCount,
                 priority: priority,
                 ownerKey: ownerKey,
@@ -1624,19 +1652,18 @@ package actor TransferEngine {
     private nonisolated func downloadWithDynamicLeases(
         taskId: String,
         trackId: String,
-        initialURL: URL,
-        totalSize: UInt64,
-        supportsRange: Bool,
+        remote: RemoteFile,
         workerCount: Int,
         priority: TransferPriority,
         ownerKey: String?,
         stagingFile: PositionedStagingFile
     ) async throws -> UInt64 {
-        if !supportsRange || totalSize == 0 {
+        let totalSize = remote.totalSize
+        if !remote.supportsRange || totalSize == 0 {
             return try await downloadUnboundedStream(
                 taskId: taskId,
                 trackId: trackId,
-                url: initialURL,
+                url: remote.url,
                 listedSize: totalSize,
                 priority: priority,
                 ownerKey: ownerKey,
@@ -1654,7 +1681,7 @@ package actor TransferEngine {
         let fairShare = (totalSize + UInt64(clampedWorkers) - 1) / UInt64(clampedWorkers)
         let leaseSize = min(2 * 1024 * 1024, max(65_536, fairShare))
         let coordinator = DynamicLeaseCoordinator(missingRanges: missing, leaseSize: leaseSize)
-        let sharedURL = TaskScopedURLBox(initialURL)
+        let sharedURL = TaskScopedURLBox(remote.url)
 
         let firstWorkerError: Error? = try await withThrowingTaskGroup(of: Void.self) { group in
             for workerIdx in 0..<clampedWorkers {
@@ -1684,6 +1711,7 @@ package actor TransferEngine {
                             coordinator: coordinator,
                             taskId: taskId,
                             trackId: trackId,
+                            remote: remote,
                             sharedURL: sharedURL,
                             priority: priority,
                             ownerKey: ownerKey,
@@ -1714,6 +1742,7 @@ package actor TransferEngine {
         coordinator: DynamicLeaseCoordinator,
         taskId: String,
         trackId: String,
+        remote: RemoteFile,
         sharedURL: TaskScopedURLBox,
         priority: TransferPriority,
         ownerKey: String?,
@@ -1755,14 +1784,13 @@ package actor TransferEngine {
                                 await edgeURLRecorder?(trackId, opened.finalURL)
                             }
                         }
-                        if cursor > 0 {
-                            try RangeHeaderValidator.validateResumeResponse(
-                                expectedStartOffset: cursor,
-                                statusCode: opened.statusCode,
-                                contentRangeHeader: opened.headers["content-range"]
-                            )
-                        } else if opened.statusCode != 206 && opened.statusCode != 200 {
-                            throw CloudTuneError.httpStatus(opened.statusCode, "分片响应异常")
+                        try RangeHeaderValidator.validateResumeResponse(
+                            expectedStartOffset: cursor,
+                            statusCode: opened.statusCode,
+                            contentRangeHeader: opened.headers["content-range"]
+                        )
+                        guard remote.isSameVersion(totalSize: opened.totalSize ?? 0, validator: opened.validator) else {
+                            throw RemoteFileReplacedError()
                         }
 
                         var windowBytes: UInt64 = 0

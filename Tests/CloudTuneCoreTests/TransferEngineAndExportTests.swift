@@ -1731,6 +1731,75 @@ struct TransferEngineAndExportTests {
         #expect(try Data(contentsOf: exportDir.appendingPathComponent("shrunk.flac")) == shorter)
     }
 
+    @Test("Exports never join two versions of a file: a new version starts over, an unchanged one keeps the staged bytes")
+    func verifyExportsNeverSpliceTwoVersions() async throws {
+        struct Version: Sendable {
+            var data: Data
+            var etag: String?
+        }
+        let old = makePeriodicData(count: 600_000, mul: 7)
+        let sameLength = makePeriodicData(count: 600_000, mul: 13)
+        let longer = makePeriodicData(count: 700_000, mul: 13)
+        let cases: [(name: String, before: Version, after: Version, keepsBytes: Bool)] = [
+            ("etag", Version(data: old, etag: "\"v1\""), Version(data: sameLength, etag: "\"v2\""), false),
+            ("length", Version(data: old), Version(data: longer), false),
+            ("weak", Version(data: old, etag: "W/\"v1\""), Version(data: old, etag: "W/\"v1\""), true)
+        ]
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-version-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let exportDir = root.appendingPathComponent("exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+
+        for (name, before, after, keepsBytes) in cases {
+            for restartsApp in [false, true] {
+                let store = try AccountScopedStore(rootDirectory: root.appendingPathComponent("\(name)-\(restartsApp)", isDirectory: true))
+                let server = LockedBox(before)
+                let cutOff = LockedBox(false)
+                let refusing = LockedBox(false)
+                let ranges = LockedBox<[String]>([])
+                let makeEngine = {
+                    TransferEngine(
+                        semaphore: GlobalTransferSemaphore(maxPermits: 4),
+                        fetcher: MockUpstreamFetcher { _, rangeHeader in
+                            if refusing.withValue({ $0 }) { throw CloudTuneError.httpStatus(500, "down") }
+                            let version = server.withValue { $0 }
+                            var (status, headers, chunks) = try Self.rangeResponse(version.data, rangeHeader)
+                            headers["etag"] = version.etag
+                            guard let rangeHeader, rangeHeader != "bytes=0-0" else { return (status, headers, chunks) }
+                            ranges.withValue { $0.append(rangeHeader) }
+                            // The first body breaks off halfway, and the file is replaced before the next request.
+                            if cutOff.withValue({ let first = !$0; $0 = true; return first }) {
+                                chunks = AsyncThrowingStream { cont in
+                                    cont.yield(version.data.prefix(300_000))
+                                    server.withValue { $0 = after }
+                                    refusing.withValue { $0 = restartsApp }
+                                    cont.finish(throwing: URLError(.networkConnectionLost))
+                                }
+                            }
+                            return (status, headers, chunks)
+                        },
+                        retryBaseDelayMs: 1,
+                        urlResolver: { _ in URL(string: "https://media.example.invalid/replaced.flac")! }
+                    )
+                }
+                var engine = makeEngine()
+                let fileName = "\(name)-\(restartsApp).flac"
+                let taskId = try await Self.export(fileName, listedSize: 600_000, with: engine, to: exportDir, store: store)
+                if restartsApp {
+                    #expect(await engine.snapshot().items.first { $0.id == taskId }?.state.hasPrefix("failed") == true)
+                    refusing.withValue { $0 = false }
+                    engine = makeEngine()
+                    await engine.restorePersistedDownloads(for: "export@example.invalid", accountStore: store)
+                    await engine.resumeTransfer(id: taskId, accountStore: store)
+                    try await Self.waitUntilIdle(engine)
+                }
+                #expect(await engine.snapshot().items.first { $0.id == taskId }?.state == "completed", "\(fileName)")
+                #expect(try Data(contentsOf: exportDir.appendingPathComponent(fileName)) == after.data, "\(fileName)")
+                #expect(ranges.withValue { $0.filter { $0.hasPrefix("bytes=0-") }.count } == (keepsBytes ? 1 : 2), "\(fileName)")
+            }
+        }
+    }
+
     @Test("waitUntilOnline returns at once while online, resumes on reconnect and stops waiting when cancelled")
     func verifyWaitUntilOnline() async throws {
         let monitor = NetworkPathMonitor()

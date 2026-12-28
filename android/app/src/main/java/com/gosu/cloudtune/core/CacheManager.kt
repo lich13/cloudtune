@@ -124,6 +124,12 @@ class CacheManager(
     fun cacheFile(trackId: String, originalFileName: String): File =
         File(cacheDir, "$trackId-${Cloud189Protocol.sanitizeFileName(originalFileName)}")
 
+    /** Read-only lookup for thumbnails and prefetch checks: never touches LRU order or the index file. */
+    fun peekCachedFile(trackId: String): File? {
+        val fileName = synchronized(lock) { entries[trackId]?.fileName } ?: return null
+        return File(cacheDir, fileName).takeIf { it.isFile && it.length() > 0L }
+    }
+
     fun existingCachedFile(trackId: String, expectedSizeBytes: Long? = null): File? {
         var evictedDiag: Pair<String, String?>? = null
         val hitFile = synchronized(lock) {

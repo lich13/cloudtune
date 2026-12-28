@@ -356,6 +356,12 @@ class CloudTuneAppRuntime(
         internal set
     var isVideoPlaying by mutableStateOf(false)
         internal set
+    var videoPlayWhenReady by mutableStateOf(false)
+        internal set
+    var isVideoBuffering by mutableStateOf(false)
+        internal set
+    var videoError by mutableStateOf<String?>(null)
+        internal set
     var videoWidth by mutableStateOf(0)
         internal set
     var videoHeight by mutableStateOf(0)
@@ -788,6 +794,10 @@ class CloudTuneAppRuntime(
         }
         return decoded
     }
+
+    /** Synchronous LRU-only lookup so rows scrolled back into view don't flash the placeholder. */
+    fun peekCachedArtworkThumbnail(trackId: String, coverFileId: String?): ImageBitmap? =
+        synchronized(cachedThumbnailLruLock) { cachedThumbnailLru.get("$trackId|${coverFileId.orEmpty()}") }
 
     private fun clearCachedArtworkThumbnails() {
         synchronized(cachedThumbnailLruLock) {
@@ -2438,6 +2448,18 @@ class CloudTuneAppRuntime(
         upNextQueue = PlaybackQueueResolver.appendToQueue(upNextQueue, track)
         syncQueueAvailabilityToBridge()
         setStatus("已加入待播队列：《${track.name}》", StatusKind.INFO)
+    }
+
+    fun appendAllToQueue(items: List<TrackSummary>) {
+        val before = upNextQueue.size
+        upNextQueue = items.fold(upNextQueue) { queue, track -> PlaybackQueueResolver.appendToQueue(queue, track) }
+        syncQueueAvailabilityToBridge()
+        setStatus("已加入 ${upNextQueue.size - before} 首到待播队列", StatusKind.INFO)
+    }
+
+    /** Row tap: the active track toggles, any other track starts through [play]. */
+    fun playOrToggle(track: TrackSummary, play: (TrackSummary) -> Unit = { playTrack(it) }) {
+        if (track.id == currentTrackId) togglePlayback() else play(track)
     }
 
     fun removeFromQueue(trackId: String) {
@@ -4625,12 +4647,14 @@ class CloudTuneAppRuntime(
 
     fun toggleVideoPlayback() {
         val p = videoPlayer ?: return
-        if (p.isPlaying) {
+        val active = p.playbackState == Player.STATE_READY || p.playbackState == Player.STATE_BUFFERING
+        if (p.playWhenReady && active) {
             p.pause()
         } else {
-            if (p.playbackState == Player.STATE_ENDED) {
-                p.seekTo(0L)
-            }
+            videoError = null
+            // A failed player sits in STATE_IDLE and ignores play() until it is prepared again; prepare() keeps the position.
+            if (p.playbackState == Player.STATE_IDLE) p.prepare()
+            if (p.playbackState == Player.STATE_ENDED) p.seekTo(0L)
             p.play()
         }
     }
@@ -4639,8 +4663,11 @@ class CloudTuneAppRuntime(
     private fun prepareRuntimeVideoPlayer(playUrl: String) {
         videoWidth = 0
         videoHeight = 0
+        videoError = null
+        isVideoBuffering = false
         if (!enableLiveLoops) {
             isVideoPlaying = true
+            videoPlayWhenReady = true
             return
         }
         val ctx = appCtx ?: return
@@ -4660,6 +4687,14 @@ class CloudTuneAppRuntime(
                             isVideoPlaying = playing
                         }
 
+                        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                            videoPlayWhenReady = playWhenReady
+                        }
+
+                        override fun onPlaybackStateChanged(playbackState: Int) {
+                            isVideoBuffering = playbackState == Player.STATE_BUFFERING
+                        }
+
                         override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
                             if (videoSize.width > 0 && videoSize.height > 0) {
                                 val pixelRatio = if (videoSize.pixelWidthHeightRatio > 0f && videoSize.pixelWidthHeightRatio.isFinite()) {
@@ -4674,7 +4709,7 @@ class CloudTuneAppRuntime(
 
                         override fun onPlayerError(error: PlaybackException) {
                             isVideoPlaying = false
-                            setStatus("视频播放失败：${error.localizedMessage ?: error.errorCodeName}", StatusKind.ERROR)
+                            videoError = "视频播放失败：${error.localizedMessage ?: error.errorCodeName}"
                         }
                     })
                     videoPlayer = created
@@ -4709,6 +4744,9 @@ class CloudTuneAppRuntime(
         lastInAppVideoJob = null
         clearInAppVideoBusyLabelIfOwned()
         isVideoPlaying = false
+        videoPlayWhenReady = false
+        isVideoBuffering = false
+        videoError = null
         videoWidth = 0
         videoHeight = 0
         activeVideoUrl = null

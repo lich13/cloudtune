@@ -294,6 +294,8 @@ public final class CloudTuneViewModel {
     @ObservationIgnored package private(set) var visibleTracksGeneration: UInt64 = 0
     @ObservationIgnored package private(set) var tracksById: [String: TrackSummary] = [:]
     @ObservationIgnored package private(set) var trackIndexById: [String: Int] = [:]
+    /// Track ids in the order the library table currently shows them; nil means scan order.
+    private var libraryOrderIds: [String]?
     @ObservationIgnored private var orderedLibraryTracksCache: [TrackSummary] = []
     @ObservationIgnored private var orderedIndexByIdCache: [String: Int] = [:]
     @ObservationIgnored private var upNextTrackIdSet: Set<String> = []
@@ -943,12 +945,21 @@ public final class CloudTuneViewModel {
         trackIndexById = indexById
     }
 
+    /// Keeps next/previous consistent with the sort order the user picked in the library table.
+    package func setLibraryOrder(ids: [String]?) {
+        guard libraryOrderIds != ids else { return }
+        libraryOrderIds = ids
+        guard !shuffle else { return }
+        rebuildOrderedQueueCache()
+        syncRemoteCommandAvailability()
+    }
+
     private func rebuildOrderedQueueCache() {
-        if shuffle && tracks.count > 1 {
+        if let orderIds = shuffle ? shuffleOrderIds : libraryOrderIds, tracks.count > 1 {
             let ordered = PlaybackQueueResolver.orderedBaseTracks(
                 libraryTracks: tracks,
                 shuffle: true,
-                shuffleOrderIds: shuffleOrderIds,
+                shuffleOrderIds: orderIds,
                 tracksById: tracksById
             )
             var idxMap: [String: Int] = [:]
@@ -1007,9 +1018,35 @@ public final class CloudTuneViewModel {
             ?? activeTrack
     }
 
+    /// Title for every now-playing surface. Tag titles are shown verbatim; only file names get cleaned.
+    package var nowPlayingTitle: String? {
+        nowPlayingMetadata?.title.trimmedNilIfEmpty ?? currentTrack?.displayTitle
+    }
+
+    package var nowPlayingSubtitle: String {
+        let artist = nowPlayingMetadata?.artist?.trimmedNilIfEmpty ?? currentTrack?.displayArtist
+        let album = nowPlayingMetadata?.album?.trimmedNilIfEmpty ?? currentTrack?.displayAlbum
+        return [artist, album].compactMap { $0?.trimmedNilIfEmpty }.joined(separator: " · ")
+    }
+
+    /// Same count as `upcomingTracks.count`, without materializing the list.
+    package var upcomingCount: Int {
+        _ = tracks.count
+        _ = shuffleOrderIds.count
+        _ = libraryOrderIds
+        let anchorId = upNextQueue.last?.id ?? currentTrack?.id
+        let start = anchorId.flatMap { orderedIndexByIdCache[$0] }.map { $0 + 1 } ?? 0
+        let firstEligible = loopMode == .all ? 0 : start
+        var excluded = Set(upNextQueue.map(\.id))
+        if let currentId = currentTrack?.id { excluded.insert(currentId) }
+        let overlap = excluded.count { (orderedIndexByIdCache[$0] ?? -1) >= firstEligible }
+        return upNextQueue.count + max(0, orderedIndexByIdCache.count - firstEligible - overlap)
+    }
+
     package var upcomingTracks: [TrackSummary] {
         _ = tracks.count
         _ = shuffleOrderIds.count
+        _ = libraryOrderIds
         let unboundedLimit = max(64, upNextQueue.count + tracks.count)
         return PlaybackQueueResolver.upcomingPreview(
             currentTrack: currentTrack,

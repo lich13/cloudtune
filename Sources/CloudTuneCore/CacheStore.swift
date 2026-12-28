@@ -124,6 +124,13 @@ package actor CacheStore {
         return cacheDirectory.appendingPathComponent("\(trackId)-\(safe)")
     }
 
+    /// Read-only lookup for thumbnails and prefetch checks: never touches LRU order or the index file.
+    package func peekCachedFile(trackId: String) -> URL? {
+        guard let entry = entries[trackId] else { return nil }
+        let path = cacheDirectory.appendingPathComponent(entry.fileName)
+        return fm.fileExists(atPath: path.path) ? path : nil
+    }
+
     package func existingCachedFile(trackId: String) -> URL? {
         guard var entry = entries[trackId] else { return nil }
         let path = cacheDirectory.appendingPathComponent(entry.fileName)

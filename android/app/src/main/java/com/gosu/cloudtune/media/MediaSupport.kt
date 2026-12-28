@@ -112,7 +112,7 @@ private fun tryStrictDecode(bytes: ByteArray, offset: Int, length: Int, charset:
 object AudioMetadataHelper {
     const val MAX_ARTWORK_DIMENSION_PX = 512
     const val MAX_INLINE_ARTWORK_BYTES = 131_072
-    const val MAX_HIRES_ARTWORK_DIMENSION_PX = 1600
+    const val MAX_HIRES_ARTWORK_DIMENSION_PX = 1024
     const val MAX_HIRES_ARTWORK_BYTES = 1_048_576
     private const val INITIAL_PREFIX_READ_BYTES = 65_536
     private const val RICH_PREFIX_READ_CAP_BYTES = 4 * 1024 * 1024
@@ -250,53 +250,41 @@ object AudioMetadataHelper {
         }
     }
 
+    /** Returns [rawBytes] itself when it already fits both limits, otherwise a scaled and re-encoded copy. */
     fun compactArtworkBytes(
         rawBytes: ByteArray?,
-        maxDimensionPx: Int = MAX_ARTWORK_DIMENSION_PX
+        maxDimensionPx: Int = MAX_ARTWORK_DIMENSION_PX,
+        maxBytes: Int = MAX_INLINE_ARTWORK_BYTES
     ): ByteArray? {
         if (rawBytes == null || rawBytes.isEmpty() || maxDimensionPx <= 0) return null
+        val rawIfSmall = rawBytes.takeIf { it.size <= maxBytes }
         return try {
-            val boundsOpts = BitmapFactory.Options().apply {
-                inJustDecodeBounds = true
+            if (rawIfSmall != null) {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+                if (maxOf(bounds.outWidth, bounds.outHeight) <= maxDimensionPx) return rawBytes
             }
-            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
-            val outW = boundsOpts.outWidth
-            val outH = boundsOpts.outHeight
-            if (outW <= 0 || outH <= 0) {
-                return if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES) rawBytes else null
-            }
-            if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES && outW <= maxDimensionPx && outH <= maxDimensionPx) {
-                return rawBytes
-            }
-            val bitmap = decodeSampledBitmap(rawBytes, maxDimensionPx)
-                ?: return if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES) rawBytes else null
+            val bitmap = decodeSampledBitmap(rawBytes, maxDimensionPx) ?: return rawIfSmall
             try {
-                if (bitmap.hasAlpha()) {
-                    val pngOut = ByteArrayOutputStream()
-                    if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, pngOut) &&
-                        pngOut.size() in 1..MAX_INLINE_ARTWORK_BYTES
-                    ) {
-                        return pngOut.toByteArray()
-                    }
-                }
-                val jpegOut = ByteArrayOutputStream()
-                if (bitmap.compress(Bitmap.CompressFormat.JPEG, 85, jpegOut) && jpegOut.size() > 0) {
-                    if (jpegOut.size() <= MAX_INLINE_ARTWORK_BYTES) {
-                        return jpegOut.toByteArray()
-                    }
-                    val smallerOut = ByteArrayOutputStream()
-                    if (bitmap.compress(Bitmap.CompressFormat.JPEG, 70, smallerOut) && smallerOut.size() > 0) {
-                        return smallerOut.toByteArray()
-                    }
-                    return jpegOut.toByteArray()
-                }
-                if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES) rawBytes else null
+                encodeCapped(bitmap, maxBytes) ?: rawIfSmall
             } finally {
                 bitmap.recycle()
             }
         } catch (_: Throwable) {
-            if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES) rawBytes else null
+            rawIfSmall
         }
+    }
+
+    private fun encodeCapped(bitmap: Bitmap, maxBytes: Int): ByteArray? {
+        fun encode(format: Bitmap.CompressFormat, quality: Int): ByteArray? {
+            val out = ByteArrayOutputStream()
+            return if (bitmap.compress(format, quality, out) && out.size() > 0) out.toByteArray() else null
+        }
+        if (bitmap.hasAlpha()) {
+            encode(Bitmap.CompressFormat.PNG, 100)?.takeIf { it.size <= maxBytes }?.let { return it }
+        }
+        val jpeg = encode(Bitmap.CompressFormat.JPEG, 85) ?: return null
+        return if (jpeg.size <= maxBytes) jpeg else encode(Bitmap.CompressFormat.JPEG, 70) ?: jpeg
     }
 
     private class MutableParsedAudio {
@@ -327,83 +315,14 @@ object AudioMetadataHelper {
         }
     }
 
-    private fun compressBitmapToCap(
-        bitmap: Bitmap,
-        maxBytes: Int,
-        primaryQuality: Int,
-        fallbackQuality: Int
-    ): ByteArray? {
-        if (bitmap.hasAlpha()) {
-            val pngOut = ByteArrayOutputStream()
-            if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, pngOut) && pngOut.size() in 1..maxBytes) {
-                return pngOut.toByteArray()
-            }
+    /** Notification thumbnail and UI cover. The UI decodes its own bitmap, so covers of ordinary size pass through. */
+    private fun compactArtworkPair(rawBytes: ByteArray?): Pair<ByteArray?, ByteArray?> {
+        val hiRes = if (rawBytes != null && rawBytes.size <= MAX_HIRES_ARTWORK_BYTES) {
+            rawBytes.takeIf { it.isNotEmpty() }
+        } else {
+            compactArtworkBytes(rawBytes, MAX_HIRES_ARTWORK_DIMENSION_PX, MAX_HIRES_ARTWORK_BYTES)
         }
-        val jpegOut = ByteArrayOutputStream()
-        if (bitmap.compress(Bitmap.CompressFormat.JPEG, primaryQuality, jpegOut) && jpegOut.size() > 0) {
-            if (jpegOut.size() <= maxBytes) {
-                return jpegOut.toByteArray()
-            }
-            val smallerOut = ByteArrayOutputStream()
-            if (bitmap.compress(Bitmap.CompressFormat.JPEG, fallbackQuality, smallerOut) && smallerOut.size() > 0) {
-                return smallerOut.toByteArray()
-            }
-            return jpegOut.toByteArray()
-        }
-        return null
-    }
-
-    private fun compactArtworkPairSingleDecode(rawBytes: ByteArray?): Pair<ByteArray?, ByteArray?> {
-        if (rawBytes == null || rawBytes.isEmpty()) return null to null
-        return try {
-            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
-            val outW = boundsOpts.outWidth
-            val outH = boundsOpts.outHeight
-            if (outW <= 0 || outH <= 0) {
-                val thumb = if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES) rawBytes else null
-                val hiRes = if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES) rawBytes else null
-                return thumb to hiRes
-            }
-            if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES && outW <= MAX_ARTWORK_DIMENSION_PX && outH <= MAX_ARTWORK_DIMENSION_PX) {
-                return rawBytes to rawBytes
-            }
-            val hiResBitmap = decodeSampledBitmap(rawBytes, MAX_HIRES_ARTWORK_DIMENSION_PX)
-                ?: return (if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES) rawBytes else null) to
-                    (if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES) rawBytes else null)
-            try {
-                val hiResBytes = if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES && outW <= MAX_HIRES_ARTWORK_DIMENSION_PX && outH <= MAX_HIRES_ARTWORK_DIMENSION_PX) {
-                    rawBytes
-                } else {
-                    compressBitmapToCap(hiResBitmap, MAX_HIRES_ARTWORK_BYTES, 88, 76)
-                        ?: (if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES) rawBytes else null)
-                }
-                val maxHiDim = maxOf(hiResBitmap.width, hiResBitmap.height)
-                val thumbBitmap = if (maxHiDim <= MAX_ARTWORK_DIMENSION_PX) {
-                    hiResBitmap
-                } else {
-                    val scale = MAX_ARTWORK_DIMENSION_PX.toFloat() / maxHiDim.toFloat()
-                    val tw = (hiResBitmap.width * scale).roundToInt().coerceIn(1, MAX_ARTWORK_DIMENSION_PX)
-                    val th = (hiResBitmap.height * scale).roundToInt().coerceIn(1, MAX_ARTWORK_DIMENSION_PX)
-                    Bitmap.createScaledBitmap(hiResBitmap, tw, th, true)
-                }
-                try {
-                    val thumbBytes = compressBitmapToCap(thumbBitmap, MAX_INLINE_ARTWORK_BYTES, 85, 70)
-                        ?: (if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES) rawBytes else null)
-                    thumbBytes to hiResBytes
-                } finally {
-                    if (thumbBitmap !== hiResBitmap) {
-                        thumbBitmap.recycle()
-                    }
-                }
-            } finally {
-                hiResBitmap.recycle()
-            }
-        } catch (_: Throwable) {
-            val thumb = if (rawBytes.size <= MAX_INLINE_ARTWORK_BYTES) rawBytes else null
-            val hiRes = if (rawBytes.size <= MAX_HIRES_ARTWORK_BYTES) rawBytes else null
-            thumb to hiRes
-        }
+        return compactArtworkBytes(hiRes) to hiRes
     }
 
     fun parsePrefixBytes(bytes: ByteArray, fileName: String): ExtractedAudioMetadata =
@@ -417,7 +336,7 @@ object AudioMetadataHelper {
         fallbackAlbum: String = "CloudTune"
     ): StreamingPrefixParseResult {
         val raw = parseRawBytes(bytes, fileName)
-        val (compactThumb, hiRes) = compactArtworkPairSingleDecode(raw.rawArtwork)
+        val (compactThumb, hiRes) = compactArtworkPair(raw.rawArtwork)
         val hasArt = compactThumb != null || hiRes != null
         val hasUseful = hasArt ||
             raw.qualityBadge != null ||
@@ -522,7 +441,7 @@ object AudioMetadataHelper {
             }
         }
 
-        val (compactArt, hiResArt) = compactArtworkPairSingleDecode(raw.rawArtwork)
+        val (compactArt, hiResArt) = compactArtworkPair(raw.rawArtwork)
         return ExtractedAudioMetadata(
             title = raw.title?.takeIf { it.isNotEmpty() } ?: resolvedFallbackTitle,
             artist = raw.artist?.takeIf { it.isNotEmpty() } ?: fallbackArtist,

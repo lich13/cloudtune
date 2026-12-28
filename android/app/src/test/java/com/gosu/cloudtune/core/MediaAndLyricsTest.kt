@@ -392,18 +392,15 @@ class MediaAndLyricsTest {
         assertEquals("[00:05.00]Opening piano phrase", truncMeta.embeddedLyrics)
         assertTrue(abs((truncMeta.durationSeconds ?: 0.0) - 245.0) < 0.01)
 
-        // Full prefix extracts both 512px Binder-safe artworkBytes AND 1600px hiResArtworkBytes
+        // Full prefix extracts a 512px Binder-safe thumbnail and passes the embedded cover through for the UI
         val fullFlac = AudioMetadataHelper.parsePrefixBytes(flacBytes, "02. Waltz.flac")
         val thumbBytes = requireNotNull(fullFlac.artworkBytes)
         val hiResBytes = requireNotNull(fullFlac.hiResArtworkBytes)
         assertTrue(thumbBytes.size <= AudioMetadataHelper.MAX_INLINE_ARTWORK_BYTES)
         val thumbBmp = requireNotNull(BitmapFactory.decodeByteArray(thumbBytes, 0, thumbBytes.size))
-        val hiResBmp = requireNotNull(BitmapFactory.decodeByteArray(hiResBytes, 0, hiResBytes.size))
         assertEquals(512, thumbBmp.width)
-        assertEquals(1600, hiResBmp.width)
-        assertEquals(1200, hiResBmp.height)
+        org.junit.Assert.assertArrayEquals(largeCrimsonPng, hiResBytes)
         thumbBmp.recycle()
-        hiResBmp.recycle()
 
         val cdFlac = makeSyntheticFlac(44_100, 2, 16, 44_100L * 60L, emptyList(), picturePng = null)
         assertEquals("16-bit / 44.1 kHz · FLAC", AudioMetadataHelper.parsePrefixBytes(cdFlac, "cd.flac").qualityBadge)

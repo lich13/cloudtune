@@ -759,6 +759,16 @@ class SafExportAndMediaRuntimeTest {
         assertNotNull(redecoded)
         assertTrue(redecoded!!.width in 1..512 && redecoded.height in 1..512)
         redecoded.recycle()
+
+        // Covers above the byte cap are re-encoded at the size the UI displays
+        val uiBytes = AudioMetadataHelper.compactArtworkBytes(
+            rawPngBytes,
+            AudioMetadataHelper.MAX_HIRES_ARTWORK_DIMENSION_PX,
+            maxBytes = rawPngBytes.size - 1
+        )
+        val uiCover = AudioMetadataHelper.decodeSampledBitmap(uiBytes, maxDimensionPx = 2048)
+        assertEquals(1024, uiCover?.width)
+        uiCover?.recycle()
     }
 
 

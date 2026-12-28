@@ -245,13 +245,7 @@ private struct MacTransfersPane: View {
                             .padding(.top, 6)
                         LazyVStack(spacing: 8) {
                             ForEach(streamCaches) { item in
-                                TransferRowCardView(
-                                    item: item,
-                                    palette: palette,
-                                    onPause: {},
-                                    onResume: {},
-                                    onDelete: {}
-                                )
+                                TransferRowCardView(item: item, palette: palette)
                             }
                         }
                     }
@@ -310,11 +304,7 @@ package struct MacWorkspaceView: View {
     }
 
     private var isDark: Bool {
-        switch viewModel.appearancePreference {
-        case .light: return false
-        case .dark: return true
-        case .system: return colorScheme == .dark
-        }
+        viewModel.appearancePreference.isDark(system: colorScheme)
     }
 
     package var body: some View {
@@ -389,11 +379,7 @@ package struct MacWorkspaceView: View {
             }
         }
         .onExitCommand {
-            if viewModel.isShowingFullScreenPlayer {
-                viewModel.isShowingFullScreenPlayer = false
-            } else if pendingSearchFocus {
-                cancelPendingSearchFocus()
-            }
+            if pendingSearchFocus { cancelPendingSearchFocus() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .cloudTuneFocusSearch)) { _ in
             guard searchFocusCoordinator.canHandleWindowCommand else { return }
@@ -2105,11 +2091,7 @@ package struct MacPreferencesView: View {
     }
 
     private var isDark: Bool {
-        switch viewModel.appearancePreference {
-        case .light: return false
-        case .dark: return true
-        case .system: return colorScheme == .dark
-        }
+        viewModel.appearancePreference.isDark(system: colorScheme)
     }
 
     package var body: some View {
@@ -2351,7 +2333,10 @@ struct MacExternalVideoChoiceSheet: View {
     let onOpenStreamInInstalledPlayer: (URL) -> Void
     let onCancel: () -> Void
 
-    private var installedVideoPlayers: [(name: String, url: URL)] {
+    // Each lookup asks LaunchServices, so it runs once per presentation instead of on every redraw.
+    @State private var installedPlayers: [(name: String, url: URL)] = []
+
+    private static func findInstalledPlayers() -> [(name: String, url: URL)] {
         let bundleIds = [
             "com.colliderli.iina",
             "org.videolan.vlc",
@@ -2383,7 +2368,7 @@ struct MacExternalVideoChoiceSheet: View {
 
             PrimaryActionButton("先缓存到本地再打开（推荐）", systemImage: "arrow.down.circle.fill", palette: palette, action: onDownloadThenOpen)
 
-            if choice.streamURL?.host == "127.0.0.1" && !installedVideoPlayers.isEmpty {
+            if choice.streamURL?.host == "127.0.0.1" && !installedPlayers.isEmpty {
                 Divider().overlay(palette.separator)
                 Text("直接用已安装播放器串流：")
                     .font(.system(size: 12, weight: .semibold))
@@ -2393,7 +2378,7 @@ struct MacExternalVideoChoiceSheet: View {
                     alignment: .leading,
                     spacing: 8
                 ) {
-                    ForEach(installedVideoPlayers, id: \.url) { player in
+                    ForEach(installedPlayers, id: \.url) { player in
                         SecondaryActionButton(player.name, systemImage: "play.tv", palette: palette) {
                             onOpenStreamInInstalledPlayer(player.url)
                         }
@@ -2420,6 +2405,7 @@ struct MacExternalVideoChoiceSheet: View {
         .padding(22)
         .frame(width: 500)
         .background(palette.surfacePrimary)
+        .onAppear { installedPlayers = Self.findInstalledPlayers() }
     }
 }
 

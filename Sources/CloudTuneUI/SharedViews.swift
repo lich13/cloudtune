@@ -2073,18 +2073,19 @@ package struct FolderRowButton: View {
 package struct TransferRowCardView: View {
     package let item: TransferStatus
     package let palette: CloudTunePalette
-    package let onPause: () -> Void
-    package let onResume: () -> Void
+    /// Rows without an action, such as playback caches, hide its button.
+    package let onPause: (() -> Void)?
+    package let onResume: (() -> Void)?
     package let onPickDirectoryAndResume: (() -> Void)?
-    package let onDelete: () -> Void
+    package let onDelete: (() -> Void)?
 
     package init(
         item: TransferStatus,
         palette: CloudTunePalette,
-        onPause: @escaping () -> Void,
-        onResume: @escaping () -> Void,
+        onPause: (() -> Void)? = nil,
+        onResume: (() -> Void)? = nil,
         onPickDirectoryAndResume: (() -> Void)? = nil,
-        onDelete: @escaping () -> Void
+        onDelete: (() -> Void)? = nil
     ) {
         self.item = item
         self.palette = palette
@@ -2157,16 +2158,16 @@ package struct TransferRowCardView: View {
 
     @ViewBuilder
     private var actionButtons: some View {
-        if item.canPause {
+        if item.canPause, let onPause {
             SecondaryActionButton("暂停", palette: palette, action: onPause)
         }
-        if item.canResume {
+        if item.canResume, let onResume {
             SecondaryActionButton("继续", palette: palette, action: onResume)
         }
         if item.kind == "download", item.state.hasPrefix("failed"), let onPickDirectoryAndResume {
             SecondaryActionButton("重选目录", palette: palette, action: onPickDirectoryAndResume)
         }
-        if item.canDelete {
+        if item.canDelete, let onDelete {
             SecondaryActionButton("删除", palette: palette, action: onDelete)
         }
     }

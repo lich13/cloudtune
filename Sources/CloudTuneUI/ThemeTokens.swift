@@ -9,6 +9,10 @@ extension AppearanceMode {
         case .dark: return .dark
         }
     }
+
+    package func isDark(system: ColorScheme) -> Bool {
+        (preferredColorScheme ?? system) == .dark
+    }
 }
 
 /// Pure airy neutral palette paired with low-saturation pine-teal accent (`#2A6F5B` / `#58A88F`)

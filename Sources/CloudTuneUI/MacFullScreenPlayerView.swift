@@ -153,9 +153,6 @@ package struct MacFullScreenPlayerView: View {
             autoHideTask?.cancel()
             autoHideTask = nil
         }
-        .onExitCommand {
-            viewModel.isShowingFullScreenPlayer = false
-        }
     }
 
     private func wakeChromeAndScheduleAutoHide() {

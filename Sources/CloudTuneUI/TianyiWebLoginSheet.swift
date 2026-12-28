@@ -27,11 +27,7 @@ package struct TianyiWebLoginSheet: View {
     }
 
     private var isDark: Bool {
-        switch viewModel.appearancePreference {
-        case .light: return false
-        case .dark: return true
-        case .system: return colorScheme == .dark
-        }
+        viewModel.appearancePreference.isDark(system: colorScheme)
     }
 
     private var isCompactHeader: Bool {

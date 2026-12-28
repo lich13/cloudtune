@@ -16,11 +16,15 @@ struct MediaCacheWindowAndPromotionTests {
     /// Range-capable in-memory origin that records the Range header of every request it serves.
     private struct RecordingOrigin: Sendable {
         let asset: Data
+        var isOpen: LockedBox<Bool>?
         let ranges = LockedBox<[String]>([])
 
         var fetcher: MockUpstreamFetcher {
             MockUpstreamFetcher { _, rangeHeader in
                 ranges.withValue { $0.append(rangeHeader ?? "") }
+                while let isOpen, !isOpen.withValue({ $0 }) {
+                    try await Task.sleep(for: .milliseconds(1))
+                }
                 let total = UInt64(asset.count)
                 let parsed = rangeHeader.flatMap { RangeHeaderValidator.parseRequestRange($0) }
                 let span = parsed?.resolve(totalLength: total) ?? (start: 0, end: total - 1)
@@ -315,6 +319,45 @@ struct MediaCacheWindowAndPromotionTests {
         }
         #expect(session.isSessionRevoked)
         #expect(await server.hasActiveOrWarmSession(accountHash: "acctWindow", trackId: "rel1") == false)
+        await server.shutdown()
+    }
+
+    @Test("A prefetch released while its track is still being promoted closes the session once the track is cached")
+    func prefetchReleasedDuringPromotionStillCloses() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let isOpen = LockedBox(false)
+        let origin = RecordingOrigin(asset: makePeriodicData(count: 2 * 1_048_576, mul: 59, add: 3), isOpen: isOpen)
+        let server = try StreamProxyServer(semaphore: GlobalTransferSemaphore(), fetcher: origin.fetcher)
+        let session = try await server.obtainOrCreateSession(
+            for: await harness.registration(trackId: "pre1", fileName: "pre1.flac", size: origin.asset.count),
+            cacheStore: harness.store
+        )
+        let deadline = ContinuousClock.now + .seconds(10)
+        let prefetch = Task { await session.runNextTrackPrefetch() }
+        while origin.ranges.withValue({ $0.isEmpty }) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let release = try await harness.occupyStore()
+        isOpen.withValue { $0 = true }
+        while session.pendingPromotion == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        #expect(session.pendingPromotion != nil)
+        while session.isPrefetchingActive && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        #expect(await server.releaseSharedSessionIfUnreferenced(accountHash: "acctWindow", trackId: "pre1", session: session) == false)
+        release.signal()
+
+        #expect(await prefetch.value)
+        let cached = try await waitForCachedFile(harness, trackId: "pre1")
+        #expect(try Data(contentsOf: cached) == origin.asset)
+        while await server.hasActiveOrWarmSession(accountHash: "acctWindow", trackId: "pre1"), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(await server.hasActiveOrWarmSession(accountHash: "acctWindow", trackId: "pre1") == false)
+        #expect(session.isSessionRevoked && !session.hasOpenFileHandles)
         await server.shutdown()
     }
 

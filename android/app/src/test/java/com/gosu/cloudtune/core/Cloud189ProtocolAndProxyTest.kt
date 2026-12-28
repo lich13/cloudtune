@@ -1817,24 +1817,22 @@ class Cloud189ProtocolAndProxyTest {
                 actualOkThread != null && actualOkThread !== callerThread
             )
 
-            // 3) Pre-attach logout/revoke race (clearSessionImmediate & invalidateInFlightAuth) must never invoke transport or hang
-            for (useInvalidate in listOf(false, true)) {
-                sendCalls.set(0)
-                val raceClient = Cloud189Client(transport = transport)
-                raceClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=race-pre")
-                raceClient.onBeforeSingleFlightAttachJobForTest = {
-                    raceClient.onBeforeSingleFlightAttachJobForTest = null
-                    if (useInvalidate) raceClient.invalidateInFlightAuth() else raceClient.clearSessionImmediate()
-                }
-                val err = withTimeout(5_000L) {
-                    runCatching {
-                        withContext(callerDispatcher) { raceClient.resolveDownloadUrl("file-pre-attach-$useInvalidate") }
-                    }.exceptionOrNull()
-                }
-                assertTrue("Pre-attach revoke must throw CloudTuneException(isSessionExpired=true), got $err", err is CloudTuneException && err.isSessionExpired)
-                assertEquals("Pre-attach revoke must not invoke transport.send", 0, sendCalls.get())
-                assertEquals(0, raceClient.inFlightLinkResolutionCountForTest())
+            // 3) Pre-attach logout race must never invoke transport or hang
+            sendCalls.set(0)
+            val raceClient = Cloud189Client(transport = transport)
+            raceClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=race-pre")
+            raceClient.onBeforeSingleFlightAttachJobForTest = {
+                raceClient.onBeforeSingleFlightAttachJobForTest = null
+                raceClient.clearSessionImmediate()
             }
+            val err = withTimeout(5_000L) {
+                runCatching {
+                    withContext(callerDispatcher) { raceClient.resolveDownloadUrl("file-pre-attach") }
+                }.exceptionOrNull()
+            }
+            assertTrue("Pre-attach revoke must throw CloudTuneException(isSessionExpired=true), got $err", err is CloudTuneException && err.isSessionExpired)
+            assertEquals("Pre-attach revoke must not invoke transport.send", 0, sendCalls.get())
+            assertEquals(0, raceClient.inFlightLinkResolutionCountForTest())
 
             // 4) Post-attach pre-start logout race must cancel lazy job cleanly, never invoke transport, and never hang
             sendCalls.set(0)
@@ -1946,7 +1944,7 @@ class Cloud189ProtocolAndProxyTest {
             // Simulate IO worker picking up the already-cancelled queued runnable before entering try
             heldBlock.run()
             val preEntryErr = withTimeout(5_000L) { preEntryCall.await() }
-            assertTrue("Post-start pre-entry cancel must fail with session-expired CloudTuneException, got $preEntryErr", preEntryErr is CloudTuneException && preEntryErr.isSessionExpired)
+            assertTrue("Post-start pre-entry cancel must fail with a retryable CloudTuneException, got $preEntryErr", preEntryErr is CloudTuneException && !preEntryErr.isSessionExpired)
             assertEquals("Post-start pre-entry cancel must never invoke transport.send", 0, sendCalls.get())
             assertEquals(0, preEntryClient.inFlightLinkResolutionCountForTest())
 
@@ -2122,40 +2120,6 @@ class Cloud189ProtocolAndProxyTest {
                 assertEquals("https://cdn.example.invalid/sf.m4a?expires=1893456000", w2Resolved)
                 assertEquals("Coalesced sibling waiter must trigger exactly 1 upstream resolve", 1, sendCalls.get())
                 assertEquals(0, preStartSharedClient.inFlightLinkResolutionCountForTest())
-
-                // 9b) invalidateInFlightAuth() with TWO concurrent unstarted lazy single-flight resolutions
-                //     must NEVER throw ConcurrentModificationException and must clear inFlightLinkResolutions cleanly.
-                multiLazySendCalls.set(0)
-                val invClient = Cloud189Client(transport = multiLazyTransport)
-                invClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=invlazy")
-                val invBothPaused = java.util.concurrent.CountDownLatch(2)
-                val invRelease = java.util.concurrent.CountDownLatch(1)
-                invClient.onBeforeSingleFlightStartForTest = {
-                    invBothPaused.countDown()
-                    invRelease.await(5L, java.util.concurrent.TimeUnit.SECONDS)
-                }
-                val invCallA = async(twoThreadDispatcher) {
-                    runCatching { invClient.resolveDownloadUrl("file-inv-lazy-A") }.exceptionOrNull()
-                }
-                val invCallB = async(twoThreadDispatcher) {
-                    runCatching { invClient.resolveDownloadUrl("file-inv-lazy-B") }.exceptionOrNull()
-                }
-                assertTrue(
-                    "Both concurrent lazy single-flight resolutions must reach pre-start hook for invalidateInFlightAuth",
-                    invBothPaused.await(5L, java.util.concurrent.TimeUnit.SECONDS)
-                )
-                assertEquals(2, invClient.inFlightLinkResolutionCountForTest())
-                try {
-                    invClient.invalidateInFlightAuth()
-                } finally {
-                    invRelease.countDown()
-                }
-                assertEquals(0, invClient.inFlightLinkResolutionCountForTest())
-                val invErrA = withTimeout(5_000L) { invCallA.await() }
-                val invErrB = withTimeout(5_000L) { invCallB.await() }
-                assertTrue("invalidateInFlightAuth Call A must fail with session-expired CloudTuneException, got $invErrA", invErrA is CloudTuneException && invErrA.isSessionExpired)
-                assertTrue("invalidateInFlightAuth Call B must fail with session-expired CloudTuneException, got $invErrB", invErrB is CloudTuneException && invErrB.isSessionExpired)
-                assertEquals("invalidateInFlightAuth cancelled lazy jobs must not call transport.send", 0, multiLazySendCalls.get())
 
                 // 10c) Calling callerJob.cancelChildren() while caller coroutine remains active MUST NOT spuriously
                 //      detach/abort single-flight resolution (or throw false SESSION_EXPIRED)!

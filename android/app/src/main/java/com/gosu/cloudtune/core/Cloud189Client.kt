@@ -17,6 +17,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -377,11 +378,7 @@ class Cloud189Client(
         val encryUuid: String
     )
 
-    private data class InFlightRenewal(
-        val authCycle: Long,
-        val failedEpoch: Int,
-        val deferred: CompletableDeferred<Unit>
-    )
+    private class InFlightRenewal(val failedEpoch: Int, val deferred: Deferred<Unit>)
 
     private data class ResolvedLinkKey(
         val authCycleId: Long,
@@ -474,19 +471,30 @@ class Cloud189Client(
         renewalToCancel?.deferred?.cancel()
     }
 
-    fun invalidateInFlightAuth() {
-        val linksToCancel: List<InFlightLinkResolution>
-        val renewalToCancel: InFlightRenewal?
-        synchronized(sessionLock) {
-            sessionEpoch += 1
-            authCycleId += 1L
-            linksToCancel = clearResolvedLinkStateLocked()
-            renewalToCancel = inFlightRenewal
-            inFlightRenewal = null
-            pendingQr = null
+    private fun sessionExpired() = CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+
+    private fun sessionChanged() = CloudTuneException("登录会话已变更，请重试", reasonCode = "SESSION_CHANGED")
+
+    /**
+     * Only a missing session means the user must sign in again. A bumped cycle just makes this caller's
+     * result stale, so it stays a retryable error instead of stopping playback with a re-login prompt.
+     */
+    private fun requireAuthCycleLocked(expected: Long) {
+        if (activeSession == null) throw sessionExpired()
+        if (authCycleId != expected) throw sessionChanged()
+    }
+
+    /** Awaits work shared across callers: only the caller's own cancellation may surface as [CancellationException]. */
+    private suspend fun <T> awaitShared(deferred: Deferred<T>, authCycle: Long): T {
+        val result = try {
+            deferred.await()
+        } catch (ce: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            synchronized(sessionLock) { requireAuthCycleLocked(authCycle) }
+            throw sessionChanged()
         }
-        cancelResolvedLinkEntries(linksToCancel)
-        renewalToCancel?.deferred?.cancel()
+        synchronized(sessionLock) { requireAuthCycleLocked(authCycle) }
+        return result
     }
 
     fun importWebCookies(domainUrl: String, cookieHeader: String?) {
@@ -513,12 +521,12 @@ class Cloud189Client(
                 query = listFilesQuery(Cloud189Constants.ROOT_FOLDER_ID, 1)
             )
             if (synchronized(sessionLock) { sessionEpoch != startEpoch }) {
-                throw CloudTuneException("登录会话已变更，请重试")
+                throw sessionChanged()
             }
             val probeBody = probeResp.text
             if (Cloud189Protocol.isInvalidSessionKeyResponse(probeResp.statusCode, probeBody)) {
                 if (!hasAccessToken && !hasRefreshToken) {
-                    throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+                    throw sessionExpired()
                 }
             } else {
                 if (probeResp.statusCode !in 200..299) {
@@ -542,7 +550,7 @@ class Cloud189Client(
                     sessionKey = candidateSk,
                     sessionSecret = candidateSs,
                     loginName = credential.accountName
-                ) ?: throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+                ) ?: throw sessionExpired()
 
                 val explicitLogin = active.loginName?.takeIf {
                     it != Cloud189Constants.DEFAULT_ACCOUNT_DISPLAY_NAME
@@ -569,7 +577,7 @@ class Cloud189Client(
 
                 val committedAuthCycle = synchronized(sessionLock) {
                     if (sessionEpoch != startEpoch) {
-                        throw CloudTuneException("登录会话已变更，请重试")
+                        throw sessionChanged()
                     }
                     sessionEpoch += 1
                     authCycleId += 1L
@@ -653,7 +661,7 @@ class Cloud189Client(
                 }
                 val (currentActive, currentCred, currentEpoch) = synchronized(sessionLock) {
                     if (authCycleId != committedAuthCycle || activeSession == null) {
-                        throw CloudTuneException("登录会话已变更，请重试")
+                        throw sessionChanged()
                     }
                     Triple(activeSession!!, persistedCredential ?: normalizedCred, sessionEpoch)
                 }
@@ -672,7 +680,7 @@ class Cloud189Client(
         if (candidateAt != null) {
             val resp = sendGetSessionByAccessTokenRaw(accessToken = candidateAt, appId = appId)
             if (synchronized(sessionLock) { sessionEpoch != startEpoch }) {
-                throw CloudTuneException("登录会话已变更，请重试")
+                throw sessionChanged()
             }
             val body = resp.text
             val apiErr = Cloud189Protocol.extractApiErrorMessage(body)
@@ -680,7 +688,7 @@ class Cloud189Client(
                 (apiErr != null && Cloud189Protocol.isInvalidOpenTokenError(apiErr))
             if (isOpenTokenInvalid) {
                 if (!hasRefreshToken) {
-                    throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+                    throw sessionExpired()
                 }
             } else {
                 if (resp.statusCode !in 200..299) {
@@ -698,7 +706,7 @@ class Cloud189Client(
                 )
                 val committedEpoch = synchronized(sessionLock) {
                     if (sessionEpoch != startEpoch) {
-                        throw CloudTuneException("登录会话已变更，请重试")
+                        throw sessionChanged()
                     }
                     sessionEpoch += 1
                     authCycleId += 1L
@@ -720,8 +728,7 @@ class Cloud189Client(
         }
 
         // Tier 3: Refresh OAuth token via open.e.189.cn (429 Retry-After aware + persist-before-exchange)
-        val rt = credential.refreshToken?.trim()?.takeIf { it.isNotEmpty() }
-            ?: throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+        val rt = credential.refreshToken?.trim()?.takeIf { it.isNotEmpty() } ?: throw sessionExpired()
         val (accessToken, nextRefresh) = refreshAccessTokenViaGateway(
             refreshToken = rt,
             appId = appId,
@@ -738,7 +745,7 @@ class Cloud189Client(
         )
         synchronized(sessionLock) {
             if (sessionEpoch != startEpoch) {
-                throw CloudTuneException("登录会话已变更，请重试")
+                throw sessionChanged()
             }
             if (intermediateCred != null) {
                 persistedCredential = intermediateCred
@@ -749,7 +756,7 @@ class Cloud189Client(
             onCredentialRefreshed?.invoke(intermediateCred, startEpoch)
         }
         if (synchronized(sessionLock) { sessionEpoch != startEpoch }) {
-            throw CloudTuneException("登录会话已变更，请重试")
+            throw sessionChanged()
         }
 
         val parsed = exchangeAccessTokenUnlocked(
@@ -761,7 +768,7 @@ class Cloud189Client(
         )
         val committedEpoch = synchronized(sessionLock) {
             if (sessionEpoch != startEpoch) {
-                throw CloudTuneException("登录会话已变更，请重试")
+                throw sessionChanged()
             }
             sessionEpoch += 1
             authCycleId += 1L
@@ -788,7 +795,7 @@ class Cloud189Client(
             headers = mapOf("Referer" to Cloud189Constants.REFERER)
         )
         if (synchronized(sessionLock) { sessionEpoch != startEpoch }) {
-            throw CloudTuneException("登录会话已变更")
+            throw sessionChanged()
         }
         if (initResp.statusCode !in 200..299) {
             throw CloudTuneException("获取扫码登录页失败 (HTTP ${initResp.statusCode})", httpStatusCode = initResp.statusCode)
@@ -817,7 +824,7 @@ class Cloud189Client(
 
         synchronized(sessionLock) {
             if (sessionEpoch != startEpoch) {
-                throw CloudTuneException("登录会话已变更")
+                throw sessionChanged()
             }
             pendingQr = PendingQrLogin(params.lt, params.paramId, params.reqId, uuid, encryUuid)
         }
@@ -849,7 +856,7 @@ class Cloud189Client(
             )
         )
         if (synchronized(sessionLock) { sessionEpoch != startEpoch }) {
-            throw CloudTuneException("登录会话已变更")
+            throw sessionChanged()
         }
         if (resp.statusCode !in 200..299) {
             throw CloudTuneException("二维码轮询请求失败 (HTTP ${resp.statusCode})", httpStatusCode = resp.statusCode)
@@ -1051,9 +1058,7 @@ class Cloud189Client(
         val entry: InFlightLinkResolution
         val shouldLaunch: Boolean
         synchronized(sessionLock) {
-            if (authCycleId != key.authCycleId || activeSession == null) {
-                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
-            }
+            requireAuthCycleLocked(key.authCycleId)
             val current = inFlightLinkResolutions[key]
             if (current != null && current.deferred.isActive) {
                 current.waiterIds.add(waiterId)
@@ -1115,7 +1120,7 @@ class Cloud189Client(
                                 inFlightLinkResolutions.remove(key)
                             }
                             if (authCycleId != key.authCycleId || activeSession == null) {
-                                throw CloudTuneException("登录会话已变更，请重试", reasonCode = "SESSION_CHANGED")
+                                throw sessionChanged()
                             }
                             if (isOwner) {
                                 val now = nowEpochMillis()
@@ -1223,14 +1228,15 @@ class Cloud189Client(
                 val resolved = entry.deferred.await()
                 synchronized(sessionLock) {
                     if (authCycleId != key.authCycleId || activeSession == null) {
-                        throw CloudTuneException("登录会话已变更，请重试", reasonCode = "SESSION_CHANGED")
+                        throw sessionChanged()
                     }
                 }
                 resolved
             } catch (ce: CancellationException) {
                 detachSingleFlightWaiter(key, entry, waiterId)
                 callerContext.ensureActive()
-                throw CloudTuneException("登录会话已变更，请重试", isSessionExpired = true)
+                synchronized(sessionLock) { requireAuthCycleLocked(key.authCycleId) }
+                throw sessionChanged()
             }
         } finally {
             if (shouldLaunch && !jobStarted) {
@@ -1310,7 +1316,7 @@ class Cloud189Client(
             )
         )
         if (synchronized(sessionLock) { sessionEpoch != expectedEpoch }) {
-            throw CloudTuneException("登录会话已变更，请重试")
+            throw sessionChanged()
         }
         if (resp.statusCode !in 200..299) {
             Cloud189Protocol.extractApiErrorMessage(resp.text)?.let {
@@ -1322,18 +1328,20 @@ class Cloud189Client(
             body = resp.text,
             statusCode = resp.statusCode
         )
+        val staleRenewal: InFlightRenewal?
         val committedEpoch = synchronized(sessionLock) {
             if (sessionEpoch != expectedEpoch) {
-                throw CloudTuneException("登录会话已变更，请重试")
+                throw sessionChanged()
             }
             sessionEpoch += 1
             authCycleId += 1L
-            inFlightRenewal?.deferred?.cancel()
+            staleRenewal = inFlightRenewal
             inFlightRenewal = null
             activeSession = parsed.activeSession
             persistedCredential = parsed.persistedCredential
             sessionEpoch
         }
+        staleRenewal?.deferred?.cancel()
         return parsed to committedEpoch
     }
 
@@ -1483,7 +1491,7 @@ class Cloud189Client(
                 )
             )
             if (!isStillValid()) {
-                throw CloudTuneException("登录会话已变更，请重试")
+                throw sessionChanged()
             }
             if (resp.statusCode == 429) {
                 val retryHeader = Cloud189Protocol.headerValue(resp.headers, "Retry-After")
@@ -1492,7 +1500,7 @@ class Cloud189Client(
                     val waitMs = (retryAfter * 1000.0).roundToLong().coerceAtLeast(1L)
                     sleepMillis(waitMs)
                     if (!isStillValid()) {
-                        throw CloudTuneException("登录会话已变更，请重试")
+                        throw sessionChanged()
                     }
                     continue
                 }
@@ -1603,72 +1611,29 @@ class Cloud189Client(
         authCycle: Long,
         failedSession: ActiveCloudSession
     ) {
-        var existingDeferred: CompletableDeferred<Unit>? = null
-        var ownedDeferred: CompletableDeferred<Unit>? = null
-        synchronized(sessionLock) {
-            if (authCycleId != authCycle || activeSession == null) {
-                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
-            }
-            if (sessionEpoch != failedEpoch) {
-                return
-            }
-            val current = inFlightRenewal
-            if (current != null && current.authCycle == authCycle && current.failedEpoch == failedEpoch) {
-                existingDeferred = current.deferred
-            } else {
-                val created = CompletableDeferred<Unit>()
-                inFlightRenewal = InFlightRenewal(authCycle, failedEpoch, created)
-                ownedDeferred = created
-            }
+        val renewal = synchronized(sessionLock) {
+            requireAuthCycleLocked(authCycle)
+            if (sessionEpoch != failedEpoch) return
+            inFlightRenewal?.takeIf { it.failedEpoch == failedEpoch && !it.deferred.isCompleted }
+                // Runs in the client's own scope: a cancelled caller must neither fail the other waiters
+                // nor drop a rotated refreshToken whose response is still on the wire.
+                ?: InFlightRenewal(
+                    failedEpoch,
+                    singleFlightScope.async(start = CoroutineStart.LAZY) {
+                        performRuntimeSessionRenewal(authCycle, failedSession)
+                    }
+                ).also { inFlightRenewal = it }
         }
-
-        if (existingDeferred != null) {
-            existingDeferred.await()
-            synchronized(sessionLock) {
-                if (authCycleId != authCycle || activeSession == null) {
-                    throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
-                }
-            }
-            return
-        }
-
-        val deferred = ownedDeferred!!
-        try {
-            performRuntimeSessionRenewal(
-                failedEpoch = failedEpoch,
-                authCycle = authCycle,
-                failedSession = failedSession
-            )
-            synchronized(sessionLock) {
-                if (inFlightRenewal?.deferred === deferred) {
-                    inFlightRenewal = null
-                }
-            }
-            deferred.complete(Unit)
-        } catch (t: Throwable) {
-            synchronized(sessionLock) {
-                if (inFlightRenewal?.deferred === deferred) {
-                    inFlightRenewal = null
-                }
-            }
-            deferred.completeExceptionally(t)
-            throw t
-        }
+        awaitShared(renewal.deferred, authCycle)
     }
 
     private suspend fun performRuntimeSessionRenewal(
-        failedEpoch: Int,
         authCycle: Long,
         failedSession: ActiveCloudSession
     ) {
-        val fallbackCred = synchronized(sessionLock) {
-            if (authCycleId != authCycle || activeSession == null) {
-                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
-            }
-            if (sessionEpoch != failedEpoch) {
-                return
-            }
-            persistedCredential
+        val (fallbackCred, failedEpoch) = synchronized(sessionLock) {
+            requireAuthCycleLocked(authCycle)
+            persistedCredential to sessionEpoch
         }
         val appId = fallbackCred?.appId?.trim()?.takeIf { it.isNotEmpty() } ?: Cloud189Constants.APP_ID
         val candidateAccess = failedSession.accessToken.trim().takeIf { it.isNotEmpty() }
@@ -1678,14 +1643,12 @@ class Cloud189Client(
         val accountKey = fallbackCred?.accountKey
 
         if (candidateAccess == null && candidateRefresh == null) {
-            throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+            throw sessionExpired()
         }
 
         if (candidateAccess != null) {
             val resp = sendGetSessionByAccessTokenRaw(accessToken = candidateAccess, appId = appId)
-            if (synchronized(sessionLock) { authCycleId != authCycle || sessionEpoch != failedEpoch }) {
-                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
-            }
+            synchronized(sessionLock) { requireAuthCycleLocked(authCycle) }
             val body = resp.text
             val apiErr = Cloud189Protocol.extractApiErrorMessage(body)
             val isOpenTokenInvalid = Cloud189Protocol.isInvalidOpenTokenError(body) ||
@@ -1705,9 +1668,7 @@ class Cloud189Client(
                     appId = appId
                 )
                 val committedEpoch = synchronized(sessionLock) {
-                    if (sessionEpoch != failedEpoch || authCycleId != authCycle) {
-                        throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
-                    }
+                    requireAuthCycleLocked(authCycle)
                     sessionEpoch += 1
                     activeSession = refreshed.activeSession
                     persistedCredential = refreshed.persistedCredential
@@ -1719,16 +1680,15 @@ class Cloud189Client(
                 return
             }
             if (candidateRefresh == null) {
-                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+                throw sessionExpired()
             }
         }
 
-        val rt = candidateRefresh
-            ?: throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+        val rt = candidateRefresh ?: throw sessionExpired()
         val (newAccess, nextRefresh) = refreshAccessTokenViaGateway(
             refreshToken = rt,
             appId = appId,
-            isStillValid = { synchronized(sessionLock) { authCycleId == authCycle && sessionEpoch == failedEpoch } }
+            isStillValid = { synchronized(sessionLock) { authCycleId == authCycle } }
         )
         val intermediateCred = PersistedRefreshCredential.createOrNull(
             refreshToken = nextRefresh,
@@ -1740,9 +1700,7 @@ class Cloud189Client(
             appId = appId
         )
         synchronized(sessionLock) {
-            if (authCycleId != authCycle || sessionEpoch != failedEpoch) {
-                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
-            }
+            requireAuthCycleLocked(authCycle)
             if (intermediateCred != null) {
                 persistedCredential = intermediateCred
             }
@@ -1759,9 +1717,7 @@ class Cloud189Client(
             appId = appId
         )
         val committedEpoch = synchronized(sessionLock) {
-            if (sessionEpoch != failedEpoch || authCycleId != authCycle) {
-                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
-            }
+            requireAuthCycleLocked(authCycle)
             sessionEpoch += 1
             activeSession = refreshed.activeSession
             persistedCredential = refreshed.persistedCredential
@@ -1816,9 +1772,7 @@ class Cloud189Client(
                 }
                 throw err
             }
-            if (synchronized(sessionLock) { authCycleId != requestAuthCycle }) {
-                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
-            }
+            synchronized(sessionLock) { requireAuthCycleLocked(requestAuthCycle) }
             val body = resp.text
             if (Cloud189Protocol.isInvalidSessionKeyResponse(resp.statusCode, body)) {
                 if (!didRenewSession) {
@@ -1830,7 +1784,7 @@ class Cloud189Client(
                     )
                     continue
                 }
-                throw CloudTuneException("天翼云盘会话已失效，请重新登录", isSessionExpired = true)
+                throw sessionExpired()
             }
             if (resp.statusCode in RecoveryRetryPolicy.RETRYABLE_TRANSIENT_STATUS_CODES) {
                 transientAttempt += 1

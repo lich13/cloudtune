@@ -6,9 +6,15 @@ import java.time.Instant
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -322,6 +328,67 @@ class AuthAndRecoveryTest {
         assertEquals(5, urls.size)
         assertEquals(1, sfTransport.countContaining("refreshToken.do"))
         assertEquals("sk_renewed", refreshedCreds.last().sessionKey)
+    }
+
+    @Test
+    fun verifyRenewalSurvivesCancelledOwnerAndReloginIsNotReportedAsExpired() = runBlocking {
+        fun staleSessionTransport(onRenew: suspend () -> Unit) = ScriptedHttpTransport { url, _, headers, _, _ ->
+            val body = when {
+                url.contains("redirectURL=") ->
+                    """{"res_code":0,"loginName":"own@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk_stale","sessionSecret":"ss"}"""
+                url.contains("accessToken=at") -> {
+                    onRenew()
+                    """{"res_code":0,"loginName":"own@example.invalid","sessionKey":"sk_renewed","sessionSecret":"ss"}"""
+                }
+                headers["SessionKey"] == "sk_stale" -> "InvalidSessionKey"
+                else -> """{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/ok.flac"}"""
+            }
+            CloudHttpResponse(200, emptyMap(), body.toByteArray())
+        }
+
+        // 1) The caller that started the renewal is cancelled (track switch): the other waiter still succeeds, one renewal only.
+        val renewalEntered = CompletableDeferred<Unit>()
+        val releaseRenewal = CompletableDeferred<Unit>()
+        val transport = staleSessionTransport {
+            renewalEntered.complete(Unit)
+            releaseRenewal.await()
+        }
+        val client = Cloud189Client(transport)
+        client.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=own")
+        val owner = launch(Dispatchers.Default) { client.listRemoteFolder(null) }
+        renewalEntered.await()
+        val waiter = async(Dispatchers.Default) { client.resolveDownloadUrl("track-waiter") }
+        while (transport.countContaining("getFileDownloadUrl.action") == 0) delay(5L)
+        owner.cancelAndJoin()
+        releaseRenewal.complete(Unit)
+        assertEquals("https://media.example.invalid/ok.flac", withTimeout(5_000L) { waiter.await() })
+        assertEquals(1, transport.countContaining("accessToken=at"))
+
+        // 2) Signing in again mid-renewal aborts the stale request; its caller gets a retryable error, not a re-login prompt.
+        val staleEntered = CompletableDeferred<Unit>()
+        val staleAborted = CompletableDeferred<Unit>()
+        val reloginClient = Cloud189Client(
+            staleSessionTransport {
+                staleEntered.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    staleAborted.complete(Unit)
+                }
+            }
+        )
+        reloginClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=first")
+        val staleCall = async(Dispatchers.Default) {
+            runCatching { reloginClient.listRemoteFolder(null) }.exceptionOrNull()
+        }
+        staleEntered.await()
+        reloginClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=second")
+        val staleErr = withTimeout(5_000L) {
+            staleAborted.await()
+            staleCall.await()
+        }
+        assertTrue("Expected SESSION_CHANGED, got $staleErr", (staleErr as? CloudTuneException)?.reasonCode == "SESSION_CHANGED")
+        assertFalse((staleErr as CloudTuneException).isSessionExpired)
     }
 
     @Test

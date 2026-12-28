@@ -396,6 +396,15 @@ package struct DisjointByteIntervals: Codable, Equatable, Sendable {
         cachedTotalCoveredBytes = cachedTotalCoveredBytes &- removedBytes &+ merged.length
     }
 
+    package mutating func remove(start: UInt64, endExclusive: UInt64) {
+        var kept = DisjointByteIntervals()
+        for span in intervals {
+            kept.insert(start: span.start, endExclusive: min(span.endExclusive, start))
+            kept.insert(start: max(span.start, endExclusive), endExclusive: span.endExclusive)
+        }
+        self = kept
+    }
+
     package mutating func clamp(to totalSize: UInt64) {
         guard totalSize > 0 else {
             intervals.removeAll()
@@ -672,20 +681,6 @@ package enum RangeHeaderValidator {
         }
         return cr
     }
-
-    package static func splitByteRanges(totalSize: UInt64, partCount: Int) -> [(start: UInt64, end: UInt64)] {
-        guard totalSize > 0 else { return [] }
-        let parts = max(1, partCount)
-        let partSize = (totalSize + UInt64(parts) - 1) / UInt64(parts)
-        var result: [(UInt64, UInt64)] = []
-        var start: UInt64 = 0
-        while start < totalSize {
-            let end = min(start + partSize - 1, totalSize - 1)
-            result.append((start, end))
-            start = end + 1
-        }
-        return result
-    }
 }
 
 package enum PlaybackRecoveryState: String, Equatable, Sendable {
@@ -705,18 +700,21 @@ package enum RecoveryRetryPolicy {
     package static let urlRefreshTriggerStatusCodes: Set<Int> = [401, 403, 404, 410, 502, 503, 504]
     package static let retryableTransientStatusCodes: Set<Int> = [408, 429, 500, 502, 503, 504]
 
+    package static func isConnectivityError(_ error: Error) -> Bool {
+        guard let code = (error as? URLError)?.code else { return false }
+        return [
+            .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost,
+            .cannotFindHost, .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff
+        ].contains(code)
+    }
+
     package static func shouldTriggerURLRefresh(statusCode: Int) -> Bool {
         urlRefreshTriggerStatusCodes.contains(statusCode)
     }
 
     package static func parseRetryAfterSeconds(from headers: [String: String], maxCapSeconds: Double = 10.0) -> Double? {
-        guard let raw = Cloud189Protocol.headerValue(in: headers, name: "retry-after") else {
-            return nil
-        }
-        if let secs = Double(raw), secs.isFinite, secs >= 0 {
-            return min(secs, maxCapSeconds)
-        }
-        return nil
+        Cloud189Protocol.parseRetryAfterSeconds(Cloud189Protocol.headerValue(in: headers, name: "retry-after"))
+            .map { min($0, maxCapSeconds) }
     }
 
     package static func backoffDelayMilliseconds(

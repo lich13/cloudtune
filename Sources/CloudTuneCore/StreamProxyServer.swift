@@ -122,13 +122,16 @@ package struct OpenedUpstreamStream: Sendable {
     }
 }
 
-package struct UpstreamConnectionMetricsSnapshot: Equatable, Sendable {
-    package let reusedConnectionCount: Int
-    package let freshConnectionCount: Int
-}
-
 package protocol UpstreamStreamFetcher: Sendable {
     func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream
+    /// `isUrgent` marks a request a reader is stalled on, so it is not queued behind bulk downloads to the same host.
+    func openUpstream(url: URL, rangeHeader: String?, isUrgent: Bool) async throws -> OpenedUpstreamStream
+}
+
+extension UpstreamStreamFetcher {
+    package func openUpstream(url: URL, rangeHeader: String?, isUrgent: Bool) async throws -> OpenedUpstreamStream {
+        try await openUpstream(url: url, rangeHeader: rangeHeader)
+    }
 }
 
 private final class UpstreamTaskContext: @unchecked Sendable {
@@ -376,38 +379,38 @@ private final class UpstreamTaskContext: @unchecked Sendable {
 private final class UpstreamStreamLifetimeBox: @unchecked Sendable {
     private let taskID: Int
     private let context: UpstreamTaskContext
-    private let shard: UpstreamSessionShard
+    private let pool: UpstreamSessionPool
 
-    init(taskID: Int, context: UpstreamTaskContext, shard: UpstreamSessionShard) {
+    init(taskID: Int, context: UpstreamTaskContext, pool: UpstreamSessionPool) {
         self.taskID = taskID
         self.context = context
-        self.shard = shard
+        self.pool = pool
     }
 
     deinit {
-        shard.cancelTask(id: taskID, fallbackContext: context)
+        pool.cancelTask(id: taskID, fallbackContext: context)
     }
 
     func nextChunk() async throws -> Data? {
         let id = taskID
         let ctx = context
-        let owner = shard
+        let owner = pool
         return try await context.nextChunk {
             owner.cancelTask(id: id, fallbackContext: ctx)
         }
     }
 }
 
-private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let shardIndex: Int
-    private weak var pool: UpstreamSessionPool?
+package final class UpstreamSessionPool: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    package static let shared = UpstreamSessionPool()
+
     private let lock = NSLock()
     private var contextsByTaskID: [Int: UpstreamTaskContext] = [:]
     private var _session: URLSession?
+    private var activeNetworkEpoch: UInt64 = 1
 
-    init(shardIndex: Int, pool: UpstreamSessionPool) {
-        self.shardIndex = shardIndex
-        self.pool = pool
+    package func currentNetworkEpoch() -> UInt64 {
+        lock.withLock { activeNetworkEpoch }
     }
 
     private func ensureSessionLocked() -> URLSession {
@@ -419,10 +422,11 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
-        config.httpMaximumConnectionsPerHost = 8
+        // Concurrency is GlobalTransferSemaphore's job; a lower cap here would leave permit holders queueing inside URLSession.
+        config.httpMaximumConnectionsPerHost = GlobalTransferSemaphore.defaultUrgentPermits + GlobalTransferSemaphore.defaultSharedPermits
         config.timeoutIntervalForRequest = 30
         let delegateQueue = OperationQueue()
-        delegateQueue.name = "com.gosu.cloudtune.upstream.shard.\(shardIndex)"
+        delegateQueue.name = "com.gosu.cloudtune.upstream"
         delegateQueue.qualityOfService = .userInitiated
         delegateQueue.maxConcurrentOperationCount = 1
         let created = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
@@ -430,9 +434,10 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         return created
     }
 
-    func openUpstream(
+    fileprivate func openUpstream(
         url: URL,
         rangeHeader: String?,
+        isUrgent: Bool,
         highWaterMarkBytes: Int,
         lowWaterMarkBytes: Int
     ) async throws -> OpenedUpstreamStream {
@@ -448,30 +453,21 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
         }
 
-        let (taskID, context, alreadyStale) = lock.withLock { () -> (Int, UpstreamTaskContext, Bool) in
-            let activeSession = ensureSessionLocked()
-            let dataTask = activeSession.dataTask(with: req)
+        let (taskID, context) = lock.withLock { () -> (Int, UpstreamTaskContext) in
+            let dataTask = ensureSessionLocked().dataTask(with: req)
+            if isUrgent {
+                dataTask.priority = URLSessionTask.highPriority
+            }
             let id = dataTask.taskIdentifier
-            let capturedEpoch = pool?.currentNetworkEpoch() ?? 1
             let ctx = UpstreamTaskContext(
                 task: dataTask,
                 originalURL: normalizedInitial,
-                networkEpoch: capturedEpoch,
+                networkEpoch: activeNetworkEpoch,
                 highWaterMarkBytes: highWaterMarkBytes,
                 lowWaterMarkBytes: lowWaterMarkBytes
             )
             contextsByTaskID[id] = ctx
-            // Double-check against a concurrent onNetworkEpochAdvanced() so stale tasks never slip through.
-            let latestEpoch = pool?.currentNetworkEpoch() ?? capturedEpoch
-            if capturedEpoch < latestEpoch {
-                contextsByTaskID.removeValue(forKey: id)
-                return (id, ctx, true)
-            }
-            return (id, ctx, false)
-        }
-        if alreadyStale {
-            context.cancel(with: URLError(.networkConnectionLost))
-            throw URLError(.networkConnectionLost)
+            return (id, ctx)
         }
 
         let (statusCode, headers, finalURL): (Int, [String: String], URL)
@@ -488,7 +484,7 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
             throw error
         }
 
-        let lifetimeBox = UpstreamStreamLifetimeBox(taskID: taskID, context: context, shard: self)
+        let lifetimeBox = UpstreamStreamLifetimeBox(taskID: taskID, context: context, pool: self)
         let stream = AsyncThrowingStream<Data, Error>(unfolding: {
             try await lifetimeBox.nextChunk()
         })
@@ -501,19 +497,20 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         )
     }
 
-    func cancelTask(id: Int, fallbackContext: UpstreamTaskContext? = nil) {
+    fileprivate func cancelTask(id: Int, fallbackContext: UpstreamTaskContext) {
         let removed = lock.withLock {
             contextsByTaskID.removeValue(forKey: id)
         }
-        (removed ?? fallbackContext)?.cancel()
+        (removed ?? fallbackContext).cancel()
     }
 
     @discardableResult
-    func cancelTasksOlderThan(epoch: UInt64) -> Int {
+    package func onNetworkEpochAdvanced(_ newEpoch: UInt64) -> Int {
         let (staleContexts, activeSession) = lock.withLock { () -> ([UpstreamTaskContext], URLSession?) in
+            activeNetworkEpoch = max(activeNetworkEpoch, newEpoch)
             var stale: [UpstreamTaskContext] = []
             var staleIDs: [Int] = []
-            for (id, ctx) in contextsByTaskID where ctx.networkEpoch < epoch {
+            for (id, ctx) in contextsByTaskID where ctx.networkEpoch < activeNetworkEpoch {
                 stale.append(ctx)
                 staleIDs.append(id)
             }
@@ -530,7 +527,7 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         return staleContexts.count
     }
 
-    func invalidateAndCancel() {
+    package func invalidateAndCancel() {
         let (activeContexts, activeSession) = lock.withLock { () -> ([UpstreamTaskContext], URLSession?) in
             let all = Array(contextsByTaskID.values)
             contextsByTaskID.removeAll()
@@ -544,7 +541,7 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         activeSession?.invalidateAndCancel()
     }
 
-    func urlSession(
+    package func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse,
@@ -575,7 +572,7 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         completionHandler(redirected)
     }
 
-    func urlSession(
+    package func urlSession(
         _ session: URLSession,
         dataTask: URLSessionDataTask,
         didReceive response: URLResponse,
@@ -589,111 +586,14 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         ctx.handleResponse(response, completionHandler: completionHandler)
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    package func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         let ctx = lock.withLock { contextsByTaskID[dataTask.taskIdentifier] }
         ctx?.handleData(data)
     }
 
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        didFinishCollecting metrics: URLSessionTaskMetrics
-    ) {
-        pool?.recordMetrics(metrics)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    package func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let ctx = lock.withLock { contextsByTaskID.removeValue(forKey: task.taskIdentifier) }
         ctx?.handleCompletion(error: error)
-    }
-}
-
-package final class UpstreamSessionPool: @unchecked Sendable {
-    package static let shared = UpstreamSessionPool(shardCount: 4)
-
-    private let lock = NSLock()
-    private var nextShardCursor: UInt64 = 0
-    private var activeNetworkEpoch: UInt64 = 1
-    private var reusedConnections: Int = 0
-    private var freshConnections: Int = 0
-    private var shards: [UpstreamSessionShard] = []
-
-    package init(shardCount: Int) {
-        let count = max(1, shardCount)
-        self.shards = (0..<count).map { idx in
-            UpstreamSessionShard(shardIndex: idx, pool: self)
-        }
-    }
-
-    package func currentNetworkEpoch() -> UInt64 {
-        lock.withLock { activeNetworkEpoch }
-    }
-
-    @discardableResult
-    package func onNetworkEpochAdvanced(_ newEpoch: UInt64) -> Int {
-        let effectiveEpoch: UInt64 = lock.withLock {
-            if newEpoch > activeNetworkEpoch {
-                activeNetworkEpoch = newEpoch
-            }
-            return activeNetworkEpoch
-        }
-        var cancelled = 0
-        for shard in shards {
-            cancelled += shard.cancelTasksOlderThan(epoch: effectiveEpoch)
-        }
-        return cancelled
-    }
-
-    package func invalidateAndCancel() {
-        for shard in shards {
-            shard.invalidateAndCancel()
-        }
-    }
-
-    fileprivate func selectShard(for url: URL? = nil) -> UpstreamSessionShard {
-        if let host = url?.host?.lowercased(), !host.isEmpty {
-            let port = url?.port ?? (url?.scheme?.lowercased() == "http" ? 80 : 443)
-            // Deterministic FNV-1a host-affinity hash so requests to the same CDN edge share HTTP/2 & TLS sessions
-            var h: UInt64 = 14_695_981_039_346_656_037
-            for b in host.utf8 {
-                h ^= UInt64(b)
-                h &*= 1_099_511_628_211
-            }
-            h ^= UInt64(port)
-            h &*= 1_099_511_628_211
-            return shards[Int(h % UInt64(shards.count))]
-        }
-        return lock.withLock {
-            let idx = Int(nextShardCursor % UInt64(shards.count))
-            nextShardCursor &+= 1
-            return shards[idx]
-        }
-    }
-
-    func recordMetrics(_ metrics: URLSessionTaskMetrics) {
-        var reusedDelta = 0
-        var freshDelta = 0
-        for tx in metrics.transactionMetrics where tx.resourceFetchType == .networkLoad {
-            if tx.isReusedConnection {
-                reusedDelta += 1
-            } else {
-                freshDelta += 1
-            }
-        }
-        guard reusedDelta > 0 || freshDelta > 0 else { return }
-        lock.withLock {
-            reusedConnections += reusedDelta
-            freshConnections += freshDelta
-        }
-    }
-
-    func metricsSnapshot() -> UpstreamConnectionMetricsSnapshot {
-        lock.withLock {
-            UpstreamConnectionMetricsSnapshot(
-                reusedConnectionCount: reusedConnections,
-                freshConnectionCount: freshConnections
-            )
-        }
     }
 }
 
@@ -712,19 +612,20 @@ package struct URLSessionUpstreamStreamFetcher: UpstreamStreamFetcher {
         self.pool = pool
     }
 
-    package static func connectionMetricsSnapshot() -> UpstreamConnectionMetricsSnapshot {
-        UpstreamSessionPool.shared.metricsSnapshot()
-    }
-
     @discardableResult
     package static func onNetworkEpochAdvanced(_ newEpoch: UInt64) -> Int {
         UpstreamSessionPool.shared.onNetworkEpochAdvanced(newEpoch)
     }
 
     package func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
-        try await pool.selectShard(for: url).openUpstream(
+        try await openUpstream(url: url, rangeHeader: rangeHeader, isUrgent: false)
+    }
+
+    package func openUpstream(url: URL, rangeHeader: String?, isUrgent: Bool) async throws -> OpenedUpstreamStream {
+        try await pool.openUpstream(
             url: url,
             rangeHeader: rangeHeader,
+            isUrgent: isUrgent,
             highWaterMarkBytes: highWaterMarkBytes,
             lowWaterMarkBytes: lowWaterMarkBytes
         )
@@ -824,12 +725,6 @@ private final class ConnectionRegistry: @unchecked Sendable {
         }
     }
 
-    func activeTokens() -> Set<String> {
-        lock.withLock {
-            Set(entries.values.map(\.token))
-        }
-    }
-
     func drainAll() -> [ActiveStreamConnection] {
         lock.withLock {
             let all = Array(entries.values)
@@ -841,7 +736,6 @@ private final class ConnectionRegistry: @unchecked Sendable {
 
 /// Localhost (`127.0.0.1:0`) HTTP/1.1 Range streaming proxy with strict write-through & `206` resume validation.
 package actor StreamProxyServer {
-    private static let maxRegisteredSources = 128
     private static let localCacheSliceBytes = 64 * 1024
 
     package nonisolated var port: UInt16 {
@@ -861,16 +755,10 @@ package actor StreamProxyServer {
     private nonisolated let onWriteThroughCompleted: (@Sendable (String, String, URL) async -> Void)?
     private nonisolated let onEarlyMetadata: (@Sendable (String, String, ParsedAudioMetadata) async -> Void)?
     private nonisolated let connectionRegistry = ConnectionRegistry()
-    private final class InFlightSessionCreation: @unchecked Sendable {
-        var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-    }
-
     private var sourcesByToken: [String: StreamSourceRegistration] = [:]
-    private var tokenInsertionOrder: [String] = []
     private var cacheStoresByAccount: [String: CacheStore] = [:]
     private var sessionsByKey: [String: MediaCacheSession] = [:]
-    private var inFlightSessionCreations: [String: InFlightSessionCreation] = [:]
-    private var activeDirectStreamCounts: [String: Int] = [:]
+    private nonisolated let sessionCreations = SingleFlightCoalescer<String, MediaCacheSession>()
 
     package init(
         semaphore: GlobalTransferSemaphore,
@@ -1045,41 +933,10 @@ package actor StreamProxyServer {
         "\(accountHash):\(trackId)"
     }
 
-    private func awaitInFlightSessionCreation(forKey key: String) async {
-        guard let pending = inFlightSessionCreations[key] else { return }
-        let waiterID = UUID()
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                if Task.isCancelled || inFlightSessionCreations[key] !== pending {
-                    cont.resume()
-                    return
-                }
-                pending.waiters[waiterID] = cont
-            }
-        } onCancel: {
-            Task {
-                await self.cancelInFlightSessionCreationWaiter(key: key, waiterID: waiterID)
-            }
-        }
-    }
-
-    private func cancelInFlightSessionCreationWaiter(key: String, waiterID: UUID) {
-        guard let pending = inFlightSessionCreations[key],
-              let removed = pending.waiters.removeValue(forKey: waiterID) else {
-            return
-        }
-        removed.resume()
-    }
-
-    private func finishInFlightSessionCreation(key: String, gate: InFlightSessionCreation) {
-        if inFlightSessionCreations[key] === gate {
-            inFlightSessionCreations.removeValue(forKey: key)
-        }
-        let waiters = Array(gate.waiters.values)
-        gate.waiters.removeAll()
-        for cont in waiters {
-            cont.resume()
-        }
+    private static func isReusable(_ session: MediaCacheSession, for registration: StreamSourceRegistration) -> Bool {
+        !session.isSessionRevoked
+            && session.hasValidBackingOnDisk
+            && session.isCompatible(withExpectedSize: registration.expectedSize)
     }
 
     package func obtainOrCreateSession(
@@ -1087,58 +944,68 @@ package actor StreamProxyServer {
         cacheStore: CacheStore
     ) async throws -> MediaCacheSession {
         cacheStoresByAccount[registration.accountHash] = cacheStore
+        return try await obtainSession(for: registration, cacheStore: cacheStore) { server in
+            server.cacheStoresByAccount[registration.accountHash] != nil
+        }
+    }
+
+    /// `isStillWanted` is asked again after every suspension: the account may have logged out or the client may be gone by then.
+    private func obtainSession(
+        for registration: StreamSourceRegistration,
+        cacheStore: CacheStore,
+        isStillWanted: @escaping @Sendable (isolated StreamProxyServer) -> Bool
+    ) async throws -> MediaCacheSession {
         let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
         while true {
             try Task.checkCancellation()
-            guard cacheStoresByAccount[registration.accountHash] != nil else {
-                throw CancellationError()
-            }
+            guard isStillWanted(self) else { throw CancellationError() }
             if let existing = sessionsByKey[key] {
-                if !existing.isSessionRevoked && existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
+                if Self.isReusable(existing, for: registration) {
                     existing.updateRegistration(registration)
                     return existing
                 }
                 sessionsByKey.removeValue(forKey: key)
                 existing.revokeAndCancelAll()
             }
-            if inFlightSessionCreations[key] != nil {
-                await awaitInFlightSessionCreation(forKey: key)
-                continue
-            }
-            let gate = InFlightSessionCreation()
-            inFlightSessionCreations[key] = gate
-            defer { finishInFlightSessionCreation(key: key, gate: gate) }
-            let created = try await MediaCacheSession(
-                registration: registration,
-                cacheStore: cacheStore,
-                semaphore: semaphore,
-                fetcher: fetcher,
-                urlRefresher: urlRefresher,
-                onEdgeURLResolved: onEdgeURLResolved,
-                onStatusUpdate: onAccountStreamStatusUpdate,
-                onWriteThroughCompleted: onWriteThroughCompleted,
-                onEarlyMetadata: onEarlyMetadata
-            )
-            guard !Task.isCancelled, cacheStoresByAccount[registration.accountHash] != nil else {
-                created.revokeAndCancelAll()
-                throw CancellationError()
-            }
-            if let raced = sessionsByKey[key] {
-                if !raced.isSessionRevoked && raced.hasValidBackingOnDisk && raced.isCompatible(withExpectedSize: registration.expectedSize) {
-                    created.revokeAndCancelAll()
-                    raced.updateRegistration(registration)
-                    return raced
+            do {
+                let created = try await sessionCreations.run(key: key) {
+                    try await self.createSession(
+                        forKey: key, registration: registration, cacheStore: cacheStore, isStillWanted: isStillWanted
+                    )
                 }
-                raced.revokeAndCancelAll()
+                if Self.isReusable(created, for: registration) {
+                    created.updateRegistration(registration)
+                    return created
+                }
+            } catch is CancellationError {
+                // Whoever started this creation gave up; the checks above decide whether this caller does as well.
             }
-            sessionsByKey[key] = created
-            return created
         }
     }
 
-    private enum ClientSessionAcquisition {
-        case active(MediaCacheSession)
-        case revoked
+    private func createSession(
+        forKey key: String,
+        registration: StreamSourceRegistration,
+        cacheStore: CacheStore,
+        isStillWanted: @Sendable (isolated StreamProxyServer) -> Bool
+    ) async throws -> MediaCacheSession {
+        let created = try await MediaCacheSession(
+            registration: registration,
+            cacheStore: cacheStore,
+            semaphore: semaphore,
+            fetcher: fetcher,
+            urlRefresher: urlRefresher,
+            onEdgeURLResolved: onEdgeURLResolved,
+            onStatusUpdate: onAccountStreamStatusUpdate,
+            onWriteThroughCompleted: onWriteThroughCompleted,
+            onEarlyMetadata: onEarlyMetadata
+        )
+        guard !Task.isCancelled, isStillWanted(self) else {
+            created.revokeAndCancelAll()
+            throw CancellationError()
+        }
+        sessionsByKey[key] = created
+        return created
     }
 
     private func isClientRegistrationActive(
@@ -1152,59 +1019,6 @@ package actor StreamProxyServer {
             return false
         }
         return true
-    }
-
-    private func obtainOrCreateSessionForClient(
-        conn: ActiveStreamConnection,
-        registration: StreamSourceRegistration,
-        cacheStore: CacheStore
-    ) async throws -> ClientSessionAcquisition {
-        let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
-        while true {
-            guard isClientRegistrationActive(conn: conn, registration: registration) else {
-                return .revoked
-            }
-            if let existing = sessionsByKey[key] {
-                if !existing.isSessionRevoked && existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
-                    existing.updateRegistration(registration)
-                    return .active(existing)
-                }
-                sessionsByKey.removeValue(forKey: key)
-                existing.revokeAndCancelAll()
-            }
-            if inFlightSessionCreations[key] != nil {
-                await awaitInFlightSessionCreation(forKey: key)
-                continue
-            }
-            let gate = InFlightSessionCreation()
-            inFlightSessionCreations[key] = gate
-            defer { finishInFlightSessionCreation(key: key, gate: gate) }
-            let created = try await MediaCacheSession(
-                registration: registration,
-                cacheStore: cacheStore,
-                semaphore: semaphore,
-                fetcher: fetcher,
-                urlRefresher: urlRefresher,
-                onEdgeURLResolved: onEdgeURLResolved,
-                onStatusUpdate: onAccountStreamStatusUpdate,
-                onWriteThroughCompleted: onWriteThroughCompleted,
-                onEarlyMetadata: onEarlyMetadata
-            )
-            guard isClientRegistrationActive(conn: conn, registration: registration) else {
-                created.revokeAndCancelAll()
-                return .revoked
-            }
-            if let raced = sessionsByKey[key] {
-                if !raced.isSessionRevoked && raced.hasValidBackingOnDisk && raced.isCompatible(withExpectedSize: registration.expectedSize) {
-                    created.revokeAndCancelAll()
-                    raced.updateRegistration(registration)
-                    return .active(raced)
-                }
-                raced.revokeAndCancelAll()
-            }
-            sessionsByKey[key] = created
-            return .active(created)
-        }
     }
 
     package func promoteSessionIfPresent(accountHash: String, trackId: String) {
@@ -1244,6 +1058,14 @@ package actor StreamProxyServer {
         if let expectedSession, sess !== expectedSession {
             return false
         }
+        if let promotion = sess.pendingPromotion {
+            // A finished download is allowed to land in the cache first; closing the session now would throw it away.
+            Task {
+                await promotion.value
+                self.releaseSharedSessionIfUnreferenced(accountHash: accountHash, trackId: trackId, session: sess)
+            }
+            return false
+        }
         if sess.hasActiveActivity {
             return false
         }
@@ -1256,13 +1078,11 @@ package actor StreamProxyServer {
         let activePort = ensureListeningSocketHealthy()
         let previousReg = sourcesByToken[registration.token]
         if previousReg != nil {
-            tokenInsertionOrder.removeAll { $0 == registration.token }
             for conn in connectionRegistry.removeAll(matchingToken: registration.token) {
                 conn.revokeAndShutdownSocket()
             }
         }
         sourcesByToken[registration.token] = registration
-        tokenInsertionOrder.append(registration.token)
         cacheStoresByAccount[registration.accountHash] = cacheStore
         if let previousReg,
            previousReg.accountHash != registration.accountHash || previousReg.trackId != registration.trackId {
@@ -1270,58 +1090,44 @@ package actor StreamProxyServer {
         }
         let key = Self.sessionKey(accountHash: registration.accountHash, trackId: registration.trackId)
         if let existing = sessionsByKey[key] {
-            if !existing.isSessionRevoked && existing.hasValidBackingOnDisk && existing.isCompatible(withExpectedSize: registration.expectedSize) {
+            if Self.isReusable(existing, for: registration) {
                 existing.updateRegistration(registration)
             } else {
                 sessionsByKey.removeValue(forKey: key)
                 existing.revokeAndCancelAll()
             }
         }
-        evictInactiveSourcesIfNeeded(preservingToken: registration.token)
 
         let encodedName = Cloud189Protocol.sanitizeFileName(registration.fileName)
             .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "track.bin"
         return URL(string: "http://127.0.0.1:\(activePort)/stream/\(registration.token)/\(encodedName)")!
     }
 
-    private func evictInactiveSourcesIfNeeded(preservingToken: String?) {
-        guard sourcesByToken.count > Self.maxRegisteredSources else { return }
-        let activeTokens = connectionRegistry.activeTokens()
-        var idx = 0
-        while sourcesByToken.count > Self.maxRegisteredSources && idx < tokenInsertionOrder.count {
-            let candidate = tokenInsertionOrder[idx]
-            if candidate == preservingToken || activeTokens.contains(candidate) {
-                idx += 1
-                continue
-            }
-            if let reg = sourcesByToken[candidate],
-               let sess = sessionsByKey[Self.sessionKey(accountHash: reg.accountHash, trackId: reg.trackId)],
-               sess.hasActiveActivity {
-                idx += 1
-                continue
-            }
-            tokenInsertionOrder.remove(at: idx)
-            if let removed = sourcesByToken.removeValue(forKey: candidate) {
-                revokeOrphanedSessionIfNoOtherTokens(accountHash: removed.accountHash, trackId: removed.trackId)
-            }
-        }
-    }
-
-    private func revokeOrphanedSessionIfNoOtherTokens(accountHash: String, trackId: String) {
+    private func revokeOrphanedSessionIfNoOtherTokens(
+        accountHash: String,
+        trackId: String,
+        session expectedSession: MediaCacheSession? = nil
+    ) {
         let stillReferenced = sourcesByToken.values.contains {
             $0.accountHash == accountHash && $0.trackId == trackId
         }
         guard !stillReferenced else { return }
         let key = Self.sessionKey(accountHash: accountHash, trackId: trackId)
-        if let sess = sessionsByKey[key], !sess.isPrefetchingActive {
-            sessionsByKey.removeValue(forKey: key)
-            sess.revokeAndCancelAll()
+        guard let sess = sessionsByKey[key], !sess.isPrefetchingActive,
+              expectedSession == nil || expectedSession === sess else { return }
+        if let promotion = sess.pendingPromotion {
+            Task {
+                await promotion.value
+                self.revokeOrphanedSessionIfNoOtherTokens(accountHash: accountHash, trackId: trackId, session: sess)
+            }
+            return
         }
+        sessionsByKey.removeValue(forKey: key)
+        sess.revokeAndCancelAll()
     }
 
     package func revokeSource(token: String) {
         let removedReg = sourcesByToken.removeValue(forKey: token)
-        tokenInsertionOrder.removeAll { $0 == token }
         for conn in connectionRegistry.removeAll(matchingToken: token) {
             conn.revokeAndShutdownSocket()
         }
@@ -1332,7 +1138,6 @@ package actor StreamProxyServer {
 
     package func revokeAllSources(forAccountHash accountHash: String) {
         sourcesByToken = sourcesByToken.filter { $0.value.accountHash != accountHash }
-        tokenInsertionOrder.removeAll { sourcesByToken[$0] == nil }
         cacheStoresByAccount.removeValue(forKey: accountHash)
         let prefix = "\(accountHash):"
         for (key, sess) in sessionsByKey where key.hasPrefix(prefix) {
@@ -1345,27 +1150,17 @@ package actor StreamProxyServer {
     }
 
     package func shutdown() {
-        sourcesByToken.removeAll()
-        tokenInsertionOrder.removeAll()
-        cacheStoresByAccount.removeAll()
-        let sessions = Array(sessionsByKey.values)
-        sessionsByKey.removeAll()
-        for sess in sessions {
-            sess.revokeAndCancelAll()
-        }
-        for conn in connectionRegistry.drainAll() {
-            conn.revokeAndShutdownSocket()
-        }
-        let src = listenerLock.withLock { () -> DispatchSourceRead? in
-            let s = currentAcceptSource
-            currentAcceptSource = nil
-            currentListenFD = -1
-            return s
-        }
-        src?.cancel()
+        closeListenerAndConnections()
+        clearSourcesAndSessions()
     }
 
+    /// Callable while the process exits: sockets close before this returns, the rest follows on the actor.
     package nonisolated func shutdownImmediate() {
+        closeListenerAndConnections()
+        Task { await self.clearSourcesAndSessions() }
+    }
+
+    private nonisolated func closeListenerAndConnections() {
         for conn in connectionRegistry.drainAll() {
             conn.revokeAndShutdownSocket()
         }
@@ -1376,12 +1171,10 @@ package actor StreamProxyServer {
             return s
         }
         src?.cancel()
-        Task { await self.clearSourcesOnTermination() }
     }
 
-    private func clearSourcesOnTermination() {
+    private func clearSourcesAndSessions() {
         sourcesByToken.removeAll()
-        tokenInsertionOrder.removeAll()
         cacheStoresByAccount.removeAll()
         let sessions = Array(sessionsByKey.values)
         sessionsByKey.removeAll()
@@ -1407,24 +1200,10 @@ package actor StreamProxyServer {
         connectionRegistry.remove(id: id)
     }
 
-    private func isSourceStillRegistered(token: String, registrationID: UUID, accountHash: String) -> Bool {
-        guard let reg = sourcesByToken[token], reg.registrationID == registrationID else { return false }
-        return reg.accountHash == accountHash && cacheStoresByAccount[accountHash] != nil
-    }
-
-    private func updateSourceURL(token: String, registrationID: UUID, newURL: URL) -> Bool {
-        if var reg = sourcesByToken[token], reg.registrationID == registrationID {
-            reg.remoteURL = newURL
-            sourcesByToken[token] = reg
-            return true
-        }
-        return false
-    }
-
     private nonisolated func awaitSocketReady(
         fd: Int32,
         isWrite: Bool,
-        timeoutSeconds: Int
+        timeoutSeconds: Int? = nil
     ) async -> Bool {
         guard fd >= 0, !Task.isCancelled else { return false }
         final class Gate: @unchecked Sendable {
@@ -1463,30 +1242,25 @@ package actor StreamProxyServer {
                     cont.resume(returning: false)
                     return
                 }
-                let timer = DispatchSource.makeTimerSource(queue: queue)
-                timer.schedule(deadline: .now() + .seconds(timeoutSeconds))
-                timer.setEventHandler {
-                    gate.finish(false)
-                }
-                let cancelBoth: () -> Void
+                let readiness: any DispatchSourceProtocol
                 if isWrite {
-                    let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
-                    ws.setEventHandler { gate.finish(true) }
-                    ws.resume()
-                    timer.resume()
-                    cancelBoth = {
-                        timer.cancel()
-                        ws.cancel()
-                    }
+                    readiness = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
                 } else {
-                    let rs = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-                    rs.setEventHandler { gate.finish(true) }
-                    rs.resume()
-                    timer.resume()
-                    cancelBoth = {
-                        timer.cancel()
-                        rs.cancel()
-                    }
+                    readiness = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+                }
+                readiness.setEventHandler { gate.finish(true) }
+                readiness.resume()
+                var timer: DispatchSourceTimer?
+                if let timeoutSeconds {
+                    let created = DispatchSource.makeTimerSource(queue: queue)
+                    created.schedule(deadline: .now() + .seconds(timeoutSeconds))
+                    created.setEventHandler { gate.finish(false) }
+                    created.resume()
+                    timer = created
+                }
+                let cancelBoth: () -> Void = { [timer] in
+                    timer?.cancel()
+                    readiness.cancel()
                 }
                 let needsImmediateCancel = gate.lock.withLock { () -> Bool in
                     if gate.resumed {
@@ -1523,39 +1297,15 @@ package actor StreamProxyServer {
                 continue
             }
             if sendResult.sent < 0 && (sendResult.err == EAGAIN || sendResult.err == EWOULDBLOCK) {
-                let ready = await awaitSocketReady(fd: fd, isWrite: true, timeoutSeconds: 30)
+                // No deadline: a paused player stops reading for as long as it likes. Closing the peer, revoking the
+                // source or cancelling the worker all end this wait.
+                let ready = await awaitSocketReady(fd: fd, isWrite: true)
                 if !ready { return false }
                 continue
             }
             return false
         }
         return true
-    }
-
-    private nonisolated func publishStreamStatus(
-        id: String,
-        accountHash: String,
-        status: TransferStatus?
-    ) async {
-        if let onAccountStreamStatusUpdate {
-            await onAccountStreamStatusUpdate(id, accountHash, status)
-        }
-    }
-
-    private func beginDirectStreamStatus(accountHash: String, trackId: String) {
-        let key = Self.sessionKey(accountHash: accountHash, trackId: trackId)
-        activeDirectStreamCounts[key, default: 0] += 1
-    }
-
-    private func endDirectStreamStatus(accountHash: String, trackId: String) async {
-        let key = Self.sessionKey(accountHash: accountHash, trackId: trackId)
-        let remaining = (activeDirectStreamCounts[key] ?? 1) - 1
-        if remaining <= 0 {
-            activeDirectStreamCounts.removeValue(forKey: key)
-            await publishStreamStatus(id: "stream:\(trackId)", accountHash: accountHash, status: nil)
-        } else {
-            activeDirectStreamCounts[key] = remaining
-        }
     }
 
     private nonisolated func runClientKeepAliveLoop(_ clientFD: Int32) async {
@@ -1568,13 +1318,13 @@ package actor StreamProxyServer {
 
             let parts = req.path.split(separator: "/")
             guard parts.count >= 2, parts[0] == "stream" else {
-                _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                _ = await writeSocketAsync(clientFD, Self.responseHead("404 Not Found"))
                 Darwin.close(clientFD)
                 return
             }
             let token = String(parts[1])
             guard let (foundSource, cacheStore, conn) = await acquireConnection(token: token, clientFD: clientFD) else {
-                _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                _ = await writeSocketAsync(clientFD, Self.responseHead("404 Not Found"))
                 Darwin.close(clientFD)
                 return
             }
@@ -1584,21 +1334,44 @@ package actor StreamProxyServer {
                 return await self.serveSingleClientRequest(
                     clientFD: clientFD,
                     conn: conn,
-                    initialSource: foundSource,
+                    source: foundSource,
                     cacheStore: cacheStore,
                     req: req
                 )
             }
             conn.attachCancelHandler { worker.cancel() }
+            let disconnectWatch = watchForDisconnect(clientFD) { worker.cancel() }
             let canKeepAlive = await worker.value
+            disconnectWatch?.cancel()
             unregisterConnection(id: conn.id)
-            await evictInactiveSourcesIfNeeded(preservingToken: nil)
             if !canKeepAlive || conn.isRevoked || Task.isCancelled {
                 conn.closeOnce()
                 return
             }
         }
         Darwin.close(clientFD)
+    }
+
+    /// A worker waiting for upstream bytes never touches its socket, so without this a client that seeked away would keep
+    /// steering the session's playhead (and hold an urgent slice) until the next write fails.
+    private nonisolated func watchForDisconnect(
+        _ fd: Int32,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) -> DispatchSourceRead? {
+        let watchedFD = Darwin.dup(fd)
+        guard watchedFD >= 0 else { return nil }
+        let source = DispatchSource.makeReadSource(fileDescriptor: watchedFD, queue: clientIOQueue)
+        source.setEventHandler {
+            var byte: UInt8 = 0
+            let received = Darwin.recv(watchedFD, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+            if received < 0 && (errno == EAGAIN || errno == EINTR) { return }
+            // Bytes of a pipelined request are not a disconnect, but they would keep this level-triggered source firing.
+            source.cancel()
+            if received <= 0 { onDisconnect() }
+        }
+        source.setCancelHandler { _ = Darwin.close(watchedFD) }
+        source.resume()
+        return source
     }
 
     private nonisolated func readHTTPRequestAsync(
@@ -1638,749 +1411,245 @@ package actor StreamProxyServer {
         return parsed
     }
 
-    private nonisolated func serveFromLocalCacheIfAvailable(
+    /// Without a `contentLength` the body ends when the connection closes, and seeking is not offered.
+    private static func responseHead(
+        _ status: String,
+        mime: String? = nil,
+        contentLength: UInt64? = 0,
+        contentRange: String? = nil,
+        keepAlive: Bool = false
+    ) -> Data {
+        var head = "HTTP/1.1 \(status)\r\n"
+        if let mime {
+            head += "Content-Type: \(mime)\r\n"
+        }
+        if let contentRange {
+            head += "Content-Range: \(contentRange)\r\n"
+        }
+        if let contentLength {
+            head += "Accept-Ranges: bytes\r\nContent-Length: \(contentLength)\r\n"
+        }
+        head += keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15\r\n\r\n" : "Connection: close\r\n\r\n"
+        return Data(head.utf8)
+    }
+
+    /// The headers answering `range` on an asset of known length, and the inclusive span they promise (none: 416).
+    private static func mediaResponse(
+        for range: ParsedByteRange?,
+        total: UInt64,
+        fileName: String,
+        keepAlive: Bool
+    ) -> (head: Data, span: (start: UInt64, end: UInt64)?) {
+        let mime = Cloud189Protocol.guessMimeType(for: fileName)
+        guard let range else {
+            return (responseHead("200 OK", mime: mime, contentLength: total, keepAlive: keepAlive), (0, total - 1))
+        }
+        guard let span = range.resolve(totalLength: total) else {
+            return (responseHead("416 Range Not Satisfiable", contentRange: "bytes */\(total)", keepAlive: keepAlive), nil)
+        }
+        let head = responseHead(
+            "206 Partial Content",
+            mime: mime,
+            contentLength: span.end - span.start + 1,
+            contentRange: "bytes \(span.start)-\(span.end)/\(total)",
+            keepAlive: keepAlive
+        )
+        return (head, span)
+    }
+
+    /// Returns nil when the track is not completely cached, otherwise whether the connection can be kept alive.
+    private nonisolated func serveFromLocalCache(
         clientFD: Int32,
         conn: ActiveStreamConnection,
         source: StreamSourceRegistration,
         cacheStore: CacheStore,
+        range: ParsedByteRange?,
         isHead: Bool,
-        clientRangeRaw: String?,
-        wantsClose: Bool
-    ) async -> (handled: Bool, keepAlive: Bool) {
+        keepAlive: Bool
+    ) async -> Bool? {
         guard let cachedURL = await cacheStore.existingCachedFile(trackId: source.trackId),
               let fh = try? FileHandle(forReadingFrom: cachedURL) else {
-            return (false, false)
+            return nil
         }
         defer { try? fh.close() }
         guard let fileSize = try? fh.seekToEnd(), fileSize > 0 else {
-            return (false, false)
+            return nil
         }
+        let (head, span) = Self.mediaResponse(for: range, total: fileSize, fileName: source.fileName, keepAlive: keepAlive)
+        guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, head) else { return false }
+        guard let span, !isHead else { return keepAlive }
 
-        let mime = Cloud189Protocol.guessMimeType(for: source.fileName)
-        let trimmedRange = clientRangeRaw?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let connHdr = wantsClose ? "Connection: close" : "Connection: keep-alive\r\nKeep-Alive: timeout=15"
-
-        let sliceStart: UInt64
-        let sliceLength: UInt64
-        let headerText: String
-
-        if let trimmedRange, !trimmedRange.isEmpty {
-            guard let parsed = RangeHeaderValidator.parseRequestRange(trimmedRange),
-                  let resolved = parsed.resolve(totalLength: fileSize) else {
-                let notSatisfiable = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(fileSize)\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\n\(connHdr)\r\n\r\n"
-                let ok = await writeSocketAsync(clientFD, Data(notSatisfiable.utf8))
-                return (true, ok && !wantsClose)
-            }
-            sliceStart = resolved.start
-            sliceLength = resolved.end - resolved.start + 1
-            headerText = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(resolved.start)-\(resolved.end)/\(fileSize)\r\nContent-Length: \(sliceLength)\r\n\(connHdr)\r\n\r\n"
-        } else {
-            sliceStart = 0
-            sliceLength = fileSize
-            headerText = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(fileSize)\r\n\(connHdr)\r\n\r\n"
-        }
-
-        guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, Data(headerText.utf8)) else {
-            return (true, false)
-        }
-        if isHead {
-            return (true, !wantsClose)
-        }
-        var remaining = sliceLength
+        var remaining = span.end - span.start + 1
         do {
-            try fh.seek(toOffset: sliceStart)
+            try fh.seek(toOffset: span.start)
             while remaining > 0 {
-                if conn.isRevoked || Task.isCancelled { break }
+                if conn.isRevoked || Task.isCancelled { return false }
                 let toRead = Int(min(UInt64(Self.localCacheSliceBytes), remaining))
-                guard let data = try fh.read(upToCount: toRead), !data.isEmpty else {
-                    break
-                }
-                if !(await writeSocketAsync(clientFD, data)) {
-                    break
+                guard let data = try fh.read(upToCount: toRead), !data.isEmpty,
+                      await writeSocketAsync(clientFD, data) else {
+                    return false
                 }
                 remaining -= UInt64(data.count)
             }
         } catch {
-            return (true, false)
+            return false
         }
-        return (true, remaining == 0 && !wantsClose && !conn.isRevoked)
+        return keepAlive && !conn.isRevoked
     }
 
-    private nonisolated func serveFromSessionCacheIfSatisfied(
+    private nonisolated func serveHead(
+        clientFD: Int32,
+        source: StreamSourceRegistration,
+        session: MediaCacheSession,
+        range: ParsedByteRange?,
+        keepAlive: Bool
+    ) async throws -> Bool {
+        try await session.ensureMetadataProbed(priority: .urgentPlayback)
+        let head: Data
+        if let total = session.knownTotalSize, total > 0 {
+            head = Self.mediaResponse(for: range, total: total, fileName: source.fileName, keepAlive: keepAlive).head
+        } else {
+            head = Self.responseHead(
+                "200 OK",
+                mime: Cloud189Protocol.guessMimeType(for: source.fileName),
+                contentLength: source.expectedSize > 0 ? source.expectedSize : nil,
+                keepAlive: keepAlive
+            )
+        }
+        return await writeSocketAsync(clientFD, head) && keepAlive
+    }
+
+    /// Streams the requested span out of the shared session, whatever mix of stored bytes and upstream transfers that takes.
+    /// Throws only while nothing has been sent, so the caller can still answer 502.
+    private nonisolated func serveThroughSession(
         clientFD: Int32,
         conn: ActiveStreamConnection,
         source: StreamSourceRegistration,
         session: MediaCacheSession,
-        isHead: Bool,
-        hasRangeHeader: Bool,
-        requestedRange: ParsedByteRange?,
-        wantsClose: Bool
-    ) async -> (handled: Bool, keepAlive: Bool) {
-        guard let totalSize = session.knownTotalSize,
-              totalSize > 0,
-              session.knownSupportsRange != nil || session.hasCachedSpan(start: 0, endExclusive: totalSize) else {
-            return (false, false)
-        }
-        let mime = Cloud189Protocol.guessMimeType(for: source.fileName)
-        let connHdr = wantsClose ? "Connection: close" : "Connection: keep-alive\r\nKeep-Alive: timeout=15"
-
-        if isHead && !hasRangeHeader {
-            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(totalSize)\r\n\(connHdr)\r\n\r\n"
-            let ok = await writeSocketAsync(clientFD, Data(hdr.utf8))
-            return (true, ok && !wantsClose)
+        range: ParsedByteRange?,
+        keepAlive: Bool
+    ) async throws -> Bool {
+        session.attachReader(initialOffset: range?.start ?? 0)
+        defer { session.detachReader() }
+        if let range, range.isSuffix || range.start > 0 {
+            // From offset 0 the first slice reports the length itself, which saves a round trip before playback starts.
+            try await session.ensureMetadataProbed(priority: .urgentPlayback)
         }
 
-        let sliceStart: UInt64
-        let sliceEnd: UInt64
-        let isPartial: Bool
-        if hasRangeHeader {
-            guard let reqRange = requestedRange,
-                  let resolved = reqRange.resolve(totalLength: totalSize) else {
-                let hdr416 = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\n\(connHdr)\r\n\r\n"
-                let ok = await writeSocketAsync(clientFD, Data(hdr416.utf8))
-                return (true, ok && !wantsClose)
+        let head: Data
+        let start: UInt64
+        let endExclusive: UInt64?
+        let epoch: UInt64
+        var chunk: Data
+        while true {
+            let openingEpoch = session.currentStorageEpoch
+            var opening: (start: UInt64, end: UInt64)?
+            if let total = session.knownTotalSize, total > 0 {
+                let response = Self.mediaResponse(for: range, total: total, fileName: source.fileName, keepAlive: keepAlive)
+                guard let span = response.span else {
+                    return await writeSocketAsync(clientFD, response.head) && keepAlive
+                }
+                opening = span
+            } else if let range, range.isSuffix || range.start > 0 {
+                throw CloudTuneError.protocolError("上游未提供总长度，无法按 Range 续传")
             }
-            sliceStart = resolved.start
-            sliceEnd = resolved.end
-            isPartial = true
-        } else {
-            sliceStart = 0
-            sliceEnd = totalSize - 1
-            isPartial = false
-        }
-
-        guard isHead || (!session.usesOversizedBlockPool && session.hasCachedSpan(start: sliceStart, endExclusive: sliceEnd + 1)) else {
-            return (false, false)
-        }
-
-        let sliceLen = sliceEnd - sliceStart + 1
-        let headerText: String
-        if isPartial {
-            headerText = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(sliceStart)-\(sliceEnd)/\(totalSize)\r\nContent-Length: \(sliceLen)\r\n\(connHdr)\r\n\r\n"
-        } else {
-            headerText = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(sliceLen)\r\n\(connHdr)\r\n\r\n"
-        }
-        guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, Data(headerText.utf8)) else {
-            return (true, false)
-        }
-        if isHead {
-            return (true, !wantsClose)
-        }
-
-        var cursor = sliceStart
-        while cursor <= sliceEnd && !conn.isRevoked && !Task.isCancelled {
-            let maxTake = Int(min(UInt64(Self.localCacheSliceBytes), sliceEnd - cursor + 1))
-            guard let chunk = try? session.readCachedImmediate(at: cursor, maxLength: maxTake),
-                  !chunk.isEmpty else {
-                return (true, false)
+            let openingStart = opening?.start ?? 0
+            let openingEnd = (opening?.end ?? range?.end).map { min($0, .max - 1) + 1 }
+            let first = try await session.readThroughSession(
+                at: openingStart,
+                maxLength: Int(min(UInt64(Self.localCacheSliceBytes), (openingEnd ?? .max) - openingStart)),
+                windowCapEnd: openingEnd
+            )
+            let total = session.knownTotalSize
+            // Everything the headers promise must describe the version these first bytes belong to.
+            guard session.currentStorageEpoch == openingEpoch else { continue }
+            if let total, total > 0 {
+                let response = Self.mediaResponse(for: range, total: total, fileName: source.fileName, keepAlive: keepAlive)
+                head = response.head
+                endExclusive = response.span.map { $0.end + 1 }
+            } else {
+                head = Self.responseHead("200 OK", mime: Cloud189Protocol.guessMimeType(for: source.fileName), contentLength: nil)
+                endExclusive = nil
             }
-            if !(await writeSocketAsync(clientFD, chunk)) {
-                return (true, false)
-            }
-            cursor += UInt64(chunk.count)
+            start = openingStart
+            epoch = openingEpoch
+            chunk = first
+            break
         }
-        return (true, cursor > sliceEnd && !wantsClose && !conn.isRevoked)
+        guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, head) else { return false }
+
+        let servesWholeAsset = start == 0 && (endExclusive == nil || endExclusive == session.knownTotalSize)
+        var cursor = start
+        while !chunk.isEmpty {
+            let next = cursor + UInt64(chunk.count)
+            if servesWholeAsset && next == endExclusive {
+                await session.flushPendingEarlyMetadata(forceFinal: true)
+            }
+            guard await writeSocketAsync(clientFD, chunk), !conn.isRevoked, !Task.isCancelled else { return false }
+            cursor = next
+            if cursor == endExclusive { return keepAlive }
+            guard let following = try? await session.readThroughSession(
+                at: cursor,
+                maxLength: Int(min(UInt64(Self.localCacheSliceBytes), (endExclusive ?? .max) - cursor)),
+                windowCapEnd: endExclusive
+            ), session.currentStorageEpoch == epoch else {
+                // Either the transfer failed or the upstream asset was replaced; bytes of two versions must never share a response.
+                return false
+            }
+            chunk = following
+        }
+        if servesWholeAsset && endExclusive == nil {
+            await session.flushPendingEarlyMetadata(forceFinal: true)
+        }
+        return false
     }
 
     private nonisolated func serveSingleClientRequest(
         clientFD: Int32,
         conn: ActiveStreamConnection,
-        initialSource: StreamSourceRegistration,
+        source: StreamSourceRegistration,
         cacheStore: CacheStore,
         req: (method: String, path: String, headers: [String: String])
     ) async -> Bool {
-        guard !conn.isRevoked, !Task.isCancelled else { return false }
-        var source = initialSource
-
         let isHead = req.method.uppercased() == "HEAD"
-        let wantsClose = req.headers["connection"]?.lowercased().contains("close") == true
-        let connHdr = wantsClose ? "Connection: close" : "Connection: keep-alive\r\nKeep-Alive: timeout=15"
-        let rawRangeHeader = req.headers["range"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let clientRangeRaw = (rawRangeHeader?.isEmpty == false) ? rawRangeHeader : nil
+        let keepAlive = req.headers["connection"]?.lowercased().contains("close") != true
+        var range: ParsedByteRange?
+        if let rawRange = req.headers["range"], !rawRange.isEmpty {
+            range = RangeHeaderValidator.parseRequestRange(rawRange)
+            guard range != nil else {
+                return await writeSocketAsync(clientFD, Self.responseHead("416 Range Not Satisfiable", keepAlive: keepAlive)) && keepAlive
+            }
+        }
 
-        // 1) Serve completed local cache directly with 0 remote permits
-        let localCacheResult = await serveFromLocalCacheIfAvailable(
+        // A completely cached track needs neither a session nor any transfer permit.
+        if let servedFromCache = await serveFromLocalCache(
             clientFD: clientFD,
             conn: conn,
             source: source,
             cacheStore: cacheStore,
+            range: range,
             isHead: isHead,
-            clientRangeRaw: clientRangeRaw,
-            wantsClose: wantsClose
-        )
-        if localCacheResult.handled {
-            return localCacheResult.keepAlive
-        }
-        guard !conn.isRevoked, !Task.isCancelled else { return false }
-
-        let requestedRange: ParsedByteRange?
-        if let clientRangeRaw {
-            guard let parsed = RangeHeaderValidator.parseRequestRange(clientRangeRaw) else {
-                let hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\n\(connHdr)\r\n\r\n"
-                let ok = await writeSocketAsync(clientFD, Data(hdr.utf8))
-                return ok && !wantsClose
-            }
-            requestedRange = parsed
-        } else {
-            requestedRange = nil
+            keepAlive: keepAlive
+        ) {
+            return servedFromCache
         }
 
-        let session: MediaCacheSession
-        switch try? await obtainOrCreateSessionForClient(conn: conn, registration: source, cacheStore: cacheStore) {
-        case let .active(resolved):
-            session = resolved
-        case .revoked:
-            return false
-        case nil:
-            _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
-            return false
-        }
-
-        // 2) Serve already-cached session intervals directly with 0 remote permits
-        let sessionHit = await serveFromSessionCacheIfSatisfied(
-            clientFD: clientFD,
-            conn: conn,
-            source: source,
-            session: session,
-            isHead: isHead,
-            hasRangeHeader: clientRangeRaw != nil,
-            requestedRange: requestedRange,
-            wantsClose: wantsClose
-        )
-        if sessionHit.handled {
-            return sessionHit.keepAlive
-        }
-        guard !conn.isRevoked, !Task.isCancelled else { return false }
-
-        let estimatedTotal = session.knownTotalSize ?? source.expectedSize
-        let isTinyProbe = (requestedRange != nil && !requestedRange!.isSuffix && requestedRange!.start == 0 && (requestedRange!.end ?? UInt64.max) <= 1)
-
-        // 3) Multi-connection MediaCacheSession path for >= 1 MiB assets (P0 urgent + P1 sliding window, 0 permits while paused),
-        // including seamless skip-from-0 sequential resume for 200-only upstreams.
-        if !isHead,
-           requestedRange?.isSuffix != true,
-           !isTinyProbe,
-           (estimatedTotal >= MediaCacheSession.multiConnectionThresholdBytes || session.usesOversizedBlockPool) {
-            let initialOffset = requestedRange?.start ?? 0
-            session.attachReader(initialOffset: initialOffset)
-            defer { session.detachReader() }
-
-            var headersSent = false
-            do {
-                if session.knownTotalSize == nil || session.knownSupportsRange == nil {
-                    try await session.ensureMetadataProbed(priority: .urgentPlayback)
-                }
-                guard !conn.isRevoked, !Task.isCancelled else { return false }
-
-                let mime = Cloud189Protocol.guessMimeType(for: source.fileName)
-                if let totalLength = session.knownTotalSize, totalLength > 0 {
-                    let sliceStart: UInt64
-                    let sliceEnd: UInt64
-                    let isPartial: Bool
-                    if let requestedRange {
-                        guard let resolved = requestedRange.resolve(totalLength: totalLength) else {
-                            let hdr416 = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalLength)\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\n\(connHdr)\r\n\r\n"
-                            let ok = await writeSocketAsync(clientFD, Data(hdr416.utf8))
-                            return ok && !wantsClose
-                        }
-                        sliceStart = resolved.start
-                        sliceEnd = resolved.end
-                        isPartial = true
-                    } else {
-                        sliceStart = 0
-                        sliceEnd = totalLength - 1
-                        isPartial = false
-                    }
-
-                    let sliceLen = sliceEnd - sliceStart + 1
-                    let respHeader: String
-                    if isPartial {
-                        respHeader = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(sliceStart)-\(sliceEnd)/\(totalLength)\r\nContent-Length: \(sliceLen)\r\n\(connHdr)\r\n\r\n"
-                    } else {
-                        respHeader = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(sliceLen)\r\n\(connHdr)\r\n\r\n"
-                    }
-                    guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, Data(respHeader.utf8)) else {
-                        return false
-                    }
-                    headersSent = true
-
-                    var cursor = sliceStart
-                    while cursor <= sliceEnd && !conn.isRevoked && !Task.isCancelled {
-                        let maxTake = Int(min(UInt64(Self.localCacheSliceBytes), sliceEnd - cursor + 1))
-                        let chunk = try await session.readThroughSession(
-                            at: cursor,
-                            maxLength: maxTake,
-                            windowCapEnd: sliceEnd + 1
-                        )
-                        if chunk.isEmpty { break }
-                        let nextCursor = cursor + UInt64(chunk.count)
-                        if sliceStart == 0 && nextCursor > sliceEnd {
-                            await session.flushPendingEarlyMetadata(forceFinal: true)
-                        }
-                        if !(await writeSocketAsync(clientFD, chunk)) {
-                            return false
-                        }
-                        cursor = nextCursor
-                    }
-                    if sliceStart == 0 && !conn.isRevoked && !Task.isCancelled {
-                        await session.flushPendingEarlyMetadata(forceFinal: cursor > sliceEnd)
-                    }
-                    return cursor > sliceEnd && !wantsClose && !conn.isRevoked
-                } else {
-                    // Unknown total length (200-only without Content-Length): stream sequentially through session
-                    let respHeader = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nConnection: close\r\n\r\n"
-                    guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, Data(respHeader.utf8)) else {
-                        return false
-                    }
-                    headersSent = true
-                    var cursor = initialOffset
-                    while !conn.isRevoked && !Task.isCancelled {
-                        let chunk = try await session.readThroughSession(
-                            at: cursor,
-                            maxLength: Self.localCacheSliceBytes,
-                            windowCapEnd: nil
-                        )
-                        if chunk.isEmpty { break }
-                        if !(await writeSocketAsync(clientFD, chunk)) {
-                            return false
-                        }
-                        cursor += UInt64(chunk.count)
-                    }
-                    return false
-                }
-            } catch is CancellationError {
-                return false
-            } catch {
-                if !headersSent && !conn.isRevoked {
-                    _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
-                }
-                return false
-            }
-        }
-
-        // 4) Direct P0 path for small (< 1 MiB) assets, suffix ranges, HEAD, and 2-byte probes (still writing into isolated MediaCacheSession)
-        let upstreamInitialRange: String?
-        if let requestedRange {
-            upstreamInitialRange = requestedRange.headerValue
-        } else if isHead {
-            upstreamInitialRange = "bytes=0-0"
-        } else {
-            upstreamInitialRange = nil
-        }
-
-        var heldPermit: TransferPriority?
         do {
-            heldPermit = try await semaphore.acquire(priority: .urgentPlayback, ownerKey: "session:\(source.accountHash):\(source.trackId)")
-        } catch {
-            return false
-        }
-        defer {
-            if let p = heldPermit {
-                Task { await semaphore.release(priority: p) }
+            let session = try await obtainSession(for: source, cacheStore: cacheStore) { server in
+                server.isClientRegistrationActive(conn: conn, registration: source)
             }
-        }
-        guard !conn.isRevoked, !Task.isCancelled else { return false }
-
-        var directHeadersSent = false
-        do {
-            let maxRetries = 4
-            var resumeAttempt = 0
-            var opened: OpenedUpstreamStream
-            while true {
-                do {
-                    let candidate = try await openWithRefreshIfNeeded(
-                        source: &source,
-                        rangeHeader: upstreamInitialRange,
-                        heldPermit: &heldPermit
-                    )
-                    if candidate.statusCode >= 500 && resumeAttempt < maxRetries && !conn.isRevoked && !Task.isCancelled {
-                        resumeAttempt += 1
-                        if let waitMs = RecoveryRetryPolicy.backoffDelayMilliseconds(
-                            attempt: resumeAttempt,
-                            baseMs: 100,
-                            maxMs: 1_500,
-                            remainingDeadlineMs: 4_000
-                        ) {
-                            try? await Task.sleep(for: .milliseconds(waitMs))
-                        }
-                        continue
-                    }
-                    opened = candidate
-                    break
-                } catch {
-                    if conn.isRevoked || Task.isCancelled { return false }
-                    resumeAttempt += 1
-                    if resumeAttempt > maxRetries {
-                        throw error
-                    }
-                }
-            }
-            guard !conn.isRevoked, !Task.isCancelled else { return false }
-
-            if opened.statusCode == 416 {
-                var header416 = "HTTP/1.1 416 Range Not Satisfiable\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\n"
-                if let cr = opened.headers["content-range"] {
-                    header416 += "Content-Range: \(cr)\r\n"
-                }
-                header416 += "\(connHdr)\r\n\r\n"
-                let ok = await writeSocketAsync(clientFD, Data(header416.utf8))
-                return ok && !wantsClose
-            }
-
-            let upstreamContentLength = opened.headers["content-length"]
-                .flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-
-            let resolvedStart: UInt64
-            var resolvedEnd: UInt64?
-            var expectedResponseBytes: UInt64?
-
-            if let suffixLen = requestedRange?.suffixLength {
-                let cr = try RangeHeaderValidator.validateSuffixResponse(
-                    suffixLength: suffixLen,
-                    statusCode: opened.statusCode,
-                    contentRangeHeader: opened.headers["content-range"]
-                )
-                resolvedStart = cr.start
-                resolvedEnd = cr.end
-                expectedResponseBytes = cr.end - cr.start + 1
-            } else if let requestedRange, requestedRange.start > 0 {
-                try RangeHeaderValidator.validateResumeResponse(
-                    expectedStartOffset: requestedRange.start,
-                    statusCode: opened.statusCode,
-                    contentRangeHeader: opened.headers["content-range"]
-                )
-                resolvedStart = requestedRange.start
-                if let cr = RangeHeaderValidator.parseContentRange(opened.headers["content-range"]) {
-                    let clampedEnd = requestedRange.end.map { min(cr.end, $0) } ?? cr.end
-                    resolvedEnd = clampedEnd
-                    expectedResponseBytes = clampedEnd - cr.start + 1
-                } else {
-                    resolvedEnd = requestedRange.end
-                    expectedResponseBytes = upstreamContentLength
-                }
-            } else {
-                guard opened.statusCode == 200 || opened.statusCode == 206 else {
-                    _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
-                    return false
-                }
-                resolvedStart = 0
-                if opened.statusCode == 206 {
-                    if let cr = RangeHeaderValidator.parseContentRange(opened.headers["content-range"]) {
-                        guard cr.start == 0 else {
-                            _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
-                            return false
-                        }
-                        let clampedEnd = requestedRange?.end.map { min(cr.end, $0) } ?? cr.end
-                        resolvedEnd = clampedEnd
-                        expectedResponseBytes = isHead && requestedRange == nil ? nil : (clampedEnd - cr.start + 1)
-                    } else {
-                        let clampedLen: UInt64? = {
-                            guard let cl = upstreamContentLength else { return nil }
-                            if let reqEnd = requestedRange?.end {
-                                return min(cl, reqEnd + 1)
-                            }
-                            return cl
-                        }()
-                        expectedResponseBytes = isHead && requestedRange == nil ? nil : clampedLen
-                        resolvedEnd = clampedLen.flatMap { $0 > 0 ? ($0 - 1) : nil }
-                    }
-                } else {
-                    expectedResponseBytes = upstreamContentLength
-                    resolvedEnd = upstreamContentLength.flatMap { $0 > 0 ? ($0 - 1) : nil }
-                }
-            }
-
-            let mime = Cloud189Protocol.guessMimeType(for: source.fileName)
-            let upstreamFullLength = RangeHeaderValidator.extractFullAssetLength(
-                statusCode: opened.statusCode,
-                requestHadRange: upstreamInitialRange != nil,
-                contentRangeHeader: opened.headers["content-range"],
-                contentLengthHeader: opened.headers["content-length"]
-            )
-            let initialStatusCode = opened.statusCode
-            let initialValidator = opened.validator
-            var establishedFullLength = upstreamFullLength
-            var directEpoch = try? session.applyUpstreamMetadata(
-                totalSize: upstreamFullLength,
-                supportsRange: opened.supportsRange,
-                validator: opened.validator
-            )
-
-            let formattedContentRange: String?
-            if opened.statusCode == 206 {
-                if let end = resolvedEnd {
-                    let totalText = upstreamFullLength.map(String.init) ?? "*"
-                    formattedContentRange = "bytes \(resolvedStart)-\(end)/\(totalText)"
-                } else {
-                    formattedContentRange = opened.headers["content-range"]
-                }
-            } else {
-                formattedContentRange = nil
-            }
-
             if isHead {
-                if requestedRange == nil {
-                    let headLength = upstreamFullLength ?? (source.expectedSize > 0 ? source.expectedSize : nil)
-                    var headResp = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\n\(connHdr)\r\n"
-                    if let headLength {
-                        headResp += "Content-Length: \(headLength)\r\n"
-                    }
-                    headResp += "\r\n"
-                    let ok = await writeSocketAsync(clientFD, Data(headResp.utf8))
-                    return ok && !wantsClose
-                }
-                let headStatus = opened.statusCode == 206 ? "HTTP/1.1 206 Partial Content" : "HTTP/1.1 200 OK"
-                var headResp = "\(headStatus)\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\n\(connHdr)\r\n"
-                if let expectedResponseBytes {
-                    headResp += "Content-Length: \(expectedResponseBytes)\r\n"
-                }
-                if let formattedContentRange {
-                    headResp += "Content-Range: \(formattedContentRange)\r\n"
-                }
-                headResp += "\r\n"
-                let ok = await writeSocketAsync(clientFD, Data(headResp.utf8))
-                return ok && !wantsClose
+                return try await serveHead(clientFD: clientFD, source: source, session: session, range: range, keepAlive: keepAlive)
             }
-
-            let canKeepAliveAfterBody = !wantsClose && expectedResponseBytes != nil
-            let effectiveConnHdr = canKeepAliveAfterBody ? connHdr : "Connection: close"
-            let statusLine = opened.statusCode == 206 ? "HTTP/1.1 206 Partial Content" : "HTTP/1.1 200 OK"
-            var respHeader = "\(statusLine)\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\n\(effectiveConnHdr)\r\n"
-            if let expectedResponseBytes {
-                respHeader += "Content-Length: \(expectedResponseBytes)\r\n"
-            }
-            if let formattedContentRange {
-                respHeader += "Content-Range: \(formattedContentRange)\r\n"
-            }
-            respHeader += "\r\n"
-            guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, Data(respHeader.utf8)) else { return false }
-            directHeadersSent = true
-
-            let trackStatusTracked = !isTinyProbe && onAccountStreamStatusUpdate != nil
-            if trackStatusTracked {
-                await beginDirectStreamStatus(accountHash: source.accountHash, trackId: source.trackId)
-            }
-            defer {
-                if trackStatusTracked {
-                    let acct = source.accountHash
-                    let tid = source.trackId
-                    Task { await self.endDirectStreamStatus(accountHash: acct, trackId: tid) }
-                }
-            }
-
-            var delivered: UInt64 = 0
-            var streamCompletedCleanly = false
-            resumeAttempt = 0
-
-            streamLoop: while true {
-                var bytesThisAttempt: UInt64 = 0
-                do {
-                    for try await chunk in opened.chunks {
-                        if conn.isRevoked || Task.isCancelled {
-                            streamCompletedCleanly = false
-                            break streamLoop
-                        }
-                        guard !chunk.isEmpty else { continue }
-                        let slice: Data
-                        if let expectedResponseBytes {
-                            if delivered >= expectedResponseBytes { break }
-                            let remaining = Int(min(UInt64(Int.max), expectedResponseBytes - delivered))
-                            slice = chunk.count > remaining ? chunk.prefix(remaining) : chunk
-                        } else {
-                            slice = chunk
-                        }
-                        let chunkLen = UInt64(slice.count)
-                        let isFinalChunk = expectedResponseBytes.map { delivered + chunkLen >= $0 } ?? false
-                        if !conn.isRevoked {
-                            if isTinyProbe {
-                                // Tiny 2-byte probe records metadata without triggering early audio parse
-                                directEpoch = try? session.applyUpstreamMetadata(
-                                    totalSize: upstreamFullLength,
-                                    supportsRange: opened.supportsRange,
-                                    validator: opened.validator
-                                )
-                            } else if let directEpoch {
-                                do {
-                                    try session.recordDirectStreamChunk(slice, at: resolvedStart + delivered, expectedEpoch: directEpoch)
-                                } catch {
-                                    CoreDiagLog.ioWarning("StreamProxyServer.recordDirectStreamChunk", error: error)
-                                }
-                                if isFinalChunk && resolvedStart == 0 {
-                                    await session.flushPendingEarlyMetadata(forceFinal: true)
-                                }
-                            }
-                        }
-                        if !(await writeSocketAsync(clientFD, slice)) || conn.isRevoked || Task.isCancelled {
-                            streamCompletedCleanly = false
-                            break streamLoop
-                        }
-                        delivered += chunkLen
-                        bytesThisAttempt += chunkLen
-                        resumeAttempt = 0
-                        if let expectedResponseBytes, delivered >= expectedResponseBytes {
-                            break
-                        }
-                    }
-
-                    if conn.isRevoked || Task.isCancelled {
-                        streamCompletedCleanly = false
-                        break streamLoop
-                    }
-                    if let expectedResponseBytes, delivered < expectedResponseBytes {
-                        if bytesThisAttempt > 0 {
-                            resumeAttempt = 0
-                        }
-                        throw CloudTuneError.protocolError("上游媒体流提前结束 (已传输 \(delivered)/\(expectedResponseBytes))")
-                    }
-                    streamCompletedCleanly = true
-                    break streamLoop
-                } catch {
-                    if conn.isRevoked || Task.isCancelled {
-                        streamCompletedCleanly = false
-                        break streamLoop
-                    }
-                    resumeAttempt += 1
-                    if resumeAttempt > maxRetries {
-                        streamCompletedCleanly = false
-                        break streamLoop
-                    }
-                    let resumeStart = resolvedStart + delivered
-                    let targetEnd = resolvedEnd ?? requestedRange?.end
-                    if let targetEnd, resumeStart > targetEnd {
-                        streamCompletedCleanly = !conn.isRevoked && !Task.isCancelled
-                        break streamLoop
-                    }
-                    let resumeRange = ParsedByteRange(start: resumeStart, end: targetEnd).headerValue
-                    guard let nextOpened = try? await openWithRefreshIfNeeded(
-                        source: &source,
-                        rangeHeader: resumeRange,
-                        heldPermit: &heldPermit
-                    ) else {
-                        streamCompletedCleanly = false
-                        break streamLoop
-                    }
-                    do {
-                        try RangeHeaderValidator.validateResumeResponse(
-                            expectedStartOffset: resumeStart,
-                            statusCode: nextOpened.statusCode,
-                            contentRangeHeader: nextOpened.headers["content-range"]
-                        )
-                        let nextUpstreamFull = RangeHeaderValidator.extractFullAssetLength(
-                            statusCode: nextOpened.statusCode,
-                            requestHadRange: true,
-                            contentRangeHeader: nextOpened.headers["content-range"],
-                            contentLengthHeader: nextOpened.headers["content-length"]
-                        )
-                        if delivered > 0 {
-                            if (initialValidator != nil) != (nextOpened.validator != nil) {
-                                streamCompletedCleanly = false
-                                break streamLoop
-                            }
-                            if let initVal = initialValidator,
-                               let nextVal = nextOpened.validator,
-                               !initVal.matches(nextVal) {
-                                streamCompletedCleanly = false
-                                break streamLoop
-                            }
-                            if let prevFull = establishedFullLength,
-                               let nextFull = nextUpstreamFull,
-                               prevFull != nextFull {
-                                streamCompletedCleanly = false
-                                break streamLoop
-                            }
-                            if let nextFull = nextUpstreamFull, resumeStart >= nextFull {
-                                streamCompletedCleanly = false
-                                break streamLoop
-                            }
-                        }
-                        let nextEpoch = try? session.applyUpstreamMetadata(
-                            totalSize: nextUpstreamFull,
-                            supportsRange: nextOpened.supportsRange,
-                            validator: nextOpened.validator
-                        )
-                        if delivered > 0, nextEpoch != directEpoch {
-                            streamCompletedCleanly = false
-                            break streamLoop
-                        }
-                        directEpoch = nextEpoch
-                        if establishedFullLength == nil, let nextFull = nextUpstreamFull, nextFull > 0 {
-                            establishedFullLength = nextFull
-                            if expectedResponseBytes == nil && requestedRange?.end == nil && nextFull >= resolvedStart {
-                                expectedResponseBytes = nextFull - resolvedStart
-                                resolvedEnd = nextFull - 1
-                            }
-                        }
-                        opened = nextOpened
-                    } catch {
-                        streamCompletedCleanly = false
-                        break streamLoop
-                    }
-                }
-            }
-
-            if streamCompletedCleanly && !conn.isRevoked && !Task.isCancelled && initialStatusCode == 200 && expectedResponseBytes == nil && resolvedStart == 0 && !isTinyProbe {
-                await session.finalizeDirectStreamAtEOF(finalBytes: delivered, expectedEpoch: directEpoch)
-            }
-            if resolvedStart == 0 && !isTinyProbe && !conn.isRevoked && !Task.isCancelled {
-                await session.flushPendingEarlyMetadata(forceFinal: streamCompletedCleanly)
-            }
-            return streamCompletedCleanly && canKeepAliveAfterBody && !conn.isRevoked
+            return try await serveThroughSession(
+                clientFD: clientFD, conn: conn, source: source, session: session, range: range, keepAlive: keepAlive
+            )
         } catch {
-            if !directHeadersSent && !conn.isRevoked {
-                _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
-            }
+            guard !(error is CancellationError), !conn.isRevoked else { return false }
+            CoreDiagLog.ioWarning("StreamProxyServer.badGateway", error: error)
+            _ = await writeSocketAsync(clientFD, Self.responseHead("502 Bad Gateway"))
             return false
         }
-    }
-
-    private nonisolated func openWithRefreshIfNeeded(
-        source: inout StreamSourceRegistration,
-        rangeHeader: String?,
-        heldPermit: inout TransferPriority?
-    ) async throws -> OpenedUpstreamStream {
-        let ownerKey = "session:\(source.accountHash):\(source.trackId)"
-        if let refresher = urlRefresher, Cloud189Protocol.isLinkNearExpiry(source.remoteURL) {
-            let expiredURL = source.remoteURL
-            if let p = heldPermit {
-                heldPermit = nil
-                await semaphore.release(priority: p)
-            }
-            if let newURL = try? await refresher(source.trackId, expiredURL) {
-                source.remoteURL = newURL
-                _ = await updateSourceURL(token: source.token, registrationID: source.registrationID, newURL: newURL)
-            }
-        }
-        if heldPermit == nil {
-            heldPermit = try await semaphore.acquire(priority: .urgentPlayback, ownerKey: ownerKey)
-        }
-        let initial = try await fetcher.openUpstream(url: source.remoteURL, rangeHeader: rangeHeader)
-        if RecoveryRetryPolicy.shouldTriggerURLRefresh(statusCode: initial.statusCode), let refresher = urlRefresher {
-            let failedURL = source.remoteURL
-            // Always release transfer permit BEFORE awaiting URL refresh to prevent multi-stream deadlock.
-            if let p = heldPermit {
-                heldPermit = nil
-                await semaphore.release(priority: p)
-            }
-            let newURL = try await refresher(source.trackId, failedURL)
-            heldPermit = try await semaphore.acquire(priority: .urgentPlayback, ownerKey: ownerKey)
-            source.remoteURL = newURL
-            _ = await updateSourceURL(token: source.token, registrationID: source.registrationID, newURL: newURL)
-            let reopened = try await fetcher.openUpstream(url: newURL, rangeHeader: rangeHeader)
-            if (200..<300).contains(reopened.statusCode), reopened.finalURL != source.remoteURL {
-                source.remoteURL = reopened.finalURL
-                if await updateSourceURL(token: source.token, registrationID: source.registrationID, newURL: reopened.finalURL) {
-                    await onEdgeURLResolved?(source.trackId, reopened.finalURL)
-                }
-            }
-            return reopened
-        }
-        if (200..<300).contains(initial.statusCode), initial.finalURL != source.remoteURL {
-            source.remoteURL = initial.finalURL
-            if await updateSourceURL(token: source.token, registrationID: source.registrationID, newURL: initial.finalURL) {
-                await onEdgeURLResolved?(source.trackId, initial.finalURL)
-            }
-        }
-        return initial
     }
 
     private nonisolated static func parseHTTPRequestBuffer(

@@ -233,6 +233,12 @@ struct MediaCacheSessionConcurrencyTests {
         try Data(repeating: 0x22, count: 5 * 1024 * 1024).write(to: abandonedDir.appendingPathComponent("payload.part"), options: .atomic)
         await quotaStore.markSessionInactive(trackId: "abandoned-session", allocatedBytes: 5 * 1024 * 1024)
 
+        // A reservation overtaken by promotion/eviction must not bring the track back as a phantom quota consumer.
+        let usageWithoutSession = await quotaStore.usageBytes()
+        #expect(await quotaStore.reserveSessionBytes(
+            trackId: "active-music", allocatedBytes: 4 * 1024 * 1024, limitBytes: quotaLimit, countsTowardQuota: true
+        ) == usageWithoutSession)
+        _ = await quotaStore.markSessionActive(trackId: "active-music", countsTowardQuota: true)
         let postReserveUsage = await quotaStore.reserveSessionBytes(
             trackId: "active-music",
             allocatedBytes: 4 * 1024 * 1024,
@@ -829,6 +835,7 @@ struct MediaCacheSessionConcurrencyTests {
         try s1.recordDirectStreamChunk(Data(repeating: 0xAA, count: 65_536), at: 0)
         await evictStore.markSessionInactive(trackId: "track-stale", allocatedBytes: 65_536)
         // Force quota eviction of inactive .sessions/track-stale
+        _ = await evictStore.markSessionActive(trackId: "other-active", countsTowardQuota: true)
         _ = await evictStore.reserveSessionBytes(
             trackId: "other-active",
             allocatedBytes: 2 * 1024 * 1024,
@@ -843,10 +850,11 @@ struct MediaCacheSessionConcurrencyTests {
         s2.revokeAndCancelAll()
         await server.shutdown()
 
-        // 4) Odd-size (3_145_731 B) DynamicLeaseCoordinator work-stealing + URLSession pool transaction metrics
+        // 4) Odd-size (3_145_731 B) DynamicLeaseCoordinator work-stealing over the real URLSession pool
         let oddAsset = makePeriodicData(count: 3_145_731, mul: 43, add: 9)
-        let baselineMetrics = URLSessionUpstreamStreamFetcher.connectionMetricsSnapshot()
+        let servedRequests = LockedBox(0)
         let loopback = try OneShotLoopbackServer { reqText in
+            servedRequests.withValue { $0 += 1 }
             let parsed = reqText
                 .split(separator: "\r\n")
                 .first { $0.lowercased().hasPrefix("range:") }
@@ -894,10 +902,7 @@ struct MediaCacheSessionConcurrencyTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(try Data(contentsOf: exportedOddFile) == oddAsset)
-        let metrics = URLSessionUpstreamStreamFetcher.connectionMetricsSnapshot()
-        let deltaTx = (metrics.reusedConnectionCount + metrics.freshConnectionCount) -
-            (baselineMetrics.reusedConnectionCount + baselineMetrics.freshConnectionCount)
-        #expect(deltaTx >= 2)
+        #expect(servedRequests.withValue { $0 } >= 2)
     }
 
 
@@ -1059,7 +1064,7 @@ struct MediaCacheSessionConcurrencyTests {
         #expect(FileManager.default.fileExists(atPath: stagedSingle.path))
         #expect(try Data(contentsOf: stagedSingle) == stagedBytes)
 
-        // 3) Persisted resume & updateRegistration with conflicting expectedSize resets stale intervals/payload and re-probes
+        // 3) Persisted resume & re-registration with conflicting expectedSize drops stale intervals/payload and re-probes
         let conflictStore = try CacheStore(cacheDirectory: root.appendingPathComponent("conflict-cache", isDirectory: true))
         let oldConflictDir = await conflictStore.markSessionActive(trackId: "track-size-chg", countsTowardQuota: true)
         try FileManager.default.createDirectory(at: oldConflictDir, withIntermediateDirectories: true)
@@ -1111,17 +1116,8 @@ struct MediaCacheSessionConcurrencyTests {
             cacheLimitBytes: 64 * 1024 * 1024,
             cacheThreads: 4
         )
-        let resumedChgSession = try await MediaCacheSession(
-            registration: newSizeReg,
-            cacheStore: conflictStore,
-            semaphore: epochSem,
-            fetcher: sizeFetcher,
-            urlRefresher: nil,
-            onEdgeURLResolved: nil,
-            onStatusUpdate: nil,
-            onWriteThroughCompleted: nil,
-            onEarlyMetadata: nil
-        )
+        let chgServer = try StreamProxyServer(semaphore: epochSem, fetcher: sizeFetcher)
+        let resumedChgSession = try await chgServer.obtainOrCreateSession(for: newSizeReg, cacheStore: conflictStore)
         #expect(resumedChgSession.currentCoveredIntervals.isEmpty)
         #expect(resumedChgSession.knownTotalSize == nil)
         try await resumedChgSession.ensureMetadataProbed()
@@ -1129,7 +1125,7 @@ struct MediaCacheSessionConcurrencyTests {
         #expect(resumedChgSession.knownTotalSize == UInt64(newSizedAsset.count))
         try resumedChgSession.recordDirectStreamChunk(Data(repeating: 0x77, count: 32_768), at: 0, expectedEpoch: resumedChgSession.currentStorageEpoch)
         #expect(!resumedChgSession.currentCoveredIntervals.isEmpty)
-        // Now trigger updateRegistration with a third expectedSize -> must wipe intervals & force re-probe!
+        // Now register a third expectedSize -> a new session must start without the old bytes & force re-probe!
         let thirdReg = StreamSourceRegistration(
             accountHash: "acctChg",
             trackId: "track-size-chg",
@@ -1140,11 +1136,13 @@ struct MediaCacheSessionConcurrencyTests {
             cacheLimitBytes: 64 * 1024 * 1024,
             cacheThreads: 4
         )
-        resumedChgSession.updateRegistration(thirdReg)
-        #expect(resumedChgSession.currentCoveredIntervals.isEmpty)
-        #expect(resumedChgSession.knownTotalSize == nil)
-        #expect(resumedChgSession.knownSupportsRange == nil)
-        resumedChgSession.revokeAndCancelAll()
+        let rebuiltChgSession = try await chgServer.obtainOrCreateSession(for: thirdReg, cacheStore: conflictStore)
+        #expect(rebuiltChgSession !== resumedChgSession)
+        #expect(resumedChgSession.isSessionRevoked)
+        #expect(rebuiltChgSession.currentCoveredIntervals.isEmpty)
+        #expect(rebuiltChgSession.knownTotalSize == nil)
+        #expect(rebuiltChgSession.knownSupportsRange == nil)
+        await chgServer.shutdown()
 
         // 4) StreamProxyServer direct 200 OK without Content-Length omits Content-Length, sends Connection: close, and never corrupts framing when actual bytes != expectedSize
         let actualBody = Data((0..<74_500).map { UInt8(($0 * 11 + 3) & 0xFF) })
@@ -1154,8 +1152,11 @@ struct MediaCacheSessionConcurrencyTests {
                 [:], // Missing Content-Length!
                 AsyncThrowingStream { cont in
                     cont.yield(actualBody.prefix(30_000))
-                    cont.yield(actualBody.dropFirst(30_000))
-                    cont.finish()
+                    // The end, and with it the length, is still unknown when the response headers go out.
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(300)) {
+                        cont.yield(actualBody.dropFirst(30_000))
+                        cont.finish()
+                    }
                 }
             )
         }
@@ -1243,8 +1244,8 @@ struct MediaCacheSessionConcurrencyTests {
         _ = try await restartedStore.pruneToLimit(limitBytes: 8 * 1024 * 1024)
         #expect(await restartedStore.existingCachedFile(trackId: "keep-song") != nil)
 
-        // 6) Oversized video session detachReader keeps blocks warm during brief reconnect grace window (and reuses on re-attach),
-        // then deletes 4 MiB block-*.bin files & session dir once grace expires (or immediately on revokeAndCancelAll).
+        // 6) An oversized video session keeps its blocks while no reader is attached (a paused video reconnects to them) and
+        // deletes the 4 MiB block-*.bin files & session dir when it is revoked.
         let liveVidSession = try await MediaCacheSession(
             registration: StreamSourceRegistration(
                 accountHash: "acctVid2",
@@ -1263,27 +1264,23 @@ struct MediaCacheSessionConcurrencyTests {
             onEdgeURLResolved: nil,
             onStatusUpdate: nil,
             onWriteThroughCompleted: nil,
-            onEarlyMetadata: nil,
-            oversizedIdleGraceDuration: .milliseconds(120)
+            onEarlyMetadata: nil
         )
         liveVidSession.attachReader(initialOffset: 0)
         _ = try await liveVidSession.readThroughSession(at: 0, maxLength: 65_536, windowCapEnd: 65_536)
         #expect(liveVidSession.residentOversizedBlockCount >= 1)
         liveVidSession.detachReader()
-        // Brief reconnect grace preserves blocks when reader immediately re-attaches
-        #expect(liveVidSession.residentOversizedBlockCount >= 1)
-        liveVidSession.attachReader(initialOffset: 0)
-        #expect(liveVidSession.residentOversizedBlockCount >= 1)
-        liveVidSession.detachReader()
+        // Nothing scheduled by the detach may take the blocks away, not even once the ledger has caught up.
         let liveVidDir = await restartedStore.sessionDirectoryURL(for: "live-big-vid")
-        let vidPurgeDeadline = ContinuousClock.now + .seconds(5)
-        while (liveVidSession.residentOversizedBlockCount > 0 || FileManager.default.fileExists(atPath: liveVidDir.path))
-            && ContinuousClock.now < vidPurgeDeadline {
-            try await Task.sleep(for: .milliseconds(15))
-        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(liveVidSession.residentOversizedBlockCount >= 1)
+        #expect(FileManager.default.fileExists(atPath: liveVidDir.path))
+        liveVidSession.attachReader(initialOffset: 0)
+        #expect(try liveVidSession.readCachedImmediate(at: 0, maxLength: 65_536)?.count == 65_536)
+        liveVidSession.detachReader()
+        await liveVidSession.revokeAndCancelAll().value
         #expect(liveVidSession.residentOversizedBlockCount == 0)
         #expect(!FileManager.default.fileExists(atPath: liveVidDir.path))
-        liveVidSession.revokeAndCancelAll()
 
         // Prefetch deactivation & attachReader reactivation (28 MiB > 16 MiB window + 8 MiB tail threshold so prefetch stays incomplete at 16 MiB)
         let bigPrefetchTotal: UInt64 = 28 * 1024 * 1024
@@ -1460,7 +1457,7 @@ struct MediaCacheSessionConcurrencyTests {
                 val += 1
                 return val
             }
-            if callNum == 1 && rangeHdr == nil {
+            if callNum == 1 {
                 return (
                     200,
                     ["content-length": "\(v1Direct.count)"], // No ETag!
@@ -1533,30 +1530,13 @@ struct MediaCacheSessionConcurrencyTests {
         )
         _ = try promRaceSess.applyUpstreamMetadata(totalSize: UInt64(promRaceBytes.count), supportsRange: true, validator: nil)
         try promRaceSess.recordDirectStreamChunk(promRaceBytes, at: 0, expectedEpoch: promRaceSess.currentStorageEpoch)
-        promRaceSess.updateRegistration(
-            StreamSourceRegistration(
-                accountHash: "acctPromRace",
-                trackId: "track-prom-race",
-                remoteURL: promRaceReg.remoteURL,
-                cacheDestinationURL: promRaceReg.cacheDestinationURL,
-                expectedSize: UInt64(promRaceBytes.count) + 65_536,
-                fileName: "prom-race.flac",
-                cacheLimitBytes: 32 * 1024 * 1024,
-                cacheThreads: 2
-            )
-        )
-        if !promRaceSess.currentCoveredIntervals.isEmpty {
-            let promRaceDeadline = ContinuousClock.now + .seconds(10)
-            while await promRaceStore.existingCachedFile(trackId: "track-prom-race") == nil && ContinuousClock.now < promRaceDeadline {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            let promCached = try #require(await promRaceStore.existingCachedFile(trackId: "track-prom-race"))
-            #expect(try Data(contentsOf: promCached) == promRaceBytes)
-            #expect(promRaceSess.isCompatible(withExpectedSize: UInt64(promRaceBytes.count) + 65_536) == false)
-        } else {
-            #expect(await promRaceStore.existingCachedFile(trackId: "track-prom-race") == nil)
-        }
+        #expect(promRaceSess.isCompatible(withExpectedSize: UInt64(promRaceBytes.count) + 65_536) == false)
+        let promRaceCommit = promRaceSess.pendingPromotion
         promRaceSess.revokeAndCancelAll()
+        await promRaceCommit?.value
+        if let promCached = await promRaceStore.existingCachedFile(trackId: "track-prom-race") {
+            #expect(try Data(contentsOf: promCached) == promRaceBytes)
+        }
     }
 
 
@@ -1829,7 +1809,8 @@ struct MediaCacheSessionConcurrencyTests {
 
         let store = try CacheStore(cacheDirectory: tempRoot.appendingPathComponent("cache", isDirectory: true))
         let payload = makePeriodicData(count: 2 * 1024 * 1024, mul: 13)
-        let largeTotal: UInt64 = 32 * 1024 * 1024
+        // Beyond the window around 20 MiB, so the track cannot complete and turn into a cache entry while its sidecar is inspected.
+        let largeTotal: UInt64 = 64 * 1024 * 1024
         let rangeFetcher = MockUpstreamFetcher { _, rangeHdr in
             let parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
             let resolved = parsed?.resolve(totalLength: largeTotal) ?? (0, largeTotal - 1)

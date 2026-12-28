@@ -637,24 +637,18 @@ struct MediaAndLyricsTests {
         let fetcher = SyntheticUpstreamFetcher { _, rangeHeader in
             let inUse = await semaphore.activePermits
             upstreamCalls.withValue { $0.append((rangeHeader, inUse)) }
-            if rangeHeader == "bytes=0-1" {
-                let slice = flacStreamBytes.prefix(2)
-                let stream = AsyncThrowingStream<Data, Error> { cont in
-                    cont.yield(Data(slice))
-                    cont.finish()
-                }
-                return (206, ["content-length": "2", "content-range": "bytes 0-1/\(flacStreamBytes.count)"], stream)
-            }
+            let total = UInt64(flacStreamBytes.count)
+            let span = RangeHeaderValidator.parseRequestRange(rangeHeader)?.resolve(totalLength: total) ?? (start: 0, end: total - 1)
             let stream = AsyncThrowingStream<Data, Error> { cont in
-                var offset = 0
-                while offset < flacStreamBytes.count {
-                    let end = min(flacStreamBytes.count, offset + 16 * 1024)
+                var offset = Int(span.start)
+                while offset <= Int(span.end) {
+                    let end = min(Int(span.end) + 1, offset + 16 * 1024)
                     cont.yield(flacStreamBytes.subdata(in: offset..<end))
                     offset = end
                 }
                 cont.finish()
             }
-            return (200, ["content-length": "\(flacStreamBytes.count)"], stream)
+            return (206, ["content-range": "bytes \(span.start)-\(span.end)/\(total)"], stream)
         }
 
         let proxy = try StreamProxyServer(
@@ -678,11 +672,10 @@ struct MediaAndLyricsTests {
             cacheStore: cacheStore
         )
 
-        // 1) 2-byte Range probe must NOT emit onEarlyMetadata
+        // 1) 2-byte Range probe, answered from the first slice of the actual stream
         var probeReq = URLRequest(url: streamURL)
         probeReq.setValue("bytes=0-1", forHTTPHeaderField: "Range")
         let (_, _) = try await URLSession.shared.data(for: probeReq)
-        #expect(earlyCallbacks.withValue { $0.isEmpty })
 
         // 2) Full playback stream from 0 emits early specs/tags at 64 KB AND enriched cover within 1.5 MB on the single stream connection!
         let (receivedBytes, _) = try await URLSession.shared.data(from: streamURL)
@@ -699,8 +692,8 @@ struct MediaAndLyricsTests {
         #expect(events[1].2.qualityBadge == "24-bit / 96 kHz · FLAC")
         #expect(events[1].2.artworkData != nil)
 
-        // Exactly 1 probe + 1 full stream = 2 total upstream opens (zero extra metadata connection!)
-        #expect(upstreamCalls.withValue { $0.count } == 2)
+        // Probe, playback and metadata share a single upstream open
+        #expect(upstreamCalls.withValue { $0.count } == 1)
         await proxy.shutdown()
     }
 

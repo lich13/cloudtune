@@ -77,7 +77,7 @@ private func makeLoggedInLiveViewModel(
         accountStore: try AccountScopedStore(rootDirectory: root),
         keychainBackend: InMemoryKeychainBackend(),
         upstreamFetcher: LocalFetcher(payload: payload, onOpen: onUpstreamOpen),
-        upstreamSessionPool: UpstreamSessionPool(shardCount: 1),
+        upstreamSessionPool: UpstreamSessionPool(),
         userDefaults: defaults,
         enableLiveObservers: true
     )
@@ -98,7 +98,7 @@ struct Slice3PlaybackRecoveryUITests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-ui-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try AccountScopedStore(rootDirectory: root)
-        let isolatedPool = UpstreamSessionPool(shardCount: 1)
+        let isolatedPool = UpstreamSessionPool()
         let sharedEpochBefore = UpstreamSessionPool.shared.currentNetworkEpoch()
         let vm = CloudTuneViewModel(
             accountStore: store,

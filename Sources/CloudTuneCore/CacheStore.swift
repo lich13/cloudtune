@@ -128,7 +128,8 @@ package actor CacheStore {
     package func peekCachedFile(trackId: String) -> URL? {
         guard let entry = entries[trackId] else { return nil }
         let path = cacheDirectory.appendingPathComponent(entry.fileName)
-        return fm.fileExists(atPath: path.path) ? path : nil
+        let diskSize = (try? fm.attributesOfItem(atPath: path.path))?[.size] as? NSNumber
+        return entry.sizeBytes > 0 && diskSize?.uint64Value == entry.sizeBytes ? path : nil
     }
 
     package func existingCachedFile(trackId: String) -> URL? {
@@ -287,19 +288,6 @@ package actor CacheStore {
         sessionLedger[trackId]?.isActive == true
     }
 
-    package func removeSession(trackId: String) {
-        let dirName: String
-        if let removed = sessionLedger.removeValue(forKey: trackId) {
-            if removed.countsTowardQuota {
-                sessionQuotaBytes = sessionQuotaBytes >= removed.allocatedBytes ? (sessionQuotaBytes - removed.allocatedBytes) : 0
-            }
-            dirName = removed.dirName
-        } else {
-            dirName = Self.sessionDirName(for: trackId)
-        }
-        try? fm.removeItem(at: sessionsRootDirectory.appendingPathComponent(dirName, isDirectory: true))
-    }
-
     @discardableResult
     package func reserveSessionBytes(
         trackId: String,
@@ -307,30 +295,17 @@ package actor CacheStore {
         limitBytes: UInt64,
         countsTowardQuota: Bool
     ) -> UInt64 {
-        let dirName = Self.sessionDirName(for: trackId)
-        let now = Self.nowMs()
-        if var existing = sessionLedger[trackId] {
-            if existing.countsTowardQuota {
-                sessionQuotaBytes = sessionQuotaBytes >= existing.allocatedBytes ? (sessionQuotaBytes - existing.allocatedBytes) : 0
-            }
-            existing.allocatedBytes = allocatedBytes
-            existing.countsTowardQuota = countsTowardQuota
-            existing.lastAccessedMs = now
-            sessionLedger[trackId] = existing
-            if countsTowardQuota {
-                sessionQuotaBytes += allocatedBytes
-            }
-        } else {
-            sessionLedger[trackId] = SessionLedgerEntry(
-                dirName: dirName,
-                allocatedBytes: allocatedBytes,
-                lastAccessedMs: now,
-                isActive: true,
-                countsTowardQuota: countsTowardQuota
-            )
-            if countsTowardQuota {
-                sessionQuotaBytes += allocatedBytes
-            }
+        // Reservations arrive unordered; one that lands after promotion or eviction must not resurrect the ledger entry.
+        guard var existing = sessionLedger[trackId] else { return usageBytes() }
+        if existing.countsTowardQuota {
+            sessionQuotaBytes = sessionQuotaBytes >= existing.allocatedBytes ? (sessionQuotaBytes - existing.allocatedBytes) : 0
+        }
+        existing.allocatedBytes = allocatedBytes
+        existing.countsTowardQuota = countsTowardQuota
+        existing.lastAccessedMs = Self.nowMs()
+        sessionLedger[trackId] = existing
+        if countsTowardQuota {
+            sessionQuotaBytes += allocatedBytes
         }
         let outcome = evictIfNeededInternal(limitBytes: limitBytes, extraProtected: [trackId])
         if outcome.didEvictCompletedEntries {
@@ -377,20 +352,19 @@ package actor CacheStore {
 
     package func promoteSessionPayloadToCache(
         trackId: String,
-        stagedPayloadURL: URL,
+        payloadURL: URL,
         destinationURL: URL,
         sizeBytes: UInt64,
         limitBytes: UInt64,
-        shouldCommit: (@Sendable () -> Bool)? = nil
+        shouldCommit: @Sendable () -> Bool
     ) throws -> UInt64 {
-        if let shouldCommit, !shouldCommit() {
-            try? fm.removeItem(at: stagedPayloadURL)
-            throw CancellationError()
-        }
+        // Checked and committed without suspension: a session that replaces a revoked one can only register before
+        // or after this call, so its directory is never the one removed below.
+        guard shouldCommit() else { throw CancellationError() }
         if fm.fileExists(atPath: destinationURL.path) {
-            _ = try fm.replaceItemAt(destinationURL, withItemAt: stagedPayloadURL)
+            _ = try fm.replaceItemAt(destinationURL, withItemAt: payloadURL)
         } else {
-            try fm.moveItem(at: stagedPayloadURL, to: destinationURL)
+            try fm.moveItem(at: payloadURL, to: destinationURL)
         }
         return try recordCompletedFile(
             trackId: trackId,
@@ -404,10 +378,6 @@ package actor CacheStore {
         totalBytes + sessionQuotaBytes
     }
 
-    package func completedUsageBytes() -> UInt64 {
-        totalBytes
-    }
-
     package func hasIncompleteSession(trackId: String) -> Bool {
         sessionLedger[trackId] != nil
     }
@@ -417,40 +387,6 @@ package actor CacheStore {
         let outcome = evictIfNeededInternal(limitBytes: limitBytes, extraProtected: extraProtected)
         try flushIndexNow()
         return outcome.usageBytes
-    }
-
-    package func clearAll() throws {
-        for (_, entry) in entries {
-            let target = cacheDirectory.appendingPathComponent(entry.fileName)
-            try? fm.removeItem(at: target)
-        }
-        entries = [:]
-        totalBytes = 0
-
-        var retainedSessions: [String: SessionLedgerEntry] = [:]
-        var retainedSessionQuota: UInt64 = 0
-        for (trackId, sess) in sessionLedger {
-            if sess.isActive {
-                retainedSessions[trackId] = sess
-                if sess.countsTowardQuota {
-                    retainedSessionQuota += sess.allocatedBytes
-                }
-                continue
-            }
-            try? fm.removeItem(at: sessionsRootDirectory.appendingPathComponent(sess.dirName, isDirectory: true))
-        }
-        sessionLedger = retainedSessions
-        sessionQuotaBytes = retainedSessionQuota
-        if sessionLedger.isEmpty {
-            try? fm.removeItem(at: sessionsRootDirectory)
-        }
-
-        Self.cleanupOrphanedTemporaryFiles(
-            in: cacheDirectory,
-            indexFileName: indexURL.lastPathComponent,
-            validNames: Set(entries.values.map(\.fileName))
-        )
-        try flushIndexNow()
     }
 
     private func evictIfNeededInternal(

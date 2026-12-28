@@ -402,7 +402,7 @@ struct Slice3UninterruptedPlaybackTests {
         }
         defer { hangingUpstream.close() }
 
-        let isolatedPool = UpstreamSessionPool(shardCount: 1)
+        let isolatedPool = UpstreamSessionPool()
         defer { isolatedPool.invalidateAndCancel() }
 
         let monitor = NetworkPathMonitor()

@@ -350,6 +350,110 @@ class Cloud189ProtocolAndProxyTest {
 
 
     @Test
+    fun verifyReplacedFileIsNotServedUnderTheOldLength() {
+        val tempRoot = Files.createTempDirectory("cloudtune-stale-length").toFile()
+        try {
+            val cacheManager = CacheManager(tempRoot)
+            val old = makePeriodicBytes(10_000, mul = 17L)
+            val replaced = makePeriodicBytes(12_000, mul = 29L)
+            val current = AtomicReference(old)
+            LocalStreamServer(
+                limiter = GlobalTransferLimiter(4),
+                opener = { _, rangeHeader ->
+                    val asset = current.get()
+                    val (start, end) = RangeHeaderValidator.parseRequestRange(rangeHeader)!!.resolve(asset.size.toLong())!!
+                    OpenedUpstreamStream(
+                        statusCode = 206,
+                        headers = mapOf("content-range" to "bytes $start-$end/${asset.size}", "etag" to "\"${asset.size}\""),
+                        bodyStream = ByteArrayInputStream(asset, start.toInt(), (end - start + 1L).toInt())
+                    )
+                }
+            ).use { server ->
+                val streamUrl = server.registerSource(
+                    StreamSourceRegistration(
+                        accountHash = "acctStale",
+                        trackId = "stale-length",
+                        remoteUrl = "https://media.example.invalid/stale.flac",
+                        cacheDestination = cacheManager.cacheFile("stale-length", "stale.flac"),
+                        expectedSize = 0L,
+                        fileName = "stale.flac",
+                        cacheLimitBytes = 64L * 1024L * 1024L
+                    ),
+                    cacheManager
+                )
+                fun request(range: String) = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("Range", range)
+                }
+                val lengthOnly = request("bytes=0-").apply { requestMethod = "HEAD" }
+                assertEquals("bytes 0-9999/10000", lengthOnly.getHeaderField("Content-Range"))
+
+                current.set(replaced)
+                val tail = request("bytes=-512")
+                val received = runCatching { tail.inputStream.use { it.readBytes() } }.getOrDefault(ByteArray(0))
+                assertEquals("The new file must not be sent as ${tail.getHeaderField("Content-Range")}", 0, received.size)
+
+                val retried = request("bytes=-512")
+                assertEquals("bytes 11488-11999/12000", retried.getHeaderField("Content-Range"))
+                assertArrayEquals(replaced.copyOfRange(11_488, 12_000), retried.inputStream.use { it.readBytes() })
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyPlayerHangUpIsNoticedWhileTheSourceStalls(): Unit = runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-hang-up").toFile()
+        try {
+            val cacheManager = CacheManager(tempRoot)
+            val total = 300_000L
+            val sourceAnswers = CompletableDeferred<Unit>()
+            val requested = Collections.synchronizedList(mutableListOf<String?>())
+            LocalStreamServer(
+                limiter = GlobalTransferLimiter(4),
+                opener = { _, rangeHeader ->
+                    requested.add(rangeHeader)
+                    if (rangeHeader != "bytes=0-0") sourceAnswers.await()
+                    val (start, end) = RangeHeaderValidator.parseRequestRange(rangeHeader)!!.resolve(total)!!
+                    OpenedUpstreamStream(
+                        statusCode = 206,
+                        headers = mapOf("content-range" to "bytes $start-$end/$total", "etag" to "\"v1\""),
+                        bodyStream = ByteArrayInputStream(makePeriodicBytes((end - start + 1L).toInt(), startOffset = start, mul = 17L))
+                    )
+                }
+            ).use { server ->
+                val source = StreamSourceRegistration(
+                    accountHash = "acctHangUp",
+                    trackId = "hang-up",
+                    remoteUrl = "https://media.example.invalid/stall.flac",
+                    cacheDestination = cacheManager.cacheFile("hang-up", "stall.flac"),
+                    expectedSize = total,
+                    fileName = "stall.flac",
+                    cacheLimitBytes = 64L * 1024L * 1024L
+                )
+                val streamUrl = server.registerSource(source, cacheManager)
+                val session = server.obtainOrCreateSession(source, cacheManager)
+                openPausedRangeSocket(streamUrl, "bytes=1000-", initialBodyBytesToRead = 0).use {
+                    awaitUntil { session.parkedWaiterCount == 1 }
+                    assertTrue(session.hasActiveActivity)
+                }
+                awaitUntil(timeoutMs = 3_000L) { !session.hasActiveActivity }
+                assertEquals(0, session.parkedWaiterCount)
+
+                sourceAnswers.complete(Unit)
+                val reopened = (URL(streamUrl).openConnection() as HttpURLConnection).apply { setRequestProperty("Range", "bytes=1000-") }
+                assertArrayEquals(
+                    makePeriodicBytes(total.toInt() - 1_000, startOffset = 1_000L, mul = 17L),
+                    reopened.inputStream.use { it.readBytes() }
+                )
+                assertEquals("The slice under way serves the next connection", 1, requested.count { it == "bytes=1000-299999" })
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
     fun verifyRedirectCredentialGuardAndApiStatusValidation(): Unit = runBlocking {
         assertTrue(Cloud189Protocol.isTrustedTianyiOrigin(URI("https://api.cloud.189.cn/listFiles.action")))
         assertTrue(Cloud189Protocol.isTrustedTianyiOrigin(URI("https://open.e.189.cn/api/oauth2/refreshToken.do")))

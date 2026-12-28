@@ -100,7 +100,7 @@ class MediaCacheSessionConcurrencyTest {
                 raf.setLength(1_150_000L)
             }
             File(crashSessDir, "session.json").writeText(
-                """{"trackId":"track-crash-recover","fileName":"crash.flac","totalSize":${fullAsset.size},"supportsRange":true,"countsTowardQuota":true,"isOversizedBlockPool":false,"intervals":[{"start":0,"endExclusive":262144},{"start":1048576,"endExclusive":1400000}]}""",
+                """{"trackId":"track-crash-recover","fileName":"crash.flac","totalSize":${fullAsset.size},"supportsRange":true,"etag":"\"v1\"","countsTowardQuota":true,"isOversizedBlockPool":false,"intervals":[{"start":0,"endExclusive":262144},{"start":1048576,"endExclusive":1400000}]}""",
                 Charsets.UTF_8
             )
 

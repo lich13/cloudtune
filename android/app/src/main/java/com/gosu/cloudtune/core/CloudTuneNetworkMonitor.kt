@@ -180,7 +180,8 @@ class CloudTuneNetworkMonitor(
     }
 
     fun removeListener(id: UUID) {
-        listeners.removeAll { it.first == id }
+        // Waiters leave on several threads at once; Kotlin's removeAll would edit this list index by index.
+        listeners.removeIf { it.first == id }
     }
 
     /** Returns at once while online; otherwise suspends until the network is back. */

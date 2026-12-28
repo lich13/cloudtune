@@ -13,10 +13,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -210,6 +214,100 @@ class Slice3UninterruptedPlaybackTest {
         }
     }
 
+    @Test
+    fun verifyBytesArrivingAfterTheLastReaderLeftAreCountedAndSaved(): Unit = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-late-bytes").toFile()
+        try {
+            val cm = CacheManager(root)
+            val total = 6L * 1024 * 1024
+            val lookahead = CompletableDeferred<Unit>()
+            val heldBack = AtomicInteger(0)
+            MediaCacheSession(
+                registration = trackRegistration(cm, "late-bytes", "late.flac", total),
+                cacheManager = cm,
+                limiter = GlobalTransferLimiter(),
+                opener = { _, rangeHeader ->
+                    if (RangeHeaderValidator.parseRequestRange(rangeHeader)!!.start >= 1_048_576L) {
+                        heldBack.incrementAndGet()
+                        lookahead.await()
+                    }
+                    rangeAssetStream(rangeHeader, total)
+                }
+            ).use { sess ->
+                sess.attachReader(0L)
+                assertEquals(65_536, readExact(sess, 0L, 65_536).size)
+                awaitUntil { heldBack.get() >= 2 && sess.hasCachedSpan(0L, 1_048_576L) }
+                sess.detachReader()
+                assertFalse(cm.isSessionActive("late-bytes"))
+                lookahead.complete(Unit)
+                awaitUntil { !sess.hasInFlightTransferWork }
+
+                val stored = sess.currentCoveredIntervals().totalCoveredBytes
+                assertTrue(stored >= 3L * 1_048_576L)
+                awaitUntil(timeoutMs = 3_000L) { cm.usageBytes() == stored }
+                assertEquals("The next start must find every stored byte", stored, CacheManager(root).usageBytes())
+                assertFalse(cm.isSessionActive("late-bytes"))
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyBytesOfUnknownVersionNeverJoinAnIdentifiedOne(): Unit = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-late-etag").toFile()
+        try {
+            val cm = CacheManager(root)
+            val total = 900_000L
+            val identified = AtomicBoolean(false)
+            MediaCacheSession(
+                registration = trackRegistration(cm, "late-etag", "late.flac", total),
+                cacheManager = cm,
+                limiter = GlobalTransferLimiter(),
+                opener = { _, rangeHeader ->
+                    if (!identified.get()) {
+                        rangeAssetStream(rangeHeader, total)
+                    } else {
+                        rangeAssetStream(rangeHeader, total, mul = 29L).copy(validator = AssetVersionValidator(etag = "\"v2\""))
+                    }
+                }
+            ).use { sess ->
+                sess.attachReader(0L)
+                assertArrayEquals(makePeriodicBytes(4096, mul = 17L), readExact(sess, 0L, 4096))
+                awaitUntil { !sess.hasInFlightTransferWork }
+                val servedEpoch = sess.currentStorageEpoch
+                identified.set(true)
+                assertEquals(1, sess.readThroughSession(total - 1L, ByteArray(1), 0, 1))
+                val resumed = runCatching { sess.readThroughSession(4096L, ByteArray(1), 0, 1, expectedDeliveredEpoch = servedEpoch) }
+                assertTrue("A response that began with the unidentified bytes must stop", resumed.exceptionOrNull() is IOException)
+                assertArrayEquals(makePeriodicBytes(total.toInt(), mul = 29L), readExact(sess, 0L, total.toInt()))
+                awaitUntil { cm.peekCachedFile("late-etag") != null }
+                assertArrayEquals(makePeriodicBytes(total.toInt(), mul = 29L), cm.peekCachedFile("late-etag")!!.readBytes())
+                sess.detachReader()
+            }
+
+            // A probe that names no version leaves nothing behind, so the first tagged slice does not cut playback short.
+            MediaCacheSession(
+                registration = trackRegistration(cm, "untagged-probe", "untagged.flac", total),
+                cacheManager = cm,
+                limiter = GlobalTransferLimiter(),
+                opener = { _, rangeHeader ->
+                    val answer = rangeAssetStream(rangeHeader, total)
+                    if (rangeHeader == "bytes=0-0") answer else answer.copy(validator = AssetVersionValidator(etag = "\"v1\""))
+                }
+            ).use { sess ->
+                sess.attachReader(0L)
+                sess.ensureMetadataProbed()
+                val epoch = sess.currentStorageEpoch
+                assertArrayEquals(makePeriodicBytes(4096, mul = 17L), readExact(sess, 0L, 4096))
+                assertEquals(epoch, sess.currentStorageEpoch)
+                sess.detachReader()
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     /** Holds the cache manager's lock on another thread, so a promotion can be frozen right before it commits. */
     private class CacheLockGate(private val cm: () -> CacheManager) {
         @Volatile private var armed = false
@@ -259,7 +357,7 @@ class Slice3UninterruptedPlaybackTest {
                 rangeAssetStream(rangeHeader, total)
             })
             doomed.attachReader(0L)
-            val reader = async(kotlinx.coroutines.Dispatchers.IO) { runCatching { readExact(doomed, 0L, total.toInt()) } }
+            val reader = async(Dispatchers.IO) { runCatching { readExact(doomed, 0L, total.toInt()) } }
             awaitUntil { doomed.hasInFlightTransferWork }
             revokeGate.close()
             bodyGate.complete(Unit)
@@ -287,40 +385,51 @@ class Slice3UninterruptedPlaybackTest {
                 resumed.revokeAndCancelAll()
             }
 
-            // 2) Switching tracks during the promotion: the session is only released once the file is in the cache.
-            lateinit var releaseCm: CacheManager
-            val releaseGate = CacheLockGate { releaseCm }
-            releaseCm = CacheManager(File(root, "release"), clockMs = releaseGate::clockMs)
-            val releaseBody = CompletableDeferred<Unit>()
-            val completions = AtomicInteger(0)
-            val server = LocalStreamServer(
-                limiter = GlobalTransferLimiter(4),
-                opener = { _, rangeHeader ->
-                    if (rangeHeader != "bytes=0-0") releaseBody.await()
-                    rangeAssetStream(rangeHeader, total)
-                },
-                onWriteThroughCompleted = { _, _, _ -> completions.incrementAndGet() }
-            )
-            try {
-                val releaseReg = trackRegistration(releaseCm, "promo-release", "release.flac", total)
-                server.registerInProcessSource(releaseReg, releaseCm)
-                val lease = server.acquireInProcessLease(releaseReg.accountHash, releaseReg.token)!!
-                val session = lease.bindAndAttachSession(0L)
-                val releaseReader = async(kotlinx.coroutines.Dispatchers.IO) { runCatching { readExact(session, 0L, total.toInt()) } }
-                awaitUntil { session.hasInFlightTransferWork }
-                releaseGate.close()
-                releaseBody.complete(Unit)
-                awaitUntil { session.promotionInFlight != null }
-                releaseReader.await()
-                lease.close()
-                server.revokeSource(releaseReg.token)
-                assertFalse("Releasing must not abandon a finished download", session.isSessionRevoked)
-                releaseGate.open()
-                awaitUntil { !server.hasActiveOrWarmSession(releaseReg.accountHash, "promo-release") }
-                assertArrayEquals(expected, releaseCm.peekCachedFile("promo-release")!!.readBytes())
-                assertEquals(1, completions.get())
-            } finally {
-                server.close()
+            // 2) Switching tracks during the promotion: the session is only released once the file is in the cache and
+            //    the player has let go of it, in whichever order that happens.
+            for (closesFirst in listOf(true, false)) {
+                lateinit var releaseCm: CacheManager
+                val releaseGate = CacheLockGate { releaseCm }
+                releaseCm = CacheManager(File(root, "release-$closesFirst"), clockMs = releaseGate::clockMs)
+                val releaseBody = CompletableDeferred<Unit>()
+                val completions = AtomicInteger(0)
+                val server = LocalStreamServer(
+                    limiter = GlobalTransferLimiter(4),
+                    opener = { _, rangeHeader ->
+                        if (rangeHeader != "bytes=0-0") releaseBody.await()
+                        rangeAssetStream(rangeHeader, total)
+                    },
+                    onWriteThroughCompleted = { _, _, _ -> completions.incrementAndGet() }
+                )
+                try {
+                    val releaseReg = trackRegistration(releaseCm, "promo-release", "release.flac", total)
+                    server.registerInProcessSource(releaseReg, releaseCm)
+                    val lease = server.acquireInProcessLease(releaseReg.accountHash, releaseReg.token)!!
+                    val session = lease.bindAndAttachSession(0L)
+                    val releaseReader = async(Dispatchers.IO) { runCatching { readExact(session, 0L, total.toInt()) } }
+                    awaitUntil { session.hasInFlightTransferWork }
+                    releaseGate.close()
+                    releaseBody.complete(Unit)
+                    awaitUntil { session.promotionInFlight != null }
+                    val promotion = session.promotionInFlight!!
+                    releaseReader.await()
+                    if (closesFirst) lease.close()
+                    server.revokeSource(releaseReg.token)
+                    assertFalse("Releasing must not abandon a finished download", session.isSessionRevoked)
+                    releaseGate.open()
+                    if (!closesFirst) {
+                        promotion.join()
+                        delay(100L)
+                        assertFalse("The player still reads this session", session.isSessionRevoked)
+                        lease.close()
+                    }
+                    awaitUntil(timeoutMs = 3_000L) { !server.hasActiveOrWarmSession(releaseReg.accountHash, "promo-release") }
+                    awaitUntil(timeoutMs = 3_000L) { !session.hasOpenFileHandles }
+                    assertArrayEquals(expected, releaseCm.peekCachedFile("promo-release")!!.readBytes())
+                    assertEquals(1, completions.get())
+                } finally {
+                    server.close()
+                }
             }
         } finally {
             root.deleteRecursively()
@@ -721,6 +830,19 @@ class Slice3UninterruptedPlaybackTest {
     }
 
     @Test
+    fun verifyEveryWaiterResumesWhenTheNetworkReturns(): Unit = runBlocking {
+        val monitor = CloudTuneNetworkMonitor(null)
+        repeat(200) {
+            monitor.simulateNetworkTransitionForTest(online = false)
+            val waiters = List(16) {
+                async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) { monitor.awaitOnline() }
+            }
+            monitor.simulateNetworkTransitionForTest(online = true)
+            withTimeout(10_000L) { waiters.awaitAll() }
+        }
+    }
+
+    @Test
     fun verifyOnlineBackoffRetryModeAndDualStateHandoffPreservesActiveToken() = runBlocking {
         val root = Files.createTempDirectory("cloudtune-s3-handoff").toFile()
         try {
@@ -752,7 +874,7 @@ class Slice3UninterruptedPlaybackTest {
                 credentialStore = null,
                 enableLiveLoops = true,
                 dispatcher = kotlinx.coroutines.Dispatchers.Default,
-                ioDispatcher = kotlinx.coroutines.Dispatchers.IO
+                ioDispatcher = Dispatchers.IO
             )
             try {
                 rt.activateAccount("s3@example.invalid", "s3@example.invalid")

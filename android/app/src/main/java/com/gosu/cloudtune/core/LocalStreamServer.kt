@@ -482,7 +482,7 @@ class LocalStreamServer(
             attachedSession = session
             if (revoked.get() || closed.get()) {
                 attachedSession = null
-                session.detachReader()
+                server.detachReader(session)
                 throw IOException("媒体流令牌已失效")
             }
             return session
@@ -501,7 +501,7 @@ class LocalStreamServer(
             val sess = attachedSession
             attachedSession = null
             try {
-                sess?.detachReader()
+                sess?.let(server::detachReader)
             } finally {
                 server.releaseInProcessLease(id)
             }
@@ -765,7 +765,7 @@ class LocalStreamServer(
                 }
                 if (!stillValid) {
                     if (attachInitialOffset != null) {
-                        existing.detachReader()
+                        detachReader(existing)
                     }
                     if (synchronized(stateLock) { isClosed || (activeGuard != null && !activeGuard.invoke()) }) {
                         return null
@@ -824,7 +824,7 @@ class LocalStreamServer(
                 }
                 if (!stillValidAfterCreate) {
                     if (attachInitialOffset != null) {
-                        created.detachReader()
+                        detachReader(created)
                     }
                     if (synchronized(stateLock) { isClosed || (activeGuard != null && !activeGuard.invoke()) }) {
                         return null
@@ -899,6 +899,12 @@ class LocalStreamServer(
             releaseSharedSessionIfUnreferenced(session.accountHash, session.trackId, session)
         }
         return true
+    }
+
+    /** The source may be gone and the promotion that kept the session over by now, so the last reader releases it. */
+    private fun detachReader(session: MediaCacheSession) {
+        session.detachReader()
+        releaseSharedSessionIfUnreferenced(session.accountHash, session.trackId, session)
     }
 
     @Volatile
@@ -1320,6 +1326,11 @@ class LocalStreamServer(
                     return refuse(out, "416 Range Not Satisfiable", "OUT_OF_RANGE", fileName, source.expectedSize.takeIf { it > 0L })
                 }
 
+                // While the source stalls there is nothing to write, so only a read tells that the player hung up.
+                scope.launch {
+                    runCatching { while (client.getInputStream().read() >= 0) Unit }
+                    clientJob?.cancel()
+                }
                 val mediaSession = obtainOrCreateSessionGuarded(source, cacheManager) {
                     !isClosed && !session.revoked.get() && sources[session.token]?.first === source
                 } ?: return
@@ -1334,13 +1345,20 @@ class LocalStreamServer(
                     } catch (t: Throwable) {
                         return refuse(out, "502 Bad Gateway", CloudTuneDiagLog.classifyThrowableReason(t), fileName, cause = t)
                     }
+                    val total = mediaSession.knownTotalSize
                     var servedEpoch: Long? = null
-                    respond(out, session, fileName, req, mediaSession.knownTotalSize) { offset, buf, maxLength ->
-                        // A new version of the file must not continue a response that began with the old one.
-                        mediaSession.readThroughSession(offset, buf, 0, maxLength, expectedDeliveredEpoch = servedEpoch) { servedEpoch = it }
+                    respond(out, session, fileName, req, total) { offset, buf, maxLength ->
+                        // A new version of the file must neither continue a response that began with the old one nor be
+                        // cut to the old length, which may only turn out to be outdated once the first bytes arrive.
+                        mediaSession.readThroughSession(offset, buf, 0, maxLength, expectedDeliveredEpoch = servedEpoch) {
+                            if (servedEpoch == null && total != null && mediaSession.knownTotalSize != total) {
+                                throw IOException("媒体资源长度已变更，需重新打开流")
+                            }
+                            servedEpoch = it
+                        }
                     }
                 } finally {
-                    if (!req.isHead) mediaSession.detachReader()
+                    if (!req.isHead) detachReader(mediaSession)
                 }
             } catch (_: IOException) {
                 // The player hung up, or the source gave up after its own retries: closing the connection tells the player.

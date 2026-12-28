@@ -830,7 +830,8 @@ object AudioMetadataHelper {
     private fun looksLikeGbk(b: ByteArray, start: Int, len: Int): Boolean {
         val end = start + len
         var hasCommonHanzi = false
-        var hasAdjacentPairs = false
+        // Four non-ASCII bytes in a row, or a common character built from a byte that is a symbol in Latin-1.
+        var hasUnlikelyLatin1 = false
         var previousPairEnd = -1
         var i = start
         while (i + 1 < end) {
@@ -840,14 +841,18 @@ object AudioMetadataHelper {
                 i += 1
                 continue
             }
-            if (lead in 0xB0..0xD7 && trail >= 0xA1) hasCommonHanzi = true
-            if (previousPairEnd == i) hasAdjacentPairs = true
+            if (lead in 0xB0..0xD7 && trail >= 0xA1) {
+                hasCommonHanzi = true
+                if (lead < 0xC0 || trail < 0xC0) hasUnlikelyLatin1 = true
+            }
+            if (previousPairEnd == i && u8(b, i - 1) >= 0x80 && trail >= 0x80) hasUnlikelyLatin1 = true
             i += 2
             previousPairEnd = i
         }
         if (!hasCommonHanzi) return false
         val bytes = (start until end).map { u8(b, it) }
-        return hasAdjacentPairs || bytes.any { it in 0x80..0xBF } || bytes.none { it in 0x41..0x5A || it in 0x61..0x7A }
+        // 0x80–0x9F are control codes in Latin-1.
+        return hasUnlikelyLatin1 || bytes.any { it in 0x80..0x9F } || bytes.none { it in 0x41..0x5A || it in 0x61..0x7A }
     }
 
     private class Id3Accumulator(

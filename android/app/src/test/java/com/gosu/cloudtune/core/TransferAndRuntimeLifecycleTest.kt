@@ -1,5 +1,6 @@
 package com.gosu.cloudtune.core
 
+import com.gosu.cloudtune.data.AccountPaths
 import com.gosu.cloudtune.data.AccountStore
 import com.gosu.cloudtune.data.CredentialStore
 import com.gosu.cloudtune.media.PlaybackSessionBridge
@@ -1597,53 +1598,270 @@ class TransferAndRuntimeLifecycleTest {
         assertEquals("Only the final zero may bypass the 200 ms throttle", listOf(900L, 0L), pushedSpeeds)
     }
 
-    @Test
-    fun verifyResumedExportStartsOverWhenTheRemoteFileChanged(): Unit = runBlocking {
-        val tempRoot = Files.createTempDirectory("cloudtune-export-replaced").toFile()
-        try {
-            val oldBytes = ByteArray(300_000) { 1 }
-            val newBytes = ByteArray(260_000) { 2 }
-            val remote = AtomicReference(oldBytes)
-            val engine = TransferEngine(
-                limiter = GlobalTransferLimiter(8),
-                opener = { _, rangeHeader ->
-                    val body = remote.get()
-                    val range = RangeHeaderValidator.parseRequestRange(rangeHeader)!!
-                    val start = range.start.toInt()
-                    val end = minOf(range.end ?: Long.MAX_VALUE, body.size - 1L).toInt()
-                    OpenedUpstreamStream(
-                        statusCode = 206,
-                        headers = mapOf(
-                            "content-range" to "bytes $start-$end/${body.size}",
-                            "content-length" to (end - start + 1).toString()
-                        ),
-                        bodyStream = ByteArrayInputStream(body, start, end - start + 1)
-                    )
-                },
-                urlResolver = { "https://media.example.invalid/replaced.flac" }
-            )
-            val paths = AccountStore(tempRoot).paths("replaced@example.invalid")
-            val id = engine.enqueueExportDownload(
-                accountId = "replaced@example.invalid",
-                track = TrackSummary("replaced", "Replaced.flac", "Q", oldBytes.size.toLong()),
-                relativeSubpath = "Q/Replaced.flac",
-                parallelThreads = 2,
-                stagingRootDir = paths.stagingDir,
-                manifestsFile = paths.transfersFile
-            ) { _, _, _, _ -> throw CloudTuneException("导出目录授权已失效") }
-            fun state() = engine.snapshot().items.first { it.id == id }.state
-            awaitUntil { state().startsWith("failed") }
+    /** One remote file whose content and version tests can swap; [requests] lists the ranges asked for. */
+    private class ReplaceableRemote(@Volatile var body: ByteArray, @Volatile var etag: String? = null) {
+        val requests: MutableList<String> = Collections.synchronizedList(mutableListOf())
+        /** Lets a test cut a response short or swap the file once it was opened. */
+        @Volatile var wrapBody: (InputStream) -> InputStream = { it }
 
-            remote.set(newBytes)
+        fun engine() = TransferEngine(
+            limiter = GlobalTransferLimiter(8),
+            opener = { _, rangeHeader ->
+                val sent = body
+                val range = RangeHeaderValidator.parseRequestRange(rangeHeader)!!
+                val start = range.start.toInt()
+                val end = minOf(range.end ?: Long.MAX_VALUE, sent.size - 1L).toInt()
+                val isProbe = rangeHeader == "bytes=0-0"
+                val headers = mapOf(
+                    "content-range" to "bytes $start-$end/${sent.size}",
+                    "content-length" to (end - start + 1).toString()
+                ) + etag?.let { mapOf("etag" to it) }.orEmpty()
+                val stream = ByteArrayInputStream(sent, start, end - start + 1)
+                if (!isProbe) requests += rangeHeader!!
+                OpenedUpstreamStream(206, headers, if (isProbe) stream else wrapBody(stream))
+            },
+            urlResolver = { "https://media.example.invalid/replaced.flac" }
+        ).apply { retryDelayBaseMs = 1L }
+    }
+
+    private fun TransferEngine.enqueueReplaceable(
+        paths: AccountPaths,
+        listedSize: Int,
+        parallelThreads: Int = 1,
+        exporter: StagedFileExporter
+    ): String =
+        enqueueExportDownload(
+            accountId = "replaced@example.invalid",
+            track = TrackSummary("replaced", "Replaced.flac", "Q", listedSize.toLong()),
+            relativeSubpath = "Q/Replaced.flac",
+            parallelThreads = parallelThreads,
+            stagingRootDir = paths.stagingDir,
+            manifestsFile = paths.transfersFile,
+            exporter = exporter
+        )
+
+    private suspend fun TransferEngine.resumeAndRead(id: String, paths: AccountPaths): ByteArray {
+        val exported = AtomicReference<ByteArray>()
+        resumeTransfer(id, paths.stagingDir, paths.transfersFile) { staged, _, _, _ ->
+            exported.set(staged.readBytes())
+            "ok"
+        }
+        awaitUntil { snapshot().items.first { it.id == id }.state == "completed" }
+        return exported.get()
+    }
+
+    @Test
+    fun verifyRetriedExportStartsOverWhenTheRemoteFileChanged(): Unit = runBlocking {
+        val oldBytes = ByteArray(300_000) { 1 }
+        for ((newBytes, etags) in listOf(
+            ByteArray(260_000) { 2 } to listOf(null, null),
+            ByteArray(300_000) { 2 } to listOf("\"v1\"", "\"v2\"")
+        )) {
+            val tempRoot = Files.createTempDirectory("cloudtune-export-replaced").toFile()
+            try {
+                val paths = AccountStore(tempRoot).paths("replaced@example.invalid")
+                val remote = ReplaceableRemote(oldBytes, etags[0])
+                val engine = remote.engine()
+                val id = engine.enqueueReplaceable(paths, oldBytes.size) { _, _, _, _ -> throw CloudTuneException("导出目录授权已失效") }
+                awaitUntil { engine.snapshot().items.first { it.id == id }.state.startsWith("failed") }
+
+                remote.body = newBytes
+                remote.etag = etags[1]
+                assertArrayEquals(newBytes, engine.resumeAndRead(id, paths))
+            } finally {
+                tempRoot.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun verifyExportKilledMidwayResumesOnlyTheSameRemoteFile(): Unit = runBlocking {
+        val oldBytes = ByteArray(300_000) { 1 }
+        val sameLength = ByteArray(300_000) { 2 }
+
+        /** Kills the app after 100 000 bytes, swaps the remote file and returns the export and the ranges it asked for. */
+        suspend fun exportAcrossKill(
+            newBytes: ByteArray,
+            etags: Pair<String?, String?>,
+            listedSize: Int = oldBytes.size,
+            savedByOldApp: Boolean = false
+        ): Pair<ByteArray, List<String>> {
+            val tempRoot = Files.createTempDirectory("cloudtune-export-killed").toFile()
+            val release = CompletableDeferred<Unit>()
+            try {
+                val paths = AccountStore(File(tempRoot, "live")).paths("replaced@example.invalid")
+                val stalled = CompletableDeferred<Unit>()
+                val remote = ReplaceableRemote(oldBytes, etags.first)
+                remote.wrapBody = { body ->
+                    object : java.io.FilterInputStream(body) {
+                        private var sent = 0
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            if (sent == 100_000) {
+                                stalled.complete(Unit)
+                                runBlocking { withTimeout(15_000L) { release.await() } }
+                                throw IOException("killed")
+                            }
+                            return super.read(b, off, minOf(len, 100_000 - sent)).also { sent += it }
+                        }
+                    }
+                }
+                val killed = remote.engine()
+                val id = killed.enqueueReplaceable(paths, listedSize) { _, _, _, _ -> "never" }
+                withTimeout(10_000L) { stalled.await() }
+                File(tempRoot, "live").copyRecursively(File(tempRoot, "afterKill"))
+                killed.cancelAll("replaced@example.invalid")
+                release.complete(Unit)
+
+                val afterKill = AccountStore(File(tempRoot, "afterKill")).paths("replaced@example.invalid")
+                if (savedByOldApp) {
+                    val saved = org.json.JSONArray(afterKill.transfersFile.readText())
+                    assertEquals("\"v1\"", saved.getJSONObject(0).remove("etag"))
+                    afterKill.transfersFile.writeText(saved.toString())
+                }
+                val next = ReplaceableRemote(newBytes, etags.second)
+                val engine = next.engine()
+                engine.restorePersistedDownloads("replaced@example.invalid", afterKill.stagingDir, afterKill.transfersFile)
+                assertEquals(100_000L, engine.snapshot().items.single().transferredBytes)
+                return engine.resumeAndRead(id, afterKill) to next.requests.toList()
+            } finally {
+                release.complete(Unit)
+                tempRoot.deleteRecursively()
+            }
+        }
+
+        val resumed = listOf("bytes=100000-299999")
+        val same = exportAcrossKill(oldBytes, "\"v1\"" to "\"v1\"")
+        assertArrayEquals(oldBytes, same.first)
+        assertEquals(resumed, same.second)
+
+        val weak = exportAcrossKill(oldBytes, "W/\"v1\"" to "W/\"v1\"")
+        assertArrayEquals(oldBytes, weak.first)
+        assertEquals("An unchanged weak ETag keeps the progress", resumed, weak.second)
+
+        val unversioned = exportAcrossKill(oldBytes, null to null)
+        assertArrayEquals(oldBytes, unversioned.first)
+        assertEquals("Without versions the length decides", resumed, unversioned.second)
+
+        val savedByOldApp = exportAcrossKill(oldBytes, "\"v1\"" to "\"v1\"", savedByOldApp = true)
+        assertArrayEquals(oldBytes, savedByOldApp.first)
+        assertEquals("A list saved before versions were recorded keeps its progress", resumed, savedByOldApp.second)
+
+        assertArrayEquals(sameLength, exportAcrossKill(sameLength, "\"v1\"" to "\"v2\"").first)
+        assertArrayEquals(sameLength, exportAcrossKill(sameLength, "W/\"v1\"" to "W/\"v2\"").first)
+        val longer = ByteArray(340_000) { 2 }
+        assertArrayEquals("A length learnt from the first probe survives the kill", longer, exportAcrossKill(longer, null to null, listedSize = 0).first)
+    }
+
+    @Test
+    fun verifyWeakEtagExportStillUsesParallelConnections(): Unit = runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-export-weak").toFile()
+        try {
+            val paths = AccountStore(tempRoot).paths("replaced@example.invalid")
+            val remote = ReplaceableRemote(ByteArray(800_000) { (it % 251).toByte() }, etag = "W/\"v1\"")
+            val open = java.util.concurrent.CountDownLatch(4)
+            val sawAllOpen = AtomicBoolean(true)
+            remote.wrapBody = { body ->
+                open.countDown()
+                if (!open.await(5L, java.util.concurrent.TimeUnit.SECONDS)) sawAllOpen.set(false)
+                body
+            }
+            val engine = remote.engine()
             val exported = AtomicReference<ByteArray>()
-            engine.resumeTransfer(id, paths.stagingDir, paths.transfersFile) { staged, _, _, _ ->
+            val id = engine.enqueueReplaceable(paths, remote.body.size, parallelThreads = 4) { staged, _, _, _ ->
                 exported.set(staged.readBytes())
                 "ok"
             }
-            awaitUntil { state() == "completed" }
-            assertArrayEquals(newBytes, exported.get())
+            awaitUntil(timeoutMs = 15_000L) { engine.snapshot().items.first { it.id == id }.state == "completed" }
+            assertArrayEquals(remote.body, exported.get())
+            assertTrue("Four ranges must be open at the same time", sawAllOpen.get())
         } finally {
             tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyExportStopsWhenTheRemoteFileChangesBetweenSlices(): Unit = runBlocking {
+        for ((newBytes, etags) in listOf(
+            ByteArray(3_000_000) { 2 } to listOf("\"v1\"", "\"v2\""),
+            ByteArray(3_200_000) { 2 } to listOf(null, null)
+        )) {
+            val tempRoot = Files.createTempDirectory("cloudtune-export-swapped").toFile()
+            try {
+                val paths = AccountStore(tempRoot).paths("replaced@example.invalid")
+                val remote = ReplaceableRemote(ByteArray(3_000_000) { 1 }, etags[0])
+                remote.wrapBody = { body ->
+                    remote.body = newBytes
+                    remote.etag = etags[1]
+                    body
+                }
+                val engine = remote.engine()
+                val exports = AtomicInteger(0)
+                val id = engine.enqueueReplaceable(paths, 3_000_000) { _, _, _, _ -> exports.incrementAndGet().toString() }
+                awaitUntil { !engine.snapshot().items.first { it.id == id }.isActive }
+                assertEquals("failed: 云端文件在下载途中已更新，请重新下载", engine.snapshot().items.first { it.id == id }.state)
+                assertEquals(0, exports.get())
+                assertArrayEquals(newBytes, engine.resumeAndRead(id, paths))
+            } finally {
+                tempRoot.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun verifyQueuedExportSurvivesAPauseOrDeleteThatCannotBeSaved(): Unit = runBlocking {
+        val actions = listOf<TransferEngine.(String, AccountPaths, File) -> Unit>(
+            { id, _, manifestsFile -> pauseTransfer(id, manifestsFile) },
+            { id, paths, manifestsFile -> deleteTransfer(id, paths.stagingDir, manifestsFile) }
+        )
+        for (action in actions) {
+            val tempRoot = Files.createTempDirectory("cloudtune-export-unsaved").toFile()
+            try {
+                val online = AtomicBoolean(true)
+                val backOnline = CompletableDeferred<Unit>()
+                val releaseSlots = CompletableDeferred<Unit>()
+                val engine = TransferEngine(
+                    limiter = GlobalTransferLimiter(8),
+                    opener = { _, _ -> OpenedUpstreamStream(200, mapOf("content-length" to "4"), ByteArrayInputStream(ByteArray(4))) },
+                    isOnline = { online.get() },
+                    awaitOnline = { backOnline.await() },
+                    urlResolver = {
+                        if (!releaseSlots.isCompleted) {
+                            releaseSlots.await()
+                            throw IOException("connection lost")
+                        }
+                        "https://media.example.invalid/$it.flac"
+                    }
+                )
+                val paths = AccountStore(tempRoot).paths("unsaved@example.invalid")
+                val ids = engine.enqueueExportDownloads(
+                    accountId = "unsaved@example.invalid",
+                    items = (0..TransferEngine.MAX_CONCURRENT_EXPORT_JOBS).map {
+                        ExportDownloadItem(TrackSummary("t$it", "t$it.flac", "Q", 4L), "Q/t$it.flac")
+                    },
+                    parallelThreads = 1,
+                    stagingRootDir = paths.stagingDir,
+                    manifestsFile = paths.transfersFile
+                ) { _, _, _, _ -> "ok" }
+                fun stateOf(id: String) = engine.snapshot().items.firstOrNull { it.id == id }?.state
+                awaitUntil { ids.dropLast(1).all { stateOf(it) == "running" } && stateOf(ids.last()) == "queued" }
+
+                // The write fails only after the slots ahead were given up and the queued task had its turn.
+                val fullDisk = object : File(paths.transfersFile.path) {
+                    override fun isDirectory(): Boolean {
+                        online.set(false)
+                        releaseSlots.complete(Unit)
+                        val deadline = System.nanoTime() + 2_000_000_000L
+                        while (stateOf(ids.last()) != "waiting_network" && System.nanoTime() < deadline) Thread.sleep(5L)
+                        return true
+                    }
+                }
+                assertThrows(IOException::class.java) { engine.action(ids.last(), paths, fullDisk) }
+                online.set(true)
+                backOnline.complete(Unit)
+                awaitUntil { ids.all { stateOf(it) == "completed" } }
+            } finally {
+                tempRoot.deleteRecursively()
+            }
         }
     }
 

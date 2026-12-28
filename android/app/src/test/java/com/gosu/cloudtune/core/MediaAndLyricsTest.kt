@@ -428,10 +428,10 @@ class MediaAndLyricsTest {
             val tag = "ID3".toByteArray() + byteArrayOf(3, 0, 0, 0, 0, 0, frame.size.toByte()) + frame
             return parsePrefixBytes(tag + ByteArray(64), "fallback.mp3").title
         }
-        for (title in listOf("月亮代表我的心", "李娜", "鄧麗君", "DJ阿杰", "黄家驹 - 海阔天空 (Live)")) {
+        for (title in listOf("月亮代表我的心", "李娜", "鄧麗君", "DJ阿杰", "黄家驹 - 海阔天空 (Live)", "Love 爱", "張學友 LIVE")) {
             assertEquals(title, latin1TaggedTitle(title.toByteArray(Charset.forName("GB18030"))))
         }
-        for (title in listOf("Beyoncé", "Amélie", "créée", "Größe", "Ação", "CANÇÃO DO CORAÇÃO", "Nº 1")) {
+        for (title in listOf("Beyoncé", "Amélie", "créée", "Größe", "Ação", "CANÇÃO DO CORAÇÃO", "Nº 1", "BÊNÇÃOS", "2ª CANÇÃO", "«CANÇÕES»")) {
             assertEquals(title, latin1TaggedTitle(title.toByteArray(Charsets.ISO_8859_1)))
         }
 
@@ -524,20 +524,21 @@ class MediaAndLyricsTest {
                 cacheManager = cacheManager
             )
 
-            // 1) 2-byte probe does NOT trigger onEarlyMetadata
+            // 1) A 2-byte probe starts the one upstream stream that the full request then joins
             val probeConn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
                 setRequestProperty("Range", "bytes=0-1")
             }
             assertEquals(206, probeConn.responseCode)
             assertEquals(2, probeConn.inputStream.use { it.readBytes().size })
-            assertTrue(earlyEvents.isEmpty())
 
-            // 2) Full playback stream triggers stage-1 (specs/tags at >=64KB) and stage-2 (artwork) on 1 single connection
+            // 2) That stream yields stage-1 (specs/tags from the first 64 KB) and stage-2 (artwork) exactly once each
             val fullConn = URL(streamUrl).openConnection() as HttpURLConnection
             assertEquals(200, fullConn.responseCode)
             val body = fullConn.inputStream.use { it.readBytes() }
             assertEquals(flacStream.size, body.size)
 
+            // Tags are parsed on their own coroutine, which may lag behind the response.
+            kotlinx.coroutines.runBlocking { awaitUntil { earlyEvents.size >= 2 } }
             assertEquals(2, earlyEvents.size)
             assertEquals("acc_kt", earlyEvents[0].first)
             assertEquals("trk_kt_1", earlyEvents[0].second)
@@ -547,7 +548,7 @@ class MediaAndLyricsTest {
 
             assertNotNull(earlyEvents[1].third.hiResArtworkBytes)
             assertNotNull(earlyEvents[1].third.artworkBytes)
-            assertEquals(2, upstreamOpens.get())
+            assertEquals("The length probe and one stream; reading tags opens nothing", 2, upstreamOpens.get())
         } finally {
             server.close()
             tempDir.deleteRecursively()

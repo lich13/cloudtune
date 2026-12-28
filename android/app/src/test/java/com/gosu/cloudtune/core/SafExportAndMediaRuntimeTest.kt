@@ -387,7 +387,9 @@ class SafExportAndMediaRuntimeTest {
             }
 
             // 2c) Cancelling (pause / remove / logout) mid-copy stops before the target is replaced
-            kotlinx.coroutines.runBlocking {
+            /** Cancels once a document starting with [namePrefix] is opened and returns every document opened for writing. */
+            fun exportCancelledOnOpening(namePrefix: String): List<String> = kotlinx.coroutines.runBlocking {
+                val opened = mutableListOf<String>()
                 lateinit var exportJob: kotlinx.coroutines.Job
                 exportJob = launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
                     SafExporter.exportToSafTree(
@@ -397,16 +399,60 @@ class SafExportAndMediaRuntimeTest {
                         relativeSubpath = "CD 1/Existing.flac",
                         mimeType = "audio/flac",
                         openOutputStreamOverride = { docUri ->
-                            exportJob.cancel()
-                            FileOutputStream(MockSafDocumentsProvider.resolveFile(DocumentsContract.getDocumentId(docUri)))
+                            val backing = MockSafDocumentsProvider.resolveFile(DocumentsContract.getDocumentId(docUri))
+                            opened += backing.name
+                            if (backing.name.startsWith(namePrefix)) exportJob.cancel()
+                            FileOutputStream(backing)
                         }
                     )
                 }
                 exportJob.join()
                 assertTrue(exportJob.isCancelled)
+                opened
             }
+            exportCancelledOnOpening(".cloudtune-tmp-")
             assertArrayEquals("Cancelled export must not replace the existing file", oldBytes, existingFile.readBytes())
             assertEquals(listOf("Existing.flac"), albumDir.list().orEmpty().sorted())
+
+            // 2d) Without rename support the original is overwritten in place, which must never cost its only full copy
+            MockSafDocumentsProvider.failRenames = true
+            try {
+                val openedBeforeCancel = exportCancelledOnOpening(".cloudtune-bak-")
+                assertFalse("A cancelled export must not truncate the original", "Existing.flac" in openedBeforeCancel)
+                assertArrayEquals(oldBytes, existingFile.readBytes())
+                assertEquals(listOf("Existing.flac"), albumDir.list().orEmpty().sorted())
+
+                exportCancelledOnOpening("Existing.flac")
+                assertArrayEquals("An overwrite that has begun runs to the end", newBytes, existingFile.readBytes())
+                assertEquals(listOf("Existing.flac"), albumDir.list().orEmpty().sorted())
+
+                existingFile.writeBytes(oldBytes)
+                val unrestored = assertThrows(CloudTuneException::class.java) {
+                    exportToSafTreeBlocking(
+                        context = activity,
+                        treeUriString = treeUriStr,
+                        stagedFile = stagedFull,
+                        relativeSubpath = "CD 1/Existing.flac",
+                        mimeType = "audio/flac",
+                        openOutputStreamOverride = { docUri ->
+                            val backing = MockSafDocumentsProvider.resolveFile(DocumentsContract.getDocumentId(docUri))
+                            FileOutputStream(backing).also {
+                                if (backing.name == "Existing.flac") {
+                                    it.close()
+                                    throw IOException("simulated storage loss after truncation")
+                                }
+                            }
+                        }
+                    )
+                }
+                val backup = albumDir.listFiles().orEmpty().single { it.name != "Existing.flac" }
+                assertArrayEquals("The backup outlives a failed restore", oldBytes, backup.readBytes())
+                assertTrue(unrestored.message.orEmpty().contains(backup.name))
+                assertTrue(backup.delete())
+                existingFile.writeBytes(oldBytes)
+            } finally {
+                MockSafDocumentsProvider.failRenames = false
+            }
 
             // 3) Valid staged file replacement writes via sibling temp document, verifies byte count, and replaces cleanly
             exportToSafTreeBlocking(

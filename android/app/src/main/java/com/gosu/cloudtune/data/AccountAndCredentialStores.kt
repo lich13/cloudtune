@@ -665,7 +665,8 @@ object SafExporter {
                     runCatching { DocumentsContract.deleteDocument(resolver, backupDocUri) }
                     return promotedUri
                 } catch (e: Exception) {
-                    runCatching { DocumentsContract.renameDocument(resolver, backupDocUri, targetName) }
+                    runCatching { DocumentsContract.renameDocument(resolver, backupDocUri, targetName) }.getOrNull()
+                        ?: throw CloudTuneException("导出失败，且原文件未能改回原名，仍保留为同目录下的 $backupName")
                     throw e
                 }
             }
@@ -682,23 +683,31 @@ object SafExporter {
             )
             try {
                 copyUriBytesChecked(resolver, existingDocUri, backupCopyDocUri, openOutputStream)
+                checkActive()
             } catch (e: Exception) {
                 runCatching { DocumentsContract.deleteDocument(resolver, backupCopyDocUri) }
+                if (e is CancellationException) throw e
                 throw CloudTuneException("无法备份已有导出文件 $targetName：${e.message ?: "IO 错误"}")
             }
 
             try {
-                val overwrittenBytes = streamFileToUri(stagedFile, existingDocUri, openOutputStream, checkActive)
+                // Opening the stream truncates the original, so a cancellation no longer counts from here on:
+                // stopping halfway would leave it to a restore that can fail as well.
+                val overwrittenBytes = streamFileToUri(stagedFile, existingDocUri, openOutputStream, checkActive = {})
                 if (overwrittenBytes != expectedBytes) {
                     throw CloudTuneException("导出文件写入长度不完整：$overwrittenBytes != $expectedBytes")
                 }
-                runCatching { DocumentsContract.deleteDocument(resolver, backupCopyDocUri) }
-                return existingDocUri.toString()
             } catch (e: Exception) {
-                runCatching { copyUriBytesChecked(resolver, backupCopyDocUri, existingDocUri, openOutputStream) }
+                try {
+                    copyUriBytesChecked(resolver, backupCopyDocUri, existingDocUri, openOutputStream)
+                } catch (_: Exception) {
+                    throw CloudTuneException("导出失败，且原文件未能还原，完整备份保留为同目录下的 $backupName")
+                }
                 runCatching { DocumentsContract.deleteDocument(resolver, backupCopyDocUri) }
                 throw e
             }
+            runCatching { DocumentsContract.deleteDocument(resolver, backupCopyDocUri) }
+            return existingDocUri.toString()
         } finally {
             if (!tempPromoted) {
                 runCatching { DocumentsContract.deleteDocument(resolver, tempDocUri) }

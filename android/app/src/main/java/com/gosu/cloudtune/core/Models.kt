@@ -264,6 +264,8 @@ data class TransferStatus(
 ) {
     val localizedStateLabel: String
         get() = when {
+            state == "queued" -> "等待中"
+            state == "waiting_network" -> "等待网络"
             state == "running" -> "传输中"
             state == "streaming" -> "串流中"
             state == "paused" -> "已暂停"

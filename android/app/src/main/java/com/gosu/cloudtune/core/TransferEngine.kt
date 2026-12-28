@@ -9,8 +9,6 @@ import java.nio.channels.FileChannel
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.exp
 import kotlin.math.roundToLong
@@ -23,6 +21,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -30,7 +29,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -355,6 +356,8 @@ class TransferEngine(
     private val urlRefresher: (suspend (String, String?) -> String)? = null,
     private val edgeUrlRecorder: ((String, String) -> Unit)? = null,
     private val cachedFileResolver: ((String, String, Long?) -> File?)? = null,
+    private val isOnline: () -> Boolean = { true },
+    private val awaitOnline: suspend () -> Unit = {},
     private val urlResolver: suspend (String) -> String
 ) {
     private class InFlightTrackRefresh(
@@ -372,15 +375,6 @@ class TransferEngine(
         val expectedSizeBytes: Long?,
         val waiterIds: MutableSet<UUID>,
         val deferred: Deferred<File>
-    )
-
-    private data class PendingExportWork(
-        val taskId: String,
-        val accountHash: String,
-        val accountKey: String,
-        val stagingRootDir: File,
-        val manifestsFile: File,
-        val exporter: StagedFileExporter
     )
 
     private class TaskSpeedCounter(initialBytes: Long, startNs: Long) {
@@ -454,9 +448,7 @@ class TransferEngine(
     private val jobs = ConcurrentHashMap<String, Job>()
     private val activeStagingFiles = ConcurrentHashMap<String, PositionedStagingFile>()
     private val speedCounters = ConcurrentHashMap<String, TaskSpeedCounter>()
-    private val pendingExports = ConcurrentLinkedQueue<PendingExportWork>()
     private val exportTaskSemaphore = Semaphore(MAX_CONCURRENT_EXPORT_JOBS)
-    private val exportPumpRunning = AtomicBoolean(false)
     private val inFlightCacheDownloads = HashMap<String, InFlightCacheDownload>()
     @Volatile private var onActivityChange: ((TransferSnapshotPayload, Boolean) -> Unit)? = onActivityChangeInitial
     private var lastNotifiedHasActive: Boolean = false
@@ -638,12 +630,11 @@ class TransferEngine(
 
     fun cancelAll(accountId: String) {
         val targetHash = Cloud189Protocol.accountBucketHash(accountId)
-        pendingExports.removeIf { it.accountHash == targetHash }
         val manifestIter = manifests.entries.iterator()
         while (manifestIter.hasNext()) {
             val (id, m) = manifestIter.next()
             if (m.accountHash == targetHash) {
-                jobs.remove(id)?.cancel()
+                jobs[id]?.cancel()
                 speedCounters.remove(id)
                 statuses.remove(id)
                 statusAccountHashes.remove(id)
@@ -672,7 +663,7 @@ class TransferEngine(
         while (hashIter.hasNext()) {
             val (id, ownerHash) = hashIter.next()
             if (ownerHash == targetHash) {
-                jobs.remove(id)?.cancel()
+                jobs[id]?.cancel()
                 speedCounters.remove(id)
                 statuses.remove(id)
                 statusAccountHashes.remove(id)
@@ -1015,7 +1006,6 @@ class TransferEngine(
         val accountHash = Cloud189Protocol.accountBucketHash(accountId)
         val normalizedTreeUri = exportTreeUri?.takeIf { it.isNotBlank() }
         val taskIds = ArrayList<String>(items.size)
-        val workBatch = ArrayList<PendingExportWork>(items.size)
 
         for (entry in items) {
             val taskId = "download:${UUID.randomUUID()}"
@@ -1037,7 +1027,7 @@ class TransferEngine(
                 id = taskId,
                 label = entry.track.name,
                 kind = "download",
-                state = "running",
+                state = "queued",
                 path = entry.relativeSubpath,
                 canPause = true,
                 canResume = false,
@@ -1045,32 +1035,30 @@ class TransferEngine(
                 totalBytes = entry.track.sizeBytes.takeIf { it > 0L }
             )
             taskIds.add(taskId)
-            workBatch.add(
-                PendingExportWork(
-                    taskId = taskId,
-                    accountHash = accountHash,
-                    accountKey = accountId,
-                    stagingRootDir = stagingRootDir,
-                    manifestsFile = manifestsFile,
-                    exporter = exporter
-                )
-            )
         }
 
-        persistManifests(accountHash, manifestsFile)
+        try {
+            persistManifests(accountHash, manifestsFile)
+        } catch (err: Throwable) {
+            for (id in taskIds) {
+                manifests.remove(id)
+                manifestAccountKeys.remove(id)
+                statuses.remove(id)
+                statusAccountHashes.remove(id)
+            }
+            throw err
+        }
         notifyActivityChanged(force = true)
-        pendingExports.addAll(workBatch)
-        ensureExportPumpRunning()
+        for (id in taskIds) {
+            launchExport(id, accountId, stagingRootDir, manifestsFile, exporter)
+        }
         return taskIds
     }
 
     fun pauseTransfer(id: String, manifestsFile: File) {
-        pendingExports.removeIf { it.taskId == id }
+        val m = manifests[id] ?: return
         val liveStaging = activeStagingFiles[id]
         liveStaging?.flushSidecarNow()
-        jobs.remove(id)?.cancel()
-        speedCounters.remove(id)
-        val m = manifests[id] ?: return
         val stagingDir = manifestsFile.parentFile?.let { File(it, "staging") }
         val resolvedIntervalsObj = liveStaging?.currentIntervalsSnapshot()
             ?: if (stagingDir != null && stagingDir.isDirectory) {
@@ -1101,13 +1089,15 @@ class TransferEngine(
         try {
             persistManifests(m.accountHash, manifestsFile)
         } catch (err: Throwable) {
-            // Rollback manifest on disk-full (ENOSPC) so in-memory state stays consistent with disk.
+            // Disk full (ENOSPC): the job was not cancelled yet, so roll back and let it keep running.
             manifests[id] = m
             if (previousStatus != null) statuses[id] = previousStatus else statuses.remove(id)
             if (previousAccountHash != null) statusAccountHashes[id] = previousAccountHash else statusAccountHashes.remove(id)
             notifyActivityChanged(force = true)
             throw err
         }
+        jobs[id]?.cancel()
+        speedCounters.remove(id)
         notifyActivityChanged(force = true)
     }
 
@@ -1127,7 +1117,7 @@ class TransferEngine(
         manifests[id] = m
         statusAccountHashes[id] = m.accountHash
         previousStatus?.let {
-            statuses[id] = it.copy(state = "running", canPause = true, canResume = false)
+            statuses[id] = it.copy(state = "queued", canPause = true, canResume = false)
         }
         try {
             persistManifests(m.accountHash, manifestsFile)
@@ -1139,23 +1129,10 @@ class TransferEngine(
             throw err
         }
         notifyActivityChanged(force = true)
-        pendingExports.add(
-            PendingExportWork(
-                taskId = m.taskId,
-                accountHash = m.accountHash,
-                accountKey = accountKey,
-                stagingRootDir = stagingRootDir,
-                manifestsFile = manifestsFile,
-                exporter = exporter
-            )
-        )
-        ensureExportPumpRunning()
+        launchExport(id, accountKey, stagingRootDir, manifestsFile, exporter)
     }
 
     fun deleteTransfer(id: String, stagingRootDir: File, manifestsFile: File) {
-        pendingExports.removeIf { it.taskId == id }
-        jobs.remove(id)?.cancel()
-        speedCounters.remove(id)
         val removedManifest = manifests.remove(id)
         val removedAccountKey = manifestAccountKeys.remove(id)
         val removedStatus = statuses.remove(id)
@@ -1173,80 +1150,64 @@ class TransferEngine(
                 throw err
             }
         }
-        val safe = Cloud189Protocol.sanitizeFileName(id)
-        File(stagingRootDir, "$safe.part").delete()
-        File(stagingRootDir, "$safe.part.intervals.json").delete()
-        File(stagingRootDir, "$safe.merged").delete()
+        speedCounters.remove(id)
+        val job = jobs[id]
+        job?.cancel()
+        // The cancelled job writes its sidecar one last time while closing, so delete after it ended.
+        val deleteStagedFiles = {
+            val safe = Cloud189Protocol.sanitizeFileName(id)
+            File(stagingRootDir, "$safe.part").delete()
+            File(stagingRootDir, "$safe.part.intervals.json").delete()
+        }
+        if (job != null) job.invokeOnCompletion { deleteStagedFiles() } else deleteStagedFiles()
         notifyActivityChanged(force = true)
     }
 
-    private fun ensureExportPumpRunning() {
-        if (pendingExports.isEmpty()) return
-        if (!exportPumpRunning.compareAndSet(false, true)) return
-        scope.launch(Dispatchers.IO) {
-            try {
-                while (true) {
-                    if (pendingExports.isEmpty()) break
-                    exportTaskSemaphore.acquire()
-                    val next = pendingExports.poll()
-                    if (next == null) {
-                        exportTaskSemaphore.release()
-                        break
-                    }
-                    val activeManifest = manifests[next.taskId]
-                    if (activeManifest == null || activeManifest.state != "running") {
-                        exportTaskSemaphore.release()
-                        continue
-                    }
-                    jobs.remove(next.taskId)?.cancel()
-                    val permitReleased = java.util.concurrent.atomic.AtomicBoolean(false)
-                    fun releaseExportPermitOnce() {
-                        if (permitReleased.compareAndSet(false, true)) {
-                            exportTaskSemaphore.release()
-                            ensureExportPumpRunning()
-                        }
-                    }
-                    val taskJob = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-                        runExportWorkflow(
-                            manifest = activeManifest,
-                            accountKey = next.accountKey,
-                            stagingRootDir = next.stagingRootDir,
-                            manifestsFile = next.manifestsFile,
-                            exporter = next.exporter
-                        )
-                    }
-                    taskJob.invokeOnCompletion {
-                        speedCounters.remove(next.taskId)
-                        jobs.remove(next.taskId, taskJob)
-                        releaseExportPermitOnce()
-                    }
-                    jobs[next.taskId] = taskJob
-                    val stillRunning = manifests[next.taskId]?.state == "running"
-                    if (!stillRunning) {
-                        jobs.remove(next.taskId, taskJob)
-                        taskJob.cancel()
-                        releaseExportPermitOnce()
-                    } else if (!taskJob.start()) {
-                        jobs.remove(next.taskId, taskJob)
-                        releaseExportPermitOnce()
-                    }
+    /** The semaphore is FIFO, so one suspended coroutine per waiting task is the whole queue. */
+    private fun launchExport(
+        id: String,
+        accountKey: String,
+        stagingRootDir: File,
+        manifestsFile: File,
+        exporter: StagedFileExporter
+    ) {
+        val previous = jobs[id]
+        // UNDISPATCHED joins the semaphore queue on the caller thread, so tasks start in enqueue order.
+        val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            previous?.cancelAndJoin()
+            while (true) {
+                val finished = exportTaskSemaphore.withPermit {
+                    yield() // move off the caller thread before any blocking IO
+                    val manifest = manifests[id]?.takeIf { it.state == "running" } ?: return@launch
+                    updateActiveExportState(id, "running")
+                    runExportWorkflow(manifest, accountKey, stagingRootDir, manifestsFile, exporter)
                 }
-            } finally {
-                exportPumpRunning.set(false)
-                if (pendingExports.isNotEmpty()) {
-                    ensureExportPumpRunning()
-                }
+                if (finished) return@launch
+                updateActiveExportState(id, "waiting_network")
+                awaitOnline()
+                updateActiveExportState(id, "queued")
             }
         }
+        jobs[id] = job
+        job.invokeOnCompletion { jobs.remove(id, job) }
     }
 
+    private fun updateActiveExportState(id: String, state: String) {
+        statuses.computeIfPresent(id) { _, prev ->
+            // A pause that landed first owns the state.
+            if (prev.canPause) prev.copy(state = state, bytesPerSecond = 0L) else prev
+        }
+        notifyActivityChanged(force = true)
+    }
+
+    /** Returns false when the task must wait for the network before running again. */
     private suspend fun runExportWorkflow(
         manifest: StagedDownloadManifest,
         accountKey: String,
         stagingRootDir: File,
         manifestsFile: File,
         exporter: StagedFileExporter
-    ) {
+    ): Boolean {
         val id = manifest.taskId
         val safe = Cloud189Protocol.sanitizeFileName(id)
         val stagedFile = File(stagingRootDir, "$safe.part")
@@ -1261,7 +1222,7 @@ class TransferEngine(
             )
             if (cachedFile != null && cachedFile.isFile && cachedFile.length() > 0L) {
                 val cachedLen = cachedFile.length()
-                val exportedDisplay = exporter.export(
+                exporter.export(
                     stagedFile = cachedFile,
                     relativeSubpath = manifest.relativeSubpath,
                     accountId = accountKey,
@@ -1269,29 +1230,11 @@ class TransferEngine(
                 )
                 stagedFile.delete()
                 sidecarFile.delete()
-                if (!manifests.containsKey(id)) return
-                manifests.remove(id)
-                manifestAccountKeys.remove(id)
-                speedCounters.remove(id)
-                statusAccountHashes[id] = manifest.accountHash
-                statuses[id] = TransferStatus(
-                    id = id,
-                    label = manifest.fileName,
-                    kind = "download",
-                    state = "completed",
-                    path = exportedDisplay,
-                    canPause = false,
-                    canResume = false,
-                    canDelete = true,
-                    bytesPerSecond = 0L,
-                    transferredBytes = cachedLen,
-                    totalBytes = cachedLen
-                )
-                persistManifests(manifest.accountHash, manifestsFile)
-                notifyActivityChanged(force = true)
-                return
+                markExportCompleted(manifest, cachedLen, manifestsFile)
+                return true
             }
 
+            if (!isOnline()) return false
             val remoteUrl = urlResolver(manifest.trackId)
             val (probedFinalUrl, probedTotal, supportsRange) = probeTarget(
                 trackId = manifest.trackId,
@@ -1307,7 +1250,7 @@ class TransferEngine(
                 1
             }
 
-            if (!manifests.containsKey(id)) return
+            if (!manifests.containsKey(id)) return true
             var updatedManifest = (manifests[id] ?: manifest).copy(
                 schemaVersion = StagedDownloadManifest.CURRENT_SCHEMA_VERSION,
                 totalSize = totalSize,
@@ -1361,7 +1304,7 @@ class TransferEngine(
                 throw CloudTuneException("暂存文件长度不匹配：${stagedFile.length()} != $totalSize", reasonCode = "SIZE_MISMATCH")
             }
 
-            val exportedDisplay = exporter.export(
+            exporter.export(
                 stagedFile = stagedFile,
                 relativeSubpath = updatedManifest.relativeSubpath,
                 accountId = accountKey,
@@ -1370,47 +1313,65 @@ class TransferEngine(
             stagedFile.delete()
             sidecarFile.delete()
 
-            if (!manifests.containsKey(id)) return
-            manifests.remove(id)
-            manifestAccountKeys.remove(id)
-            speedCounters.remove(id)
-            statusAccountHashes[id] = manifest.accountHash
-            statuses[id] = TransferStatus(
-                id = id,
-                label = manifest.fileName,
-                kind = "download",
-                state = "completed",
-                path = exportedDisplay,
-                canPause = false,
-                canResume = false,
-                canDelete = true,
-                bytesPerSecond = 0L,
-                transferredBytes = totalSize,
-                totalBytes = totalSize.takeIf { it > 0L }
-            )
-            persistManifests(manifest.accountHash, manifestsFile)
-            notifyActivityChanged(force = true)
-        } catch (ce: CancellationException) {
-            throw ce
+            markExportCompleted(manifest, totalSize, manifestsFile)
         } catch (err: Exception) {
-            speedCounters.remove(id)
-            if (manifests.containsKey(id)) {
-                val latest = manifests[id] ?: manifest
-                val savedIntervals = loadEffectiveIntervalsForManifest(latest, stagingRootDir).intervals
-                manifests[id] = latest.copy(state = "paused", completedIntervals = savedIntervals)
-                persistManifests(manifest.accountHash, manifestsFile)
+            // Errors raised by our own cancellation must not overwrite the paused state.
+            currentCoroutineContext().ensureActive()
+            if (!isOnline() && generateSequence<Throwable>(err) { it.cause }.take(8).any { it is IOException }) {
+                return false
             }
-            statusAccountHashes[id] = manifest.accountHash
-            statuses[id]?.let {
-                statuses[id] = it.copy(
+            manifests.computeIfPresent(id) { _, latest ->
+                latest.copy(
+                    state = "paused",
+                    completedIntervals = loadEffectiveIntervalsForManifest(latest, stagingRootDir).intervals
+                )
+            }
+            statuses.computeIfPresent(id) { _, prev ->
+                prev.copy(
                     state = "failed: ${err.message ?: "导出失败"}",
                     canPause = false,
                     canResume = true,
                     bytesPerSecond = 0L
                 )
             }
-            notifyActivityChanged(force = true)
+            persistFinishedExport(manifest.accountHash, manifestsFile)
+        } finally {
+            speedCounters.remove(id)
         }
+        return true
+    }
+
+    private fun markExportCompleted(manifest: StagedDownloadManifest, totalBytes: Long, manifestsFile: File) {
+        val id = manifest.taskId
+        manifests.remove(id) ?: return // deleted or logged out while exporting
+        manifestAccountKeys.remove(id)
+        statuses.computeIfPresent(id) { _, prev ->
+            prev.copy(
+                state = "completed",
+                canPause = false,
+                canResume = false,
+                bytesPerSecond = 0L,
+                transferredBytes = totalBytes,
+                totalBytes = totalBytes.takeIf { it > 0L }
+            )
+        }
+        persistFinishedExport(manifest.accountHash, manifestsFile)
+    }
+
+    /** The outcome is already in memory; a full disk must neither hide it nor turn a success into a failure. */
+    private fun persistFinishedExport(accountHash: String, manifestsFile: File) {
+        try {
+            persistManifests(accountHash, manifestsFile)
+        } catch (err: IOException) {
+            CloudTuneDiagLog.record(
+                level = CloudTuneDiagLog.Level.WARN,
+                stage = "cache",
+                op = "cache_download",
+                reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
+                exc = CloudTuneDiagLog.describeExceptionChain(err)
+            )
+        }
+        notifyActivityChanged(force = true)
     }
 
     private data class TrackRefreshKey(

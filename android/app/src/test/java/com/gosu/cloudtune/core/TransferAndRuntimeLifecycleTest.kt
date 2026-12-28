@@ -1557,4 +1557,89 @@ class TransferAndRuntimeLifecycleTest {
         }
     }
 
+    @Test
+    fun verifyExportQueueWaitsOfflineKeepsOrderAndSurvivesManifestWriteFailure(): Unit = runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-export-queue").toFile()
+        try {
+            val payload = ByteArray(4096) { (it and 0x7F).toByte() }
+            val online = java.util.concurrent.atomic.AtomicBoolean(false)
+            val dropMidTransfer = java.util.concurrent.atomic.AtomicBoolean(false)
+            val opens = AtomicInteger(0)
+            var backOnline = CompletableDeferred<Unit>()
+            val engine = TransferEngine(
+                limiter = GlobalTransferLimiter(8),
+                opener = { _, rangeHeader ->
+                    opens.incrementAndGet()
+                    if (rangeHeader == "bytes=0-0") {
+                        OpenedUpstreamStream(206, mapOf("content-range" to "bytes 0-0/4096", "content-length" to "1"), ByteArrayInputStream(payload, 0, 1))
+                    } else if (dropMidTransfer.get()) {
+                        online.set(false)
+                        throw IOException("connection lost")
+                    } else {
+                        OpenedUpstreamStream(200, mapOf("content-length" to "4096"), ByteArrayInputStream(payload))
+                    }
+                },
+                isOnline = { online.get() },
+                awaitOnline = { backOnline.await() },
+                urlResolver = { "https://media.example.invalid/$it.flac" }
+            )
+            engine.retryDelayBaseMs = 1L
+            val paths = AccountStore(tempRoot).paths("queue@example.invalid")
+            val exported = Collections.synchronizedList(mutableListOf<String>())
+            val exporter = StagedFileExporter { staged, relativeSubpath, _, _ ->
+                assertArrayEquals(payload, staged.readBytes())
+                exported += relativeSubpath
+                "content://exported.invalid/document/1"
+            }
+            fun enqueue(names: List<String>, manifestsFile: File = paths.transfersFile, target: StagedFileExporter = exporter) =
+                engine.enqueueExportDownloads(
+                    accountId = "queue@example.invalid",
+                    items = names.map { ExportDownloadItem(TrackSummary(it, "$it.flac", "Q", 4096L), "Q/$it.flac") },
+                    parallelThreads = 1,
+                    stagingRootDir = paths.stagingDir,
+                    manifestsFile = manifestsFile,
+                    exporter = target
+                )
+            fun statesOf(ids: List<String>) = engine.snapshot().items.filter { it.id in ids }.map { it.state }
+
+            // 1) Offline: every queued task parks without touching the network, then resumes on its own
+            val offlineIds = enqueue((1..5).map { "off-$it" })
+            awaitUntil { statesOf(offlineIds) == List(5) { "waiting_network" } }
+            assertEquals(0, opens.get())
+            assertEquals("等待网络", engine.snapshot().items.first().localizedStateLabel)
+            online.set(true)
+            backOnline.complete(Unit)
+            awaitUntil { statesOf(offlineIds) == List(5) { "completed" } }
+
+            // 2) Losing the network mid-transfer also waits instead of failing
+            backOnline = CompletableDeferred()
+            dropMidTransfer.set(true)
+            val droppedId = enqueue(listOf("drop"))
+            awaitUntil { statesOf(droppedId) == listOf("waiting_network") }
+            dropMidTransfer.set(false)
+            online.set(true)
+            backOnline.complete(Unit)
+            awaitUntil { statesOf(droppedId) == listOf("completed") }
+            assertEquals("Q/drop.flac", engine.snapshot().items.first { it.id == droppedId.first() }.path)
+
+            // 3) A manifest that cannot be written rejects the enqueue instead of leaving ghost tasks
+            val countBefore = engine.snapshot().items.size
+            org.junit.Assert.assertThrows(IOException::class.java) { enqueue(listOf("ghost"), manifestsFile = paths.stagingDir) }
+            assertEquals(countBefore, engine.snapshot().items.size)
+
+            // 4) Outcomes are reported even when the final manifest write fails
+            fun breakManifest() {
+                paths.transfersFile.delete()
+                paths.transfersFile.mkdirs()
+            }
+            val doneId = enqueue(listOf("done"), target = { _, _, _, _ -> breakManifest(); "ok" })
+            awaitUntil { statesOf(doneId) == listOf("completed") }
+            paths.transfersFile.delete()
+            val failedId = enqueue(listOf("fail"), target = { _, _, _, _ -> breakManifest(); throw CloudTuneException("导出目录授权已失效") })
+            awaitUntil { statesOf(failedId) == listOf("failed: 导出目录授权已失效") }
+            assertTrue(engine.snapshot().items.first { it.id == failedId.first() }.canResume)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

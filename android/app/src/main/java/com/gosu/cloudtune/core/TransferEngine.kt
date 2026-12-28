@@ -64,11 +64,25 @@ data class StagedDownloadManifest(
     val state: String,
     val exportTreeUri: String? = null,
     val completedIntervals: List<ByteInterval> = emptyList(),
+    /** Version of the remote file the staged bytes came from; null if the server names none or it was not probed yet. */
+    val validator: AssetVersionValidator? = null,
     /** Queue position; persisted as the array order of transfers.json. */
     val order: Long = 0L
 ) {
     companion object {
         const val CURRENT_SCHEMA_VERSION = 2
+    }
+}
+
+/** The remote file as probed before a download; every range spliced into the staging file has to come from it. */
+private class ProbedAsset(val totalSize: Long, val supportsRange: Boolean, val validator: AssetVersionValidator?) {
+    /** Compares by length alone when neither response names a version; without Range nothing is spliced. */
+    fun isServedBy(opened: OpenedUpstreamStream): Boolean {
+        val length = opened.totalSize ?: RangeHeaderValidator.parseContentRange(
+            Cloud189Protocol.headerValue(opened.headers, "content-range")
+        )?.totalLength
+        return (length == null || totalSize <= 0L || length == totalSize) &&
+            (!supportsRange || (validator ?: AssetVersionValidator()).matches(opened.validator))
     }
 }
 
@@ -577,6 +591,10 @@ class TransferEngine(
                             state = restoredState,
                             exportTreeUri = o.optString("exportTreeUri").takeIf { it.isNotEmpty() },
                             completedIntervals = TransferIntervalCodec.fromJsonArray(o.optJSONArray("completedIntervals")),
+                            validator = AssetVersionValidator(
+                                etag = Cloud189Protocol.optNonBlank(o, "etag"),
+                                lastModified = Cloud189Protocol.optNonBlank(o, "lastModified")
+                            ).takeIf { it.etag != null || it.lastModified != null },
                             order = exportOrder.incrementAndGet()
                         )
                         val resolvedIntervals = loadEffectiveIntervalsForManifest(baseManifest, stagingRootDir)
@@ -832,7 +850,8 @@ class TransferEngine(
         ownerKey: String
     ): Long {
         val url = TaskUrl(track.id, urlResolver(track.id))
-        val (totalSize, supportsRange) = probeTarget(url, track.sizeBytes, priority, ownerKey)
+        val asset = probeTarget(url, track.sizeBytes, priority, ownerKey)
+        val totalSize = asset.totalSize
         if (totalSize > 0L) {
             statuses.computeIfPresent(statusId) { _, prev -> prev.copy(totalBytes = totalSize) }
         }
@@ -841,9 +860,8 @@ class TransferEngine(
             downloadWithDynamicLeases(
                 taskId = statusId,
                 url = url,
-                totalSize = totalSize,
-                supportsRange = supportsRange,
-                workerCount = workerCountFor(totalSize, supportsRange, maxWorkers),
+                asset = asset,
+                maxWorkers = maxWorkers,
                 priority = priority,
                 ownerKey = ownerKey,
                 stagingFile = staging
@@ -853,9 +871,6 @@ class TransferEngine(
         }
         return verifiedLength(stagedFile, totalSize)
     }
-
-    private fun workerCountFor(totalSize: Long, supportsRange: Boolean, maxWorkers: Int): Int =
-        if (supportsRange && totalSize >= 524_288L) maxWorkers else 1
 
     private fun verifiedLength(stagedFile: File, totalSize: Long): Long {
         val length = stagedFile.length()
@@ -1191,22 +1206,20 @@ class TransferEngine(
             if (!isOnline()) return false
             inNetworkPhase = true
             val url = TaskUrl(manifest.trackId, urlResolver(manifest.trackId))
-            val (totalSize, supportsRange) = probeTarget(
+            val asset = probeTarget(
                 url = url,
                 fallbackSize = manifest.totalSize,
                 priority = TransferPriority.USER_EXPORT_DOWNLOAD,
                 ownerKey = id
             )
-            val workerCount = workerCountFor(
-                totalSize,
-                supportsRange,
-                maxWorkers = manifest.partCount.coerceIn(1, AccountSettings.MAX_DOWNLOAD_THREADS)
-            )
+            val totalSize = asset.totalSize
 
             var knownIntervals = manifest.completedIntervals
-            // A different remote length means a different file; bytes staged from the old one must not be spliced in.
-            val lengthChanged = manifest.totalSize > 0L && manifest.totalSize != totalSize
-            if (lengthChanged || (!supportsRange && !DisjointByteIntervals(knownIntervals).isComplete(totalSize))) {
+            // Staged bytes may only be completed from the file they came from. Tasks saved before versions were
+            // recorded are told apart by length alone.
+            val sameFile = totalSize > 0L && manifest.totalSize == totalSize &&
+                (manifest.validator == null || manifest.validator.matches(asset.validator))
+            if (!sameFile || (!asset.supportsRange && !DisjointByteIntervals(knownIntervals).isComplete(totalSize))) {
                 knownIntervals = emptyList()
                 stagedFile.delete()
                 sidecarFile.delete()
@@ -1216,14 +1229,17 @@ class TransferEngine(
                 activeStagingFiles[id] = staging
                 try {
                     val initialIntervals = staging.currentIntervalsSnapshot()
-                    // Written to disk only when the length changed: progress comes from the sidecar after a restart.
                     manifests.computeIfPresent(id) { _, latest ->
                         latest.copy(
                             totalSize = totalSize,
+                            validator = asset.validator,
                             completedIntervals = initialIntervals.intervals
                         )
                     }
-                    if (lengthChanged) persistManifestsBestEffort(manifest.accountHash, manifestsFile)
+                    // Must reach the disk before the first byte does, or a restart cannot tell which file that byte is from.
+                    if (manifest.totalSize != totalSize || manifest.validator != asset.validator) {
+                        persistManifestsBestEffort(manifest.accountHash, manifestsFile)
+                    }
                     val resumedCompleted = if (totalSize > 0L) {
                         minOf(initialIntervals.totalCoveredBytes, totalSize)
                     } else {
@@ -1240,9 +1256,8 @@ class TransferEngine(
                     downloadWithDynamicLeases(
                         taskId = id,
                         url = url,
-                        totalSize = totalSize,
-                        supportsRange = supportsRange,
-                        workerCount = workerCount,
+                        asset = asset,
+                        maxWorkers = manifest.partCount.coerceIn(1, AccountSettings.MAX_DOWNLOAD_THREADS),
                         priority = TransferPriority.USER_EXPORT_DOWNLOAD,
                         ownerKey = id,
                         stagingFile = staging
@@ -1329,16 +1344,15 @@ class TransferEngine(
         notifyActivityChanged(force = true)
     }
 
-    /** Returns the total size and whether the upstream honours Range. */
     private suspend fun probeTarget(
         url: TaskUrl,
         fallbackSize: Long,
         priority: TransferPriority,
         ownerKey: String?
-    ): Pair<Long, Boolean> = withContext(Dispatchers.IO) {
+    ): ProbedAsset = withContext(Dispatchers.IO) {
         for (attempt in 0 until 2) {
             val requestUrl = url.current
-            val outcome: Pair<Long, Boolean>? = limiter.withPermit(priority = priority, ownerKey = ownerKey) {
+            val outcome: ProbedAsset? = limiter.withPermit(priority = priority, ownerKey = ownerKey) {
                 val opened = opener.openWithCancelAbort(requestUrl, "bytes=0-0")
                 opened.useWithCancelAbort { abortedFlag ->
                     if (opened.statusCode in EXPIRED_URL_STATUS_CODES && attempt == 0) {
@@ -1365,7 +1379,9 @@ class TransferEngine(
                             )
                             ?: fallbackSize
                         if (!abortedFlag.get()) url.adoptRedirect(requestUrl, opened.finalUrl)
-                        total to opened.supportsRange
+                        // RFC 9110 §15.3.7.3: ranges under a weak ETag must not be combined.
+                        val supportsRange = opened.supportsRange && !AssetVersionValidator.isWeakEtag(opened.validator?.etag)
+                        ProbedAsset(total, supportsRange, opened.validator)
                     }
                 }
             }
@@ -1378,23 +1394,23 @@ class TransferEngine(
     private suspend fun downloadWithDynamicLeases(
         taskId: String,
         url: TaskUrl,
-        totalSize: Long,
-        supportsRange: Boolean,
-        workerCount: Int,
+        asset: ProbedAsset,
+        maxWorkers: Int,
         priority: TransferPriority,
         ownerKey: String?,
         stagingFile: PositionedStagingFile
     ) = withContext(Dispatchers.IO) {
-        if (!supportsRange || totalSize <= 0L) {
+        val totalSize = asset.totalSize
+        if (!asset.supportsRange || totalSize <= 0L) {
             val end = totalSize.takeIf { it > 0L } ?: Long.MAX_VALUE
-            downloadLease(0, ByteInterval(0L, end), null, taskId, url, priority, ownerKey, stagingFile, ByteArray(131_072))
+            downloadLease(0, ByteInterval(0L, end), null, taskId, url, asset, priority, ownerKey, stagingFile, ByteArray(131_072))
             return@withContext
         }
 
         val missing = stagingFile.currentIntervalsSnapshot().missingRanges(0L, totalSize)
         if (missing.isEmpty()) return@withContext
 
-        val clampedWorkers = workerCount.coerceAtLeast(1)
+        val clampedWorkers = if (totalSize >= 524_288L) maxWorkers else 1
         val fairShare = (totalSize + clampedWorkers.toLong() - 1L) / clampedWorkers.toLong()
         val leaseSize = minOf(BOUNDED_RANGE_SLICE_BYTES, maxOf(65_536L, fairShare))
         val coordinator = DynamicLeaseCoordinator(missing, leaseSize, nanoClock)
@@ -1413,7 +1429,7 @@ class TransferEngine(
                         when (val outcome = coordinator.claimNextLease(workerId, allowSteal)) {
                             is DynamicLeaseCoordinator.LeaseClaimOutcome.Claimed -> {
                                 downloadLease(
-                                    workerId, outcome.interval, coordinator, taskId, url, priority, ownerKey, stagingFile, buf
+                                    workerId, outcome.interval, coordinator, taskId, url, asset, priority, ownerKey, stagingFile, buf
                                 )
                             }
                             is DynamicLeaseCoordinator.LeaseClaimOutcome.WaitForCooldown -> {
@@ -1442,6 +1458,7 @@ class TransferEngine(
         coordinator: DynamicLeaseCoordinator?,
         taskId: String,
         url: TaskUrl,
+        asset: ProbedAsset,
         priority: TransferPriority,
         ownerKey: String?,
         stagingFile: PositionedStagingFile,
@@ -1474,6 +1491,9 @@ class TransferEngine(
                                 statusCode = opened.statusCode,
                                 contentRangeHeader = Cloud189Protocol.headerValue(opened.headers, "content-range")
                             )
+                            if (!asset.isServedBy(opened)) {
+                                throw CloudTuneException("云端文件在下载途中已更新，请重新下载", reasonCode = "VERSION_CHANGED")
+                            }
                             while (!abortedFlag.get()) {
                                 currentCoroutineContext().ensureActive()
                                 val stop = coordinator?.let { minOf(requestEnd, it.advanceAndReadLimit(workerId, cursor)) }
@@ -1597,6 +1617,8 @@ class TransferEngine(
                 if (!m.exportTreeUri.isNullOrEmpty()) {
                     obj.put("exportTreeUri", m.exportTreeUri)
                 }
+                m.validator?.etag?.let { obj.put("etag", it) }
+                m.validator?.lastModified?.let { obj.put("lastModified", it) }
                 if (m.completedIntervals.isNotEmpty()) {
                     obj.put("completedIntervals", TransferIntervalCodec.toJsonArray(m.completedIntervals))
                 }

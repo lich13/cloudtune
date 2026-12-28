@@ -32,8 +32,8 @@ package enum MacFullScreenLayoutMode: String, CaseIterable, Sendable {
 
     package var title: String {
         switch self {
-        case .splitLyrics: return "分栏歌词"
-        case .centeredArtwork: return "巨幅封面"
+        case .splitLyrics: return "歌词"
+        case .centeredArtwork: return "封面"
         }
     }
 
@@ -316,7 +316,7 @@ package struct MacFullScreenPlayerView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.down.right.and.arrow.up.left")
                             .font(.system(size: 12, weight: .semibold))
-                        Text("退出全屏")
+                        Text("退出大屏")
                             .font(.system(size: 12.5, weight: .semibold))
                     }
                     .foregroundStyle(palette.inkPrimary)
@@ -335,7 +335,7 @@ package struct MacFullScreenPlayerView: View {
                 .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.12), cornerRadius: 16))
                 .fixedSize(horizontal: true, vertical: false)
                 .keyboardShortcut(.escape, modifiers: [])
-                .help("退出沉浸式全屏播放器 (Esc / ⇧⌘F)")
+                .help("退出大屏播放 (Esc / ⇧⌘F)")
                 #if DEBUG
                 .onGeometryChange(for: CGRect.self) { proxy in
                     proxy.frame(in: .global)

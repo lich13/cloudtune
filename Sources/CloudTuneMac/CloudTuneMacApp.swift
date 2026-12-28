@@ -495,7 +495,7 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         miniPlayerItem.target = self
         viewMenu.addItem(miniPlayerItem)
 
-        let fullScreenItem = NSMenuItem(title: "进入 / 退出沉浸式全屏播放器", action: #selector(handleToggleFullScreenPlayer), keyEquivalent: "f")
+        let fullScreenItem = NSMenuItem(title: "进入 / 退出大屏播放", action: #selector(handleToggleFullScreenPlayer), keyEquivalent: "f")
         fullScreenItem.keyEquivalentModifierMask = [.command, .shift]
         fullScreenItem.target = self
         viewMenu.addItem(fullScreenItem)
@@ -974,7 +974,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         menu.addItem(miniItem)
 
         let fullItem = NSMenuItem(
-            title: viewModel.isShowingFullScreenPlayer ? "退出全屏播放器" : "沉浸式全屏播放器",
+            title: viewModel.isShowingFullScreenPlayer ? "退出大屏播放" : "大屏播放",
             action: #selector(menuOpenFullScreen),
             keyEquivalent: "f"
         )

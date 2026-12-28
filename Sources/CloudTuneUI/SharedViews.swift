@@ -1,5 +1,6 @@
 import AVKit
 import CloudTuneCore
+import CoreImage
 import CryptoKit
 import ImageIO
 import SwiftUI
@@ -19,6 +20,8 @@ package final class DecodedImageCache: @unchecked Sendable {
         cache.totalCostLimit = DecodedImageCache.maxMemoryBytes
         return cache
     }()
+    // A 96px blur is cheap on the CPU and skips compiling Metal shaders on the first song.
+    private let blurContext = CIContext(options: [.useSoftwareRenderer: true])
 
     package static func pixelBucket(forPointSize pointSize: CGFloat, displayScale: CGFloat) -> Int {
         let requestedPx = max(1, Int(ceil(pointSize * max(1.0, displayScale))))
@@ -41,9 +44,7 @@ package final class DecodedImageCache: @unchecked Sendable {
         maxPixelSize: Int?
     ) -> CGImage? {
         guard !data.isEmpty else { return nil }
-        var keyBytes = Data(digest ?? SHA256.hash(data: data))
-        withUnsafeBytes(of: maxPixelSize ?? 0) { keyBytes.append(contentsOf: $0) }
-        let key = keyBytes as NSData
+        let key = Self.cacheKey(digest ?? SHA256.hash(data: data), variant: maxPixelSize ?? 0)
         if let cached = cache.object(forKey: key) { return cached }
 
         let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
@@ -66,6 +67,28 @@ package final class DecodedImageCache: @unchecked Sendable {
         guard let decoded else { return nil }
         cache.setObject(decoded, forKey: key, cost: max(1, decoded.width * decoded.height * 4))
         return decoded
+    }
+
+    /// A small pre-blurred cover. Stretched behind a player it looks like a full-size blur
+    /// without paying for one on every frame.
+    package func backdropImage(for data: Data, digest: SHA256Digest?) -> Image? {
+        let digest = digest ?? SHA256.hash(data: data)
+        let key = Self.cacheKey(digest, variant: -1)
+        if let cached = cache.object(forKey: key) { return Image(decorative: cached, scale: 1) }
+        guard let thumbnail = cgImage(for: data, digest: digest, maxPixelSize: Self.backdropPixelBucket) else {
+            return nil
+        }
+        let source = CIImage(cgImage: thumbnail)
+        let blurred = source.clampedToExtent().applyingGaussianBlur(sigma: 5)
+        guard let output = blurContext.createCGImage(blurred, from: source.extent) else { return nil }
+        cache.setObject(output, forKey: key, cost: output.width * output.height * 4)
+        return Image(decorative: output, scale: 1)
+    }
+
+    private static func cacheKey(_ digest: SHA256Digest, variant: Int) -> NSData {
+        var key = Data(digest)
+        withUnsafeBytes(of: variant) { key.append(contentsOf: $0) }
+        return key as NSData
     }
 }
 
@@ -762,16 +785,11 @@ package struct FluidArtworkBackdropView: View {
                     )
 
                     if let artworkData,
-                       let decoded = DecodedImageCache.shared.image(
-                           for: artworkData,
-                           digest: artworkDigest,
-                           maxPixelSize: DecodedImageCache.backdropPixelBucket
-                       ) {
-                        decoded
+                       let blurred = DecodedImageCache.shared.backdropImage(for: artworkData, digest: artworkDigest) {
+                        blurred
                             .resizable()
                             .scaledToFill()
-                            .frame(width: w * 1.18, height: h * 1.18)
-                            .blur(radius: 64)
+                            .frame(width: w, height: h)
                             .opacity(0.24)
                     }
 
@@ -802,16 +820,11 @@ package struct FluidArtworkBackdropView: View {
                     Color(red: 0xF6 / 255.0, green: 0xF8 / 255.0, blue: 0xFA / 255.0)
 
                     if let artworkData,
-                       let decoded = DecodedImageCache.shared.image(
-                           for: artworkData,
-                           digest: artworkDigest,
-                           maxPixelSize: DecodedImageCache.backdropPixelBucket
-                       ) {
-                        decoded
+                       let blurred = DecodedImageCache.shared.backdropImage(for: artworkData, digest: artworkDigest) {
+                        blurred
                             .resizable()
                             .scaledToFill()
-                            .frame(width: w * 1.18, height: h * 1.18)
-                            .blur(radius: 68)
+                            .frame(width: w, height: h)
                             .opacity(0.13)
                     }
 

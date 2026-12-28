@@ -202,7 +202,7 @@ public struct IOSRootView: View {
                 viewModel.pendingExternalVideoChoice = nil
             }
         } message: {
-            Text("先缓存至本地文件后再通过系统分享面板打开，可避免远程链接被跳转至浏览器。")
+            Text("缓存完成后即可用其他应用打开。")
         }
     }
 
@@ -1351,7 +1351,7 @@ private struct IOSTransfersScreen: View {
 
             if snapshot.items.isEmpty {
                 Section {
-                    Text("当前没有传输任务。可在「曲库」左滑曲目或在「云盘」点击整夹下载。")
+                    Text("当前没有传输任务。可在曲库左滑曲目导出，或在云盘下载整个目录。")
                         .font(.system(size: 13))
                         .foregroundStyle(palette.inkTertiary)
                         .padding(.vertical, 8)
@@ -1864,72 +1864,24 @@ package struct IOSSettingsFormView: View {
                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("缓存配额与分片线程")
+                    Text("缓存与下载")
                         .font(.system(size: 14.5, weight: .bold))
                         .foregroundStyle(palette.inkPrimary)
                     Text("已用缓存：\(CloudTuneFormatters.formatBytes(viewModel.cacheUsageBytes)) / \(viewModel.committedSettings.cacheLimitMb) MB")
                         .font(.system(size: 13).monospacedDigit())
                         .foregroundStyle(palette.inkSecondary)
 
-                    HStack(spacing: 8) {
-                        TextField(
-                            "缓存上限 MB",
-                            text: Binding(
-                                get: { viewModel.cacheLimitDraft },
-                                set: { next in
-                                    if viewModel.cacheLimitDraft != next {
-                                        viewModel.cacheLimitDraft = next
-                                        viewModel.noteDraftEdited()
-                                    }
-                                }
-                            )
-                        )
-                        .keyboardType(.numberPad)
-                        .focused($focusedField, equals: .cacheLimit)
-                        .font(.system(size: 13.5, weight: .medium).monospacedDigit())
-                        .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputSurface))
+                    HStack(alignment: .bottom, spacing: 8) {
+                        numericField("缓存上限（MB）", draft: \.cacheLimitDraft, field: .cacheLimit)
                         SecondaryActionButton("应用上限", palette: palette) {
                             focusedField = nil
                             Task { await viewModel.commitCacheLimitDraft() }
                         }
                     }
 
-                    HStack(spacing: 8) {
-                        TextField(
-                            "下载线程",
-                            text: Binding(
-                                get: { viewModel.downloadThreadsDraft },
-                                set: { next in
-                                    if viewModel.downloadThreadsDraft != next {
-                                        viewModel.downloadThreadsDraft = next
-                                        viewModel.noteDraftEdited()
-                                    }
-                                }
-                            )
-                        )
-                        .keyboardType(.numberPad)
-                        .focused($focusedField, equals: .downloadThreads)
-                        .font(.system(size: 13.5, weight: .medium).monospacedDigit())
-                        .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputSurface))
-                        TextField(
-                            "缓存线程",
-                            text: Binding(
-                                get: { viewModel.cacheThreadsDraft },
-                                set: { next in
-                                    if viewModel.cacheThreadsDraft != next {
-                                        viewModel.cacheThreadsDraft = next
-                                        viewModel.noteDraftEdited()
-                                    }
-                                }
-                            )
-                        )
-                        .keyboardType(.numberPad)
-                        .focused($focusedField, equals: .cacheThreads)
-                        .font(.system(size: 13.5, weight: .medium).monospacedDigit())
-                        .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputSurface))
+                    HStack(alignment: .bottom, spacing: 8) {
+                        numericField("下载线程", draft: \.downloadThreadsDraft, field: .downloadThreads)
+                        numericField("缓存线程", draft: \.cacheThreadsDraft, field: .cacheThreads)
                         SecondaryActionButton("应用线程", palette: palette) {
                             focusedField = nil
                             Task { await viewModel.commitTransferThreadsDraft() }
@@ -1985,6 +1937,34 @@ package struct IOSSettingsFormView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func numericField(
+        _ title: String,
+        draft: ReferenceWritableKeyPath<CloudTuneViewModel, String>,
+        field: NumericField
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(palette.inkSecondary)
+            TextField(
+                title,
+                text: Binding(
+                    get: { viewModel[keyPath: draft] },
+                    set: { next in
+                        guard viewModel[keyPath: draft] != next else { return }
+                        viewModel[keyPath: draft] = next
+                        viewModel.noteDraftEdited()
+                    }
+                )
+            )
+            .keyboardType(.numberPad)
+            .focused($focusedField, equals: field)
+            .font(.system(size: 13.5, weight: .medium).monospacedDigit())
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputSurface))
         }
     }
 }

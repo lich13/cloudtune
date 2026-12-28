@@ -159,7 +159,7 @@ package struct MacMiniPlayerView: View {
                             .foregroundStyle(palette.inkPrimary)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                        Text(subtitle.isEmpty ? "CloudTune 迷你播放器" : subtitle)
+                        Text(subtitle.isEmpty ? "CloudTune" : subtitle)
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(palette.inkSecondary)
                             .lineLimit(1)
@@ -233,11 +233,7 @@ package struct MacMiniPlayerView: View {
                 .padding(.vertical, 10)
                 .background(
                     RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .fill(.ultraThinMaterial)
-                )
-                .background(
-                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .fill(palette.surfacePrimary.opacity(palette.isDark ? 0.84 : 0.88))
+                        .fill(palette.surfacePrimary.opacity(0.94))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 13, style: .continuous)
@@ -595,7 +591,7 @@ package struct MacMenuBarPopoverView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    Text(subtitle.isEmpty ? (viewModel.isAuthenticated ? "就绪 · 点击播放开始收听" : "尚未登录天翼云盘") : subtitle)
+                    Text(subtitle.isEmpty ? (viewModel.isAuthenticated ? "点击播放开始收听" : "尚未登录天翼云盘") : subtitle)
                         .font(.system(size: 11.5))
                         .foregroundStyle(palette.inkSecondary)
                         .lineLimit(1)
@@ -709,9 +705,9 @@ package struct MacMenuBarPopoverView: View {
                     action: onToggleMiniPlayer
                 )
                 popoverFooterItem(
-                    title: "全屏",
+                    title: "大屏",
                     systemImage: "arrow.up.left.and.arrow.down.right",
-                    help: "沉浸式全屏播放 (⇧⌘F)",
+                    help: "大屏播放 (⇧⌘F)",
                     isActive: viewModel.isShowingFullScreenPlayer,
                     palette: palette,
                     action: onOpenFullScreenPlayer

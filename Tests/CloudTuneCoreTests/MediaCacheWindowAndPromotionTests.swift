@@ -816,4 +816,55 @@ struct MediaCacheWindowAndPromotionTests {
         #expect(played == asset)
         #expect(opens.withValue { $0 } == 1)
     }
+
+    /// Ignores ranges: every request is answered with the whole asset, 256 KiB at a time as fast as it is read.
+    private func fullResponse(_ asset: Data) -> (Int, [String: String], AsyncThrowingStream<Data, Error>) {
+        let cursor = LockedBox(0)
+        return (200, ["content-length": "\(asset.count)"], AsyncThrowingStream(unfolding: {
+            cursor.withValue { start in
+                guard start < asset.count else { return nil }
+                defer { start = min(asset.count, start + 262_144) }
+                return asset.subdata(in: start..<min(asset.count, start + 262_144))
+            }
+        }))
+    }
+
+    @Test("A full 200 that arrives after the last reader left is not downloaded for nobody")
+    func lateFullResponseIsDroppedWithoutReaders() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let asset = makePeriodicData(count: 8 * 1_048_576, mul: 103, add: 1)
+        let requests = LockedBox(0)
+        let isOpen = LockedBox(false)
+        let session = try await harness.makeSession(
+            trackId: "late1", fileName: "late1.flac", size: asset.count,
+            fetcher: MockUpstreamFetcher { _, _ in
+                requests.withValue { $0 += 1 }
+                while !isOpen.withValue({ $0 }) {
+                    try await Task.sleep(for: .milliseconds(1))
+                }
+                return fullResponse(asset)
+            }
+        )
+        session.attachReader(initialOffset: 0)
+        let read = Task { try await session.readThroughSession(at: 0, maxLength: 65_536) }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while requests.withValue({ $0 }) == 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        read.cancel()
+        _ = try? await read.value
+        session.detachReader()
+        isOpen.withValue { $0 = true }
+        while session.hasInFlightTransferWork && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        #expect(!session.hasInFlightTransferWork)
+        #expect(session.currentCoveredIntervals.isEmpty)
+
+        session.attachReader(initialOffset: 0)
+        #expect(try await readThrough(session, from: 0, to: UInt64(asset.count)) == asset)
+        session.detachReader()
+        await session.revokeAndCancelAll().value
+    }
 }

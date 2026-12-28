@@ -2503,7 +2503,8 @@ package final class MediaCacheSession: @unchecked Sendable {
         return nextWorkerToken
     }
 
-    /// The upstream ignored a ranged request and is sending the whole asset, so keep that response as the sequential stream.
+    /// The upstream ignored a ranged request and is sending the whole asset, so keep that response as the sequential stream
+    /// if anybody is still there to read it: slices outlive their reader, but a whole asset is not worth finishing for nobody.
     private func continueAsSequentialStream(
         _ slice: ByteInterval,
         sliceToken: UInt64,
@@ -2511,7 +2512,8 @@ package final class MediaCacheSession: @unchecked Sendable {
         permit: TransferPriority?
     ) async {
         let token: UInt64? = lock.withLock {
-            guard inFlightSliceTokens[slice] == sliceToken, let task = inFlightSlices[slice], sequentialFallbackTask == nil else {
+            guard activeReaderCount > 0 || isPrefetching, sequentialFallbackTask == nil,
+                  inFlightSliceTokens[slice] == sliceToken, let task = inFlightSlices[slice] else {
                 return nil
             }
             inFlightSliceTokens.removeValue(forKey: slice)
@@ -2677,6 +2679,8 @@ package final class MediaCacheSession: @unchecked Sendable {
                 try? await Task.sleep(for: .milliseconds(waitMs))
             }
         }
+        // Cancelled before the first round could take over the permit of the adopted response.
+        if let permit = adopted?.permit { await semaphore.release(priority: permit) }
     }
 
     /// The block pool and memory passthrough evict what no reader has reached yet, so the stream must not outrun the reader there.

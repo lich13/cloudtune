@@ -367,40 +367,51 @@ class Slice3UninterruptedPlaybackTest {
                 resumed.revokeAndCancelAll()
             }
 
-            // 2) Switching tracks during the promotion: the session is only released once the file is in the cache.
-            lateinit var releaseCm: CacheManager
-            val releaseGate = CacheLockGate { releaseCm }
-            releaseCm = CacheManager(File(root, "release"), clockMs = releaseGate::clockMs)
-            val releaseBody = CompletableDeferred<Unit>()
-            val completions = AtomicInteger(0)
-            val server = LocalStreamServer(
-                limiter = GlobalTransferLimiter(4),
-                opener = { _, rangeHeader ->
-                    if (rangeHeader != "bytes=0-0") releaseBody.await()
-                    rangeAssetStream(rangeHeader, total)
-                },
-                onWriteThroughCompleted = { _, _, _ -> completions.incrementAndGet() }
-            )
-            try {
-                val releaseReg = trackRegistration(releaseCm, "promo-release", "release.flac", total)
-                server.registerInProcessSource(releaseReg, releaseCm)
-                val lease = server.acquireInProcessLease(releaseReg.accountHash, releaseReg.token)!!
-                val session = lease.bindAndAttachSession(0L)
-                val releaseReader = async(Dispatchers.IO) { runCatching { readExact(session, 0L, total.toInt()) } }
-                awaitUntil { session.hasInFlightTransferWork }
-                releaseGate.close()
-                releaseBody.complete(Unit)
-                awaitUntil { session.promotionInFlight != null }
-                releaseReader.await()
-                lease.close()
-                server.revokeSource(releaseReg.token)
-                assertFalse("Releasing must not abandon a finished download", session.isSessionRevoked)
-                releaseGate.open()
-                awaitUntil { !server.hasActiveOrWarmSession(releaseReg.accountHash, "promo-release") }
-                assertArrayEquals(expected, releaseCm.peekCachedFile("promo-release")!!.readBytes())
-                assertEquals(1, completions.get())
-            } finally {
-                server.close()
+            // 2) Switching tracks during the promotion: the session is only released once the file is in the cache and
+            //    the player has let go of it, in whichever order that happens.
+            for (closesFirst in listOf(true, false)) {
+                lateinit var releaseCm: CacheManager
+                val releaseGate = CacheLockGate { releaseCm }
+                releaseCm = CacheManager(File(root, "release-$closesFirst"), clockMs = releaseGate::clockMs)
+                val releaseBody = CompletableDeferred<Unit>()
+                val completions = AtomicInteger(0)
+                val server = LocalStreamServer(
+                    limiter = GlobalTransferLimiter(4),
+                    opener = { _, rangeHeader ->
+                        if (rangeHeader != "bytes=0-0") releaseBody.await()
+                        rangeAssetStream(rangeHeader, total)
+                    },
+                    onWriteThroughCompleted = { _, _, _ -> completions.incrementAndGet() }
+                )
+                try {
+                    val releaseReg = trackRegistration(releaseCm, "promo-release", "release.flac", total)
+                    server.registerInProcessSource(releaseReg, releaseCm)
+                    val lease = server.acquireInProcessLease(releaseReg.accountHash, releaseReg.token)!!
+                    val session = lease.bindAndAttachSession(0L)
+                    val releaseReader = async(Dispatchers.IO) { runCatching { readExact(session, 0L, total.toInt()) } }
+                    awaitUntil { session.hasInFlightTransferWork }
+                    releaseGate.close()
+                    releaseBody.complete(Unit)
+                    awaitUntil { session.promotionInFlight != null }
+                    val promotion = session.promotionInFlight!!
+                    releaseReader.await()
+                    if (closesFirst) lease.close()
+                    server.revokeSource(releaseReg.token)
+                    assertFalse("Releasing must not abandon a finished download", session.isSessionRevoked)
+                    releaseGate.open()
+                    if (!closesFirst) {
+                        promotion.join()
+                        delay(100L)
+                        assertFalse("The player still reads this session", session.isSessionRevoked)
+                        lease.close()
+                    }
+                    awaitUntil(timeoutMs = 3_000L) { !server.hasActiveOrWarmSession(releaseReg.accountHash, "promo-release") }
+                    awaitUntil(timeoutMs = 3_000L) { !session.hasOpenFileHandles }
+                    assertArrayEquals(expected, releaseCm.peekCachedFile("promo-release")!!.readBytes())
+                    assertEquals(1, completions.get())
+                } finally {
+                    server.close()
+                }
             }
         } finally {
             root.deleteRecursively()

@@ -482,7 +482,7 @@ class LocalStreamServer(
             attachedSession = session
             if (revoked.get() || closed.get()) {
                 attachedSession = null
-                session.detachReader()
+                server.detachReader(session)
                 throw IOException("媒体流令牌已失效")
             }
             return session
@@ -501,7 +501,7 @@ class LocalStreamServer(
             val sess = attachedSession
             attachedSession = null
             try {
-                sess?.detachReader()
+                sess?.let(server::detachReader)
             } finally {
                 server.releaseInProcessLease(id)
             }
@@ -765,7 +765,7 @@ class LocalStreamServer(
                 }
                 if (!stillValid) {
                     if (attachInitialOffset != null) {
-                        existing.detachReader()
+                        detachReader(existing)
                     }
                     if (synchronized(stateLock) { isClosed || (activeGuard != null && !activeGuard.invoke()) }) {
                         return null
@@ -824,7 +824,7 @@ class LocalStreamServer(
                 }
                 if (!stillValidAfterCreate) {
                     if (attachInitialOffset != null) {
-                        created.detachReader()
+                        detachReader(created)
                     }
                     if (synchronized(stateLock) { isClosed || (activeGuard != null && !activeGuard.invoke()) }) {
                         return null
@@ -899,6 +899,12 @@ class LocalStreamServer(
             releaseSharedSessionIfUnreferenced(session.accountHash, session.trackId, session)
         }
         return true
+    }
+
+    /** The source may be gone and the promotion that kept the session over by now, so the last reader releases it. */
+    private fun detachReader(session: MediaCacheSession) {
+        session.detachReader()
+        releaseSharedSessionIfUnreferenced(session.accountHash, session.trackId, session)
     }
 
     @Volatile
@@ -1352,7 +1358,7 @@ class LocalStreamServer(
                         }
                     }
                 } finally {
-                    if (!req.isHead) mediaSession.detachReader()
+                    if (!req.isHead) detachReader(mediaSession)
                 }
             } catch (_: IOException) {
                 // The player hung up, or the source gave up after its own retries: closing the connection tells the player.

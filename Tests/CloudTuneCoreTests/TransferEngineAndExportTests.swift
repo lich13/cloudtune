@@ -1533,4 +1533,98 @@ struct TransferEngineAndExportTests {
         await engine.cancelAll(forAccountId: "speed@example.invalid")
         await hold.open()
     }
+
+    @Test("Going offline parks running exports without permits or failures, keeps the queue waiting, and resumes from the staged bytes")
+    func verifyOfflineExportsWaitAndResume() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-offline-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let exportDir = root.appendingPathComponent("exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        let store = try AccountScopedStore(rootDirectory: root.appendingPathComponent("store", isDirectory: true))
+        let payload = makePeriodicData(count: 600_000, mul: 11)
+        let offline = LockedBox(false)
+        let droppedBodies = LockedBox(0)
+        let ranges = LockedBox<[String]>([])
+        let onlineGate = CoreAsyncGate()
+        let semaphore = GlobalTransferSemaphore(maxPermits: 8)
+        let engine = TransferEngine(
+            semaphore: semaphore,
+            fetcher: MockUpstreamFetcher { _, rangeHeader in
+                if offline.withValue({ $0 }) { throw URLError(.notConnectedToInternet) }
+                if rangeHeader == "bytes=0-599999", droppedBodies.withValue({ $0 += 1; return $0 <= 3 }) {
+                    return (206, ["content-range": "bytes 0-599999/600000"], AsyncThrowingStream { cont in
+                        cont.yield(payload.prefix(300_000))
+                        // The link drops only once all three running exports hold half of their file.
+                        Task {
+                            while droppedBodies.withValue({ $0 }) < 3 { try? await Task.sleep(for: .milliseconds(5)) }
+                            offline.withValue { $0 = true }
+                            cont.finish(throwing: URLError(.networkConnectionLost))
+                        }
+                    })
+                }
+                if let rangeHeader, rangeHeader != "bytes=0-0" { ranges.withValue { $0.append(rangeHeader) } }
+                return try Self.rangeResponse(payload, rangeHeader)
+            },
+            retryBaseDelayMs: 1,
+            waitUntilOnline: {
+                if offline.withValue({ $0 }) { await onlineGate.enterAndWaitIfClosed() }
+            },
+            urlResolver: { trackId in
+                if offline.withValue({ $0 }) { throw URLError(.notConnectedToInternet) }
+                return URL(string: "https://media.example.invalid/\(trackId).flac")!
+            }
+        )
+        func states() async -> [String: Int] {
+            Dictionary(grouping: await engine.snapshot().items, by: \.state).mapValues(\.count)
+        }
+
+        _ = try await engine.enqueueExportDownloads(
+            accountId: "offline@example.invalid",
+            items: (0..<5).map { (TrackSummary(id: "t\($0)", name: "\($0).flac", folderPath: "M", sizeBytes: 600_000), "\($0).flac") },
+            parallelThreads: 1,
+            explicitDirectoryURL: exportDir,
+            accountStore: store
+        )
+        #expect(await states() == ["running": 3, "queued": 2])
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await states() != ["waiting_network": 3, "queued": 2] && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await states() == ["waiting_network": 3, "queued": 2])
+        #expect(await engine.snapshot().hasActiveItems)
+        #expect(await engine.snapshot().totalSpeedBytesPerSecond == 0)
+        #expect(await semaphore.activePermits == 0)
+
+        offline.withValue { $0 = false }
+        await onlineGate.open()
+        try await Self.waitUntilIdle(engine)
+        #expect(await states() == ["completed": 5])
+        #expect(ranges.withValue { $0.filter { $0 == "bytes=300000-599999" }.count } == 3)
+        for index in 0..<5 {
+            #expect(try Data(contentsOf: exportDir.appendingPathComponent("\(index).flac")) == payload)
+        }
+
+        // Starting while already offline waits in the resolve step instead of failing.
+        offline.withValue { $0 = true }
+        await onlineGate.reset()
+        _ = try await engine.enqueueExportDownload(
+            accountId: "offline@example.invalid",
+            track: TrackSummary(id: "late", name: "late.flac", folderPath: "M", sizeBytes: 600_000),
+            relativeExportSubpath: "late.flac",
+            parallelThreads: 2,
+            explicitDirectoryURL: exportDir,
+            accountStore: store
+        )
+        await onlineGate.waitUntilEntered()
+        let lateDeadline = ContinuousClock.now + .seconds(5)
+        while await states()["waiting_network"] != 1 && ContinuousClock.now < lateDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await states() == ["completed": 5, "waiting_network": 1])
+        offline.withValue { $0 = false }
+        await onlineGate.open()
+        try await Self.waitUntilIdle(engine)
+        #expect(await states() == ["completed": 6])
+    }
 }

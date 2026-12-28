@@ -515,6 +515,8 @@ package actor TransferEngine {
     }
 
     private static let maxConcurrentExportJobs = 3
+    private static let maxAttempts = 5
+    private static let offlineNoticeDelay: Duration = .milliseconds(200)
     private static let minSampleWindow: Duration = .milliseconds(200)
 
     private struct PendingExportWork {
@@ -551,6 +553,7 @@ package actor TransferEngine {
     private let urlRefresher: (@Sendable (String, URL?) async throws -> URL)?
     private let edgeURLRecorder: (@Sendable (String, URL) async -> Void)?
     private let cachedFileResolver: (@Sendable (String, String) async -> URL?)?
+    private let waitUntilOnline: @Sendable () async throws -> Void
     private let retryBaseDelayMs: Int
     private nonisolated let cancellationBag = ActiveTaskCancellationBag()
     private var statuses: [String: TransferStatus] = [:]
@@ -583,6 +586,7 @@ package actor TransferEngine {
         urlRefresher: (@Sendable (String, URL?) async throws -> URL)? = nil,
         edgeURLRecorder: (@Sendable (String, URL) async -> Void)? = nil,
         cachedFileResolver: (@Sendable (String, String) async -> URL?)? = nil,
+        waitUntilOnline: @escaping @Sendable () async throws -> Void = {},
         urlResolver: @escaping @Sendable (String) async throws -> URL
     ) {
         self.semaphore = semaphore
@@ -592,6 +596,7 @@ package actor TransferEngine {
         self.urlRefresher = urlRefresher
         self.edgeURLRecorder = edgeURLRecorder
         self.cachedFileResolver = cachedFileResolver
+        self.waitUntilOnline = waitUntilOnline
         self.urlResolver = urlResolver
     }
 
@@ -1106,7 +1111,7 @@ package actor TransferEngine {
                 id: taskId,
                 label: entry.track.name,
                 kind: "download",
-                state: "running",
+                state: "queued",
                 path: entry.relativeExportSubpath,
                 canPause: true,
                 canResume: false,
@@ -1115,7 +1120,6 @@ package actor TransferEngine {
                 transferredBytes: 0,
                 totalBytes: entry.track.sizeBytes > 0 ? entry.track.sizeBytes : nil
             )
-            speedSamples[taskId] = SpeedSample()
             createdManifests.append(manifest)
             taskIds.append(taskId)
         }
@@ -1124,7 +1128,6 @@ package actor TransferEngine {
             try await persistManifestsChecked(forAccountKey: accountId, accountHash: accountHash, accountStore: accountStore)
         } catch {
             for taskId in taskIds {
-                speedSamples.removeValue(forKey: taskId)
                 manifests.removeValue(forKey: taskId)
                 manifestAccountKeys.removeValue(forKey: taskId)
                 statusAccountHashes.removeValue(forKey: taskId)
@@ -1245,12 +1248,11 @@ package actor TransferEngine {
         }
         statusAccountHashes[id] = m.accountHash
         if var s = statuses[id] {
-            s.state = "running"
+            s.state = "queued"
             s.canPause = true
             s.canResume = false
             statuses[id] = s
         }
-        speedSamples[id] = SpeedSample()
         notifyActivityChanged(force: true)
         pendingExportQueue.removeAll { $0.taskId == id }
         pendingExportQueue.append(
@@ -1295,6 +1297,7 @@ package actor TransferEngine {
             guard let manifest = manifests[work.taskId], manifest.state == "running" else {
                 continue
             }
+            moveStatus(work.taskId, from: "queued", to: "running")
             spawnExportTask(
                 manifest: manifest,
                 accountKey: work.accountKey,
@@ -1302,6 +1305,14 @@ package actor TransferEngine {
                 accountStore: work.accountStore
             )
         }
+    }
+
+    private func moveStatus(_ id: String, from oldState: String, to newState: String) {
+        guard statuses[id]?.state == oldState else { return }
+        statuses[id]?.state = newState
+        statuses[id]?.bytesPerSecond = 0
+        speedSamples[id] = newState == "running" ? SpeedSample() : nil
+        notifyActivityChanged(force: true)
     }
 
     private func spawnExportTask(
@@ -1402,14 +1413,7 @@ package actor TransferEngine {
                 return
             }
 
-            let remoteURL = try await urlResolver(manifest.trackId)
-            let probe = try await probeTarget(
-                trackId: manifest.trackId,
-                url: remoteURL,
-                fallbackSize: manifest.totalSize,
-                priority: .userExportDownload,
-                ownerKey: id
-            )
+            let probe = try await resolveAndProbeExport(manifest)
             let totalSize = probe.totalSize
             let effectiveParts = (probe.supportsRange && totalSize >= 524_288)
                 ? min(max(1, manifest.partCount), AccountSettings.maxDownloadThreads)
@@ -1549,6 +1553,51 @@ package actor TransferEngine {
             }
             notifyActivityChanged(force: true)
         }
+    }
+
+    private func resolveAndProbeExport(
+        _ manifest: StagedDownloadManifest
+    ) async throws -> (finalURL: URL, totalSize: UInt64, supportsRange: Bool) {
+        var attempt = 0
+        while true {
+            do {
+                let remoteURL = try await urlResolver(manifest.trackId)
+                return try await probeTarget(
+                    trackId: manifest.trackId,
+                    url: remoteURL,
+                    fallbackSize: manifest.totalSize,
+                    priority: .userExportDownload,
+                    ownerKey: manifest.taskId
+                )
+            } catch let error as URLError {
+                if try await waitOutOffline(error, taskId: manifest.taskId) {
+                    attempt = 0
+                    continue
+                }
+                attempt += 1
+                guard attempt < Self.maxAttempts else { throw error }
+                try await Task.sleep(for: .milliseconds(retryBaseDelayMs * attempt))
+            }
+        }
+    }
+
+    /// Parks an export while the device is offline. Returns false when the wait ended at once: the network was up,
+    /// so the error is an ordinary failure and has to use up an attempt.
+    private func waitOutOffline(_ error: Error, taskId: String) async throws -> Bool {
+        guard error is URLError else { return false }
+        let started = ContinuousClock.now
+        let notice = Task {
+            try await Task.sleep(for: Self.offlineNoticeDelay)
+            try Task.checkCancellation()
+            moveStatus(taskId, from: "running", to: "waiting_network")
+        }
+        defer { notice.cancel() }
+        try await waitUntilOnline()
+        try Task.checkCancellation()
+        // The task may have been paused, deleted or signed out during the wait.
+        guard manifests[taskId]?.state == "running" else { throw CancellationError() }
+        moveStatus(taskId, from: "waiting_network", to: "running")
+        return started.duration(to: .now) >= Self.offlineNoticeDelay
     }
 
     private func refreshTrackURL(trackId: String, failedURL: URL?) async throws -> URL {
@@ -1710,7 +1759,6 @@ package actor TransferEngine {
         var currentURL = sharedURL.get()
         var knownLimit = lease.endExclusive
         var attempt = 0
-        let maxRetries = 5
 
         while true {
             try Task.checkCancellation()
@@ -1807,7 +1855,7 @@ package actor TransferEngine {
                         currentURL = refreshed
                     }
                     attempt += 1
-                    if attempt >= maxRetries {
+                    if attempt >= Self.maxAttempts {
                         coordinator.requeueUnfinished(workerID: workerID, from: cursor, fallbackEnd: knownLimit)
                         throw CloudTuneError.httpStatus(403, "下载地址刷新后仍不可用")
                     }
@@ -1829,11 +1877,15 @@ package actor TransferEngine {
                 coordinator.requeueUnfinished(workerID: workerID, from: cursor, fallbackEnd: knownLimit)
                 throw CancellationError()
             } catch {
+                if priority == .userExportDownload, try await waitOutOffline(error, taskId: taskId) {
+                    attempt = 0
+                    continue
+                }
                 if bytesThisAttempt > 0 {
                     attempt = 0
                 }
                 attempt += 1
-                if attempt >= maxRetries {
+                if attempt >= Self.maxAttempts {
                     coordinator.requeueUnfinished(workerID: workerID, from: cursor, fallbackEnd: knownLimit)
                     throw error
                 }
@@ -1853,7 +1905,6 @@ package actor TransferEngine {
     ) async throws {
         var currentURL = url
         var attempt = 0
-        let maxRetries = 5
 
         while true {
             try Task.checkCancellation()
@@ -1914,7 +1965,7 @@ package actor TransferEngine {
                 if needsURLRefresh {
                     currentURL = try await refreshTrackURL(trackId: trackId, failedURL: failedURLSnapshot)
                     attempt += 1
-                    if attempt >= maxRetries {
+                    if attempt >= Self.maxAttempts {
                         throw CloudTuneError.httpStatus(403, "下载地址刷新后仍不可用")
                     }
                     continue
@@ -1926,8 +1977,12 @@ package actor TransferEngine {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                if priority == .userExportDownload, try await waitOutOffline(error, taskId: taskId) {
+                    attempt = 0
+                    continue
+                }
                 attempt += 1
-                if attempt >= maxRetries {
+                if attempt >= Self.maxAttempts {
                     throw error
                 }
                 try await Task.sleep(for: .milliseconds(retryBaseDelayMs * attempt))
@@ -1936,6 +1991,7 @@ package actor TransferEngine {
     }
 
     private func recordProgressDelta(taskId: String, deltaBytes: UInt64) {
+        moveStatus(taskId, from: "waiting_network", to: "running")
         guard var status = statuses[taskId], status.state == "running" else { return }
         status.transferredBytes += deltaBytes
         if let total = status.totalBytes, status.transferredBytes > total {

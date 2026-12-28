@@ -527,6 +527,10 @@ package struct TransferStatus: Codable, Equatable, Identifiable, Sendable {
 
     package var localizedStateLabel: String {
         switch state {
+        case "queued":
+            return "等待中"
+        case "waiting_network":
+            return "等待网络"
         case "running":
             return "传输中"
         case "streaming":
@@ -557,7 +561,7 @@ package struct TransferSnapshotPayload: Codable, Equatable, Sendable {
     }
 
     package var hasActiveItems: Bool {
-        items.contains { $0.state == "running" || $0.state == "streaming" }
+        items.contains { ["running", "streaming", "queued", "waiting_network"].contains($0.state) }
     }
 }
 

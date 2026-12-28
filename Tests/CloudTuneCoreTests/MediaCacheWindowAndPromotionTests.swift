@@ -560,12 +560,70 @@ struct MediaCacheWindowAndPromotionTests {
         await server.shutdown()
     }
 
+    @Test("A stream restarted after a lost connection never joins a version that only now carries an ETag")
+    func restartedStreamNeverJoinsNewlyTaggedVersion() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let old = makePeriodicData(count: 2 * 1_048_576, mul: 83, add: 1)
+        let new = makePeriodicData(count: 2 * 1_048_576, mul: 89, add: 2)
+        let opens = LockedBox(0)
+        let clientHasOldBytes = LockedBox(false)
+        let server = try StreamProxyServer(
+            semaphore: GlobalTransferSemaphore(),
+            fetcher: MockUpstreamFetcher { _, _ in
+                let isFirst = opens.withValue { count -> Bool in
+                    count += 1
+                    return count == 1
+                }
+                while !isFirst && !clientHasOldBytes.withValue({ $0 }) {
+                    try await Task.sleep(for: .milliseconds(1))
+                }
+                var headers = ["content-length": "\(old.count)"]
+                if !isFirst { headers["etag"] = "\"v2\"" }
+                return (200, headers, AsyncThrowingStream { cont in
+                    cont.yield(isFirst ? old.prefix(1_048_576) : new)
+                    cont.finish(throwing: isFirst ? URLError(.networkConnectionLost) : nil)
+                })
+            }
+        )
+        let url = await server.registerSource(
+            await harness.registration(trackId: "tag1", fileName: "tag1.flac", size: old.count),
+            cacheStore: harness.store
+        )
+        let client = try await openPausedRangeSocket(url: url, rangeSpec: "bytes=0-", initialBodyBytesToRead: 65_536)
+        clientHasOldBytes.withValue { $0 = true }
+        let received = try await drainSocketRemaining(fd: client.fd, prefix: client.bodyPrefix)
+        Darwin.close(client.fd)
+        #expect(received.count < old.count)
+        #expect(received == old.prefix(received.count))
+        await server.shutdown()
+    }
+
     @Test("AVPlayer's two-byte probe already starts the first slice, and playback continues from it")
     func probeAndPlaybackShareTheFirstUpstreamRequest() async throws {
         let harness = try Harness()
         defer { harness.cleanUp() }
         let origin = RecordingOrigin(asset: makePeriodicData(count: 3 * 1_048_576, mul: 73, add: 1))
-        let server = try StreamProxyServer(semaphore: GlobalTransferSemaphore(), fetcher: origin.fetcher)
+        // As on a real network, the two bytes are answered long before the slice they belong to is complete.
+        let probeIsAnswered = LockedBox(false)
+        let server = try StreamProxyServer(
+            semaphore: GlobalTransferSemaphore(),
+            fetcher: MockUpstreamFetcher { url, rangeHeader in
+                let (status, headers, chunks) = try await origin.fetcher.handler(url, rangeHeader)
+                let body = try await chunks.reduce(into: Data()) { $0.append($1) }
+                let cursor = LockedBox(0)
+                return (status, headers, AsyncThrowingStream(unfolding: {
+                    let start = cursor.withValue { next in
+                        defer { next += 65_536 }
+                        return next
+                    }
+                    while start > 0 && !probeIsAnswered.withValue({ $0 }) {
+                        try await Task.sleep(for: .milliseconds(1))
+                    }
+                    return start < body.count ? body.subdata(in: start..<min(body.count, start + 65_536)) : nil
+                }))
+            }
+        )
         let url = await server.registerSource(
             await harness.registration(trackId: "cold1", fileName: "cold1.flac", size: origin.asset.count),
             cacheStore: harness.store
@@ -578,6 +636,7 @@ struct MediaCacheWindowAndPromotionTests {
         #expect(probeHTTP.value(forHTTPHeaderField: "Content-Range") == "bytes 0-1/\(origin.asset.count)")
         #expect(probeBody == origin.asset.prefix(2))
         #expect(origin.ranges.withValue { $0 } == ["bytes=0-524287"])
+        probeIsAnswered.withValue { $0 = true }
 
         let (body, response) = try await URLSession.shared.data(from: url)
         #expect((response as? HTTPURLResponse)?.statusCode == 200)
@@ -588,8 +647,8 @@ struct MediaCacheWindowAndPromotionTests {
         await server.shutdown()
     }
 
-    @Test("A weakly tagged asset reaches the player as one uninterrupted response after the probe")
-    func weaklyTaggedAssetIsServedFromOneUpstreamResponse() async throws {
+    @Test("A weakly tagged asset reaches the player as one uninterrupted response after the probe", arguments: [false, true])
+    func weaklyTaggedAssetIsServedFromOneUpstreamResponse(startsWithHead: Bool) async throws {
         let harness = try Harness()
         defer { harness.cleanUp() }
         let asset = makePeriodicData(count: 2 * 1_048_576, mul: 79, add: 1)
@@ -616,6 +675,11 @@ struct MediaCacheWindowAndPromotionTests {
             await harness.registration(trackId: "weak1", fileName: "weak1.flac", size: asset.count),
             cacheStore: harness.store
         )
+        if startsWithHead {
+            var head = URLRequest(url: url)
+            head.httpMethod = "HEAD"
+            _ = try await URLSession.shared.data(for: head)
+        }
         var probe = URLRequest(url: url)
         probe.setValue("bytes=0-1", forHTTPHeaderField: "Range")
         let (probeBody, _) = try await URLSession.shared.data(for: probe)
@@ -674,6 +738,70 @@ struct MediaCacheWindowAndPromotionTests {
         await server.shutdown()
     }
 
+    @Test("A 200-only upstream that declares its length serves cold mid-file, suffix and HEAD requests")
+    func proxyServesColdMidFileRequestsFromFullResponses() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let asset = makePeriodicData(count: 2 * 1_048_576, mul: 97, add: 1)
+        let server = try StreamProxyServer(
+            semaphore: GlobalTransferSemaphore(),
+            fetcher: MockUpstreamFetcher { _, _ in
+                (200, ["content-length": "\(asset.count)", "accept-ranges": "bytes"], AsyncThrowingStream { cont in
+                    cont.yield(asset)
+                    cont.finish()
+                })
+            }
+        )
+        // The library's size is outdated on purpose: only the upstream knows how long the file is now.
+        func coldRequest(_ trackId: String, range: String? = nil, method: String = "GET") async throws -> (Data, HTTPURLResponse) {
+            var request = URLRequest(url: await server.registerSource(
+                await harness.registration(trackId: trackId, fileName: "\(trackId).flac", size: asset.count / 2),
+                cacheStore: harness.store
+            ))
+            request.httpMethod = method
+            if let range { request.setValue(range, forHTTPHeaderField: "Range") }
+            let (body, response) = try await URLSession.shared.data(for: request)
+            return (body, try #require(response as? HTTPURLResponse))
+        }
+        let (tail, tailResponse) = try await coldRequest("full1", range: "bytes=1500000-")
+        #expect(tailResponse.statusCode == 206)
+        #expect(tail == asset.suffix(from: 1_500_000))
+        let (suffix, suffixResponse) = try await coldRequest("full2", range: "bytes=-512")
+        #expect(suffixResponse.statusCode == 206)
+        #expect(suffix == asset.suffix(512))
+        let (_, headResponse) = try await coldRequest("full3", method: "HEAD")
+        #expect(headResponse.value(forHTTPHeaderField: "Content-Length") == "\(asset.count)")
+        await server.shutdown()
+    }
+
+    @Test("A cold mid-file request made while offline is answered once the network is back")
+    func coldMidFileRequestOutlastsOutage() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let origin = RecordingOrigin(asset: makePeriodicData(count: 2 * 1_048_576, mul: 101, add: 1))
+        let failuresLeft = LockedBox(5)
+        let server = try StreamProxyServer(
+            semaphore: GlobalTransferSemaphore(),
+            fetcher: MockUpstreamFetcher { url, rangeHeader in
+                let isOffline = failuresLeft.withValue { left -> Bool in
+                    defer { left -= 1 }
+                    return left > 0
+                }
+                if isOffline { throw URLError(.notConnectedToInternet) }
+                return try await origin.fetcher.handler(url, rangeHeader)
+            }
+        )
+        var request = URLRequest(url: await server.registerSource(
+            await harness.registration(trackId: "off1", fileName: "off1.flac", size: origin.asset.count),
+            cacheStore: harness.store
+        ))
+        request.setValue("bytes=1500000-", forHTTPHeaderField: "Range")
+        let (body, response) = try await URLSession.shared.data(for: request)
+        #expect((response as? HTTPURLResponse)?.statusCode == 206)
+        #expect(body == origin.asset.suffix(from: 1_500_000))
+        await server.shutdown()
+    }
+
     @Test("A 200-only upstream feeding the block pool is paced by the reader instead of stranding it")
     func sequentialStreamDoesNotOutrunBlockPoolReader() async throws {
         let harness = try Harness()
@@ -707,5 +835,113 @@ struct MediaCacheWindowAndPromotionTests {
 
         #expect(played == asset)
         #expect(opens.withValue { $0 } == 1)
+    }
+
+    /// Ignores ranges: every request is answered with the whole asset, 256 KiB at a time as fast as it is read.
+    private func fullResponse(_ asset: Data) -> (Int, [String: String], AsyncThrowingStream<Data, Error>) {
+        let cursor = LockedBox(0)
+        return (200, ["content-length": "\(asset.count)"], AsyncThrowingStream(unfolding: {
+            cursor.withValue { start in
+                guard start < asset.count else { return nil }
+                defer { start = min(asset.count, start + 262_144) }
+                return asset.subdata(in: start..<min(asset.count, start + 262_144))
+            }
+        }))
+    }
+
+    @Test("A full 200 that arrives after the last reader left is not downloaded for nobody")
+    func lateFullResponseIsDroppedWithoutReaders() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let asset = makePeriodicData(count: 8 * 1_048_576, mul: 103, add: 1)
+        let requests = LockedBox(0)
+        let isOpen = LockedBox(false)
+        let session = try await harness.makeSession(
+            trackId: "late1", fileName: "late1.flac", size: asset.count,
+            fetcher: MockUpstreamFetcher { _, _ in
+                requests.withValue { $0 += 1 }
+                while !isOpen.withValue({ $0 }) {
+                    try await Task.sleep(for: .milliseconds(1))
+                }
+                return fullResponse(asset)
+            }
+        )
+        session.attachReader(initialOffset: 0)
+        let read = Task { try await session.readThroughSession(at: 0, maxLength: 65_536) }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while requests.withValue({ $0 }) == 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        read.cancel()
+        _ = try? await read.value
+        session.detachReader()
+        isOpen.withValue { $0 = true }
+        while session.hasInFlightTransferWork && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        #expect(!session.hasInFlightTransferWork)
+        #expect(session.currentCoveredIntervals.isEmpty)
+
+        session.attachReader(initialOffset: 0)
+        #expect(try await readThrough(session, from: 0, to: UInt64(asset.count)) == asset)
+        session.detachReader()
+        await session.revokeAndCancelAll().value
+    }
+
+    @Test("A 200-only upstream buffers a film no further than its window, unless the whole file is asked for")
+    func sequentialStreamKeepsFilmWithinWindow() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let asset = makePeriodicData(count: 48 * 1_048_576, mul: 107, add: 1)
+        let opens = LockedBox(0)
+        let session = try await harness.makeSession(
+            trackId: "film200", fileName: "film200.mp4", size: asset.count,
+            fetcher: MockUpstreamFetcher { _, _ in
+                opens.withValue { $0 += 1 }
+                return fullResponse(asset)
+            }
+        )
+        #expect(!session.usesOversizedBlockPool)
+        session.attachReader(initialOffset: 0)
+        _ = try await readThrough(session, from: 0, to: 65_536)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while session.currentCoveredIntervals.totalCoveredBytes < 32 * 1_048_576 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(session.currentCoveredIntervals.totalCoveredBytes == 32 * 1_048_576)
+
+        let file = try await session.ensureFullyCached(parallelThreads: 1)
+        #expect(try Data(contentsOf: file) == asset)
+        #expect(opens.withValue { $0 } == 1)
+        session.detachReader()
+        await session.revokeAndCancelAll().value
+    }
+
+    @Test("Giving up while a session is being created does not cost the next caller its session")
+    func abandonedSessionCreationLeavesNextSessionIntact() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let store = harness.store
+        let origin = RecordingOrigin(asset: makePeriodicData(count: 24 * 1_048_576, mul: 109, add: 1))
+        let server = try StreamProxyServer(semaphore: GlobalTransferSemaphore(), fetcher: origin.fetcher)
+        // Kept in the block pool, whose directory is deleted together with its session.
+        let registration = await harness.registration(
+            trackId: "quit1", fileName: "quit1.mp4", size: origin.asset.count, limitBytes: 16 * 1_048_576
+        )
+        let release = try await harness.occupyStore()
+        let abandoned = Task { try await server.obtainOrCreateSession(for: registration, cacheStore: store) }
+        try await Task.sleep(for: .milliseconds(20))
+        abandoned.cancel()
+        let next = Task { try await server.obtainOrCreateSession(for: registration, cacheStore: store) }
+        try await Task.sleep(for: .milliseconds(20))
+        release.signal()
+        let session = try await next.value
+        _ = try? await abandoned.value
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!session.isSessionRevoked)
+        #expect(session.hasValidBackingOnDisk)
+        #expect(await store.isSessionActive(trackId: "quit1"))
+        await server.shutdown()
     }
 }

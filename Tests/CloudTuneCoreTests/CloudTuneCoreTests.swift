@@ -1040,7 +1040,7 @@ struct CloudTuneCoreTests {
     }
 
 
-    @Test("Slice 2: StreamProxyServer rejects non-zero Range 200 OK, supports bytes=-512 suffix streaming & retry, serves cached tracks locally with zero upstream hits, and caps registered tokens")
+    @Test("Slice 2: StreamProxyServer rejects a mismatched Content-Range, supports bytes=-512 suffix streaming & retry, serves cached tracks locally with zero upstream hits, and caps registered tokens")
     func verifySlice2StreamProxySuffixInitialRangeAndDirectCacheServing() async throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s2-proxy-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -1048,7 +1048,7 @@ struct CloudTuneCoreTests {
         let payload = Data((0..<10_000).map { UInt8(($0 * 11) & 0xFF) })
 
         let observedRanges = LockedBox<[String?]>([])
-        let upstreamMode = LockedBox("200_on_nonzero")
+        let upstreamMode = LockedBox("bad_suffix_cr")
         let suffixPreResolveFailed = LockedBox(false)
         let suffixMidStreamDropped = LockedBox(false)
         let semaphore = GlobalTransferSemaphore(maxPermits: 4)
@@ -1058,13 +1058,6 @@ struct CloudTuneCoreTests {
             fetcher: MockUpstreamFetcher { _, rangeHeader in
                 observedRanges.withValue { $0.append(rangeHeader) }
                 let mode = upstreamMode.withValue { $0 }
-                if mode == "200_on_nonzero" {
-                    return (
-                        200,
-                        ["content-length": "\(payload.count)"],
-                        AsyncThrowingStream { $0.yield(payload); $0.finish() }
-                    )
-                }
                 if mode == "bad_suffix_cr" {
                     return (
                         206,
@@ -1127,20 +1120,13 @@ struct CloudTuneCoreTests {
             cacheStore: cacheStore
         )
 
-        // 1) Initial non-zero Range (bytes=65536- or bytes=4096-) receiving 200 OK MUST be rejected with 502 Bad Gateway
-        var midSeekReq = URLRequest(url: streamURL)
-        midSeekReq.setValue("bytes=4096-", forHTTPHeaderField: "Range")
-        let (_, midSeekResp) = try await URLSession.shared.data(for: midSeekReq)
-        #expect((midSeekResp as? HTTPURLResponse)?.statusCode == 502)
-
-        // 2) Suffix range receiving mismatched Content-Range (bytes 0-511/10000) MUST be rejected with 502
-        upstreamMode.withValue { $0 = "bad_suffix_cr" }
+        // 1) Suffix range receiving mismatched Content-Range (bytes 0-511/10000) MUST be rejected with 502
         var badSuffixReq = URLRequest(url: streamURL)
         badSuffixReq.setValue("bytes=-512", forHTTPHeaderField: "Range")
         let (_, badSuffixResp) = try await URLSession.shared.data(for: badSuffixReq)
         #expect((badSuffixResp as? HTTPURLResponse)?.statusCode == 502)
 
-        // 3) Valid bytes=-512 is requested as bytes=9488-9999, retried on pre-resolution failure (never bytes=0-), resumes mid-stream from 9688, and never writes cache
+        // 2) Valid bytes=-512 is requested as bytes=9488-9999, retried on pre-resolution failure (never bytes=0-), resumes mid-stream from 9688, and never writes cache
         observedRanges.withValue { $0.removeAll() }
         upstreamMode.withValue { $0 = "valid_suffix" }
         var suffixReq = URLRequest(url: streamURL)
@@ -1156,7 +1142,7 @@ struct CloudTuneCoreTests {
         #expect(!observedRanges.withValue { $0.contains("bytes=0-") })
         #expect(await cacheStore.existingCachedFile(trackId: "s2-track") == nil)
 
-        // 4) Once cached locally, StreamProxyServer serves 200, 206 (explicit & suffix), 416, and HEAD with ZERO upstream calls or remote permits!
+        // 3) Once cached locally, StreamProxyServer serves 200, 206 (explicit & suffix), 416, and HEAD with ZERO upstream calls or remote permits!
         let localPayload = Data((0..<150_000).map { UInt8(($0 * 5) & 0xFF) })
         try localPayload.write(to: destURL, options: .atomic)
         _ = try await cacheStore.recordCompletedFile(

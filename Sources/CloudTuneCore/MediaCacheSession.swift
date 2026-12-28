@@ -121,6 +121,7 @@ package final class MediaCacheSession: @unchecked Sendable {
     private let sidecarLock = NSLock()
     private let blockPoolFileLock = NSLock()
     private var storageRWLock = pthread_rwlock_t()
+    private let isVideo: Bool
     private let sessionDirURL: URL
     private let payloadURL: URL
     private let metadataURL: URL
@@ -211,6 +212,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         self.accountHash = registration.accountHash
         self.trackId = registration.trackId
         self.fileName = registration.fileName
+        self.isVideo = Cloud189Protocol.isVideoFile(registration.fileName)
         self.remoteURL = registration.remoteURL
         self.registeredRemoteURL = registration.remoteURL
         self.registeredExpectedSize = registration.expectedSize
@@ -770,10 +772,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         await deactivateIfIdle()
         return lock.withLock {
             // A session that finished its track may already have been closed for having nothing left to do.
-            isPromoted || (
-                !isRevoked && probeSucceeded &&
-                    (intervals.totalCoveredBytes > 1 || (totalSize == 1 && intervals.totalCoveredBytes == 1))
-            )
+            isPromoted || (!isRevoked && probeSucceeded && !intervals.isEmpty)
         }
     }
 
@@ -1558,8 +1557,9 @@ package final class MediaCacheSession: @unchecked Sendable {
     ) -> Bool {
         if let validator, !validator.matches(incomingValidator) { return true }
         if let totalSize, totalSize > 0, let newTotal, newTotal > 0, totalSize != newTotal { return true }
+        // Bytes stored without a validator cannot be shown to belong to a version that names one now.
         let hasStoredBytes = !intervals.isEmpty || !memoryIntervals.isEmpty
-        return requiresProof && hasStoredBytes && validator == nil
+        return hasStoredBytes && validator == nil && (requiresProof || incomingValidator != nil)
     }
 
     private func adoptUpstreamMetadataLocked(
@@ -1846,28 +1846,21 @@ package final class MediaCacheSession: @unchecked Sendable {
                         await releaseHeldPermit()
                         throw CloudTuneError.protocolError("上游 206 Content-Range 头无效")
                     }
-                    let probeEpoch = try applyUpstreamMetadata(
+                    _ = try applyUpstreamMetadata(
                         totalSize: cr.totalLength ?? opened.totalSize,
                         supportsRange: true,
                         validator: opened.validator
                     )
-                    var probeByte = Data()
-                    for try await ch in opened.chunks {
-                        if probeByte.isEmpty, let first = ch.first {
-                            probeByte.append(first)
-                        }
-                        if !probeByte.isEmpty { break }
-                    }
+                    // Taking the one byte body off the wire leaves the connection reusable for the first slice.
+                    for try await chunk in opened.chunks where !chunk.isEmpty { break }
                     await releaseHeldPermit()
-                    if !probeByte.isEmpty {
-                        try? writeBytesToStorage(probeByte, at: 0, expectedEpoch: probeEpoch)
-                    }
                     return
                 } else if opened.statusCode == 200 {
                     _ = try applyUpstreamMetadata(
-                        totalSize: opened.totalSize,
-                        supportsRange: opened.supportsRange,
-                        validator: opened.validator
+                        totalSize: opened.declaredBodyLength,
+                        supportsRange: false,
+                        validator: opened.validator,
+                        ignoredRange: true
                     )
                     await releaseHeldPermit()
                     return
@@ -1901,7 +1894,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                 await releaseHeldPermit()
                 attempt += 1
                 let remMs = Int(EMARateMeter.durationSeconds(ContinuousClock.now.duration(to: deadline)) * 1000.0)
-                if attempt <= 4,
+                // A player stalled on this answer waits out an outage, just like one stalled on a slice.
+                let outlastsOutage = priority == .urgentPlayback && RecoveryRetryPolicy.isConnectivityError(error)
+                if attempt <= 4 || outlastsOutage,
                    let waitMs = RecoveryRetryPolicy.backoffDelayMilliseconds(
                        attempt: attempt,
                        baseMs: 80,
@@ -2178,7 +2173,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         let windowBytes: UInt64
         if memoryPassthroughMode {
             windowBytes = 2 * Self.windowSliceBytes
-        } else if Cloud189Protocol.isVideoFile(fileName) {
+        } else if isVideo {
             windowBytes = Self.videoWindowBytes
         } else if activeReaderCount > 0 {
             // The track being played is fetched to its end, so a connection lost later no longer interrupts it.
@@ -2510,7 +2505,8 @@ package final class MediaCacheSession: @unchecked Sendable {
         return nextWorkerToken
     }
 
-    /// The upstream ignored a ranged request and is sending the whole asset, so keep that response as the sequential stream.
+    /// The upstream ignored a ranged request and is sending the whole asset, so keep that response as the sequential stream
+    /// if anybody is still there to read it: slices outlive their reader, but a whole asset is not worth finishing for nobody.
     private func continueAsSequentialStream(
         _ slice: ByteInterval,
         sliceToken: UInt64,
@@ -2518,7 +2514,8 @@ package final class MediaCacheSession: @unchecked Sendable {
         permit: TransferPriority?
     ) async {
         let token: UInt64? = lock.withLock {
-            guard inFlightSliceTokens[slice] == sliceToken, let task = inFlightSlices[slice], sequentialFallbackTask == nil else {
+            guard activeReaderCount > 0 || isPrefetching, sequentialFallbackTask == nil,
+                  inFlightSliceTokens[slice] == sliceToken, let task = inFlightSlices[slice] else {
                 return nil
             }
             inFlightSliceTokens.removeValue(forKey: slice)
@@ -2619,15 +2616,13 @@ package final class MediaCacheSession: @unchecked Sendable {
                     }
                     throw statusErr
                 }
-                // A 200 always carries the whole asset, so its length is the total even though a range was asked for.
-                let declaredLength = opened.headers["content-length"].flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
                 let streamEpoch = try applyUpstreamMetadata(
-                    totalSize: opened.totalSize ?? declaredLength,
+                    totalSize: opened.totalSize ?? opened.declaredBodyLength,
                     supportsRange: false,
                     validator: opened.validator,
                     ignoredRange: ignoredRange
                 )
-                let expectedFullLen = declaredLength ?? opened.totalSize ?? knownTotalSize
+                let expectedFullLen = opened.declaredBodyLength ?? opened.totalSize ?? knownTotalSize
                 var seqCursor: UInt64 = 0
                 for try await chunk in opened.chunks {
                     try Task.checkCancellation()
@@ -2648,6 +2643,8 @@ package final class MediaCacheSession: @unchecked Sendable {
                         await publish(lock.withLock { zeroSpeedStatusLocked() })
                         await releaseHeldPermit()
                         await waitUntilSequentialStreamMayAdvance()
+                        // The upstream may have hung up during a long pause; that must leave time to connect again.
+                        deadline = .now + .seconds(RecoveryRetryPolicy.defaultStreamSliceDeadlineSeconds)
                     }
                 }
                 await releaseHeldPermit()
@@ -2686,11 +2683,13 @@ package final class MediaCacheSession: @unchecked Sendable {
                 try? await Task.sleep(for: .milliseconds(waitMs))
             }
         }
+        // Cancelled before the first round could take over the permit of the adopted response.
+        if let permit = adopted?.permit { await semaphore.release(priority: permit) }
     }
 
-    /// The block pool and memory passthrough evict what no reader has reached yet, so the stream must not outrun the reader there.
+    /// Films keep to their window here as well. The block pool and memory passthrough even evict what no reader has reached yet.
     private func sequentialStreamMayAdvanceLocked() -> Bool {
-        guard isOversizedBlockPool || memoryPassthroughMode else { return true }
+        guard isVideo || memoryPassthroughMode else { return true }
         return sequentialCursor < windowEndLocked(for: playheadOffset)
             || waiters.values.contains { $0.offset >= sequentialCursor }
     }

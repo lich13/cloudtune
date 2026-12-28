@@ -120,6 +120,12 @@ package struct OpenedUpstreamStream: Sendable {
         self.validator = AssetVersionValidator.from(headers: headers)
         self.chunks = chunks
     }
+
+    /// `Content-Length`. A 200 always carries the whole asset, so there it is the total even if a range was asked for.
+    package var declaredBodyLength: UInt64? {
+        Cloud189Protocol.headerValue(in: headers, name: "content-length")
+            .flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    }
 }
 
 package protocol UpstreamStreamFetcher: Sendable {
@@ -758,7 +764,7 @@ package actor StreamProxyServer {
     private var sourcesByToken: [String: StreamSourceRegistration] = [:]
     private var cacheStoresByAccount: [String: CacheStore] = [:]
     private var sessionsByKey: [String: MediaCacheSession] = [:]
-    private nonisolated let sessionCreations = SingleFlightCoalescer<String, MediaCacheSession>()
+    private var sessionCreations: [String: Task<MediaCacheSession, Error>] = [:]
 
     package init(
         semaphore: GlobalTransferSemaphore,
@@ -967,18 +973,23 @@ package actor StreamProxyServer {
                 sessionsByKey.removeValue(forKey: key)
                 existing.revokeAndCancelAll()
             }
+            // Runs to its end even if the caller that started it gives up. Creating a second session over the same
+            // directory meanwhile would let the first one's clean-up delete the files of the second.
+            let creation = sessionCreations[key] ?? Task {
+                defer { sessionCreations[key] = nil }
+                return try await createSession(
+                    forKey: key, registration: registration, cacheStore: cacheStore, isStillWanted: isStillWanted
+                )
+            }
+            sessionCreations[key] = creation
             do {
-                let created = try await sessionCreations.run(key: key) {
-                    try await self.createSession(
-                        forKey: key, registration: registration, cacheStore: cacheStore, isStillWanted: isStillWanted
-                    )
-                }
+                let created = try await creation.value
                 if Self.isReusable(created, for: registration) {
                     created.updateRegistration(registration)
                     return created
                 }
             } catch is CancellationError {
-                // Whoever started this creation gave up; the checks above decide whether this caller does as well.
+                // Whoever started this creation is gone; the checks above decide whether this caller is as well.
             }
         }
     }
@@ -1000,7 +1011,7 @@ package actor StreamProxyServer {
             onWriteThroughCompleted: onWriteThroughCompleted,
             onEarlyMetadata: onEarlyMetadata
         )
-        guard !Task.isCancelled, isStillWanted(self) else {
+        guard isStillWanted(self) else {
             created.revokeAndCancelAll()
             throw CancellationError()
         }

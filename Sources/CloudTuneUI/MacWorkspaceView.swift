@@ -74,8 +74,6 @@ private extension TrackSummary {
 
 @MainActor
 package final class MacLibrarySortCache {
-    package static var sortExecutionCountForTesting: Int = 0
-
     private var cachedGeneration: UInt64 = .max
     private var cachedSortOrder: [KeyPathComparator<TrackSummary>] = []
     private var cachedRows: [TrackSummary] = []
@@ -87,16 +85,41 @@ package final class MacLibrarySortCache {
         generation: UInt64,
         sortOrder: [KeyPathComparator<TrackSummary>]
     ) -> [TrackSummary] {
-        guard !tracks.isEmpty else { return [] }
+        guard !sortOrder.isEmpty else { return tracks }
         if cachedGeneration == generation && cachedSortOrder == sortOrder {
             return cachedRows
         }
-        Self.sortExecutionCountForTesting &+= 1
-        let sorted = tracks.sorted(using: sortOrder)
+        let sorted = Self.sorted(tracks, by: sortOrder)
         cachedGeneration = generation
         cachedSortOrder = sortOrder
         cachedRows = sorted
         return sorted
+    }
+
+    /// `displayTitle` runs several regular expressions on untagged tracks, so it is read once per track
+    /// instead of once per comparison.
+    static func sorted(
+        _ tracks: [TrackSummary],
+        by sortOrder: [KeyPathComparator<TrackSummary>]
+    ) -> [TrackSummary] {
+        guard sortOrder.contains(where: { $0.keyPath == \TrackSummary.displayTitle }) else {
+            return tracks.sorted(using: sortOrder)
+        }
+        let titles = tracks.map(\.displayTitle)
+        return tracks.indices.sorted { lhs, rhs in
+            for comparator in sortOrder {
+                let result: ComparisonResult
+                if comparator.keyPath == \TrackSummary.displayTitle {
+                    var titleComparator = String.StandardComparator.localizedStandard
+                    titleComparator.order = comparator.order
+                    result = titleComparator.compare(titles[lhs], titles[rhs])
+                } else {
+                    result = comparator.compare(tracks[lhs], tracks[rhs])
+                }
+                if result != .orderedSame { return result == .orderedAscending }
+            }
+            return lhs < rhs
+        }.map { tracks[$0] }
     }
 }
 
@@ -197,6 +220,11 @@ private struct MacTransfersWorkspacePaneView: View {
     }
 }
 
+private struct TableContentID: Hashable {
+    let sortOrder: [KeyPathComparator<TrackSummary>]
+    let searchQuery: String
+}
+
 package struct MacWorkspaceView: View {
     @Bindable package var viewModel: CloudTuneViewModel
     @Environment(\.colorScheme) private var colorScheme
@@ -204,9 +232,7 @@ package struct MacWorkspaceView: View {
     @State private var rememberedSidebarWidth: CGFloat = 224
     @State private var selectedTrackIDs: Set<TrackSummary.ID> = []
     @State private var expandedAlbumID: String?
-    @State private var sortOrder: [KeyPathComparator<TrackSummary>] = [
-        .init(\.displayTitle, order: .forward)
-    ]
+    @State private var sortOrder: [KeyPathComparator<TrackSummary>] = []
     @State private var sortCache = MacLibrarySortCache()
     @State private var scrollToTrackTrigger: Int = 0
     @State private var pendingScrollTrackId: TrackSummary.ID?
@@ -257,6 +283,35 @@ package struct MacWorkspaceView: View {
             generation: viewModel.visibleTracksGeneration,
             sortOrder: sortOrder
         )
+    }
+
+    /// A third click on the same header clears the sort, which is the only way back to library order.
+    private var tableSortOrder: Binding<[KeyPathComparator<TrackSummary>]> {
+        Binding(
+            get: { sortOrder },
+            set: { next in
+                if let old = sortOrder.first, let new = next.first,
+                   old.keyPath == new.keyPath, old.order == .reverse, new.order == .forward {
+                    sortOrder = []
+                } else {
+                    sortOrder = next
+                }
+            }
+        )
+    }
+
+    /// Next and previous follow the order shown in the table. A search only narrows the view,
+    /// so the queue still gets the whole library.
+    private func syncLibraryOrder() {
+        guard !sortOrder.isEmpty else {
+            viewModel.setLibraryOrder(ids: nil)
+            return
+        }
+        let rows = sortedVisibleTracks
+        let library = rows.count == viewModel.tracks.count
+            ? rows
+            : MacLibrarySortCache.sorted(viewModel.tracks, by: sortOrder)
+        viewModel.setLibraryOrder(ids: library.map(\.id))
     }
 
     private var sidebarModules: [ModuleTab] {
@@ -1037,7 +1092,7 @@ package struct MacWorkspaceView: View {
             albumsGridPane(palette: palette)
         } else {
             ScrollViewReader { tableProxy in
-                Table(rows, selection: $selectedTrackIDs, sortOrder: $sortOrder) {
+                Table(rows, selection: $selectedTrackIDs, sortOrder: tableSortOrder) {
                     TableColumn("曲目", value: \.displayTitle) { track in
                         let isCurrent = track.id == viewModel.currentTrackId
                         HStack(spacing: 10) {
@@ -1149,6 +1204,9 @@ package struct MacWorkspaceView: View {
                 }
                 .width(68)
             }
+            // Replaying a re-sort or a widened search as per-row moves and inserts freezes the window
+            // for a minute on large libraries; a fresh table only builds the visible rows.
+            .id(TableContentID(sortOrder: sortOrder, searchQuery: viewModel.searchQuery))
             .contextMenu(forSelectionType: TrackSummary.ID.self) { selection in
                 let targets = rows.filter { selection.contains($0.id) }
                 if let first = targets.first {
@@ -1188,6 +1246,11 @@ package struct MacWorkspaceView: View {
                     )
                     .allowsHitTesting(false)
                 )
+                .onChange(of: sortOrder, initial: true) { syncLibraryOrder() }
+                .onChange(of: viewModel.visibleTracksGeneration) {
+                    guard rows.count == viewModel.tracks.count else { return }
+                    syncLibraryOrder()
+                }
                 .onAppear {
                     if let target = pendingScrollTrackId {
                         musicTableScrollStore.cancelPendingRestore()

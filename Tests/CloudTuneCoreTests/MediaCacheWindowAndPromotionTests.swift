@@ -604,7 +604,26 @@ struct MediaCacheWindowAndPromotionTests {
         let harness = try Harness()
         defer { harness.cleanUp() }
         let origin = RecordingOrigin(asset: makePeriodicData(count: 3 * 1_048_576, mul: 73, add: 1))
-        let server = try StreamProxyServer(semaphore: GlobalTransferSemaphore(), fetcher: origin.fetcher)
+        // As on a real network, the two bytes are answered long before the slice they belong to is complete.
+        let probeIsAnswered = LockedBox(false)
+        let server = try StreamProxyServer(
+            semaphore: GlobalTransferSemaphore(),
+            fetcher: MockUpstreamFetcher { url, rangeHeader in
+                let (status, headers, chunks) = try await origin.fetcher.handler(url, rangeHeader)
+                let body = try await chunks.reduce(into: Data()) { $0.append($1) }
+                let cursor = LockedBox(0)
+                return (status, headers, AsyncThrowingStream(unfolding: {
+                    let start = cursor.withValue { next in
+                        defer { next += 65_536 }
+                        return next
+                    }
+                    while start > 0 && !probeIsAnswered.withValue({ $0 }) {
+                        try await Task.sleep(for: .milliseconds(1))
+                    }
+                    return start < body.count ? body.subdata(in: start..<min(body.count, start + 65_536)) : nil
+                }))
+            }
+        )
         let url = await server.registerSource(
             await harness.registration(trackId: "cold1", fileName: "cold1.flac", size: origin.asset.count),
             cacheStore: harness.store
@@ -617,6 +636,7 @@ struct MediaCacheWindowAndPromotionTests {
         #expect(probeHTTP.value(forHTTPHeaderField: "Content-Range") == "bytes 0-1/\(origin.asset.count)")
         #expect(probeBody == origin.asset.prefix(2))
         #expect(origin.ranges.withValue { $0 } == ["bytes=0-524287"])
+        probeIsAnswered.withValue { $0 = true }
 
         let (body, response) = try await URLSession.shared.data(from: url)
         #expect((response as? HTTPURLResponse)?.statusCode == 200)

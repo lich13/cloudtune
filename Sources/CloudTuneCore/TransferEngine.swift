@@ -219,6 +219,19 @@ private final class PositionedStagingFile: @unchecked Sendable {
         }
     }
 
+    func removeAllBytes() throws {
+        try withFDWriteLock {
+            let activeFD = lock.withLock { fd }
+            guard activeFD >= 0, Darwin.ftruncate(activeFD, 0) == 0 else {
+                throw CloudTuneError.storageError("无法清空暂存文件")
+            }
+            lock.withLock {
+                completedIntervals = DisjointByteIntervals()
+                mutationSeq &+= 1
+            }
+        }
+    }
+
     private func persistLatestSidecar(requireOpenFD: Bool = false) {
         guard let sidecar = intervalsSidecarURL else { return }
         sidecarLock.withLock {
@@ -256,7 +269,7 @@ private final class PositionedStagingFile: @unchecked Sendable {
         persistLatestSidecar(requireOpenFD: true)
     }
 
-    func syncAndClose(expectedTotalBytes: UInt64?) {
+    func syncAndClose(totalBytes: UInt64) {
         withFDWriteLock {
             let (currentFD, cancelWork) = lock.withLock { () -> (Int32, DispatchWorkItem?) in
                 let current = fd
@@ -267,10 +280,8 @@ private final class PositionedStagingFile: @unchecked Sendable {
             }
             cancelWork?.cancel()
             guard currentFD >= 0 else { return }
-            if let expectedTotalBytes, expectedTotalBytes > 0 {
-                if Darwin.ftruncate(currentFD, off_t(expectedTotalBytes)) != 0 {
-                    CoreDiagLog.ioErrno("PositionedStagingFile.ftruncate", code: errno)
-                }
+            if Darwin.ftruncate(currentFD, off_t(totalBytes)) != 0 {
+                CoreDiagLog.ioErrno("PositionedStagingFile.ftruncate", code: errno)
             }
             if Darwin.fsync(currentFD) != 0 {
                 CoreDiagLog.ioErrno("PositionedStagingFile.fsync", code: errno)
@@ -876,21 +887,20 @@ package actor TransferEngine {
             priority: priority,
             ownerKey: cacheKey
         )
-        let totalSize = probe.totalSize
-        let workerCount = (probe.supportsRange && totalSize >= 524_288)
+        let workerCount = (probe.supportsRange && probe.totalSize >= 524_288)
             ? min(max(1, parallelThreads), AccountSettings.maxCacheThreads)
             : 1
-        if totalSize > 0, var s = statuses[statusId] {
-            s.totalBytes = totalSize
+        if probe.totalSize > 0, var s = statuses[statusId] {
+            s.totalBytes = probe.totalSize
             statuses[statusId] = s
         }
 
         let stagingFile = try PositionedStagingFile(fileURL: stagedFileURL, intervalsSidecarURL: nil)
-        try await downloadAndSync(
+        let totalSize = try await downloadAndSync(
             taskId: statusId,
             trackId: track.id,
             initialURL: probe.finalURL,
-            totalSize: totalSize,
+            totalSize: probe.totalSize,
             supportsRange: probe.supportsRange,
             workerCount: workerCount,
             priority: priority,
@@ -900,7 +910,7 @@ package actor TransferEngine {
 
         let attrs = try fm.attributesOfItem(atPath: stagedFileURL.path)
         let diskSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        if totalSize > 0 && diskSize != totalSize {
+        if diskSize != totalSize {
             throw CloudTuneError.storageError("缓存文件长度校验失败：实际 \(diskSize) 字节，预期 \(totalSize) 字节")
         }
         if fm.fileExists(atPath: destination.path) {
@@ -908,12 +918,11 @@ package actor TransferEngine {
         } else {
             try fm.moveItem(at: stagedFileURL, to: destination)
         }
-        let recordedSize = totalSize > 0 ? totalSize : diskSize
 
         _ = try await cacheStore.recordCompletedFile(
             trackId: track.id,
             fileURL: destination,
-            sizeBytes: recordedSize,
+            sizeBytes: totalSize,
             limitBytes: cacheLimitBytes
         )
         return destination
@@ -976,21 +985,20 @@ package actor TransferEngine {
             priority: .activeStreamWindow,
             ownerKey: ownerKey
         )
-        let totalSize = probe.totalSize
-        let workerCount = (probe.supportsRange && totalSize >= 524_288)
+        let workerCount = (probe.supportsRange && probe.totalSize >= 524_288)
             ? min(max(1, parallelThreads), AccountSettings.maxDownloadThreads)
             : 1
-        if totalSize > 0, var s = statuses[statusId] {
-            s.totalBytes = totalSize
+        if probe.totalSize > 0, var s = statuses[statusId] {
+            s.totalBytes = probe.totalSize
             statuses[statusId] = s
         }
 
         let stagingFile = try PositionedStagingFile(fileURL: stagedFileURL, intervalsSidecarURL: nil)
-        try await downloadAndSync(
+        let totalSize = try await downloadAndSync(
             taskId: statusId,
             trackId: track.id,
             initialURL: probe.finalURL,
-            totalSize: totalSize,
+            totalSize: probe.totalSize,
             supportsRange: probe.supportsRange,
             workerCount: workerCount,
             priority: .activeStreamWindow,
@@ -1000,7 +1008,7 @@ package actor TransferEngine {
 
         let attrs = try fm.attributesOfItem(atPath: stagedFileURL.path)
         let diskSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        if totalSize > 0 && diskSize != totalSize {
+        if diskSize != totalSize {
             throw CloudTuneError.storageError("视频文件长度校验失败：实际 \(diskSize) 字节，预期 \(totalSize) 字节")
         }
         if fm.fileExists(atPath: destinationURL.path) {
@@ -1355,8 +1363,7 @@ package actor TransferEngine {
             }
 
             let probe = try await resolveAndProbeExport(manifest)
-            let totalSize = probe.totalSize
-            let effectiveParts = (probe.supportsRange && totalSize >= 524_288)
+            let effectiveParts = (probe.supportsRange && probe.totalSize >= 524_288)
                 ? min(max(1, manifest.partCount), AccountSettings.maxDownloadThreads)
                 : 1
 
@@ -1366,11 +1373,11 @@ package actor TransferEngine {
             }
             var updatedManifest = manifests[id] ?? manifest
             updatedManifest.schemaVersion = StagedDownloadManifest.currentSchemaVersion
-            let targetChanged = updatedManifest.totalSize != totalSize || updatedManifest.partCount != effectiveParts
+            let targetChanged = updatedManifest.totalSize != probe.totalSize || updatedManifest.partCount != effectiveParts
             // A different remote length means a different file; bytes staged from the old one must not be spliced in.
-            let mustRestart = (updatedManifest.totalSize > 0 && updatedManifest.totalSize != totalSize)
-                || (!probe.supportsRange && !updatedManifest.completedIntervals.isComplete(totalSize: totalSize))
-            updatedManifest.totalSize = totalSize
+            let mustRestart = (updatedManifest.totalSize > 0 && updatedManifest.totalSize != probe.totalSize)
+                || (!probe.supportsRange && !updatedManifest.completedIntervals.isComplete(totalSize: probe.totalSize))
+            updatedManifest.totalSize = probe.totalSize
             updatedManifest.partCount = effectiveParts
             if mustRestart {
                 updatedManifest.completedIntervals = DisjointByteIntervals()
@@ -1394,20 +1401,20 @@ package actor TransferEngine {
                 writePersistedManifestsBestEffort(accountHash: manifest.accountHash, to: paths.transfersURL, context: "TransferEngine.manifestTransition")
             }
 
-            let resumedCompleted = totalSize > 0
-                ? min(updatedManifest.completedIntervals.totalCoveredBytes, totalSize)
+            let resumedCompleted = probe.totalSize > 0
+                ? min(updatedManifest.completedIntervals.totalCoveredBytes, probe.totalSize)
                 : updatedManifest.completedIntervals.totalCoveredBytes
             if var s = statuses[id] {
                 s.transferredBytes = resumedCompleted
-                s.totalBytes = totalSize > 0 ? totalSize : nil
+                s.totalBytes = probe.totalSize > 0 ? probe.totalSize : nil
                 statuses[id] = s
             }
 
-            try await downloadAndSync(
+            let totalSize = try await downloadAndSync(
                 taskId: id,
                 trackId: manifest.trackId,
                 initialURL: probe.finalURL,
-                totalSize: totalSize,
+                totalSize: probe.totalSize,
                 supportsRange: probe.supportsRange,
                 workerCount: effectiveParts,
                 priority: .userExportDownload,
@@ -1421,6 +1428,7 @@ package actor TransferEngine {
             }
             // If the export below fails, resuming must find the whole file already downloaded.
             manifests[id]?.completedIntervals = stagingFile.currentIntervals
+            manifests[id]?.totalSize = totalSize
 
             let exportedURL = try await accountStore.exportStagedParts(
                 partURLs: [stagedFileURL],
@@ -1572,11 +1580,13 @@ package actor TransferEngine {
             if !Task.isCancelled, resolvedFinal != candidateURL {
                 await edgeURLRecorder?(trackId, resolvedFinal)
             }
-            return (resolvedFinal, total, opened.supportsRange)
+            // A server may advertise ranges and still answer this one with the whole file; it cannot serve slices either.
+            return (resolvedFinal, total, opened.statusCode == 206)
         }
         throw CloudTuneError.protocolError("探测媒体长度失败")
     }
 
+    /// Fetches what `stagingFile` lacks and returns the real length of the file, which the server decides, not the library.
     /// The download path is nonisolated so slice writes and the fsync of a multi-gigabyte file never hold up
     /// pausing, deleting or progress snapshots on the actor.
     private nonisolated func downloadAndSync(
@@ -1589,9 +1599,9 @@ package actor TransferEngine {
         priority: TransferPriority,
         ownerKey: String?,
         stagingFile: PositionedStagingFile
-    ) async throws {
+    ) async throws -> UInt64 {
         do {
-            try await downloadWithDynamicLeases(
+            let finalSize = try await downloadWithDynamicLeases(
                 taskId: taskId,
                 trackId: trackId,
                 initialURL: initialURL,
@@ -1603,7 +1613,8 @@ package actor TransferEngine {
                 stagingFile: stagingFile
             )
             try Task.checkCancellation()
-            stagingFile.syncAndClose(expectedTotalBytes: totalSize > 0 ? totalSize : nil)
+            stagingFile.syncAndClose(totalBytes: finalSize)
+            return finalSize
         } catch {
             stagingFile.closeAndFlushSidecar()
             throw error
@@ -1620,24 +1631,23 @@ package actor TransferEngine {
         priority: TransferPriority,
         ownerKey: String?,
         stagingFile: PositionedStagingFile
-    ) async throws {
+    ) async throws -> UInt64 {
         if !supportsRange || totalSize == 0 {
-            try await downloadUnboundedStream(
+            return try await downloadUnboundedStream(
                 taskId: taskId,
                 trackId: trackId,
                 url: initialURL,
-                expectedTotal: totalSize > 0 ? totalSize : nil,
+                listedSize: totalSize,
                 priority: priority,
                 ownerKey: ownerKey,
                 stagingFile: stagingFile
             )
-            return
         }
 
         let currentDone = stagingFile.currentIntervals
         let missing = currentDone.missingRanges(in: 0, endExclusive: totalSize)
         if missing.isEmpty {
-            return
+            return totalSize
         }
 
         let clampedWorkers = max(1, workerCount)
@@ -1695,6 +1705,7 @@ package actor TransferEngine {
         if !remainingAfterGroup.isEmpty {
             throw firstWorkerError ?? CloudTuneError.storageError("动态分片未完整覆盖目标区间（剩余 \(remainingAfterGroup.count) 段缺口）")
         }
+        return totalSize
     }
 
     private nonisolated func executeDynamicLease(
@@ -1851,18 +1862,18 @@ package actor TransferEngine {
         taskId: String,
         trackId: String,
         url: URL,
-        expectedTotal: UInt64?,
+        listedSize: UInt64,
         priority: TransferPriority,
         ownerKey: String?,
         stagingFile: PositionedStagingFile
-    ) async throws {
+    ) async throws -> UInt64 {
         var currentURL = url
         var attempt = 0
 
         while true {
             try Task.checkCancellation()
             var written: UInt64 = 0
-            var bytesThisAttempt: UInt64 = 0
+            var expectedTotal = listedSize
             do {
                 var needsURLRefresh = false
                 let failedURLSnapshot = currentURL
@@ -1881,24 +1892,18 @@ package actor TransferEngine {
                         guard opened.statusCode == 200 || opened.statusCode == 206 else {
                             throw CloudTuneError.httpStatus(opened.statusCode, "流式下载响应异常")
                         }
+                        // Every attempt starts at byte 0 and may bring a shorter file than the one it replaces.
+                        expectedTotal = opened.totalSize ?? listedSize
+                        try stagingFile.removeAllBytes()
+                        await clearProgress(taskId: taskId)
                         var windowBytes: UInt64 = 0
                         var windowStart = ContinuousClock.now
                         for try await chunk in opened.chunks {
                             try Task.checkCancellation()
                             guard !chunk.isEmpty else { continue }
-                            let slice: Data
-                            if let expectedTotal {
-                                if written >= expectedTotal { break }
-                                let rem = Int(expectedTotal - written)
-                                slice = chunk.count > rem ? chunk.prefix(rem) : chunk
-                            } else {
-                                slice = chunk
-                            }
-                            try stagingFile.writePositioned(slice, at: written)
-                            let sliceLen = UInt64(slice.count)
-                            written += sliceLen
-                            bytesThisAttempt += sliceLen
-                            windowBytes += sliceLen
+                            try stagingFile.writePositioned(chunk, at: written)
+                            written += UInt64(chunk.count)
+                            windowBytes += UInt64(chunk.count)
                             if windowBytes >= 262_144 && windowStart.duration(to: .now) >= Self.minSampleWindow {
                                 await recordProgressDelta(taskId: taskId, deltaBytes: windowBytes)
                                 windowBytes = 0
@@ -1923,10 +1928,10 @@ package actor TransferEngine {
                     }
                     continue
                 }
-                if let expectedTotal, written < expectedTotal {
+                if written < expectedTotal {
                     throw CloudTuneError.protocolError("无 Range 上游提前断开（已写 \(written)/\(expectedTotal) 字节）")
                 }
-                return
+                return written
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -1941,6 +1946,10 @@ package actor TransferEngine {
                 try await Task.sleep(for: .milliseconds(retryBaseDelayMs * attempt))
             }
         }
+    }
+
+    private func clearProgress(taskId: String) {
+        statuses[taskId]?.transferredBytes = 0
     }
 
     private func recordProgressDelta(taskId: String, deltaBytes: UInt64) {

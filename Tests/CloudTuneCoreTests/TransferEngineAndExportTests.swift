@@ -1666,6 +1666,71 @@ struct TransferEngineAndExportTests {
         #expect(await states() == ["completed": 6])
     }
 
+    private static func export(
+        _ name: String,
+        listedSize: Int,
+        with engine: TransferEngine,
+        to exportDir: URL,
+        store: AccountScopedStore
+    ) async throws -> String {
+        let taskId = try await engine.enqueueExportDownload(
+            accountId: "export@example.invalid",
+            track: TrackSummary(id: name, name: name, folderPath: "M", sizeBytes: UInt64(listedSize)),
+            relativeExportSubpath: name,
+            parallelThreads: 1,
+            explicitDirectoryURL: exportDir,
+            accountStore: store
+        )
+        try await waitUntilIdle(engine)
+        return taskId
+    }
+
+    @Test("Exports from a server that ignores ranges take its real length, and a retry leaves no tail of the previous attempt")
+    func verifyWholeFileExportsFollowTheServer() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-whole-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let exportDir = root.appendingPathComponent("exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        let store = try AccountScopedStore(rootDirectory: root.appendingPathComponent("store", isDirectory: true))
+
+        let payload = makePeriodicData(count: 1_000_000, mul: 7)
+        for listedSize in [800_000, 1_200_000] {
+            for headers in [["content-length": "1000000"], ["content-length": "1000000", "accept-ranges": "bytes"]] {
+                let engine = TransferEngine(
+                    semaphore: GlobalTransferSemaphore(maxPermits: 4),
+                    fetcher: MockUpstreamFetcher { _, _ in (200, headers, AsyncThrowingStream { $0.yield(payload); $0.finish() }) },
+                    retryBaseDelayMs: 1,
+                    urlResolver: { _ in URL(string: "https://media.example.invalid/whole.flac")! }
+                )
+                let name = "\(listedSize)-\(headers.count).flac"
+                let taskId = try await Self.export(name, listedSize: listedSize, with: engine, to: exportDir, store: store)
+                let item = try #require(await engine.snapshot().items.first { $0.id == taskId })
+                #expect(item.state == "completed")
+                #expect(item.totalBytes == 1_000_000)
+                #expect(try Data(contentsOf: exportDir.appendingPathComponent(name)) == payload)
+            }
+        }
+
+        // The file shrinks while the first attempt is cut off, and the server never says how long it is.
+        let shorter = makePeriodicData(count: 300_000, mul: 13)
+        let bodies = LockedBox(0)
+        let engine = TransferEngine(
+            semaphore: GlobalTransferSemaphore(maxPermits: 4),
+            fetcher: MockUpstreamFetcher { _, rangeHeader in
+                guard rangeHeader == nil else { return (200, [:], AsyncThrowingStream { $0.finish() }) }
+                if bodies.withValue({ $0 += 1; return $0 == 1 }) {
+                    return (200, [:], AsyncThrowingStream { $0.yield(payload); $0.finish(throwing: URLError(.networkConnectionLost)) })
+                }
+                return (200, [:], AsyncThrowingStream { $0.yield(shorter); $0.finish() })
+            },
+            retryBaseDelayMs: 1,
+            urlResolver: { _ in URL(string: "https://media.example.invalid/shrunk.flac")! }
+        )
+        _ = try await Self.export("shrunk.flac", listedSize: 0, with: engine, to: exportDir, store: store)
+        #expect(bodies.withValue { $0 } == 2)
+        #expect(try Data(contentsOf: exportDir.appendingPathComponent("shrunk.flac")) == shorter)
+    }
+
     @Test("waitUntilOnline returns at once while online, resumes on reconnect and stops waiting when cancelled")
     func verifyWaitUntilOnline() async throws {
         let monitor = NetworkPathMonitor()

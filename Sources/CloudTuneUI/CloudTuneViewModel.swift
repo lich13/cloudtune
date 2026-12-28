@@ -498,6 +498,7 @@ public final class CloudTuneViewModel {
     private var libraryScanTask: Task<[TrackSummary], Error>?
     private var externalVideoTask: Task<URL, Error>?
     private var hasLoadedExternalLyricsForCurrentTrack: Bool = false
+    private var fullyTaggedStreamTrackId: String?
     private var activeAudioSourceToken: String?
     private var activeVideoSourceToken: String?
     private var activeExternalVideoSourceToken: String?
@@ -1069,14 +1070,6 @@ public final class CloudTuneViewModel {
             orderedIndexById: orderedIndexByIdCache,
             currentTimeSeconds: effectiveTime
         )
-    }
-
-    package var downloadTransfers: [TransferStatus] {
-        transferSnapshot.items.filter { $0.kind == "download" }
-    }
-
-    package var activeStreamAndCacheTransfers: [TransferStatus] {
-        transferSnapshot.items.filter { $0.kind != "download" }
     }
 
     package var downloadableBrowserFiles: [TrackSummary] {
@@ -2492,15 +2485,9 @@ public final class CloudTuneViewModel {
                         return
                     }
                     downloadedURL = try await downloadThroughSharedSession(
-                        StreamSourceRegistration(
-                            accountHash: accountHash,
-                            trackId: track.id,
-                            remoteURL: remoteURL,
-                            cacheDestinationURL: destURL,
-                            expectedSize: track.sizeBytes,
-                            fileName: track.name,
-                            cacheLimitBytes: committedSettings.cacheLimitBytes,
-                            cacheThreads: committedSettings.downloadThreads
+                        makeRegistration(
+                            for: track, remoteURL: remoteURL, destinationURL: destURL,
+                            accountHash: accountHash, threads: committedSettings.downloadThreads
                         ),
                         server: streamServer,
                         store: capturedStore
@@ -2539,15 +2526,8 @@ public final class CloudTuneViewModel {
                     await startAVPlayer(attempt, url: remoteURL, localFileURL: nil)
                     return
                 }
-                let reg = StreamSourceRegistration(
-                    accountHash: accountHash,
-                    trackId: track.id,
-                    remoteURL: remoteURL,
-                    cacheDestinationURL: destURL,
-                    expectedSize: track.sizeBytes,
-                    fileName: track.name,
-                    cacheLimitBytes: committedSettings.cacheLimitBytes,
-                    cacheThreads: committedSettings.cacheThreads
+                let reg = makeRegistration(
+                    for: track, remoteURL: remoteURL, destinationURL: destURL, accountHash: accountHash
                 )
                 let playbackURL = await streamServer.registerSource(reg, cacheStore: capturedStore)
                 guard !Task.isCancelled,
@@ -2573,6 +2553,25 @@ public final class CloudTuneViewModel {
                 wasLoopback: effectiveMode != .downloadFirst || forceStreamProxy
             )
         }
+    }
+
+    private func makeRegistration(
+        for track: TrackSummary,
+        remoteURL: URL,
+        destinationURL: URL,
+        accountHash: String,
+        threads: Int? = nil
+    ) -> StreamSourceRegistration {
+        StreamSourceRegistration(
+            accountHash: accountHash,
+            trackId: track.id,
+            remoteURL: remoteURL,
+            cacheDestinationURL: destinationURL,
+            expectedSize: track.sizeBytes,
+            fileName: track.name,
+            cacheLimitBytes: committedSettings.cacheLimitBytes,
+            cacheThreads: threads ?? committedSettings.cacheThreads
+        )
     }
 
     /// Downloads through the same `MediaCacheSession` that streaming uses, so partial progress survives restarts and
@@ -2680,82 +2679,49 @@ public final class CloudTuneViewModel {
         publishNowPlaying()
 
         guard let localFileURL else { return }
-        let fallbackAlbum = track.folderPath.isEmpty
-            ? (committedSettings.musicFolder?.name ?? "天翼云盘")
-            : track.displayAlbum
-        let rich = await AudioMetadataReader.readRichMetadata(
+        let parsed = await AudioMetadataReader.readRichMetadata(
             from: localFileURL,
-            fallbackTitle: track.displayTitle,
-            fallbackAlbum: fallbackAlbum,
-            maxArtworkPixelSize: 1600
-        )
+            fallbackTitle: "",
+            fallbackAlbum: ""
+        ).parsed
         guard generation == playbackGeneration,
               isAuthenticated,
               activeAccountKey == expectedAccount else {
             return
         }
-        backfillTrackMetadata(trackId: track.id, parsed: rich.parsed, expectedAccount: expectedAccount)
-        _ = await applyRichMetadataToCurrentTrack(rich: rich, track: track, expectedGeneration: generation)
-        guard generation == playbackGeneration,
-              isAuthenticated,
-              activeAccountKey == expectedAccount else {
-            return
-        }
-        publishNowPlaying()
+        await mergeParsedMetadata(parsed, trackId: track.id, expectedAccount: expectedAccount)
     }
 
     package func handleWriteThroughCompleted(accountHash: String, trackId: String, localFileURL: URL) async {
         guard isAuthenticated,
               let expectedAccount = activeAccountKey,
-              Cloud189Protocol.accountBucketHash(for: expectedAccount) == accountHash else {
+              Cloud189Protocol.accountBucketHash(for: expectedAccount) == accountHash,
+              let capturedStore = cacheStore else {
             return
         }
-        let capturedStore = cacheStore
-        let gen = playbackGeneration
-        let capturedTrack = (currentTrackId == trackId) ? currentTrack : tracksById[trackId]
-        let fallbackAlbum = capturedTrack.map {
-            $0.folderPath.isEmpty ? (committedSettings.musicFolder?.name ?? "天翼云盘") : $0.displayAlbum
-        }
-
-        if let capturedStore {
-            let latestUsage = await capturedStore.usageBytes()
-            guard isAuthenticated,
-                  activeAccountKey == expectedAccount,
-                  cacheStore === capturedStore else {
-                return
-            }
-            cacheUsageBytes = latestUsage
-        }
-
-        let resolvedFallbackTitle = capturedTrack?.displayTitle ?? ""
-        let resolvedFallbackAlbum = fallbackAlbum ?? (committedSettings.musicFolder?.name ?? "天翼云盘")
-        let rich = await AudioMetadataReader.readRichMetadata(
-            from: localFileURL,
-            fallbackTitle: resolvedFallbackTitle,
-            fallbackAlbum: resolvedFallbackAlbum,
-            maxArtworkPixelSize: 1600
-        )
+        let latestUsage = await capturedStore.usageBytes()
         guard isAuthenticated,
               activeAccountKey == expectedAccount,
               cacheStore === capturedStore else {
             return
         }
-        backfillTrackMetadata(trackId: trackId, parsed: rich.parsed, expectedAccount: expectedAccount)
+        cacheUsageBytes = latestUsage
+        guard fullyTaggedStreamTrackId != trackId else { return }
 
-        guard gen == playbackGeneration,
-              currentTrackId == trackId,
-              let track = currentTrack ?? capturedTrack else {
+        let parsed = await AudioMetadataReader.readRichMetadata(
+            from: localFileURL,
+            fallbackTitle: "",
+            fallbackAlbum: "",
+            // Only the tags matter for a track that is not on screen.
+            maxArtworkPixelSize: currentTrackId == trackId ? 1600 : 64
+        ).parsed
+        guard isAuthenticated,
+              activeAccountKey == expectedAccount,
+              cacheStore === capturedStore else {
             return
         }
         cachedArtworkNegativeKeys = cachedArtworkNegativeKeys.filter { !$0.hasPrefix("\(trackId)|") }
-        _ = await applyRichMetadataToCurrentTrack(rich: rich, track: track, expectedGeneration: gen)
-        guard gen == playbackGeneration,
-              currentTrackId == trackId,
-              isAuthenticated,
-              activeAccountKey == expectedAccount else {
-            return
-        }
-        publishNowPlaying()
+        await mergeParsedMetadata(parsed, trackId: trackId, expectedAccount: expectedAccount)
     }
 
     package func handleEarlyStreamMetadata(
@@ -2768,141 +2734,54 @@ public final class CloudTuneViewModel {
               Cloud189Protocol.accountBucketHash(for: expectedAccount) == accountHash else {
             return
         }
-        let expectedGen = playbackGeneration
+        if parsed.title != nil, parsed.artist != nil, parsed.album != nil,
+           parsed.artworkData != nil, parsed.qualityBadge != nil, parsed.durationSeconds != nil {
+            // Reading the finished file again could not add anything.
+            fullyTaggedStreamTrackId = trackId
+        }
+        await mergeParsedMetadata(parsed, trackId: trackId, expectedAccount: expectedAccount)
+    }
+
+    /// Stores tags in the library and, for the current track, folds them into the now-playing state. The palette and
+    /// lyrics are derived before that state is read, so a sidecar cover published meanwhile is not overwritten.
+    private func mergeParsedMetadata(_ parsed: ParsedAudioMetadata, trackId: String, expectedAccount: String) async {
         backfillTrackMetadata(trackId: trackId, parsed: parsed, expectedAccount: expectedAccount)
-
         guard currentTrackId == trackId else { return }
-        let artToExtract = (parsed.artworkData?.isEmpty == false) ? parsed.artworkData : nil
-        let embLyricsToParse = (!hasLoadedExternalLyricsForCurrentTrack) ? parsed.embeddedLyrics?.trimmedNilIfEmpty : nil
-
-        let derived: (palette: ArtworkPalette?, lyrics: LyricsDocument?)
-        if artToExtract != nil || embLyricsToParse != nil {
-            derived = await Task.detached(priority: .utility) {
-                let pal = artToExtract.map { ArtworkPaletteExtractor.extract(from: $0) }
-                let doc = embLyricsToParse.map { LyricsParser.parse($0) }
-                return (pal, doc)
+        let generation = playbackGeneration
+        let artwork = parsed.artworkData.flatMap { $0.isEmpty ? nil : $0 }
+        let embeddedLyrics = parsed.embeddedLyrics?.trimmedNilIfEmpty
+        let lyricsToParse = hasLoadedExternalLyricsForCurrentTrack ? nil : embeddedLyrics
+        var palette: ArtworkPalette?
+        var lyrics: LyricsDocument?
+        if artwork != nil || lyricsToParse != nil {
+            (palette, lyrics) = await Task.detached(priority: .utility) {
+                (artwork.map { ArtworkPaletteExtractor.extract(from: $0) }, lyricsToParse.map { LyricsParser.parse($0) })
             }.value
-        } else {
-            derived = (nil, nil)
+            guard generation == playbackGeneration else { return }
         }
-
-        // Guard against track/generation switch during off-MainActor extraction!
-        guard playbackGeneration == expectedGen,
-              isAuthenticated,
-              activeAccountKey == expectedAccount,
-              currentTrackId == trackId else {
-            return
-        }
-        let track = currentTrack
-        let fallbackTitle = nowPlayingMetadata?.title.trimmedNilIfEmpty ?? track?.displayTitle ?? ""
-        let fallbackAlbum = nowPlayingMetadata?.album?.trimmedNilIfEmpty ?? track?.displayAlbum
-        var merged = nowPlayingMetadata ?? NowPlayingMetadata(
-            title: fallbackTitle,
-            artist: track?.displayArtist,
-            album: fallbackAlbum,
-            qualityBadge: track?.qualityBadge
-        )
-        if let t = parsed.title?.trimmedNilIfEmpty {
-            merged.title = t
-        }
-        if let a = parsed.artist?.trimmedNilIfEmpty {
-            merged.artist = a
-        }
-        if let al = parsed.album?.trimmedNilIfEmpty {
-            merged.album = al
-        }
-        if let art = artToExtract {
-            merged.artworkData = art
-            if let pal = derived.palette {
-                artworkPalette = pal
-            }
-        }
-        if let qb = parsed.qualityBadge?.trimmedNilIfEmpty {
-            merged.qualityBadge = qb
-        }
-        if let emb = parsed.embeddedLyrics?.trimmedNilIfEmpty {
-            merged.embeddedLyrics = emb
-            if !hasLoadedExternalLyricsForCurrentTrack, let doc = derived.lyrics, !doc.lines.isEmpty {
-                lyricsDocument = doc
-            }
-        }
-        if let d = parsed.durationSeconds, d.isFinite, d > 0 {
-            merged.durationSeconds = d
+        var merged = nowPlayingMetadata ?? NowPlayingMetadata(title: currentTrack?.displayTitle ?? "")
+        if let title = parsed.title?.trimmedNilIfEmpty { merged.title = title }
+        if let artist = parsed.artist?.trimmedNilIfEmpty { merged.artist = artist }
+        if let album = parsed.album?.trimmedNilIfEmpty { merged.album = album }
+        if let badge = parsed.qualityBadge?.trimmedNilIfEmpty { merged.qualityBadge = badge }
+        if let artwork { merged.artworkData = artwork }
+        if let embeddedLyrics { merged.embeddedLyrics = embeddedLyrics }
+        if let seconds = parsed.durationSeconds, seconds.isFinite, seconds > 0 {
+            merged.durationSeconds = seconds
             if duration <= 0 {
-                duration = d
+                duration = seconds
             }
         }
         if nowPlayingMetadata != merged {
             nowPlayingMetadata = merged
         }
+        if let palette {
+            artworkPalette = palette
+        }
+        if !hasLoadedExternalLyricsForCurrentTrack, let lyrics, !lyrics.lines.isEmpty {
+            lyricsDocument = lyrics
+        }
         publishNowPlaying()
-    }
-
-    private func applyRichMetadataToCurrentTrack(
-        rich: (nowPlaying: NowPlayingMetadata, parsed: ParsedAudioMetadata),
-        track: TrackSummary,
-        expectedGeneration: Int
-    ) async -> NowPlayingMetadata {
-        let prior = nowPlayingMetadata
-        let resolvedTitle = rich.parsed.title?.trimmedNilIfEmpty
-            ?? prior?.title.trimmedNilIfEmpty
-            ?? rich.nowPlaying.title
-        let resolvedArtist = rich.parsed.artist?.trimmedNilIfEmpty
-            ?? prior?.artist?.trimmedNilIfEmpty
-            ?? track.displayArtist
-        let resolvedAlbum = rich.parsed.album?.trimmedNilIfEmpty
-            ?? prior?.album?.trimmedNilIfEmpty
-            ?? rich.nowPlaying.album
-        let resolvedArtwork = rich.parsed.artworkData ?? prior?.artworkData
-        let resolvedQuality = rich.parsed.qualityBadge?.trimmedNilIfEmpty
-            ?? prior?.qualityBadge?.trimmedNilIfEmpty
-            ?? track.qualityBadge
-        let resolvedEmbeddedLyrics = rich.parsed.embeddedLyrics?.trimmedNilIfEmpty
-            ?? prior?.embeddedLyrics?.trimmedNilIfEmpty
-        let resolvedDuration = rich.parsed.durationSeconds ?? prior?.durationSeconds ?? track.durationSeconds
-
-        let merged = NowPlayingMetadata(
-            title: resolvedTitle,
-            artist: resolvedArtist,
-            album: resolvedAlbum,
-            artworkData: resolvedArtwork,
-            qualityBadge: resolvedQuality,
-            embeddedLyrics: resolvedEmbeddedLyrics,
-            durationSeconds: resolvedDuration
-        )
-
-        let artForPalette: Data?
-        if let art = rich.parsed.artworkData, !art.isEmpty {
-            artForPalette = art
-        } else if let existingArt = resolvedArtwork, !existingArt.isEmpty, artworkPalette == .emeraldStudioDefault {
-            artForPalette = existingArt
-        } else {
-            artForPalette = nil
-        }
-        let embForLyrics = (!hasLoadedExternalLyricsForCurrentTrack) ? resolvedEmbeddedLyrics : nil
-        let derived: (palette: ArtworkPalette?, lyrics: LyricsDocument?)
-        if artForPalette != nil || embForLyrics != nil {
-            derived = await Task.detached(priority: .utility) {
-                let pal = artForPalette.map { ArtworkPaletteExtractor.extract(from: $0) }
-                let doc = embForLyrics.map { LyricsParser.parse($0) }
-                return (pal, doc)
-            }.value
-        } else {
-            derived = (nil, nil)
-        }
-
-        guard expectedGeneration == playbackGeneration else { return merged }
-        nowPlayingMetadata = merged
-        if let pal = derived.palette {
-            artworkPalette = pal
-        }
-        if !hasLoadedExternalLyricsForCurrentTrack, let doc = derived.lyrics, !doc.lines.isEmpty {
-            lyricsDocument = doc
-        }
-        if let d = rich.parsed.durationSeconds, d.isFinite, d > 0, duration <= 0 {
-            duration = d
-        }
-        return merged
     }
 
     private func backfillTrackMetadata(
@@ -3003,238 +2882,123 @@ public final class CloudTuneViewModel {
         let coverFileId = nowPlayingMetadata?.artworkData == nil ? track.coverFileId?.trimmedNilIfEmpty : nil
         isLoadingLyrics = lyricsFileId != nil
         guard lyricsFileId != nil || coverFileId != nil else { return }
-        let cacheLimitBytes = committedSettings.cacheLimitBytes
-
         sidecarLoadTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer {
-                if self.sidecarGeneration == sidecarGen {
-                    self.sidecarLoadTask = nil
-                }
+            let isCurrent: @MainActor () -> Bool = {
+                !Task.isCancelled
+                    && self.sidecarGeneration == sidecarGen
+                    && self.authGeneration == expectedAuthGen
+                    && self.isAuthenticated
+                    && self.activeAccountKey == expectedAccount
+                    && self.cacheStore === capturedStore
             }
-            async let lrcDone: Void = { @MainActor in
-                guard let lyricsFileId else { return }
-                await self.loadSidecarLyrics(
-                    lyricsFileId: lyricsFileId,
-                    trackId: track.id,
-                    sidecarGen: sidecarGen,
-                    expectedAuthGen: expectedAuthGen,
-                    expectedAccount: expectedAccount,
-                    capturedStore: capturedStore,
-                    cacheLimitBytes: cacheLimitBytes
-                )
-            }()
-            async let covDone: Void = { @MainActor in
-                guard let coverFileId else { return }
-                await self.loadSidecarCover(
-                    coverFileId: coverFileId,
-                    trackId: track.id,
-                    sidecarGen: sidecarGen,
-                    expectedAuthGen: expectedAuthGen,
-                    expectedAccount: expectedAccount,
-                    capturedStore: capturedStore,
-                    cacheLimitBytes: cacheLimitBytes
-                )
-            }()
-            _ = await (lrcDone, covDone)
+            async let lyricsDone: Void = self.loadSidecarLyrics(fileId: lyricsFileId, store: capturedStore, isCurrent: isCurrent)
+            async let coverDone: Void = self.loadSidecarCover(fileId: coverFileId, trackId: track.id, store: capturedStore, isCurrent: isCurrent)
+            _ = await (lyricsDone, coverDone)
+            if self.sidecarGeneration == sidecarGen {
+                self.sidecarLoadTask = nil
+            }
         }
     }
 
-    private func loadSidecarLyrics(
-        lyricsFileId: String,
-        trackId: String,
-        sidecarGen: Int,
-        expectedAuthGen: Int,
-        expectedAccount: String,
-        capturedStore: CacheStore,
-        cacheLimitBytes: UInt64
-    ) async {
-        defer {
-            if self.sidecarGeneration == sidecarGen,
-               self.authGeneration == expectedAuthGen,
-               self.currentTrackId == trackId {
-                self.isLoadingLyrics = false
-            }
+    private func loadSidecarLyrics(fileId: String?, store: CacheStore, isCurrent: @MainActor () -> Bool) async {
+        guard let fileId else { return }
+        let data = await loadSidecarData(
+            fileId: fileId,
+            cacheKey: "lrc-\(fileId)",
+            fileName: "lyrics.lrc",
+            label: "外挂歌词",
+            maxBytes: Self.maxLyricsSidecarBytes,
+            store: store,
+            isCurrent: isCurrent
+        ) { $0 }
+        var document: LyricsDocument?
+        if let data {
+            document = await Task.detached(priority: .utility) { LyricsParser.parse(data: data) }.value
         }
-        let cacheKey = "lrc-\(lyricsFileId)"
-        let lrcData: Data
-        if let cachedURL = await capturedStore.existingCachedFile(trackId: cacheKey),
-           let diskData = await Task.detached(priority: .utility, operation: { try? Data(contentsOf: cachedURL) }).value,
-           !diskData.isEmpty {
-            lrcData = diskData
-        } else {
-            guard !Task.isCancelled,
-                  self.sidecarGeneration == sidecarGen,
-                  self.authGeneration == expectedAuthGen,
-                  self.isAuthenticated,
-                  self.activeAccountKey == expectedAccount,
-                  self.cacheStore === capturedStore else {
-                return
-            }
-            do {
-                let remoteURL = try await self.cloudClient.resolveDownloadURL(fileId: lyricsFileId)
-                guard !Task.isCancelled,
-                      self.sidecarGeneration == sidecarGen,
-                      self.authGeneration == expectedAuthGen,
-                      self.isAuthenticated,
-                      self.activeAccountKey == expectedAccount,
-                      self.cacheStore === capturedStore else {
-                    return
-                }
-                let downloaded = try await self.fetchBoundedSidecarData(
-                    url: remoteURL,
-                    maxBytes: Self.maxLyricsSidecarBytes
-                )
-                guard !downloaded.isEmpty else { return }
-                let destURL = await capturedStore.cacheFileURL(trackId: cacheKey, originalFileName: "lyrics.lrc")
-                let didWrite = await Task.detached(priority: .utility) {
-                    (try? downloaded.write(to: destURL, options: .atomic)) != nil
-                }.value
-                if didWrite {
-                    if let usage = try? await capturedStore.recordCompletedFile(
-                        trackId: cacheKey,
-                        fileURL: destURL,
-                        sizeBytes: UInt64(downloaded.count),
-                        limitBytes: cacheLimitBytes
-                    ),
-                    self.isAuthenticated,
-                    self.activeAccountKey == expectedAccount,
-                    self.cacheStore === capturedStore {
-                        self.cacheUsageBytes = usage
-                    }
-                }
-                lrcData = downloaded
-            } catch {
-                if !(error is CancellationError),
-                   !Task.isCancelled,
-                   self.sidecarGeneration == sidecarGen,
-                   self.authGeneration == expectedAuthGen,
-                   self.isAuthenticated,
-                   self.activeAccountKey == expectedAccount,
-                   self.currentTrackId == trackId,
-                   self.statusKind != .error {
-                    self.setStatus("外挂歌词加载失败：\(error.localizedDescription)", kind: .error)
-                }
-                return
-            }
-        }
-
-        let parsedDoc = await Task.detached(priority: .utility) {
-            LyricsParser.parse(data: lrcData)
-        }.value
-        guard !Task.isCancelled,
-              self.sidecarGeneration == sidecarGen,
-              self.authGeneration == expectedAuthGen,
-              self.isAuthenticated,
-              self.activeAccountKey == expectedAccount,
-              self.currentTrackId == trackId else {
-            return
-        }
-        if !parsedDoc.lines.isEmpty {
-            self.hasLoadedExternalLyricsForCurrentTrack = true
-            self.lyricsDocument = parsedDoc
+        guard isCurrent() else { return }
+        isLoadingLyrics = false
+        if let document, !document.lines.isEmpty {
+            hasLoadedExternalLyricsForCurrentTrack = true
+            lyricsDocument = document
         }
     }
 
-    private func loadSidecarCover(
-        coverFileId: String,
-        trackId: String,
-        sidecarGen: Int,
-        expectedAuthGen: Int,
-        expectedAccount: String,
-        capturedStore: CacheStore,
-        cacheLimitBytes: UInt64
-    ) async {
-        let cacheKey = "cov-\(coverFileId)"
-        let coverData: Data
-        if let cachedURL = await capturedStore.existingCachedFile(trackId: cacheKey),
-           let diskData = await Task.detached(priority: .utility, operation: { try? Data(contentsOf: cachedURL) }).value,
-           !diskData.isEmpty {
-            coverData = diskData
-        } else {
-            guard !Task.isCancelled,
-                  self.sidecarGeneration == sidecarGen,
-                  self.authGeneration == expectedAuthGen,
-                  self.isAuthenticated,
-                  self.activeAccountKey == expectedAccount,
-                  self.cacheStore === capturedStore else {
-                return
-            }
-            do {
-                let remoteURL = try await self.cloudClient.resolveDownloadURL(fileId: coverFileId)
-                guard !Task.isCancelled,
-                      self.sidecarGeneration == sidecarGen,
-                      self.authGeneration == expectedAuthGen,
-                      self.isAuthenticated,
-                      self.activeAccountKey == expectedAccount,
-                      self.cacheStore === capturedStore else {
-                    return
-                }
-                let rawImage = try await self.fetchBoundedSidecarData(
-                    url: remoteURL,
-                    maxBytes: Self.maxCoverSidecarBytes
-                )
-                guard !rawImage.isEmpty else { return }
-                let destURL = await capturedStore.cacheFileURL(trackId: cacheKey, originalFileName: "cover.img")
-                let (compacted, didWrite) = await Task.detached(priority: .utility) {
-                    let c = AudioMetadataReader.compactArtworkData(rawImage, maxPixelSize: 1600)
-                    let ok = (try? c.write(to: destURL, options: .atomic)) != nil
-                    return (c, ok)
-                }.value
-                if didWrite {
-                    if let usage = try? await capturedStore.recordCompletedFile(
-                        trackId: cacheKey,
-                        fileURL: destURL,
-                        sizeBytes: UInt64(compacted.count),
-                        limitBytes: cacheLimitBytes
-                    ),
-                    self.isAuthenticated,
-                    self.activeAccountKey == expectedAccount,
-                    self.cacheStore === capturedStore {
-                        self.cacheUsageBytes = usage
-                        self.cachedArtworkNegativeKeys = self.cachedArtworkNegativeKeys.filter {
-                            !$0.hasPrefix("\(trackId)|") && !$0.hasSuffix("|\(coverFileId)")
-                        }
-                    }
-                }
-                coverData = compacted
-            } catch {
-                if !(error is CancellationError),
-                   !Task.isCancelled,
-                   self.sidecarGeneration == sidecarGen,
-                   self.authGeneration == expectedAuthGen,
-                   self.isAuthenticated,
-                   self.activeAccountKey == expectedAccount,
-                   self.currentTrackId == trackId,
-                   self.statusKind != .error {
-                    self.setStatus("外挂封面加载失败：\(error.localizedDescription)", kind: .error)
-                }
-                return
-            }
+    private func loadSidecarCover(fileId: String?, trackId: String, store: CacheStore, isCurrent: @MainActor () -> Bool) async {
+        guard let fileId, let data = await loadSidecarData(
+            fileId: fileId,
+            cacheKey: "cov-\(fileId)",
+            fileName: "cover.img",
+            label: "外挂封面",
+            maxBytes: Self.maxCoverSidecarBytes,
+            store: store,
+            isCurrent: isCurrent,
+            transform: { AudioMetadataReader.compactArtworkData($0, maxPixelSize: 1600) }
+        ) else { return }
+        let palette = await Task.detached(priority: .utility) { ArtworkPaletteExtractor.extract(from: data) }.value
+        guard isCurrent() else { return }
+        cachedArtworkNegativeKeys = cachedArtworkNegativeKeys.filter {
+            !$0.hasPrefix("\(trackId)|") && !$0.hasSuffix("|\(fileId)")
         }
+        guard nowPlayingMetadata?.artworkData == nil else { return }
+        nowPlayingMetadata?.artworkData = data
+        artworkPalette = palette
+        publishNowPlaying()
+    }
 
-        let extractedPalette = await Task.detached(priority: .utility) {
-            ArtworkPaletteExtractor.extract(from: coverData)
-        }.value
-        guard !Task.isCancelled,
-              self.sidecarGeneration == sidecarGen,
-              self.authGeneration == expectedAuthGen,
-              self.isAuthenticated,
-              self.activeAccountKey == expectedAccount,
-              self.currentTrackId == trackId else {
-            return
+    /// Returns the sidecar from the cache, or downloads, transforms and caches it. Nil after a failure (already
+    /// reported) or once the track is no longer current.
+    private func loadSidecarData(
+        fileId: String,
+        cacheKey: String,
+        fileName: String,
+        label: String,
+        maxBytes: Int,
+        store: CacheStore,
+        isCurrent: @MainActor () -> Bool,
+        transform: @escaping @Sendable (Data) -> Data
+    ) async -> Data? {
+        if let cachedURL = await store.existingCachedFile(trackId: cacheKey),
+           let cached = await Task.detached(priority: .utility, operation: { try? Data(contentsOf: cachedURL) }).value,
+           !cached.isEmpty {
+            return cached
         }
-        if self.nowPlayingMetadata?.artworkData == nil {
-            var updated = self.nowPlayingMetadata ?? NowPlayingMetadata(
-                title: self.currentTrack?.displayTitle ?? "",
-                artist: self.currentTrack?.displayArtist,
-                album: self.currentTrack?.displayAlbum,
-                qualityBadge: self.currentTrack?.qualityBadge
-            )
-            updated.artworkData = coverData
-            self.nowPlayingMetadata = updated
-            self.artworkPalette = extractedPalette
-            self.publishNowPlaying()
+        guard isCurrent() else { return nil }
+        do {
+            let remoteURL = try await cloudClient.resolveDownloadURL(fileId: fileId)
+            guard isCurrent() else { return nil }
+            let downloaded = try await fetchBoundedSidecarData(url: remoteURL, maxBytes: maxBytes)
+            guard isCurrent(), !downloaded.isEmpty else { return nil }
+            let destination = await store.cacheFileURL(trackId: cacheKey, originalFileName: fileName)
+            let (data, writeError) = await Task.detached(priority: .utility) { () -> (Data, Error?) in
+                let data = transform(downloaded)
+                do {
+                    try data.write(to: destination, options: .atomic)
+                    return (data, nil)
+                } catch {
+                    return (data, error)
+                }
+            }.value
+            do {
+                if let writeError { throw writeError }
+                let usage = try await store.recordCompletedFile(
+                    trackId: cacheKey,
+                    fileURL: destination,
+                    sizeBytes: UInt64(data.count),
+                    limitBytes: committedSettings.cacheLimitBytes
+                )
+                if cacheStore === store {
+                    cacheUsageBytes = usage
+                }
+            } catch {
+                CoreDiagLog.ioWarning("cacheSidecar", error: error)
+            }
+            return data
+        } catch {
+            if !(error is CancellationError), isCurrent(), statusKind != .error {
+                setStatus("\(label)加载失败：\(error.localizedDescription)", kind: .error)
+            }
+            return nil
         }
     }
 
@@ -4394,15 +4158,8 @@ public final class CloudTuneViewModel {
                     return
                 }
                 let destURL = await capturedStore.cacheFileURL(trackId: next.id, originalFileName: next.name)
-                let reg = StreamSourceRegistration(
-                    accountHash: accountHash,
-                    trackId: next.id,
-                    remoteURL: remoteURL,
-                    cacheDestinationURL: destURL,
-                    expectedSize: next.sizeBytes,
-                    fileName: next.name,
-                    cacheLimitBytes: cacheLimitBytes,
-                    cacheThreads: cacheThreads
+                let reg = makeRegistration(
+                    for: next, remoteURL: remoteURL, destinationURL: destURL, accountHash: accountHash
                 )
                 let session = try await streamServer.obtainOrCreateSession(for: reg, cacheStore: capturedStore)
                 prefetchSucceeded = await session.runNextTrackPrefetch()

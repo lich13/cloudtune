@@ -323,13 +323,13 @@ struct CloudTuneUITests {
 
         await vm.saveExportDirectoryBookmark(exportDir)
         await vm.enqueueFolderDownload(from: vm.cloudBrowser, explicitDirectoryURL: exportDir)
-        let cd1Subpath = vm.downloadTransfers.first?.path
+        let cd1Subpath = vm.transferSnapshot.items.first?.path
         #expect(cd1Subpath == "CD 1/01. Track.flac")
 
         await vm.browseTo(folderId: "cd2", nextBreadcrumbs: [.root, BreadcrumbItem(id: "cd2", name: "CD 2")])
         #expect(vm.cloudBrowser.payload?.currentFolderName == "CD 2")
         await vm.enqueueFolderDownload(from: vm.cloudBrowser, explicitDirectoryURL: exportDir)
-        let allPaths = Set(vm.downloadTransfers.compactMap(\.path))
+        let allPaths = Set(vm.transferSnapshot.items.compactMap(\.path))
         #expect(allPaths.contains("CD 1/01. Track.flac"))
         #expect(allPaths.contains("CD 2/01. Track.flac"))
 

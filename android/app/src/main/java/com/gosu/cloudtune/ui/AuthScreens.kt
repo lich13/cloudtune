@@ -206,6 +206,9 @@ internal fun LoginStageScreen(runtime: CloudTuneAppRuntime) {
     }
 }
 
+private fun WebView.loadLoginPage() =
+    loadUrl(Cloud189Protocol.webLoginEntryUrl(), mapOf("Referer" to Cloud189Constants.REFERER))
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 internal fun TianyiOfficialWebLoginDialog(runtime: CloudTuneAppRuntime) {
@@ -265,16 +268,6 @@ internal fun TianyiOfficialWebLoginDialog(runtime: CloudTuneAppRuntime) {
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    if (webLoadError != null) {
-                        NeutralOutlineButton("重试", enabled = !isSubmittingCallback) {
-                            webLoadError = null
-                            webViewRef?.loadUrl(
-                                Cloud189Protocol.webLoginEntryUrl(),
-                                mapOf("Referer" to Cloud189Constants.REFERER)
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                    }
                     NeutralOutlineButton("扫码登录", enabled = !isSubmittingCallback) {
                         runtime.isShowingWebLoginDialog = false
                         runtime.beginQrLogin()
@@ -346,10 +339,7 @@ internal fun TianyiOfficialWebLoginDialog(runtime: CloudTuneAppRuntime) {
                                             return false
                                         }
                                     }
-                                    loadUrl(
-                                        Cloud189Protocol.webLoginEntryUrl(),
-                                        mapOf("Referer" to Cloud189Constants.REFERER)
-                                    )
+                                    loadLoginPage()
                                 }
                             },
                             onRelease = { webView ->
@@ -392,10 +382,7 @@ internal fun TianyiOfficialWebLoginDialog(runtime: CloudTuneAppRuntime) {
                                     Spacer(Modifier.height(16.dp))
                                     PineActionButton("重新加载") {
                                         webLoadError = null
-                                        webViewRef?.loadUrl(
-                                            Cloud189Protocol.webLoginEntryUrl(),
-                                            mapOf("Referer" to Cloud189Constants.REFERER)
-                                        )
+                                        webViewRef?.loadLoginPage()
                                     }
                                 }
                             }

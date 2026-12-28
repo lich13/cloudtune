@@ -64,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -84,6 +85,20 @@ internal fun shouldUseTabletThreePaneLayout(screenWidthDp: Int, screenHeightDp: 
     screenWidthDp >= 840 && screenHeightDp >= 500
 
 private val PageNoticePadding = PaddingValues(start = 14.dp, end = 14.dp, top = 10.dp)
+
+private val ModuleTab.icon: ImageVector
+    get() = when (this) {
+        ModuleTab.MUSIC -> AppIcons.Music
+        ModuleTab.VIDEO -> AppIcons.Video
+        ModuleTab.CLOUD -> AppIcons.Cloud
+        ModuleTab.TRANSFERS -> AppIcons.Transfers
+        ModuleTab.SETTINGS -> AppIcons.Settings
+    }
+
+@Composable
+private fun NavigationLabel(tab: ModuleTab) {
+    Text(tab.title, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+}
 
 private val PhonePrimaryTabs = listOf(ModuleTab.MUSIC, ModuleTab.VIDEO, ModuleTab.CLOUD, ModuleTab.TRANSFERS)
 
@@ -313,7 +328,7 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime, pageStates: Sav
                             ModuleTab.MUSIC -> "${runtime.committedSettings.musicFolder?.name ?: "未设曲库"} · ${runtime.tracks.size} 首"
                             ModuleTab.VIDEO -> runtime.videoBrowser.payload?.currentFolderName ?: "我的云盘"
                             ModuleTab.CLOUD -> runtime.cloudBrowser.payload?.currentFolderName ?: "我的云盘"
-                            ModuleTab.TRANSFERS -> "${CloudTuneFormatters.formatBytes(runtime.transferSnapshot.totalSpeedBytesPerSecond)}/s"
+                            ModuleTab.TRANSFERS -> "${runtime.transferSnapshot.items.size} 个任务"
                             ModuleTab.SETTINGS -> runtime.accountName ?: "已连接"
                         }
                         Text(
@@ -363,26 +378,11 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime, pageStates: Sav
                     windowInsets = WindowInsets(0, 0, 0, 0)
                 ) {
                     PhonePrimaryTabs.forEach { tab ->
-                        val icon = when (tab) {
-                            ModuleTab.MUSIC -> AppIcons.Music
-                            ModuleTab.VIDEO -> AppIcons.Video
-                            ModuleTab.CLOUD -> AppIcons.Cloud
-                            ModuleTab.TRANSFERS -> AppIcons.Transfers
-                            ModuleTab.SETTINGS -> AppIcons.Settings
-                        }
                         NavigationBarItem(
                             selected = runtime.activeModule == tab,
                             onClick = { runtime.tryLeaveSettingsModule(tab) },
-                            icon = { Icon(icon, contentDescription = tab.title) },
-                            label = {
-                                Text(
-                                    tab.title,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            },
+                            icon = { Icon(tab.icon, contentDescription = null) },
+                            label = { NavigationLabel(tab) },
                             colors = NavigationBarItemDefaults.colors(
                                 selectedIconColor = colors.accent,
                                 selectedTextColor = colors.accent,
@@ -431,26 +431,11 @@ private fun TabletWorkspaceScaffold(runtime: CloudTuneAppRuntime, pageStates: Sa
         ) {
             Spacer(Modifier.height(12.dp))
             ModuleTab.entries.forEach { tab ->
-                val icon = when (tab) {
-                    ModuleTab.MUSIC -> AppIcons.Music
-                    ModuleTab.VIDEO -> AppIcons.Video
-                    ModuleTab.CLOUD -> AppIcons.Cloud
-                    ModuleTab.TRANSFERS -> AppIcons.Transfers
-                    ModuleTab.SETTINGS -> AppIcons.Settings
-                }
                 NavigationRailItem(
                     selected = runtime.activeModule == tab,
                     onClick = { runtime.tryLeaveSettingsModule(tab) },
-                    icon = { Icon(icon, contentDescription = tab.title) },
-                    label = {
-                        Text(
-                            tab.title,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    },
+                    icon = { Icon(tab.icon, contentDescription = null) },
+                    label = { NavigationLabel(tab) },
                     colors = NavigationRailItemDefaults.colors(
                         selectedIconColor = colors.accent,
                         selectedTextColor = colors.accent,

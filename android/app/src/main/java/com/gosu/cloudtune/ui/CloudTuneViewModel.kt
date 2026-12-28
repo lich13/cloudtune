@@ -45,6 +45,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import com.gosu.cloudtune.BuildConfig
 import com.gosu.cloudtune.core.AccountSettings
 import com.gosu.cloudtune.core.AppUpdateChecker
@@ -1120,74 +1121,125 @@ class CloudTuneAppRuntime(
             .apply()
     }
 
-    @OptIn(UnstableApi::class)
-    fun preparePlaybackResumptionSnapshot(isForPlayback: Boolean = true): MediaSession.MediaItemsWithStartPosition? {
-        val prefs = uiPrefs ?: return null
-        val savedHash = prefs.getString(KEY_RESUME_ACCOUNT_HASH, null)?.takeIf { it.isNotBlank() } ?: return null
-        val savedTrackId = prefs.getString(KEY_RESUME_TRACK_ID, null)?.takeIf { it.isNotBlank() } ?: return null
-        val savedPosMs = prefs.getLong(KEY_RESUME_POSITION_MS, 0L).coerceAtLeast(0L)
-        val activeMatchesSaved = activeAccountKey?.let { Cloud189Protocol.accountBucketHash(it) == savedHash } == true
-        val cm = if (activeMatchesSaved && cacheManager != null) {
-            cacheManager!!
-        } else {
-            val paths = accountStore.pathsForBucketHash(savedHash) ?: return null
-            CacheManager(paths.cacheDir)
-        }
-        val cachedFile = cm.existingCachedFile(savedTrackId) ?: return null
-        val fileUri = Uri.fromFile(cachedFile)?.toString() ?: cachedFile.toURI().toString()
-        val inMemoryTrack = if (activeMatchesSaved) tracksById[savedTrackId] else null
-        val persistedLibraryTrack = inMemoryTrack ?: runCatching {
-            accountStore.loadLibraryForBucketHash(savedHash).firstOrNull { it.id == savedTrackId }
-        }.getOrNull()
-        val track = persistedLibraryTrack ?: run {
-            val extracted = runCatching {
-                AudioMetadataHelper.extract(
-                    localFile = cachedFile,
-                    fallbackTitle = cachedFile.name,
-                    fallbackArtist = null,
-                    fallbackAlbum = "CloudTune"
-                )
-            }.getOrNull()
-            TrackSummary(
-                id = savedTrackId,
-                name = extracted?.title?.takeIf { it.isNotBlank() } ?: Cloud189Protocol.cleanedDisplayTitle(cachedFile.name),
-                folderPath = "",
-                sizeBytes = cachedFile.length(),
-                title = extracted?.title?.takeIf { it.isNotBlank() },
-                artist = extracted?.artist,
-                album = extracted?.album?.takeIf { it.isNotBlank() },
-                durationSeconds = extracted?.durationSeconds,
-                qualityBadge = extracted?.qualityBadge
+    private class ResumptionPoint(
+        val accountHash: String,
+        val track: TrackSummary,
+        val fileUri: String,
+        val positionMs: Long
+    )
+
+    /** Captures the in-memory state now; the returned block reads the index, library and tags from disk. */
+    private fun resumptionPointReader(): () -> ResumptionPoint? {
+        val prefs = uiPrefs
+        val activeHash = activeAccountKey?.let { Cloud189Protocol.accountBucketHash(it) }
+        val activeCache = cacheManager
+        val library = tracksById
+        return reader@{
+            val savedHash = prefs?.getString(KEY_RESUME_ACCOUNT_HASH, null)?.takeIf { it.isNotBlank() } ?: return@reader null
+            val savedTrackId = prefs.getString(KEY_RESUME_TRACK_ID, null)?.takeIf { it.isNotBlank() } ?: return@reader null
+            val savedPosMs = prefs.getLong(KEY_RESUME_POSITION_MS, 0L).coerceAtLeast(0L)
+            val cache = activeCache?.takeIf { activeHash == savedHash }
+                ?: accountStore.pathsForBucketHash(savedHash)?.let { CacheManager(it.cacheDir) }
+            val cachedFile = cache?.existingCachedFile(savedTrackId) ?: return@reader null
+            val track = library[savedTrackId]?.takeIf { activeHash == savedHash }
+                ?: runCatching {
+                    accountStore.loadLibraryForBucketHash(savedHash).firstOrNull { it.id == savedTrackId }
+                }.getOrNull()
+                ?: trackFromCachedFile(savedTrackId, cachedFile)
+            ResumptionPoint(
+                accountHash = savedHash,
+                track = track,
+                fileUri = Uri.fromFile(cachedFile)?.toString() ?: cachedFile.toURI().toString(),
+                positionMs = savedPosMs
             )
         }
+    }
+
+    private fun trackFromCachedFile(trackId: String, file: File): TrackSummary {
+        val extracted = runCatching {
+            AudioMetadataHelper.extract(
+                localFile = file,
+                fallbackTitle = file.name,
+                fallbackArtist = null,
+                fallbackAlbum = "CloudTune"
+            )
+        }.getOrNull()
+        val title = extracted?.title?.takeIf { it.isNotBlank() }
+        return TrackSummary(
+            id = trackId,
+            name = title ?: Cloud189Protocol.cleanedDisplayTitle(file.name),
+            folderPath = "",
+            sizeBytes = file.length(),
+            title = title,
+            artist = extracted?.artist,
+            album = extracted?.album?.takeIf { it.isNotBlank() },
+            durationSeconds = extracted?.durationSeconds,
+            qualityBadge = extracted?.qualityBadge
+        )
+    }
+
+    /** Resumption for the media session; fails when there is nothing to resume, as Media3 expects. */
+    @OptIn(UnstableApi::class)
+    fun preparePlaybackResumption(isForPlayback: Boolean): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+        val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
+        val epoch = authEpoch
+        val trackIdBefore = currentTrackId
+        val readPoint = resumptionPointReader()
+        scope.launch {
+            try {
+                val point = withContext(ioDispatcher) { readPoint() }
+                val items = point
+                    ?.takeIf { authEpoch == epoch && currentTrackId == trackIdBefore }
+                    ?.let { applyResumptionPoint(it, isForPlayback) }
+                    ?: throw UnsupportedOperationException("无可恢复的播放进度")
+                future.set(items)
+            } catch (e: Throwable) {
+                future.setException(e)
+                if (e is CancellationException) throw e
+            }
+        }
+        return future
+    }
+
+    @OptIn(UnstableApi::class)
+    fun preparePlaybackResumptionSnapshot(isForPlayback: Boolean = true): MediaSession.MediaItemsWithStartPosition? =
+        resumptionPointReader()()?.let { applyResumptionPoint(it, isForPlayback) }
+
+    @OptIn(UnstableApi::class)
+    private fun applyResumptionPoint(
+        point: ResumptionPoint,
+        isForPlayback: Boolean
+    ): MediaSession.MediaItemsWithStartPosition? {
+        // Another account may be signed in by now; its session must not play what the previous one left behind.
+        if (activeAccountKey?.let { Cloud189Protocol.accountBucketHash(it) != point.accountHash } == true) return null
+        val track = point.track
         val resolvedTitle = track.title?.takeIf { it.isNotBlank() } ?: track.name
-        val resolvedArtist = track.displayArtist
         val resolvedAlbum = track.album?.takeIf { it.isNotBlank() } ?: "CloudTune"
         if (isForPlayback && currentTrackId == null) {
             playbackGeneration += 1
-            resumedAccountBucketHash = savedHash
+            resumedAccountBucketHash = point.accountHash
             activeTrack = track
             currentTrackId = track.id
             nowPlayingTitle = resolvedTitle
-            nowPlayingArtist = resolvedArtist
+            nowPlayingArtist = track.displayArtist
             nowPlayingAlbum = resolvedAlbum
-            updateCurrentTimeAndSyncThreshold(savedPosMs / 1000.0)
+            updateCurrentTimeAndSyncThreshold(point.positionMs / 1000.0)
             recoveryState = PlaybackRecoveryState.RECOVERING_POSITION
             userPausedOrInterrupted = false
         }
-        val meta = buildMediaMetadata(
-            track = track,
-            title = resolvedTitle,
-            artist = resolvedArtist,
-            album = resolvedAlbum,
-            generation = playbackGeneration
-        )
         val item = MediaItem.Builder()
             .setMediaId(track.id)
-            .setUri(fileUri)
-            .setMediaMetadata(meta)
+            .setUri(point.fileUri)
+            .setMediaMetadata(
+                buildMediaMetadata(
+                    track = track,
+                    title = resolvedTitle,
+                    artist = track.displayArtist,
+                    album = resolvedAlbum
+                )
+            )
             .build()
-        return MediaSession.MediaItemsWithStartPosition(listOf(item), 0, savedPosMs)
+        return MediaSession.MediaItemsWithStartPosition(listOf(item), 0, point.positionMs)
     }
 
     private fun updateCurrentTimeAndSyncThreshold(nextSeconds: Double) {

@@ -1,5 +1,6 @@
 package com.gosu.cloudtune.ui
 
+import android.content.Context
 import android.graphics.Bitmap
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
@@ -29,6 +30,8 @@ import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +44,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -344,6 +348,32 @@ class PlaybackRuntimeBehaviorTest {
         assertNotNull(rt.nowPlayingArtwork)
         assertEquals("Tagged Title", controller.item?.mediaMetadata?.title?.toString())
         assertNotNull(controller.item?.mediaMetadata?.artworkData)
+    }
+
+    @Test
+    fun resumptionServesTheSavedAccountOnly() = runBlocking {
+        val track = TrackSummary("trk-saved", "Saved.mp3", "Music", 1_024L)
+        seedCache(track.id to ByteArray(1_024) { 1 })
+        val prefs = RuntimeEnvironment.getApplication().getSharedPreferences("behavior-resume", Context.MODE_PRIVATE)
+        fun save() = prefs.edit()
+            .putString(CloudTuneAppRuntime.KEY_RESUME_ACCOUNT_HASH, Cloud189Protocol.accountBucketHash("beh@example.invalid"))
+            .putString(CloudTuneAppRuntime.KEY_RESUME_TRACK_ID, track.id)
+            .putLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, 12_000L)
+            .commit()
+        save()
+        rt.uiPrefs = prefs
+
+        val resumed = rt.preparePlaybackResumption(isForPlayback = true).get(5, TimeUnit.SECONDS)
+        assertEquals(track.id, resumed.mediaItems.single().mediaId)
+        assertEquals(12_000L, resumed.startPositionMs)
+        assertEquals(track.id, rt.currentTrackId)
+
+        rt.activateAccount("other@example.invalid", "Other")
+        save()
+        assertThrows(ExecutionException::class.java) {
+            rt.preparePlaybackResumption(isForPlayback = true).get(5, TimeUnit.SECONDS)
+        }
+        assertNull(rt.currentTrackId)
     }
 
     @Test

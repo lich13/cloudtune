@@ -454,12 +454,14 @@ internal fun CachedTrackArtworkCover(
     isActiveBorder: Boolean = false,
     overlay: (@Composable BoxScope.() -> Unit)? = null
 ) {
-    var cachedThumb by remember(trackId, coverFileId) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(trackId, coverFileId, explicitBitmap, runtime) {
-        if (explicitBitmap == null && !isVideo && runtime != null && runtime.enableLiveLoops) {
+    // Seeded from memory so a row scrolled back into view never draws the placeholder first, and kept
+    // while the live artwork is shown so the row doesn't flash when playback moves on.
+    var cachedThumb by remember(trackId, coverFileId) {
+        mutableStateOf(if (isVideo) null else runtime?.peekCachedArtworkThumbnail(trackId, coverFileId))
+    }
+    LaunchedEffect(trackId, coverFileId, explicitBitmap == null, runtime) {
+        if (cachedThumb == null && explicitBitmap == null && !isVideo && runtime != null && runtime.enableLiveLoops) {
             cachedThumb = runtime.loadCachedArtworkThumbnail(trackId, coverFileId)
-        } else if (explicitBitmap != null) {
-            cachedThumb = null
         }
     }
     MineralArtworkCover(

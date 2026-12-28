@@ -2,6 +2,7 @@ package com.gosu.cloudtune.core
 
 import java.io.File
 import java.util.UUID
+import kotlin.concurrent.thread
 import org.json.JSONObject
 
 data class CacheEntry(
@@ -34,7 +35,6 @@ class CacheManager(
     private val protectedTrackIds = mutableSetOf<String>()
     private var totalBytes: Long = 0L
     private var sessionQuotaBytes: Long = 0L
-    private var indexDirty: Boolean = false
     private var dirtyHits: Int = 0
     private var lastFlushMs: Long = clockMs()
     private var rebuiltFromCorruptIndex: Boolean = false
@@ -111,6 +111,13 @@ class CacheManager(
                 reasonCode = "INDEX_CORRUPT"
             )
         }
+        // Whole videos handed to an external player by an earlier process; nothing else counts or evicts them.
+        val leftovers = File(cacheDir, EXTERNAL_VIDEO_DIR_NAME).listFiles { f -> f.lastModified() < processStartMs }
+        if (!leftovers.isNullOrEmpty()) {
+            thread(name = "cloudtune-external-video-cleanup", isDaemon = true) {
+                for (f in leftovers) f.deleteRecursively()
+            }
+        }
     }
 
     fun setProtectedTrackIds(ids: Set<String>) {
@@ -126,8 +133,8 @@ class CacheManager(
 
     /** Read-only lookup for thumbnails and prefetch checks: never touches LRU order or the index file. */
     fun peekCachedFile(trackId: String): File? {
-        val fileName = synchronized(lock) { entries[trackId]?.fileName } ?: return null
-        return File(cacheDir, fileName).takeIf { it.isFile && it.length() > 0L }
+        val entry = synchronized(lock) { entries[trackId] } ?: return null
+        return File(cacheDir, entry.fileName).takeIf { entry.sizeBytes > 0L && it.isFile && it.length() == entry.sizeBytes }
     }
 
     fun existingCachedFile(trackId: String, expectedSizeBytes: Long? = null): File? {
@@ -172,10 +179,10 @@ class CacheManager(
                 sizeBytes = actualLen,
                 lastAccessedMs = now
             )
-            indexDirty = true
             dirtyHits += 1
             if (dirtyHits >= DIRTY_FLUSH_HITS || (now - lastFlushMs) >= DIRTY_FLUSH_INTERVAL_MS) {
-                persistIndexLocked(now)
+                // Only access times changed; losing them in a power cut is cheaper than an fsync on every flush.
+                persistIndexLocked(now, syncToDisk = false)
             }
             file
         }
@@ -489,12 +496,11 @@ class CacheManager(
         sizeBytes: Long,
         limitBytes: Long,
         sourceExpectedSizeBytes: Long? = null,
-        shouldCommit: (() -> Boolean)? = null
+        shouldCommit: () -> Boolean = { true }
     ): Long {
         return try {
             synchronized(lock) {
-                if (shouldCommit != null && !shouldCommit()) {
-                    runCatching { stagedPayloadFile.delete() }
+                if (!shouldCommit()) {
                     throw kotlinx.coroutines.CancellationException("缓存晋升已取消")
                 }
                 AtomicFileIO.replaceAtomically(stagedPayloadFile, destinationFile)
@@ -525,10 +531,6 @@ class CacheManager(
         totalBytes + sessionQuotaBytes
     }
 
-    fun completedUsageBytes(): Long = synchronized(lock) {
-        totalBytes
-    }
-
     fun hasIncompleteSession(trackId: String): Boolean = synchronized(lock) {
         sessionLedger.containsKey(trackId)
     }
@@ -537,34 +539,6 @@ class CacheManager(
         val (usage, _) = evictIfNeededLocked(limitBytes, extraProtected)
         persistIndexLocked()
         usage
-    }
-
-    fun clearAll() {
-        synchronized(lock) {
-            for ((trackId, entry) in entries.entries.toList()) {
-                File(cacheDir, entry.fileName).delete()
-                entries.remove(trackId)
-            }
-            for ((sid, sess) in sessionLedger.entries.toList()) {
-                if (sess.isActive) continue
-                File(sessionsRootDir, sess.dirName).deleteRecursively()
-                sessionLedger.remove(sid)
-            }
-            if (sessionLedger.isEmpty()) {
-                sessionsRootDir.deleteRecursively()
-            }
-            recomputeTotalBytesLocked()
-            cleanupOrphanedFiles()
-            persistIndexLocked()
-        }
-    }
-
-    fun flushIndexIfDirty() {
-        synchronized(lock) {
-            if (indexDirty) {
-                persistIndexLocked()
-            }
-        }
     }
 
     private fun evictIfNeededLocked(limitBytes: Long, extraProtected: Set<String>): Pair<Long, Boolean> {
@@ -736,7 +710,7 @@ class CacheManager(
         }
     }
 
-    private fun persistIndexLocked(nowMs: Long = clockMs()) {
+    private fun persistIndexLocked(nowMs: Long = clockMs(), syncToDisk: Boolean = true) {
         val root = JSONObject()
         for ((k, v) in entries) {
             val item = JSONObject()
@@ -748,8 +722,7 @@ class CacheManager(
             }
             root.put(k, item)
         }
-        AtomicFileIO.writeText(indexFile, root.toString())
-        indexDirty = false
+        AtomicFileIO.writeText(indexFile, root.toString(), syncToDisk = syncToDisk)
         dirtyHits = 0
         lastFlushMs = nowMs
     }
@@ -758,6 +731,10 @@ class CacheManager(
         const val DIRTY_FLUSH_HITS = 16
         const val DIRTY_FLUSH_INTERVAL_MS = 5_000L
         const val SESSIONS_DIR_NAME = ".sessions"
+        const val EXTERNAL_VIDEO_DIR_NAME = ".external-video"
+
+        /** Set before this process can hand out any file, so newer files may still be playing elsewhere. */
+        private val processStartMs = System.currentTimeMillis()
 
         fun sessionDirName(trackId: String): String {
             val safe = Cloud189Protocol.sanitizeFileName(trackId).take(40)

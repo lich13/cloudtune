@@ -31,11 +31,300 @@ class Slice3UninterruptedPlaybackTest {
         val out = ByteArray(length)
         var filled = 0
         while (filled < length) {
-            val n = session.readThroughSession(offset + filled.toLong(), out, filled, length - filled, offset + length.toLong())
+            val n = session.readThroughSession(offset + filled.toLong(), out, filled, length - filled)
             if (n <= 0) break
             filled += n
         }
         return if (filled == length) out else out.copyOf(filled)
+    }
+
+    private fun rangeAssetStream(rangeHeader: String?, total: Long, mul: Long = 17L): OpenedUpstreamStream {
+        val resolved = RangeHeaderValidator.parseRequestRange(rangeHeader)?.resolve(total) ?: (0L to (total - 1L))
+        val len = (resolved.second - resolved.first + 1L).toInt()
+        return OpenedUpstreamStream(
+            statusCode = 206,
+            headers = mapOf(
+                "content-range" to "bytes ${resolved.first}-${resolved.second}/$total",
+                "content-length" to len.toString()
+            ),
+            bodyStream = ByteArrayInputStream(makePeriodicBytes(len, startOffset = resolved.first, mul = mul)),
+            totalSize = total,
+            supportsRange = true
+        )
+    }
+
+    private fun trackRegistration(cm: CacheManager, trackId: String, fileName: String, total: Long) = StreamSourceRegistration(
+        accountHash = "acctWindow",
+        trackId = trackId,
+        remoteUrl = "https://cdn.example.invalid/$fileName",
+        cacheDestination = cm.cacheFile(trackId, fileName),
+        expectedSize = total,
+        fileName = fileName,
+        cacheLimitBytes = 256L * 1024 * 1024,
+        cacheThreads = 4
+    )
+
+    @Test
+    fun verifySequentialReadKeepsRequestCountBoundedAndReportsZeroSpeedOnceDrained(): Unit = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-window-count").toFile()
+        try {
+            val cm = CacheManager(root)
+            val total = 32L * 1024 * 1024
+            val opens = AtomicInteger(0)
+            val statuses = java.util.concurrent.CopyOnWriteArrayList<TransferStatus?>()
+            MediaCacheSession(
+                registration = trackRegistration(cm, "seq-count", "seq.flac", total),
+                cacheManager = cm,
+                limiter = GlobalTransferLimiter(),
+                opener = { _, rangeHeader ->
+                    opens.incrementAndGet()
+                    rangeAssetStream(rangeHeader, total)
+                },
+                onStatusUpdate = { _, _, status -> statuses.add(status) }
+            ).use { sess ->
+                sess.attachReader(0L)
+                sess.ensureMetadataProbed()
+                val buf = ByteArray(32_768)
+                var off = 0L
+                while (off < total) {
+                    val n = sess.readThroughSession(off, buf, 0, buf.size)
+                    assertTrue(n > 0)
+                    assertEquals(periodicByte(off, 17L), buf[0])
+                    off += n
+                }
+                assertTrue("Reading a 32 MiB track in 32 KiB steps must not issue a request per read, opens=${opens.get()}", opens.get() <= 40)
+                awaitUntil { cm.peekCachedFile("seq-count") != null && !sess.hasInFlightTransferWork }
+                awaitUntil { statuses.lastOrNull()?.bytesPerSecond == 0L }
+                assertEquals("running", statuses.last()?.state)
+                sess.detachReader()
+                assertNull(statuses.last())
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyFailedReadAheadStopsRetryingAndLeavesNoStaleErrorBehind(): Unit = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-window-offline").toFile()
+        try {
+            val cm = CacheManager(root)
+            val total = 12L * 1024 * 1024
+            val offline = AtomicBoolean(true)
+            val failedOpens = AtomicInteger(0)
+            MediaCacheSession(
+                registration = trackRegistration(cm, "offline-window", "offline.flac", total),
+                cacheManager = cm,
+                limiter = GlobalTransferLimiter(),
+                opener = { _, rangeHeader ->
+                    val start = RangeHeaderValidator.parseRequestRange(rangeHeader)?.start ?: 0L
+                    if (offline.get() && start >= 1_048_576L) {
+                        failedOpens.incrementAndGet()
+                        throw IOException("network unreachable")
+                    }
+                    rangeAssetStream(rangeHeader, total)
+                }
+            ).use { sess ->
+                sess.attachReader(0L)
+                sess.ensureMetadataProbed()
+                assertEquals(65_536, readExact(sess, 0L, 65_536).size)
+                awaitUntil { failedOpens.get() > 0 && !sess.hasInFlightTransferWork }
+                val settled = failedOpens.get()
+                assertEquals(65_536, readExact(sess, 65_536L, 65_536).size)
+                delay(300L)
+                assertEquals("Read-ahead must stay paused while the playhead has not moved on", settled, failedOpens.get())
+                assertFalse(sess.hasInFlightTransferWork)
+
+                offline.set(false)
+                val resumed = readExact(sess, 0L, 4 * 1024 * 1024)
+                assertArrayEquals("Playback reaching the failed gap must refetch it, not replay the old error", makePeriodicBytes(4 * 1024 * 1024, mul = 17L), resumed)
+                sess.detachReader()
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifySeekHolesAreBackfilledForAudioOnly(): Unit = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-window-backfill").toFile()
+        try {
+            val cm = CacheManager(root)
+            val total = 12L * 1024 * 1024
+            val seekTo = 6L * 1024 * 1024
+            suspend fun playFromMiddle(
+                trackId: String,
+                fileName: String,
+                total: Long,
+                seekTo: Long,
+                check: suspend (MediaCacheSession) -> Unit
+            ) {
+                MediaCacheSession(
+                    registration = trackRegistration(cm, trackId, fileName, total),
+                    cacheManager = cm,
+                    limiter = GlobalTransferLimiter(),
+                    opener = { _, rangeHeader -> rangeAssetStream(rangeHeader, total) }
+                ).use { sess ->
+                    sess.attachReader(seekTo)
+                    sess.ensureMetadataProbed()
+                    assertEquals(65_536, readExact(sess, seekTo, 65_536).size)
+                    check(sess)
+                    sess.detachReader()
+                }
+            }
+            playFromMiddle("hole-short", "short.mp3", total = 900_000L, seekTo = 600_000L) {
+                awaitUntil { cm.peekCachedFile("hole-short") != null }
+            }
+            playFromMiddle("hole-audio", "hole.flac", total, seekTo) {
+                awaitUntil { cm.peekCachedFile("hole-audio") != null }
+                assertArrayEquals(makePeriodicBytes(total.toInt(), mul = 17L), cm.peekCachedFile("hole-audio")!!.readBytes())
+            }
+            playFromMiddle("hole-video", "hole.mkv", total, seekTo) { sess ->
+                awaitUntil { sess.hasCachedSpan(seekTo, total) && !sess.hasInFlightTransferWork }
+                assertFalse("Video must not download the part the user skipped", sess.hasCachedSpan(0L, 1_048_576L))
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyReplacedCloudFileNeverServesOldBytesHeldInMemory(): Unit = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-memory-reset").toFile()
+        try {
+            val cm = CacheManager(root)
+            val oldReg = trackRegistration(cm, "mem-reset", "old.flac", 200_000L)
+            MediaCacheSession(oldReg, cm, GlobalTransferLimiter(4), opener = { url, rangeHeader ->
+                if (url.endsWith("old.flac")) rangeAssetStream(rangeHeader, 200_000L) else rangeAssetStream(rangeHeader, 180_000L, mul = 29L)
+            }).use { sess ->
+                sess.simulateDiskFullOnWriteForTest = true
+                sess.attachReader(0L)
+                assertArrayEquals(makePeriodicBytes(4096, mul = 17L), readExact(sess, 0L, 4096))
+                assertTrue(sess.isMemoryPassthroughActive)
+                sess.updateRegistration(oldReg.copy(remoteUrl = "https://cdn.example.invalid/new.flac", expectedSize = 180_000L))
+                assertArrayEquals(makePeriodicBytes(4096, mul = 29L), readExact(sess, 0L, 4096))
+                sess.detachReader()
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    /** Holds the cache manager's lock on another thread, so a promotion can be frozen right before it commits. */
+    private class CacheLockGate(private val cm: () -> CacheManager) {
+        @Volatile private var armed = false
+        private val entered = java.util.concurrent.CountDownLatch(1)
+        private val release = java.util.concurrent.CountDownLatch(1)
+        private lateinit var holder: Thread
+
+        fun clockMs(): Long {
+            if (armed && Thread.currentThread() === holder) {
+                entered.countDown()
+                release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            return System.currentTimeMillis()
+        }
+
+        fun close() {
+            holder = Thread { cm().pruneToLimit(Long.MAX_VALUE) }
+            armed = true
+            holder.start()
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        }
+
+        fun open() {
+            release.countDown()
+            holder.join(5_000L)
+        }
+    }
+
+    @Test
+    fun verifyPromotionSurvivesReleaseButIsAbandonedOnInvalidation(): Unit = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-promotion").toFile()
+        try {
+            val total = 300_000L
+            val expected = makePeriodicBytes(total.toInt(), mul = 17L)
+
+            // 1) Logout-style revoke while the promotion is about to commit: nothing reaches the cache, and the payload
+            //    stays for the next session, which finishes the move on startup without any request.
+            lateinit var cm: CacheManager
+            val revokeGate = CacheLockGate { cm }
+            cm = CacheManager(File(root, "revoke"), clockMs = revokeGate::clockMs)
+            val bodyGate = CompletableDeferred<Unit>()
+            val opens = AtomicInteger(0)
+            val reg = trackRegistration(cm, "promo-revoke", "revoke.flac", total)
+            val doomed = MediaCacheSession(reg, cm, GlobalTransferLimiter(4), opener = { _, rangeHeader ->
+                opens.incrementAndGet()
+                if (rangeHeader != "bytes=0-0") bodyGate.await()
+                rangeAssetStream(rangeHeader, total)
+            })
+            doomed.attachReader(0L)
+            val reader = async(kotlinx.coroutines.Dispatchers.IO) { runCatching { readExact(doomed, 0L, total.toInt()) } }
+            awaitUntil { doomed.hasInFlightTransferWork }
+            revokeGate.close()
+            bodyGate.complete(Unit)
+            awaitUntil { doomed.promotionInFlight != null }
+            val promotion = doomed.promotionInFlight!!
+            val revoker = Thread { doomed.revokeAndCancelAll() }.apply { start() }
+            awaitUntil { doomed.isSessionRevoked }
+            revokeGate.open()
+            revoker.join(5_000L)
+            promotion.join()
+            reader.await()
+            assertNull("A revoked session must not write into the cache", cm.peekCachedFile("promo-revoke"))
+            assertFalse(reg.cacheDestination.exists())
+
+            val opensBefore = opens.get()
+            val resumed = MediaCacheSession(reg, cm, GlobalTransferLimiter(4), opener = { _, rangeHeader ->
+                opens.incrementAndGet()
+                rangeAssetStream(rangeHeader, total)
+            })
+            try {
+                awaitUntil { cm.peekCachedFile("promo-revoke") != null }
+                assertArrayEquals(expected, cm.peekCachedFile("promo-revoke")!!.readBytes())
+                assertEquals("A complete payload on disk needs no request", opensBefore, opens.get())
+            } finally {
+                resumed.revokeAndCancelAll()
+            }
+
+            // 2) Switching tracks during the promotion: the session is only released once the file is in the cache.
+            lateinit var releaseCm: CacheManager
+            val releaseGate = CacheLockGate { releaseCm }
+            releaseCm = CacheManager(File(root, "release"), clockMs = releaseGate::clockMs)
+            val releaseBody = CompletableDeferred<Unit>()
+            val completions = AtomicInteger(0)
+            val server = LocalStreamServer(
+                limiter = GlobalTransferLimiter(4),
+                opener = { _, rangeHeader ->
+                    if (rangeHeader != "bytes=0-0") releaseBody.await()
+                    rangeAssetStream(rangeHeader, total)
+                },
+                onWriteThroughCompleted = { _, _, _ -> completions.incrementAndGet() }
+            )
+            try {
+                val releaseReg = trackRegistration(releaseCm, "promo-release", "release.flac", total)
+                server.registerInProcessSource(releaseReg, releaseCm)
+                val lease = server.acquireInProcessLease(releaseReg.accountHash, releaseReg.token)!!
+                val session = lease.bindAndAttachSession(0L)
+                val releaseReader = async(kotlinx.coroutines.Dispatchers.IO) { runCatching { readExact(session, 0L, total.toInt()) } }
+                awaitUntil { session.hasInFlightTransferWork }
+                releaseGate.close()
+                releaseBody.complete(Unit)
+                awaitUntil { session.promotionInFlight != null }
+                releaseReader.await()
+                lease.close()
+                server.revokeSource(releaseReg.token)
+                assertFalse("Releasing must not abandon a finished download", session.isSessionRevoked)
+                releaseGate.open()
+                awaitUntil { !server.hasActiveOrWarmSession(releaseReg.accountHash, "promo-release") }
+                assertArrayEquals(expected, releaseCm.peekCachedFile("promo-release")!!.readBytes())
+                assertEquals(1, completions.get())
+            } finally {
+                server.close()
+            }
+        } finally {
+            root.deleteRecursively()
+        }
     }
 
     @Test
@@ -297,7 +586,7 @@ class Slice3UninterruptedPlaybackTest {
                 sess2.ensureMetadataProbed()
                 assertEquals(false, sess2.knownSupportsRange)
                 val out = ByteArray(16_384)
-                assertEquals(16_384, sess2.readThroughSession(80_000L, out, 0, out.size, 96_384L))
+                assertEquals(16_384, sess2.readThroughSession(80_000L, out, 0, out.size))
                 assertArrayEquals(seqPayload.copyOfRange(80_000, 96_384), out)
                 sess2.detachReader()
             }
@@ -373,7 +662,7 @@ class Slice3UninterruptedPlaybackTest {
                     opener.open("http://127.0.0.1:${server.localPort}/hang.flac", null)
                 }
                 delay(150L)
-                // Switch Wi-Fi -> 5G: advances networkEpoch -> CloudTuneHttp.onNetworkEpochAdvanced cancels old Call immediately!
+                // Switch Wi-Fi -> 5G: advances networkEpoch -> CloudTuneHttp.advanceNetworkEpoch cancels old Call immediately!
                 monitor.simulateNetworkTransitionForTest(online = true, transportKey = "cellular", networkHandle = 202L)
 
                 try {

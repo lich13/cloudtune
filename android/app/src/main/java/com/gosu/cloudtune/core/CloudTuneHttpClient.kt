@@ -14,7 +14,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import okhttp3.Call
 import okhttp3.ConnectionPool
-import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 
 /**
@@ -31,20 +30,15 @@ object CloudTuneHttp {
 
     val sharedConnectionPool: ConnectionPool = ConnectionPool(12, 25L, TimeUnit.SECONDS)
 
-    private val sharedDispatcher: Dispatcher = Dispatcher().apply {
-        maxRequests = 96
-        maxRequestsPerHost = 36
-    }
-
     val baseClient: OkHttpClient = OkHttpClient.Builder()
         .connectionPool(sharedConnectionPool)
-        .dispatcher(sharedDispatcher)
         .followRedirects(false)
         .followSslRedirects(false)
         .retryOnConnectionFailure(false)
-        .connectTimeout(20L, TimeUnit.SECONDS)
-        .readTimeout(30L, TimeUnit.SECONDS)
-        .writeTimeout(30L, TimeUnit.SECONDS)
+        // A dead connection must fail well inside the 12 s API and 18 s slice deadlines, or no retry ever fits.
+        .connectTimeout(6L, TimeUnit.SECONDS)
+        .readTimeout(10L, TimeUnit.SECONDS)
+        .writeTimeout(10L, TimeUnit.SECONDS)
         .build()
 
     val apiClient: OkHttpClient = baseClient
@@ -53,16 +47,9 @@ object CloudTuneHttp {
         .retryOnConnectionFailure(true)
         .build()
 
-    val mediaClient: OkHttpClient = baseClient.newBuilder()
-        .retryOnConnectionFailure(true)
-        .connectTimeout(20L, TimeUnit.SECONDS)
-        .readTimeout(25L, TimeUnit.SECONDS)
-        .writeTimeout(25L, TimeUnit.SECONDS)
-        .build()
+    val mediaClient: OkHttpClient = retryableGetClient
 
     val updateCheckClient: OkHttpClient = baseClient.newBuilder()
-        .followRedirects(false)
-        .followSslRedirects(false)
         .retryOnConnectionFailure(true)
         .connectTimeout(10L, TimeUnit.SECONDS)
         .readTimeout(15L, TimeUnit.SECONDS)
@@ -74,7 +61,7 @@ object CloudTuneHttp {
 
     internal fun registerActiveCall(call: Call, epoch: Long = currentNetworkEpoch) {
         activeCalls[call] = epoch
-        // Re-check after map insertion so a concurrent onNetworkEpochAdvanced() never leaves a stale Call uncancelled.
+        // Re-check after map insertion so a concurrent advanceNetworkEpoch() never leaves a stale Call uncancelled.
         if (epoch < networkEpochCounter.get()) {
             if (activeCalls.remove(call) != null) {
                 runCatching { call.cancel() }
@@ -96,19 +83,6 @@ object CloudTuneHttp {
         return nextEpoch
     }
 
-    /**
-     * Advances network epoch and immediately cancels all in-flight calls started on older epochs,
-     * then evicts idle pooled connections bound to the previous interface.
-     */
-    fun onNetworkEpochAdvanced(newEpoch: Long): Int {
-        var prev = networkEpochCounter.get()
-        while (newEpoch > prev) {
-            if (networkEpochCounter.compareAndSet(prev, newEpoch)) break
-            prev = networkEpochCounter.get()
-        }
-        return cancelCallsOlderThan(newEpoch)
-    }
-
     fun cancelCallsOlderThan(epochThreshold: Long): Int {
         var cancelled = 0
         val iter = activeCalls.entries.iterator()
@@ -123,12 +97,6 @@ object CloudTuneHttp {
         runCatching { sharedConnectionPool.evictAll() }
         return cancelled
     }
-
-    fun evictIdleConnections() {
-        runCatching { sharedConnectionPool.evictAll() }
-    }
-
-    internal fun activeCallCountForTest(): Int = activeCalls.size
 }
 
 internal fun dispatchNetworkAbort(action: () -> Unit) {

@@ -8,6 +8,7 @@ import com.gosu.cloudtune.ui.CloudTuneViewModel
 import com.gosu.cloudtune.ui.StatusKind
 import com.gosu.cloudtune.ui.fixture
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -169,28 +170,11 @@ class Cloud189ProtocolAndProxyTest {
         val suffixTotal = rv.getLong("suffixTotalLength")
         val expectedSuffixStart = rv.getLong("expectedSuffixStart")
         val expectedSuffixEnd = rv.getLong("expectedSuffixEnd")
-        val validSuffixCr = rv.getString("validSuffixContentRange")
-        val mismatchedSuffixCr = rv.getString("mismatchedSuffixContentRange")
         val parsedSuffix = RangeHeaderValidator.parseRequestRange(suffixHeader)
         assertNotNull(parsedSuffix)
         assertTrue(parsedSuffix!!.isSuffix)
         assertEquals(suffixHeader, parsedSuffix.headerValue)
         assertEquals(expectedSuffixStart to expectedSuffixEnd, parsedSuffix.resolve(suffixTotal))
-        val suffixLen = parsedSuffix.suffixLength!!
-        val validatedSuffixCr = RangeHeaderValidator.validateSuffixResponse(
-            suffixLen,
-            206,
-            validSuffixCr
-        )
-        assertEquals(expectedSuffixStart, validatedSuffixCr.start)
-        assertEquals(expectedSuffixEnd, validatedSuffixCr.end)
-        assertEquals(suffixTotal, validatedSuffixCr.totalLength)
-        assertThrows(CloudTuneException::class.java) {
-            RangeHeaderValidator.validateSuffixResponse(suffixLen, 206, mismatchedSuffixCr)
-        }
-        assertThrows(CloudTuneException::class.java) {
-            RangeHeaderValidator.validateSuffixResponse(suffixLen, 200, validSuffixCr)
-        }
         assertNull(RangeHeaderValidator.parseRequestRange("bytes=-0"))
 
         // 6b) Playback fallback policy & global remote permit cap vectors
@@ -300,44 +284,23 @@ class Cloud189ProtocolAndProxyTest {
             LocalStreamServer(
                 limiter = limiter,
                 opener = { _, rangeHeader ->
-                    when {
-                        rangeHeader == "bytes=0-1" -> OpenedUpstreamStream(
-                            statusCode = 206,
-                            headers = mapOf("content-length" to "2", "content-range" to "bytes 0-1/${fullPayload.size}"),
-                            bodyStream = ByteArrayInputStream(fullPayload.copyOfRange(0, 2))
-                        )
-                        rangeHeader != null && (RangeHeaderValidator.parseRequestRange(rangeHeader)?.start ?: 0L) > 0L -> {
-                            val start = RangeHeaderValidator.parseRequestRange(rangeHeader)!!.start.toInt()
-                            val slice = fullPayload.copyOfRange(start, fullPayload.size)
-                            OpenedUpstreamStream(
-                                statusCode = 206,
-                                headers = mapOf(
-                                    "content-length" to slice.size.toString(),
-                                    "content-range" to "bytes $start-${fullPayload.size - 1}/${fullPayload.size}"
-                                ),
-                                bodyStream = ByteArrayInputStream(slice)
-                            )
-                        }
-                        didDropOnce.compareAndSet(false, true) -> {
-                            val failingStream = object : InputStream() {
-                                private var pos = 0
-                                override fun read(): Int {
-                                    if (pos >= 3000) throw java.io.IOException("simulated mid-stream drop")
-                                    return fullPayload[pos++].toInt() and 0xFF
-                                }
+                    val (start, end) = RangeHeaderValidator.parseRequestRange(rangeHeader)!!.resolve(fullPayload.size.toLong())!!
+                    val slice = fullPayload.copyOfRange(start.toInt(), end.toInt() + 1)
+                    val drops = slice.size > 3000 && didDropOnce.compareAndSet(false, true)
+                    OpenedUpstreamStream(
+                        statusCode = 206,
+                        headers = mapOf(
+                            "content-length" to slice.size.toString(),
+                            "content-range" to "bytes $start-$end/${fullPayload.size}"
+                        ),
+                        bodyStream = object : InputStream() {
+                            private var pos = 0
+                            override fun read(): Int {
+                                if (drops && pos >= 3000) throw java.io.IOException("simulated mid-stream drop")
+                                return if (pos < slice.size) slice[pos++].toInt() and 0xFF else -1
                             }
-                            OpenedUpstreamStream(
-                                statusCode = 200,
-                                headers = mapOf("content-length" to fullPayload.size.toString()),
-                                bodyStream = failingStream
-                            )
                         }
-                        else -> OpenedUpstreamStream(
-                            statusCode = 200,
-                            headers = mapOf("content-length" to fullPayload.size.toString()),
-                            bodyStream = ByteArrayInputStream(fullPayload)
-                        )
-                    }
+                    )
                 }
             ).use { server ->
                 val dest = cacheManager.cacheFile("track-1", "aria.flac")
@@ -354,21 +317,23 @@ class Cloud189ProtocolAndProxyTest {
                     cacheManager = cacheManager
                 )
 
-                // 1) bytes=0-1 probe MUST NOT cache 2 bytes
+                // 1) bytes=0-1 probe gets its 2 bytes and never leaves a 2-byte file behind as the song
                 val probeConn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
                     setRequestProperty("Range", "bytes=0-1")
                 }
                 assertEquals(206, probeConn.responseCode)
-                assertEquals(2, probeConn.inputStream.use { it.readBytes().size })
+                assertEquals("bytes 0-1/8192", probeConn.getHeaderField("Content-Range"))
+                assertArrayEquals(fullPayload.copyOf(2), probeConn.inputStream.use { it.readBytes() })
                 delay(50L)
-                assertNull(cacheManager.existingCachedFile("track-1"))
+                cacheManager.existingCachedFile("track-1")?.let { assertArrayEquals(fullPayload, it.readBytes()) }
 
-                // 2) Full stream drops at 3000 bytes, resumes cleanly via 206, and writes full cache
+                // 2) The transfer drops at 3000 bytes, resumes cleanly via 206, and writes full cache
                 val fullConn = URL(streamUrl).openConnection() as HttpURLConnection
                 assertEquals(200, fullConn.responseCode)
                 val received = fullConn.inputStream.use { it.readBytes() }
                 assertArrayEquals(fullPayload, received)
-                delay(60L)
+                assertTrue(didDropOnce.get())
+                awaitUntil { cacheManager.existingCachedFile("track-1") != null }
                 val cached = cacheManager.existingCachedFile("track-1")
                 assertNotNull(cached)
                 assertArrayEquals(fullPayload, cached!!.readBytes())
@@ -663,115 +628,89 @@ class Cloud189ProtocolAndProxyTest {
             val fullPayload = ByteArray(10_000) { ((it * 31 + 7) and 0xFF).toByte() }
             val limiter = GlobalTransferLimiter(1)
             val observedRanges = Collections.synchronizedList(mutableListOf<String?>())
-            val nonZeroMode = AtomicInteger(0) // 0 -> 200 OK, 1 -> mismatched 206, 2 -> valid 206
-            val suffixStep = AtomicInteger(0)
+            val droppedOpen = AtomicBoolean(false)
+            val droppedBody = AtomicBoolean(false)
 
             LocalStreamServer(
                 limiter = limiter,
-                opener = { _, rangeHeader ->
+                opener = { url, rangeHeader ->
                     observedRanges += rangeHeader
+                    val requested = RangeHeaderValidator.parseRequestRange(rangeHeader)?.resolve(fullPayload.size.toLong())
                     when {
-                        rangeHeader == "bytes=65536-" -> when (nonZeroMode.get()) {
-                            0 -> OpenedUpstreamStream(
-                                statusCode = 200,
-                                headers = mapOf("content-length" to fullPayload.size.toString()),
-                                bodyStream = ByteArrayInputStream(fullPayload)
-                            )
-                            else -> OpenedUpstreamStream(
-                                statusCode = 206,
-                                headers = mapOf(
-                                    "content-length" to fullPayload.size.toString(),
-                                    "content-range" to "bytes 0-9999/48234496"
-                                ),
-                                bodyStream = ByteArrayInputStream(fullPayload)
-                            )
-                        }
-                        rangeHeader == "bytes=-512" -> {
-                            val step = suffixStep.getAndIncrement()
-                            if (step == 0) {
-                                // Fail before S is resolved -> proxy MUST retry bytes=-512 (never bytes=0-)!
-                                throw IOException("transient upstream open drop before S resolved")
-                            }
-                            val slice = fullPayload.copyOfRange(9488, 10_000)
+                        url.contains("ignores-range") -> OpenedUpstreamStream(
+                            statusCode = 200,
+                            headers = mapOf("content-length" to fullPayload.size.toString()),
+                            bodyStream = ByteArrayInputStream(fullPayload)
+                        )
+                        url.contains("misaligned") -> OpenedUpstreamStream(
+                            statusCode = 206,
+                            headers = mapOf("content-length" to "10000", "content-range" to "bytes 0-9999/10000"),
+                            bodyStream = ByteArrayInputStream(fullPayload)
+                        )
+                        droppedOpen.compareAndSet(false, true) -> throw IOException("transient upstream open drop")
+                        else -> {
+                            val (start, end) = requested!!
+                            val slice = fullPayload.copyOfRange(start.toInt(), end.toInt() + 1)
+                            val drops = start == 9488L && droppedBody.compareAndSet(false, true)
                             OpenedUpstreamStream(
                                 statusCode = 206,
                                 headers = mapOf(
                                     "content-length" to slice.size.toString(),
-                                    "content-range" to "bytes 9488-9999/10000"
+                                    "content-range" to "bytes $start-$end/10000"
                                 ),
                                 bodyStream = object : InputStream() {
                                     private var pos = 0
                                     override fun read(): Int {
-                                        if (pos >= 200) throw IOException("mid-suffix drop")
-                                        return slice[pos++].toInt() and 0xFF
+                                        if (drops && pos >= 200) throw IOException("mid-suffix drop")
+                                        return if (pos < slice.size) slice[pos++].toInt() and 0xFF else -1
                                     }
                                 }
                             )
                         }
-                        rangeHeader == "bytes=9688-9999" -> {
-                            val tail = fullPayload.copyOfRange(9688, 10_000)
-                            OpenedUpstreamStream(
-                                statusCode = 206,
-                                headers = mapOf(
-                                    "content-length" to tail.size.toString(),
-                                    "content-range" to "bytes 9688-9999/10000"
-                                ),
-                                bodyStream = ByteArrayInputStream(tail)
-                            )
-                        }
-                        else -> error("Unexpected upstream range call: $rangeHeader")
                     }
                 },
                 maxRegisteredSources = 4
             ).use { server ->
-                val remoteTrackUrl = server.registerSource(
-                    StreamSourceRegistration(
-                        accountHash = "acctS2",
-                        trackId = "track-remote",
-                        remoteUrl = "https://media.example.invalid/remote.flac",
-                        cacheDestination = cacheManager.cacheFile("track-remote", "remote.flac"),
-                        expectedSize = fullPayload.size.toLong(),
-                        fileName = "remote.flac",
-                        cacheLimitBytes = 64L * 1024L * 1024L
-                    ),
-                    cacheManager = cacheManager
-                )
+                fun remote(name: String): HttpURLConnection = URL(
+                    server.registerSource(
+                        StreamSourceRegistration(
+                            accountHash = "acctS2",
+                            trackId = name,
+                            remoteUrl = "https://media.example.invalid/$name.flac",
+                            cacheDestination = cacheManager.cacheFile(name, "$name.flac"),
+                            expectedSize = fullPayload.size.toLong(),
+                            fileName = "$name.flac",
+                            cacheLimitBytes = 64L * 1024L * 1024L
+                        ),
+                        cacheManager = cacheManager
+                    )
+                ).openConnection() as HttpURLConnection
 
-                // 1a) Initial non-zero Range returning 200 OK MUST be rejected with 502 Bad Gateway
-                nonZeroMode.set(0)
-                val seek200Conn = (URL(remoteTrackUrl).openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("Range", "bytes=65536-")
-                }
-                assertEquals(502, seek200Conn.responseCode)
+                // 1a) A source that ignores ranges still yields exactly the bytes asked for
+                val seek200Conn = remote("ignores-range").apply { setRequestProperty("Range", "bytes=6000-6999") }
+                assertEquals(206, seek200Conn.responseCode)
+                assertEquals("bytes 6000-6999/10000", seek200Conn.getHeaderField("Content-Range"))
+                assertArrayEquals(fullPayload.copyOfRange(6000, 7000), seek200Conn.inputStream.use { it.readBytes() })
 
-                // 1b) Initial non-zero Range returning mismatched Content-Range bytes 0-... MUST be rejected with 502
-                nonZeroMode.set(1)
-                val seekMismatchConn = (URL(remoteTrackUrl).openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("Range", "bytes=65536-")
-                }
-                assertEquals(502, seekMismatchConn.responseCode)
+                // 1b) A 206 that starts elsewhere MUST be rejected: the response ends without a single misplaced byte
+                val seekMismatchConn = remote("misaligned").apply { setRequestProperty("Range", "bytes=6000-6999") }
+                val misplaced = ByteArrayOutputStream()
+                runCatching { seekMismatchConn.inputStream.use { it.copyTo(misplaced) } }
+                assertEquals(0, misplaced.size())
 
-                // 1c) Invalid suffix bytes=-0 rejected with 416 without touching opener
-                val beforeInvalidCount = observedRanges.size
-                val invalidSuffixConn = (URL(remoteTrackUrl).openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("Range", "bytes=-0")
-                }
-                assertEquals(416, invalidSuffixConn.responseCode)
-                assertEquals(beforeInvalidCount, observedRanges.size)
-
-                // 2) Suffix bytes=-512 retries bytes=-512 on pre-S failure, resumes at 9488+200=9688, and never caches
+                // 1c) Invalid suffix bytes=-0 and a range past the end are rejected with 416, the former without touching opener
                 observedRanges.clear()
-                val suffixConn = (URL(remoteTrackUrl).openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("Range", "bytes=-512")
-                }
+                assertEquals(416, remote("remote").apply { setRequestProperty("Range", "bytes=-0") }.responseCode)
+                assertTrue(observedRanges.isEmpty())
+
+                // 2) Suffix bytes=-512 survives a failed open and a mid-body drop, resuming at 9488+200=9688
+                val suffixConn = remote("remote").apply { setRequestProperty("Range", "bytes=-512") }
                 assertEquals(206, suffixConn.responseCode)
                 assertEquals("bytes 9488-9999/10000", suffixConn.getHeaderField("Content-Range"))
-                val suffixReceived = suffixConn.inputStream.use { it.readBytes() }
-                assertArrayEquals(fullPayload.copyOfRange(9488, 10_000), suffixReceived)
-                assertEquals(listOf<String?>("bytes=-512", "bytes=-512", "bytes=9688-9999"), observedRanges.toList())
-                assertFalse(observedRanges.contains("bytes=0-"))
-                delay(40L)
-                assertNull(cacheManager.existingCachedFile("track-remote"))
+                assertArrayEquals(fullPayload.copyOfRange(9488, 10_000), suffixConn.inputStream.use { it.readBytes() })
+                assertTrue(droppedOpen.get() && droppedBody.get())
+                assertTrue(observedRanges.contains("bytes=9688-9999"))
+                assertEquals(416, remote("remote").apply { setRequestProperty("Range", "bytes=10000-") }.responseCode)
 
                 // 3) Direct local-cache serving (200, explicit 206, suffix 206, 416, HEAD) without opener or remote permit!
                 val cachedFile = cacheManager.cacheFile("track-cached", "cached.flac").apply {
@@ -1047,7 +986,7 @@ class Cloud189ProtocolAndProxyTest {
 
             val isolatedPool = okhttp3.ConnectionPool(4, 25L, java.util.concurrent.TimeUnit.SECONDS)
             val testMediaClient = CloudTuneHttp.mediaClient.newBuilder().connectionPool(isolatedPool).build()
-            val mediaOpener = OkHttpUpstreamStreamOpener(client = testMediaClient, evictPoolOnClose = true)
+            val mediaOpener = OkHttpUpstreamStreamOpener(client = testMediaClient)
             val kaUrl = "http://127.0.0.1:${kaSrv.localPort}/stale-ka-get"
             val r1 = mediaOpener.open(kaUrl, null)
             assertEquals("ok", r1.useWithCancelAbort { r1.bodyStream.readBytes().toString(Charsets.US_ASCII) })
@@ -1055,7 +994,7 @@ class Cloud189ProtocolAndProxyTest {
             val r2 = mediaOpener.open(kaUrl, null)
             assertEquals("ok", r2.useWithCancelAbort { r2.bodyStream.readBytes().toString(Charsets.US_ASCII) })
             assertEquals(2, getCount.get())
-            mediaOpener.close()
+            isolatedPool.evictAll()
 
             val transport = OkHttpCloudTransport()
             // POST failure after bytes transmitted MUST NOT retry / duplicate POST
@@ -1084,7 +1023,7 @@ class Cloud189ProtocolAndProxyTest {
             srvThread.interrupt()
         }
 
-        // 5) External HTTP proxy Path 3 / Path 4 / ranged HEAD parity tests (independent of in-process audio tests)
+        // 5) External HTTP proxy: ranged HEAD, 200-only and unknown-length sources (independent of in-process audio tests)
         val tempRoot = Files.createTempDirectory("cloudtune-ext-proxy-parity").toFile()
         try {
             val cm = CacheManager(File(tempRoot, "cache"))
@@ -1146,7 +1085,7 @@ class Cloud189ProtocolAndProxyTest {
                     }
                 }
             ).use { server ->
-                // 5a) Path 4 ranged HEAD returns 206 + Content-Range + slice Content-Length, and 416 on OOB HEAD
+                // 5a) Ranged HEAD returns 206 + Content-Range + slice Content-Length, and 416 on OOB HEAD
                 val headUrl = server.registerSource(
                     StreamSourceRegistration(
                         accountHash = "acctParity",
@@ -1173,7 +1112,7 @@ class Cloud189ProtocolAndProxyTest {
                 }
                 assertEquals(416, oobHeadConn.responseCode)
 
-                // 5b) Path 3 handles >= 4 MiB 200-only upstream with non-zero Range (skip-from-0 via MediaCacheSession, NOT 502!)
+                // 5b) A 200-only upstream with non-zero Range (skip-from-0 via MediaCacheSession, NOT 502!)
                 val large200Url = server.registerSource(
                     StreamSourceRegistration(
                         accountHash = "acctParity",
@@ -1194,7 +1133,7 @@ class Cloud189ProtocolAndProxyTest {
                 val sliceRead = seek200Conn.inputStream.use { it.readBytes() }
                 assertArrayEquals(large200Payload.copyOfRange(4096, 8192), sliceRead)
 
-                // 5c) Path 3 handles unknown-length 200-only asset sequentially without falling back to 502
+                // 5c) An unknown-length 200-only asset streams sequentially without falling back to 502
                 val unk200Url = server.registerSource(
                     StreamSourceRegistration(
                         accountHash = "acctParity",
@@ -1212,7 +1151,7 @@ class Cloud189ProtocolAndProxyTest {
                 val unkBytes = unkConn.inputStream.use { it.readBytes() }
                 assertArrayEquals(large200Payload.copyOf(65_536), unkBytes)
 
-                // 5d) Path 3 unknown-length 200 OK with a client Range header MUST still transmit from offset 0 (RFC 9110)
+                // 5d) An unknown-length 200 OK with a client Range header MUST still transmit from offset 0 (RFC 9110)
                 // Use a fresh trackId so 5c's completed EOF cache/length discovery cannot convert this request into a cached 206.
                 val unkRanged200Url = server.registerSource(
                     StreamSourceRegistration(

@@ -628,45 +628,6 @@ object RangeHeaderValidator {
             throw CloudTuneException("上游 Content-Range 起点与续传偏移 $expectedStartOffset 不匹配", reasonCode = "BAD_CONTENT_RANGE")
         }
     }
-
-    fun validateSuffixResponse(
-        suffixLength: Long,
-        statusCode: Int,
-        contentRangeHeader: String?
-    ): ParsedContentRange {
-        if (suffixLength <= 0L) {
-            throw CloudTuneException("无效的后缀 Range 长度: $suffixLength", reasonCode = "BAD_CONTENT_RANGE")
-        }
-        if (statusCode != 206) {
-            throw CloudTuneException("后缀 Range 请求要求 HTTP 206，但上游返回 $statusCode", httpStatusCode = statusCode)
-        }
-        val cr = parseContentRange(contentRangeHeader)
-            ?: throw CloudTuneException("上游缺少有效的 Content-Range 响应头", reasonCode = "BAD_CONTENT_RANGE")
-        val total = cr.totalLength
-            ?: throw CloudTuneException("上游后缀 Range 响应缺少总字节长度", reasonCode = "BAD_CONTENT_RANGE")
-        if (total <= 0L || cr.end != total - 1L) {
-            throw CloudTuneException("上游后缀 Content-Range 终点不匹配: $contentRangeHeader", reasonCode = "BAD_CONTENT_RANGE")
-        }
-        val expectedStart = if (total > suffixLength) total - suffixLength else 0L
-        if (cr.start != expectedStart) {
-            throw CloudTuneException("上游后缀 Content-Range 起点与期望偏移 $expectedStart 不匹配", reasonCode = "BAD_CONTENT_RANGE")
-        }
-        return cr
-    }
-
-    fun splitByteRanges(totalSize: Long, partCount: Int): List<Pair<Long, Long>> {
-        if (totalSize <= 0L) return emptyList()
-        val parts = partCount.coerceAtLeast(1)
-        val partSize = (totalSize + parts - 1L) / parts
-        val out = mutableListOf<Pair<Long, Long>>()
-        var start = 0L
-        while (start < totalSize) {
-            val end = minOf(start + partSize - 1L, totalSize - 1L)
-            out += start to end
-            start = end + 1L
-        }
-        return out
-    }
 }
 
 enum class PlaybackRecoveryState {

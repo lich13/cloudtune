@@ -367,7 +367,7 @@ class TransferAndRuntimeLifecycleTest {
                 limiter = limiter,
                 opener = { _, _ ->
                     if (failNextOpen.compareAndSet(true, false)) {
-                        throw IOException("upstream connect failure")
+                        throw CloudTuneException("upstream file is gone", httpStatusCode = 404)
                     }
                     OpenedUpstreamStream(
                         statusCode = 200,
@@ -400,7 +400,7 @@ class TransferAndRuntimeLifecycleTest {
                     ),
                     cacheManager = cm
                 )
-                // First request hits IOException -> 502 without killing accept loop
+                // First request fails for good -> 502 without killing accept loop
                 val errConn = URL(liveUrl).openConnection() as HttpURLConnection
                 assertEquals(502, errConn.responseCode)
 
@@ -1005,11 +1005,16 @@ class TransferAndRuntimeLifecycleTest {
 
             val strayPart = File(rebuildDir, "orphan.flac.part").apply { writeBytes(byteArrayOf(1, 2, 3)) }
             val strayTmp = File(rebuildDir, ".index.json.stale.tmp").apply { writeText("stale") }
+            val externalVideoDir = File(rebuildDir, CacheManager.EXTERNAL_VIDEO_DIR_NAME).apply { mkdirs() }
+            val abandonedVideo = File(externalVideoDir, "old.mkv").apply { writeBytes(bytesA); setLastModified(1_700_000_000_000L) }
+            val playingVideo = File(externalVideoDir, "playing.mkv").apply { writeBytes(bytesB) }
             cmSeed.indexFile.writeText("{corrupt-json-payload", Charsets.UTF_8)
 
             val cmRebuilt = CacheManager(rebuildDir, clockMs = { fakeClock.get() })
             assertFalse(strayPart.exists())
             assertFalse(strayTmp.exists())
+            awaitUntil { !abandonedVideo.exists() }
+            assertTrue("A video this process handed out may still be playing", playingVideo.isFile)
             assertEquals((bytesA.size + bytesB.size).toLong(), cmRebuilt.usageBytes())
             val repairedJson = JSONObject(cmRebuilt.indexFile.readText(Charsets.UTF_8))
             assertEquals(2, repairedJson.length())
@@ -1017,7 +1022,6 @@ class TransferAndRuntimeLifecycleTest {
             assertArrayEquals(bytesB, cmRebuilt.existingCachedFile("31384910")!!.readBytes())
 
             // Throttled flush check: < 16 hits within < 5_000ms does NOT rewrite index.json; >= 5_000ms flushes
-            cmRebuilt.flushIndexIfDirty()
             val baselineIndexText = cmRebuilt.indexFile.readText(Charsets.UTF_8)
             fakeClock.addAndGet(200L)
             repeat(5) {
@@ -1027,6 +1031,10 @@ class TransferAndRuntimeLifecycleTest {
             fakeClock.addAndGet(CacheManager.DIRTY_FLUSH_INTERVAL_MS + 10L)
             assertNotNull(cmRebuilt.existingCachedFile("31384910"))
             val flushedJson = JSONObject(cmRebuilt.indexFile.readText(Charsets.UTF_8))
+            fileB.appendBytes(byteArrayOf(1))
+            assertNull("A read-only lookup must not hand out a file whose length no longer matches the index", cmRebuilt.peekCachedFile("31384910"))
+            fileB.writeBytes(bytesB)
+            assertEquals(fileB, cmRebuilt.peekCachedFile("31384910"))
             assertEquals(fakeClock.get(), flushedJson.getJSONObject("31384910").getLong("lastAccessedMs"))
 
             // 3) Resilient per-item AccountStore.loadLibrary decoding + .migrated-v2 marker

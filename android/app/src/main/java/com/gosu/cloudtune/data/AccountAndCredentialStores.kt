@@ -378,7 +378,8 @@ class AccountStore(val rootDir: File) {
                 out.add(decoded)
             }
         }
-        return out
+        // Libraries saved before ids were deduplicated would crash the list, which uses the id as its item key.
+        return out.distinctBy { it.id }
     }
 
     fun saveLibrary(accountId: String, tracks: List<TrackSummary>) {

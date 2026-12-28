@@ -435,6 +435,8 @@ class AuthAndRecoveryTest {
             store.saveLibrary("alice@example.invalid", merged)
             val loaded = store.loadLibrary("alice@example.invalid")
             assertEquals(merged, loaded)
+            store.saveLibrary("alice@example.invalid", merged + merged[0].copy(folderPath = "Duplicate"))
+            assertEquals("Duplicate ids already on disk keep only the first entry", merged, store.loadLibrary("alice@example.invalid"))
         } finally {
             tempRoot.deleteRecursively()
         }

@@ -70,7 +70,7 @@ class MainActivity : ComponentActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         val rt = runtimeRef ?: return
-        if (rt.activeVideoUrl != null && rt.isVideoPlaying) {
+        if (rt.activeVideoUrl != null && rt.isVideoActive) {
             enterVideoPipMode()
         }
     }

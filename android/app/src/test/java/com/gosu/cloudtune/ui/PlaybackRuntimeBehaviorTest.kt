@@ -1,7 +1,10 @@
 package com.gosu.cloudtune.ui
 
+import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
+import androidx.core.content.FileProvider
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -18,8 +21,11 @@ import com.gosu.cloudtune.core.PlaybackMode
 import com.gosu.cloudtune.core.PlaybackRecoveryState
 import com.gosu.cloudtune.core.ScriptedHttpTransport
 import com.gosu.cloudtune.core.TrackSummary
+import com.gosu.cloudtune.core.advancePlayer
 import com.gosu.cloudtune.core.awaitUntil
 import com.gosu.cloudtune.data.AccountStore
+import com.gosu.cloudtune.media.ExtractedAudioMetadata
+import com.gosu.cloudtune.media.PlaybackService
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -34,13 +40,18 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -51,6 +62,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /** Runtime behaviour against a scripted player that reports events the way MediaController does. */
@@ -180,6 +192,7 @@ class PlaybackRuntimeBehaviorTest {
     }
 
     private lateinit var root: File
+    private lateinit var client: Cloud189Client
     private lateinit var exo: ExoPlayer
     private lateinit var controller: ScriptedController
     private lateinit var rt: CloudTuneAppRuntime
@@ -217,31 +230,48 @@ class PlaybackRuntimeBehaviorTest {
                 else -> CloudHttpResponse(200, emptyMap(), "{}".toByteArray())
             }
         }
-        val client = Cloud189Client(transport)
+        client = Cloud189Client(transport)
         client.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=beh")
-        rt = CloudTuneAppRuntime(
-            appContext = null,
-            cloudClient = client,
-            accountStore = AccountStore(root),
-            credentialStore = null,
-            enableLiveLoops = true,
-            dispatcher = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined
-        )
-        rt.networkMonitor.simulateNetworkTransitionForTest(online = true, transportKey = "wifi", networkHandle = 1L)
-        rt.retryBaseDelayMs = 20L
-        rt.shuffle = false
-        rt.activateAccount("beh@example.invalid", "Behaviour")
+        rt = newRuntime(appContext = null)
         exo = ExoPlayer.Builder(RuntimeEnvironment.getApplication()).build()
         controller = ScriptedController(exo)
         rt.attachAudioPlayer(controller)
     }
 
-    @After
-    fun tearDown() {
+    private suspend fun newRuntime(appContext: Context?, dispatcher: CoroutineDispatcher = Dispatchers.Unconfined) = CloudTuneAppRuntime(
+        appContext = appContext,
+        cloudClient = client,
+        accountStore = AccountStore(root),
+        credentialStore = null,
+        enableLiveLoops = true,
+        dispatcher = dispatcher,
+        ioDispatcher = Dispatchers.Unconfined
+    ).apply {
+        networkMonitor.simulateNetworkTransitionForTest(online = true, transportKey = "wifi", networkHandle = 1L)
+        retryBaseDelayMs = 20L
+        shuffle = false
+        activateAccount("beh@example.invalid", "Behaviour")
+    }
+
+    /** Starts over as the app does: with an Android context, and with no controller until a test attaches it. */
+    private suspend fun restartWithAndroidContext(dispatcher: CoroutineDispatcher = Dispatchers.Unconfined) {
+        closeRuntime()
+        val app = RuntimeEnvironment.getApplication()
+        shadowOf(app).declareComponentUnbindable(ComponentName(app, PlaybackService::class.java))
+        rt = newRuntime(app, dispatcher)
+    }
+
+    private fun closeRuntime() {
         rt.streamServer?.close()
         rt.networkMonitor.stop()
         rt.scope.cancel()
+        // FileProvider remembers the cache folder statically, but every test gets a new one.
+        FileProvider::class.java.getDeclaredField("sCache").apply { isAccessible = true }.let { (it.get(null) as MutableMap<*, *>).clear() }
+    }
+
+    @After
+    fun tearDown() {
+        closeRuntime()
         upstream?.close()
         exo.release()
         root.deleteRecursively()
@@ -307,11 +337,78 @@ class PlaybackRuntimeBehaviorTest {
         assertTrue(rt.isPlaying)
     }
 
-    private val coverJpeg by lazy {
-        ByteArrayOutputStream().also {
-            Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.JPEG, 80, it)
-        }.toByteArray()
+    @Test
+    fun pauseWhileLoadingHoldsUntilTheControllerConnects() = runBlocking {
+        restartWithAndroidContext()
+        val held = trackB.copy(id = "trk-held")
+        rt.playTrack(held, modeOverride = PlaybackMode.STREAM_CACHE)
+        rt.togglePlayback()
+        holdUrl.complete(Unit)
+        assertNull(rt.loadingTrackId)
+        assertFalse(rt.isPlaying)
+
+        rt.attachAudioPlayer(controller)
+        assertEquals(0, controller.playCalls)
+        assertNull(controller.item)
     }
+
+    @Test
+    fun playPressedBeforeTheControllerConnectsStartsOnceItDoes() = runBlocking {
+        restartWithAndroidContext()
+        val held = trackB.copy(id = "trk-held")
+        rt.playTrack(held, modeOverride = PlaybackMode.STREAM_CACHE)
+        rt.togglePlayback()
+        rt.togglePlayback()
+        holdUrl.complete(Unit)
+        rt.lastPlaybackJob?.join()
+
+        rt.attachAudioPlayer(controller)
+        assertEquals(held.id, controller.item?.mediaId)
+        assertTrue(controller.wantsPlay)
+    }
+
+    @Test
+    fun lastTapBeforeTheControllerConnectsDecidesWhetherAPreparedTrackPlays() = runBlocking {
+        for (taps in 0..3) {
+            restartWithAndroidContext()
+            controller = ScriptedController(exo)
+            rt.playTrack(trackA, modeOverride = PlaybackMode.STREAM_CACHE)
+            rt.lastPlaybackJob?.join()
+            repeat(taps) { rt.togglePlayback() }
+
+            rt.attachAudioPlayer(controller)
+            controller.moveTo(Player.STATE_READY)
+            assertEquals(trackA.id, controller.item?.mediaId)
+            assertEquals("after $taps taps", taps % 2 == 0, controller.wantsPlay)
+            assertEquals("after $taps taps", taps % 2 == 0, rt.isPlaying)
+        }
+    }
+
+    @Test
+    fun videoPausedBeforeItsFirstFrameIsNotShownAsPlaying() = runBlocking {
+        // The player insists on the main thread.
+        restartWithAndroidContext(Dispatchers.Main.immediate)
+        upstream = HeldUpstream(ByteArray(2_000_000))
+        rt.openVideoInApp(TrackSummary("vid", "Clip.mp4", "Videos", 2_000_000L))
+        withTimeout(10_000L) {
+            while (rt.videoPlayer == null) {
+                advancePlayer()
+                yield()
+            }
+        }
+        assertTrue(rt.isVideoActive)
+        assertFalse(rt.isVideoPlaying)
+
+        rt.toggleVideoPlayback()
+        assertFalse(rt.isVideoActive)
+        rt.closeVideoPlayer()
+    }
+
+    private val coverJpeg by lazy { jpeg(32) }
+
+    private fun jpeg(size: Int): ByteArray = ByteArrayOutputStream().also {
+        Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.JPEG, 80, it)
+    }.toByteArray()
 
     /** Puts [entries] (cache id to file body) on disk and reloads the account so the runtime sees them. */
     private suspend fun seedCache(vararg entries: Pair<String, ByteArray>): CacheManager {
@@ -351,17 +448,74 @@ class PlaybackRuntimeBehaviorTest {
     }
 
     @Test
-    fun resumptionServesTheSavedAccountOnly() = runBlocking {
-        val track = TrackSummary("trk-saved", "Saved.mp3", "Music", 1_024L)
-        seedCache(track.id to ByteArray(1_024) { 1 })
+    fun coverReadyBeforeTheTrackStartsReachesTheNotification() = runBlocking {
+        restartWithAndroidContext()
+        rt.attachAudioPlayer(controller)
+        seedCache("cov-folder" to coverJpeg)
+        startPlaying(trackA.copy(coverFileId = "folder"))
+        assertNotNull(controller.item?.mediaMetadata?.artworkUri)
+
+        // A retry builds a new item, but the cover is not loaded again.
+        controller.fail(networkDrop())
+        awaitUntil { controller.startedTitles.size == 2 }
+        assertNotNull(controller.item?.mediaMetadata?.artworkUri)
+    }
+
+    @Test
+    fun embeddedCoverReplacesTheSidecarCoverInTheNotification() = runBlocking {
+        restartWithAndroidContext()
+        rt.attachAudioPlayer(controller)
+        upstream = HeldUpstream(coverJpeg).apply { release.countDown() }
+        rt.playTrack(trackA.copy(coverFileId = "trk-held-cover"), modeOverride = PlaybackMode.STREAM_CACHE)
+        rt.lastPlaybackJob?.join()
+        fun shownCover() = controller.item?.mediaMetadata?.artworkUri
+        fun bytesOf(uri: Uri) = RuntimeEnvironment.getApplication().contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+        holdUrl.complete(Unit)
+        awaitUntil { shownCover() != null }
+        val sidecar = shownCover()!!
+        assertArrayEquals(coverJpeg, bytesOf(sidecar))
+
+        val embedded = jpeg(48)
+        rt.handleEarlyMetadata(
+            accountHash,
+            trackA.id,
+            rt.currentPlaybackGenerationForTest,
+            ExtractedAudioMetadata("Alpha", artist = null, album = "CloudTune", artworkBytes = embedded)
+        )
+        assertNotEquals("The media session caches the bitmap by Uri", sidecar, shownCover())
+        assertArrayEquals(embedded, bytesOf(shownCover()!!))
+    }
+
+    private fun saveResumptionPoint(track: TrackSummary) {
         val prefs = RuntimeEnvironment.getApplication().getSharedPreferences("behavior-resume", Context.MODE_PRIVATE)
-        fun save() = prefs.edit()
-            .putString(CloudTuneAppRuntime.KEY_RESUME_ACCOUNT_HASH, Cloud189Protocol.accountBucketHash("beh@example.invalid"))
+        prefs.edit()
+            .putString(CloudTuneAppRuntime.KEY_RESUME_ACCOUNT_HASH, accountHash)
             .putString(CloudTuneAppRuntime.KEY_RESUME_TRACK_ID, track.id)
             .putLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, 12_000L)
             .commit()
-        save()
         rt.uiPrefs = prefs
+    }
+
+    @Test
+    fun signingInAgainLoadsTheLibraryScannedSinceAResumption() = runBlocking {
+        val track = TrackSummary("trk-saved", "Saved.mp3", "Music", 1_024L)
+        seedCache(track.id to ByteArray(1_024) { 1 })
+        saveResumptionPoint(track)
+        rt.preparePlaybackResumption(isForPlayback = false).get(5, TimeUnit.SECONDS)
+
+        rt.committedSettings = rt.committedSettings.copy(musicFolder = FolderSelection("dir-small", "Small"))
+        rt.scanMusicLibrary()
+        awaitUntil { rt.statusMessage == "已载入 1 首音乐" }
+        rt.logout()
+        rt.activateAccount("beh@example.invalid", "Behaviour")
+        assertEquals(listOf("in-dir-small"), rt.tracks.map { it.id })
+    }
+
+    @Test
+    fun resumptionServesTheSavedAccountOnly() = runBlocking {
+        val track = TrackSummary("trk-saved", "Saved.mp3", "Music", 1_024L)
+        seedCache(track.id to ByteArray(1_024) { 1 })
+        saveResumptionPoint(track)
 
         val resumed = rt.preparePlaybackResumption(isForPlayback = true).get(5, TimeUnit.SECONDS)
         assertEquals(track.id, resumed.mediaItems.single().mediaId)
@@ -369,7 +523,7 @@ class PlaybackRuntimeBehaviorTest {
         assertEquals(track.id, rt.currentTrackId)
 
         rt.activateAccount("other@example.invalid", "Other")
-        save()
+        saveResumptionPoint(track)
         assertThrows(ExecutionException::class.java) {
             rt.preparePlaybackResumption(isForPlayback = true).get(5, TimeUnit.SECONDS)
         }

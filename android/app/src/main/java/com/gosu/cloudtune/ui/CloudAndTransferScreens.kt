@@ -514,8 +514,6 @@ internal fun InAppVideoOverlay(
     var isTouchingControls by remember { mutableStateOf(false) }
     var videoPositionSec by remember { mutableDoubleStateOf(0.0) }
     var videoDurationSec by remember { mutableDoubleStateOf(0.0) }
-    // While buffering the player is not "playing" yet, but the button must already offer pause.
-    val isPlaybackActive = runtime.isVideoPlaying || (runtime.videoPlayWhenReady && runtime.isVideoBuffering)
     val surfaceBinding = remember {
         object {
             var attachedPlayer: androidx.media3.exoplayer.ExoPlayer? = null
@@ -610,7 +608,7 @@ internal fun InAppVideoOverlay(
                             }
                         },
                         update = { surfaceView ->
-                            surfaceView.keepScreenOn = isPlaybackActive
+                            surfaceView.keepScreenOn = runtime.isVideoActive
                             val nextPlayer = runtime.videoPlayer
                             if (surfaceBinding.attachedPlayer !== nextPlayer) {
                                 surfaceBinding.attachedPlayer?.clearVideoSurfaceView(surfaceView)
@@ -682,7 +680,7 @@ internal fun InAppVideoOverlay(
                                     ) {
                                         VideoSkipButton("-10s", "后退 10 秒") { seekBy(-10_000L) }
                                         PlayPauseButton(
-                                            isPlaying = isPlaybackActive,
+                                            isPlaying = runtime.isVideoActive,
                                             size = 52.dp,
                                             onClick = { runtime.toggleVideoPlayback() }
                                         )

@@ -1243,6 +1243,28 @@ class AlacDecoderAndExoPlaybackTest {
                 }
             }
 
+            // Optional read-only full-song bit-exact verification when CLOUDTUNE_ALAC_VERIFY_SAMPLE is provided
+            val externalSamplePath = System.getenv("CLOUDTUNE_ALAC_VERIFY_SAMPLE")?.trim()?.takeIf { it.isNotEmpty() }
+            if (externalSamplePath != null) {
+                val sampleFile = File(externalSamplePath)
+                assertTrue("CLOUDTUNE_ALAC_VERIFY_SAMPLE does not exist", sampleFile.isFile)
+                val ffmpegCandidates = listOf("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg")
+                val ffmpegBin = ffmpegCandidates.map(::File).firstOrNull { it.canExecute() }
+                assertNotNull("ffmpeg required when CLOUDTUNE_ALAC_VERIFY_SAMPLE is set", ffmpegBin)
+                val refPcmFile = File(tempDir, "ref-sample.s24le")
+                val ffProc = ProcessBuilder(
+                    ffmpegBin!!.absolutePath, "-v", "error", "-y",
+                    "-i", sampleFile.absolutePath,
+                    "-f", "s24le", "-acodec", "pcm_s24le",
+                    refPcmFile.absolutePath
+                ).redirectErrorStream(true).start()
+                assertEquals("ffmpeg decode failed", 0, ffProc.waitFor())
+                val refBytes = refPcmFile.readBytes()
+                val actualSamplePcm = extractAndDecodeAlacM4aBytes(sampleFile)
+                assertEquals("Decoded PCM byte count mismatch", refBytes.size, actualSamplePcm.size)
+                org.junit.Assert.assertArrayEquals("Full-song ALAC PCM must match reference bit-for-bit", refBytes, actualSamplePcm)
+            }
+
             // 2) Robolectric ExoPlayer end-to-end ALAC .m4a playback + 24-bit WAV non-regression
             var playerErr: androidx.media3.common.PlaybackException? = null
             player.addListener(object : androidx.media3.common.Player.Listener {

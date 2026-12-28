@@ -1845,7 +1845,8 @@ struct MediaCacheSessionConcurrencyTests {
 
         let store = try CacheStore(cacheDirectory: tempRoot.appendingPathComponent("cache", isDirectory: true))
         let payload = makePeriodicData(count: 2 * 1024 * 1024, mul: 13)
-        let largeTotal: UInt64 = 32 * 1024 * 1024
+        // Beyond the window around 20 MiB, so the track cannot complete and turn into a cache entry while its sidecar is inspected.
+        let largeTotal: UInt64 = 64 * 1024 * 1024
         let rangeFetcher = MockUpstreamFetcher { _, rangeHdr in
             let parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
             let resolved = parsed?.resolve(totalLength: largeTotal) ?? (0, largeTotal - 1)

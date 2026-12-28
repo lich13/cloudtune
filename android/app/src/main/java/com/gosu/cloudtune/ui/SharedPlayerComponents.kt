@@ -21,14 +21,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.FlowRowScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -36,9 +39,13 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,11 +53,11 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.FloatState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -73,6 +80,10 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -155,6 +166,46 @@ internal fun Modifier.predictiveBackPreview(progress: FloatState): Modifier = gr
     alpha = 1f - progress.floatValue * 0.08f
 }
 
+/** Runs an export, asking for the destination first when no export folder has been authorized yet. */
+@Composable
+internal fun rememberExportRunner(runtime: CloudTuneAppRuntime): (export: (treeUri: String?) -> Unit) -> Unit {
+    var pendingExport by remember { mutableStateOf<((String?) -> Unit)?>(null) }
+    val pickDirectory = rememberSafDirectoryLauncher(runtime, LocalContext.current) { treeUri ->
+        pendingExport?.invoke(treeUri)
+        pendingExport = null
+    }
+    return { export ->
+        if (runtime.committedSettings.exportTreeUri.isNullOrBlank()) {
+            pendingExport = export
+            pickDirectory()
+        } else {
+            export(null)
+        }
+    }
+}
+
+/** The outlined card every page is built from. */
+@Composable
+internal fun CardSurface(
+    padding: Dp = 14.dp,
+    spacing: Dp = 10.dp,
+    borderColor: Color = LocalCloudTuneColors.current.separator,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = ShapeRounded14,
+        color = LocalCloudTuneColors.current.surface,
+        border = BorderStroke(0.5.dp, borderColor)
+    ) {
+        Column(
+            modifier = Modifier.padding(padding),
+            verticalArrangement = Arrangement.spacedBy(spacing),
+            content = content
+        )
+    }
+}
+
 @Composable
 internal fun PineActionButton(
     text: String,
@@ -168,7 +219,7 @@ internal fun PineActionButton(
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .clip(ShapeRounded12)
             .background(if (enabled) colors.accent else colors.accent.copy(alpha = 0.45f))
-            .clickable(enabled = enabled, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -184,20 +235,21 @@ internal fun PineActionButton(
     }
 }
 
+/** [isActive] is null for a plain button; otherwise the button is one state of a toggle or choice. */
 @Composable
 internal fun NeutralOutlineButton(
     text: String,
     modifier: Modifier = Modifier,
-    isActive: Boolean = false,
+    isActive: Boolean? = null,
     enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     val colors = LocalCloudTuneColors.current
-    val bg = if (isActive) colors.rowActiveSurface else colors.surfaceSecondary
-    val border = if (isActive) colors.rowActiveBorder else colors.separator
+    val bg = if (isActive == true) colors.rowActiveSurface else colors.surfaceSecondary
+    val border = if (isActive == true) colors.rowActiveBorder else colors.separator
     val fg = when {
         !enabled -> colors.inkTertiary.copy(alpha = 0.5f)
-        isActive -> colors.accent
+        isActive == true -> colors.accent
         else -> colors.inkPrimary
     }
     Box(
@@ -206,7 +258,8 @@ internal fun NeutralOutlineButton(
             .clip(ShapeRounded12)
             .background(bg)
             .border(1.dp, border, ShapeRounded12)
-            .clickable(enabled = enabled, onClick = onClick)
+            .semantics { if (isActive != null) selected = isActive }
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -390,10 +443,10 @@ internal fun MineralArtworkCover(
     ) {
         if (animateTransition) {
             Crossfade(
-                targetState = resolvedImageBitmap to seedText,
+                targetState = resolvedImageBitmap,
                 animationSpec = tween(durationMillis = 280),
                 label = "artworkCoverCrossfade"
-            ) { (img, _) ->
+            ) { img ->
                 MineralArtworkSurface(
                     imageBitmap = img,
                     toneBrush = toneBrush,
@@ -504,97 +557,85 @@ internal fun CachedTrackArtworkCover(
     )
 }
 
-@Composable
-internal fun PlaybackTransportControlsBar(
-    runtime: CloudTuneAppRuntime,
-    primaryButtonSize: Dp,
-    primaryIconSize: Dp,
-    skipIconSize: Dp,
-    touchMinSize: Dp = 48.dp,
-    horizontalArrangement: Arrangement.Horizontal = Arrangement.SpaceEvenly
-) {
-    val colors = LocalCloudTuneColors.current
-    val canPlayPause = runtime.canTogglePlayback
-    val showBuffering = runtime.isBuffering ||
-        runtime.loadingTrackId != null ||
-        runtime.recoveryState == PlaybackRecoveryState.BUFFERING_RETRY ||
-        runtime.recoveryState == PlaybackRecoveryState.RECOVERING_POSITION
-    val loopContentDesc = when (runtime.loopMode) {
+internal val LoopMode.label: String
+    get() = when (this) {
         LoopMode.OFF -> "不循环"
         LoopMode.ALL -> "列表循环"
         LoopMode.ONE -> "单曲循环"
     }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = horizontalArrangement,
-        verticalAlignment = Alignment.CenterVertically
+
+/** Round accent play/pause button; the touch target never drops below 48dp however small [size] is. */
+@Composable
+internal fun PlayPauseButton(
+    isPlaying: Boolean,
+    size: Dp,
+    enabled: Boolean = true,
+    isPending: Boolean = false,
+    onClick: () -> Unit
+) {
+    val colors = LocalCloudTuneColors.current
+    Box(
+        modifier = Modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center
     ) {
-        IconButton(
-            onClick = { runtime.toggleShuffle() },
-            modifier = Modifier.sizeIn(minWidth = touchMinSize, minHeight = touchMinSize)
-        ) {
-            Icon(
-                AppIcons.Shuffle,
-                contentDescription = "随机播放",
-                tint = if (runtime.shuffle) colors.accent else colors.inkTertiary
-            )
-        }
-        IconButton(
-            onClick = { runtime.playAdjacent(-1) },
-            enabled = runtime.canSkipPrevious,
-            modifier = Modifier.sizeIn(minWidth = touchMinSize, minHeight = touchMinSize)
-        ) {
-            Icon(
-                AppIcons.SkipPrevious,
-                contentDescription = "上一首",
-                tint = if (runtime.canSkipPrevious) colors.inkPrimary else colors.inkTertiary.copy(alpha = 0.4f),
-                modifier = Modifier.size(skipIconSize)
-            )
-        }
         Box(
             modifier = Modifier
-                .size(primaryButtonSize)
+                .size(size)
                 .clip(CircleShape)
-                .background(if (canPlayPause) colors.accent else colors.accent.copy(alpha = 0.4f))
-                .clickable(enabled = canPlayPause) { runtime.togglePlayback() },
+                .background(if (enabled) colors.accent else colors.accent.copy(alpha = 0.4f)),
             contentAlignment = Alignment.Center
         ) {
-            if (showBuffering) {
+            if (isPending) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(primaryButtonSize - 8.dp),
+                    modifier = Modifier.size(size - 6.dp),
                     color = colors.accentForeground.copy(alpha = 0.72f),
                     strokeWidth = 2.dp
                 )
             }
             Icon(
-                if (runtime.isPlaying) AppIcons.Pause else AppIcons.Play,
-                contentDescription = if (runtime.isPlaying) "暂停" else "播放",
+                if (isPlaying) AppIcons.Pause else AppIcons.Play,
+                contentDescription = if (isPlaying) "暂停" else "播放",
                 tint = colors.accentForeground,
-                modifier = Modifier.size(primaryIconSize)
+                modifier = Modifier.size(size * 0.46f)
             )
         }
-        IconButton(
-            onClick = { runtime.playAdjacent(1) },
-            enabled = runtime.canSkipNext,
-            modifier = Modifier.sizeIn(minWidth = touchMinSize, minHeight = touchMinSize)
-        ) {
-            Icon(
-                AppIcons.SkipNext,
-                contentDescription = "下一首",
-                tint = if (runtime.canSkipNext) colors.inkPrimary else colors.inkTertiary.copy(alpha = 0.4f),
-                modifier = Modifier.size(skipIconSize)
-            )
-        }
-        IconButton(
-            onClick = { runtime.cycleLoopMode() },
-            modifier = Modifier.sizeIn(minWidth = touchMinSize, minHeight = touchMinSize)
-        ) {
-            Icon(
-                imageVector = if (runtime.loopMode == LoopMode.ONE) AppIcons.RepeatOne else AppIcons.Repeat,
-                contentDescription = loopContentDesc,
-                tint = if (runtime.loopMode != LoopMode.OFF) colors.accent else colors.inkTertiary
-            )
-        }
+    }
+}
+
+/** One option of a segmented switch; the parent row supplies `selectableGroup()`. */
+@Composable
+internal fun SegmentTab(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val colors = LocalCloudTuneColors.current
+    val tint = if (selected) colors.accent else colors.inkSecondary
+    Row(
+        modifier = modifier
+            .heightIn(min = 42.dp)
+            .clip(ShapeRounded9)
+            .background(if (selected) colors.surfaceElevated else Color.Transparent)
+            .border(0.5.dp, if (selected) colors.rowActiveBorder else Color.Transparent, ShapeRounded9)
+            .selectable(selected = selected, role = Role.Tab, onClick = onClick)
+            .padding(horizontal = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(imageVector = icon, contentDescription = null, tint = tint, modifier = Modifier.size(16.dp))
+        Text(
+            text = label,
+            color = tint,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false
+        )
     }
 }
 
@@ -606,47 +647,23 @@ internal fun InteractivePlayerSlider(
     onSeekCommitted: (Double) -> Unit
 ) {
     val colors = LocalCloudTuneColors.current
-    val currentTime = currentTimeProvider()
-    val duration = durationProvider()
-    val safeDuration = duration.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+    val duration = durationProvider().takeIf { it.isFinite() && it > 0.0 } ?: 0.0
     var scrubbingValue by remember(itemKey) { mutableStateOf<Float?>(null) }
     var showRemainingTime by remember { mutableStateOf(true) }
-    val shownSeconds = scrubbingValue?.toDouble() ?: currentTime.coerceIn(0.0, maxOf(0.0, safeDuration))
-    val rightClockText = if (showRemainingTime && safeDuration > 0.0) {
-        val remaining = (safeDuration - shownSeconds).coerceAtLeast(0.0)
-        "-${CloudTuneFormatters.formatClock(remaining)}"
-    } else {
-        CloudTuneFormatters.formatClock(safeDuration)
-    }
-    val clockStyle = MaterialTheme.typography.labelSmall.tabularNums()
+    val shownSeconds = { scrubbingValue?.toDouble() ?: currentTimeProvider().coerceIn(0.0, duration) }
 
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Column {
         // Keyed: when the item changes mid-drag the gesture is dropped instead of seeking the next item.
         key(itemKey) {
-            Slider(
-                value = if (safeDuration > 0.0) shownSeconds.toFloat().coerceIn(0f, safeDuration.toFloat()) else 0f,
-                onValueChange = { next ->
-                    if (safeDuration > 0.0) {
-                        scrubbingValue = next
-                    }
-                },
-                onValueChangeFinished = {
-                    val target = scrubbingValue?.toDouble()
+            SeekBar(
+                shownSeconds = shownSeconds,
+                duration = duration,
+                onScrub = { scrubbingValue = it },
+                onScrubFinished = {
+                    val target = scrubbingValue
                     scrubbingValue = null
-                    if (target != null && safeDuration > 0.0) {
-                        onSeekCommitted(target)
-                    }
-                },
-                valueRange = 0f..(if (safeDuration > 0.0) safeDuration.toFloat() else 1f),
-                enabled = safeDuration > 0.0,
-                colors = SliderDefaults.colors(
-                    thumbColor = colors.accent,
-                    activeTrackColor = colors.accent,
-                    inactiveTrackColor = colors.inkPrimary.copy(alpha = 0.16f),
-                    disabledThumbColor = colors.inkTertiary.copy(alpha = 0.72f),
-                    disabledActiveTrackColor = colors.accent.copy(alpha = 0.45f),
-                    disabledInactiveTrackColor = colors.inkPrimary.copy(alpha = 0.16f)
-                )
+                    if (target != null) onSeekCommitted(target.toDouble())
+                }
             )
         }
         Row(
@@ -654,38 +671,88 @@ internal fun InteractivePlayerSlider(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                CloudTuneFormatters.formatClock(shownSeconds),
-                style = clockStyle,
-                color = colors.inkTertiary,
-                fontSize = 11.5.sp,
-                maxLines = 1,
-                softWrap = false
-            )
+            ClockText(seconds = { shownSeconds().toInt() })
             Box(
                 modifier = Modifier
-                    .sizeIn(minWidth = 48.dp, minHeight = 36.dp)
+                    .sizeIn(minWidth = 48.dp, minHeight = 28.dp)
                     .clip(ShapeRounded6)
                     .clickable(
-                        enabled = safeDuration > 0.0,
+                        enabled = duration > 0.0,
                         onClickLabel = if (showRemainingTime) "切换显示总时长" else "切换显示剩余时间"
                     ) {
                         showRemainingTime = !showRemainingTime
                     }
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                    .padding(horizontal = 4.dp),
                 contentAlignment = Alignment.CenterEnd
             ) {
-                Text(
-                    rightClockText,
-                    style = clockStyle,
-                    color = colors.inkTertiary,
-                    fontSize = 11.5.sp,
-                    maxLines = 1,
-                    softWrap = false
-                )
+                if (showRemainingTime && duration > 0.0) {
+                    ClockText(prefix = "-", seconds = { (duration - shownSeconds()).coerceAtLeast(0.0).toInt() })
+                } else {
+                    ClockText(seconds = { duration.toInt() })
+                }
             }
         }
     }
+}
+
+/** Follows the playback clock on its own, so nothing around it recomposes with every tick. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SeekBar(
+    shownSeconds: () -> Double,
+    duration: Double,
+    onScrub: (Float) -> Unit,
+    onScrubFinished: () -> Unit
+) {
+    val colors = LocalCloudTuneColors.current
+    val enabled = duration > 0.0
+    val max = if (enabled) duration.toFloat() else 1f
+    val sliderColors = SliderDefaults.colors(
+        activeTrackColor = colors.accent,
+        inactiveTrackColor = colors.inkPrimary.copy(alpha = 0.16f),
+        disabledActiveTrackColor = colors.accent.copy(alpha = 0.45f),
+        disabledInactiveTrackColor = colors.inkPrimary.copy(alpha = 0.16f)
+    )
+    Slider(
+        value = shownSeconds().toFloat().coerceIn(0f, max),
+        onValueChange = onScrub,
+        onValueChangeFinished = onScrubFinished,
+        // Tighter than the 48dp touch target, which keeps its size and reaches past this height.
+        modifier = Modifier.height(36.dp),
+        valueRange = 0f..max,
+        enabled = enabled,
+        thumb = {
+            Box(
+                Modifier
+                    .size(14.dp)
+                    .background(if (enabled) colors.accent else colors.inkTertiary, CircleShape)
+            )
+        },
+        track = { state ->
+            SliderDefaults.Track(
+                sliderState = state,
+                modifier = Modifier.height(4.dp),
+                enabled = enabled,
+                colors = sliderColors,
+                drawStopIndicator = null,
+                thumbTrackGapSize = 0.dp
+            )
+        }
+    )
+}
+
+/** Recomposes once per displayed second, not once per playback tick. */
+@Composable
+private fun ClockText(prefix: String = "", seconds: () -> Int) {
+    val shown by remember(seconds) { derivedStateOf(seconds) }
+    Text(
+        text = prefix + CloudTuneFormatters.formatClock(shown.toDouble()),
+        style = MaterialTheme.typography.labelSmall.tabularNums(),
+        color = LocalCloudTuneColors.current.inkTertiary,
+        fontSize = 11.5.sp,
+        maxLines = 1,
+        softWrap = false
+    )
 }
 
 internal data class StatusNotice(val message: String, val isError: Boolean, val canDismiss: Boolean)
@@ -747,7 +814,8 @@ internal fun StatusNoticeBanner(notice: StatusNotice, onDismiss: () -> Unit) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = if (canDismiss) 4.dp else 12.dp, top = 6.dp, bottom = 6.dp),
+                .heightIn(min = 44.dp)
+                .padding(start = 12.dp, end = if (canDismiss) 0.dp else 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -757,13 +825,10 @@ internal fun StatusNoticeBanner(notice: StatusNotice, onDismiss: () -> Unit) {
                 fontSize = 12.5.sp,
                 modifier = Modifier
                     .weight(1f)
-                    .padding(vertical = 3.dp)
+                    .padding(vertical = 9.dp)
             )
             if (canDismiss) {
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(32.dp)
-                ) {
+                IconButton(onClick = onDismiss) {
                     Icon(
                         imageVector = AppIcons.Close,
                         contentDescription = "关闭提示",
@@ -784,65 +849,55 @@ internal fun BreadcrumbAndFolderActionsBar(
     actions: (@Composable FlowRowScope.() -> Unit)? = null
 ) {
     val colors = LocalCloudTuneColors.current
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = ShapeRounded14,
-        color = colors.surface,
-        border = BorderStroke(0.5.dp, colors.separator)
-    ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+    CardSurface(padding = 12.dp, spacing = 8.dp) {
+        LazyRow(
+            state = rememberLazyListState(initialFirstVisibleItemIndex = breadcrumbs.lastIndex.coerceAtLeast(0)),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            LazyRow(
-                state = rememberLazyListState(initialFirstVisibleItemIndex = breadcrumbs.lastIndex.coerceAtLeast(0)),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                itemsIndexed(
-                    items = breadcrumbs,
-                    key = { idx, crumb -> "crumb-$idx-${crumb.id ?: "root"}" },
-                    contentType = { _, _ -> "breadcrumb_chip" }
-                ) { idx, crumb ->
-                    val isCurrent = idx == breadcrumbs.lastIndex
+            itemsIndexed(
+                items = breadcrumbs,
+                key = { idx, crumb -> "crumb-$idx-${crumb.id ?: "root"}" },
+                contentType = { _, _ -> "breadcrumb_chip" }
+            ) { idx, crumb ->
+                val isCurrent = idx == breadcrumbs.lastIndex
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .minimumInteractiveComponentSize()
+                        .clip(CircleShape)
+                        .clickable(onClickLabel = if (isCurrent) "刷新" else null) { onNavigateCrumb(idx, crumb) }
+                        .padding(vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .minimumInteractiveComponentSize()
+                            .heightIn(min = 36.dp)
                             .clip(CircleShape)
-                            .clickable(onClickLabel = if (isCurrent) "刷新" else null) { onNavigateCrumb(idx, crumb) }
-                            .padding(vertical = 6.dp),
+                            .background(if (isCurrent) colors.accentSoft else colors.surfaceSecondary)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .heightIn(min = 36.dp)
-                                .clip(CircleShape)
-                                .background(if (isCurrent) colors.accentSoft else colors.surfaceSecondary)
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = crumb.name,
-                                color = if (isCurrent) colors.accent else colors.inkPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
+                        Text(
+                            text = crumb.name,
+                            color = if (isCurrent) colors.accent else colors.inkPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
             }
+        }
 
-            if (actions != null) {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    content = actions
-                )
-            }
+        if (actions != null) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                content = actions
+            )
         }
     }
 }
@@ -851,10 +906,10 @@ internal fun BreadcrumbAndFolderActionsBar(
 internal fun FolderListRow(name: String, onClick: () -> Unit) {
     val colors = LocalCloudTuneColors.current
     Surface(
+        onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
-            .sizeIn(minHeight = 52.dp)
-            .clickable(onClick = onClick),
+            .sizeIn(minHeight = 52.dp),
         shape = ShapeRounded12,
         color = colors.surface,
         border = BorderStroke(0.5.dp, colors.separator)
@@ -884,45 +939,40 @@ internal fun FolderListRow(name: String, onClick: () -> Unit) {
     }
 }
 
+/** File row shared by the library, the cloud browser and the queue; [trailing] holds the actions that differ. */
 @Composable
 internal fun TrackListRow(
     track: TrackSummary,
     isActive: Boolean,
-    trailingLabel: String? = null,
-    trailingIcon: ImageVector? = null,
-    trailingIconContentDescription: String? = null,
-    cachedThumbnailRuntime: CloudTuneAppRuntime? = null,
-    activeArtworkBitmap: Bitmap? = null,
+    runtime: CloudTuneAppRuntime,
     onPlay: () -> Unit,
-    onPlayNext: (() -> Unit)? = null,
-    playNextActionTitle: String? = null,
-    onDownload: (() -> Unit)? = null
+    trailing: @Composable RowScope.() -> Unit
 ) {
     val colors = LocalCloudTuneColors.current
-    val isVideo = Cloud189Protocol.isVideoFile(track.name)
+    val isAudio = remember(track.name) { Cloud189Protocol.isAudioFile(track.name) }
     Surface(
+        onClick = onPlay,
         modifier = Modifier
             .fillMaxWidth()
-            .sizeIn(minHeight = 56.dp)
-            .clickable(onClick = onPlay),
+            .sizeIn(minHeight = 56.dp),
         shape = ShapeRounded12,
         color = if (isActive) colors.rowActiveSurface else colors.surface,
         border = BorderStroke(if (isActive) 1.dp else 0.5.dp, if (isActive) colors.rowActiveBorder else colors.separator)
     ) {
         Row(
-            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             CachedTrackArtworkCover(
                 trackId = track.id,
                 coverFileId = track.coverFileId,
-                explicitBitmap = if (isActive) activeArtworkBitmap else null,
+                explicitBitmap = if (isActive && isAudio) runtime.nowPlayingArtwork else null,
                 seedText = track.name,
-                runtime = cachedThumbnailRuntime,
+                runtime = runtime.takeIf { isAudio },
                 size = 38.dp,
                 cornerRadius = 8.dp,
-                isVideo = isVideo
+                isVideo = Cloud189Protocol.isVideoFile(track.name)
             )
             Column(modifier = Modifier.weight(1f)) {
                 Row(
@@ -930,7 +980,7 @@ internal fun TrackListRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = track.title?.takeIf { it.isNotBlank() } ?: track.name,
+                        text = remember(track.title, track.name) { if (isAudio) track.displayTitle else track.name },
                         color = if (isActive) colors.accent else colors.inkPrimary,
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -956,42 +1006,52 @@ internal fun TrackListRow(
                     overflow = TextOverflow.Ellipsis
                 )
             }
+            Row(verticalAlignment = Alignment.CenterVertically, content = trailing)
+        }
+    }
+}
 
-            if (trailingIcon != null) {
-                Icon(
-                    imageVector = trailingIcon,
-                    contentDescription = trailingIconContentDescription,
-                    tint = if (isActive) colors.accent else colors.inkSecondary,
-                    modifier = Modifier.size(16.dp)
-                )
-            } else if (!trailingLabel.isNullOrBlank()) {
-                Text(
-                    text = trailingLabel,
-                    color = if (isActive) colors.accent else colors.inkSecondary,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false
-                )
-            }
+@Composable
+internal fun RowLabel(text: String) {
+    Text(
+        text = text,
+        color = LocalCloudTuneColors.current.inkSecondary,
+        fontSize = 11.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        softWrap = false
+    )
+}
 
-            if (onPlayNext != null && !playNextActionTitle.isNullOrBlank()) {
-                TextButton(
-                    onClick = onPlayNext,
-                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                ) {
-                    Text(playNextActionTitle, color = colors.inkSecondary, fontSize = 11.5.sp, maxLines = 1, softWrap = false)
+/** Overflow menu of a file row; shows progress instead while that track is being loaded for playback. */
+@Composable
+internal fun TrackMoreMenu(runtime: CloudTuneAppRuntime, track: TrackSummary, onDownload: () -> Unit) {
+    val colors = LocalCloudTuneColors.current
+    if (runtime.loadingTrackId == track.id) {
+        Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.accent, strokeWidth = 2.dp)
+        }
+        return
+    }
+    var isExpanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { isExpanded = true }) {
+            Icon(AppIcons.More, contentDescription = "更多操作", tint = colors.inkSecondary, modifier = Modifier.size(20.dp))
+        }
+        DropdownMenu(expanded = isExpanded, onDismissRequest = { isExpanded = false }) {
+            @Composable
+            fun Entry(title: String, action: () -> Unit) = DropdownMenuItem(
+                text = { Text(title) },
+                onClick = {
+                    isExpanded = false
+                    action()
                 }
+            )
+            if (Cloud189Protocol.isAudioFile(track.name)) {
+                Entry("下一首播放") { runtime.playNext(track) }
+                Entry("加入待播") { runtime.appendToQueue(track) }
             }
-
-            if (onDownload != null) {
-                IconButton(
-                    onClick = onDownload,
-                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                ) {
-                    Icon(AppIcons.Transfers, contentDescription = "下载导出", tint = colors.inkSecondary, modifier = Modifier.size(18.dp))
-                }
-            }
+            Entry("下载", onDownload)
         }
     }
 }

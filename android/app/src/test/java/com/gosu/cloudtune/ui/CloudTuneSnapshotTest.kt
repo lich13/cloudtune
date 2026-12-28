@@ -485,35 +485,26 @@ class CloudTuneSnapshotTest {
             rt.nowPlayingPaneTab = NowPlayingPaneTab.LYRICS
             rt.currentTime = 10.0
             val vm = CloudTuneViewModel(runtime = rt)
+            val driver = CompositionDriver(activity.window.decorView, 1080, 2400)
             activity.setContent {
                 CloudTuneRootApp(viewModel = vm)
             }
-            val decor = activity.window.decorView
-            repeat(3) {
-                Shadows.shadowOf(Looper.getMainLooper()).idle()
-                decor.measure(
-                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.EXACTLY)
-                )
-                decor.layout(0, 0, 1080, 2400)
-            }
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            driver.advance(1_000)
 
             nowPlayingSheetRecomposeCountForTesting = 0
             for (tick in 1..30) {
                 rt.currentTime = 10.0 + tick * 0.15
-                Shadows.shadowOf(Looper.getMainLooper()).idle()
-                decor.measure(
-                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.EXACTLY)
-                )
-                decor.layout(0, 0, 1080, 2400)
+                driver.advance(40)
             }
             assertEquals(
                 "NowPlayingFullSheetContent must not recompose during 30 currentTime ticks",
                 0,
                 nowPlayingSheetRecomposeCountForTesting
             )
+            rt.nowPlayingPaneTab = NowPlayingPaneTab.QUEUE
+            driver.advance(40)
+            assertTrue("The counter must see real recompositions", nowPlayingSheetRecomposeCountForTesting > 0)
+            driver.close()
 
             // 3) Settings dirty-draft leave guard, LibrarySortOption, and PiP aspect ratio clamping
             rt.activeModule = com.gosu.cloudtune.core.ModuleTab.SETTINGS
@@ -881,7 +872,11 @@ class CloudTuneSnapshotTest {
                 val topBarLum = meanRegionLuminance(bmp, 40, 12, widthPx - 40, 140)
                 assertTrue("Light-mode InAppVideoOverlay top bar must stay dark gradient, not white bar (lum=$topBarLum)", topBarLum < 0.25)
                 // Verify bottom disabled slider track stays clearly visible against black video backdrop in Light mode
-                val sliderBandLum = meanRegionLuminance(bmp, 120, heightPx - 460, widthPx - 120, heightPx - 360)
+                val sliderBounds = findSemanticsNodes(decor)
+                    .first { it.config.contains(SemanticsProperties.ProgressBarRangeInfo) }
+                    .boundsInWindow
+                val trackY = sliderBounds.center.y.toInt()
+                val sliderBandLum = meanRegionLuminance(bmp, 120, trackY - 6, widthPx - 120, trackY + 6)
                 assertTrue("Light-mode InAppVideoOverlay bottom slider track must remain legible on black (lum=$sliderBandLum)", sliderBandLum > 0.015)
                 bmp.recycle()
 

@@ -192,32 +192,22 @@ private fun LazyListScope.emptyHint(text: String) {
 }
 
 @Composable
+private fun RowPlayIcon(isPlaying: Boolean, description: String) {
+    Icon(
+        imageVector = if (isPlaying) AppIcons.Pause else AppIcons.Play,
+        contentDescription = description,
+        tint = if (isPlaying) LocalCloudTuneColors.current.accent else LocalCloudTuneColors.current.inkSecondary,
+        modifier = Modifier.size(16.dp)
+    )
+}
+
+@Composable
 internal fun CloudBrowserContent(runtime: CloudTuneAppRuntime) {
     val context = LocalContext.current
     val pane = runtime.cloudBrowser
-    var pendingFile by remember { mutableStateOf<TrackSummary?>(null) }
-    var pendingFolderPane by remember { mutableStateOf<BrowserPaneState?>(null) }
-
-    val launchSafPicker = rememberSafDirectoryLauncher(runtime, context) { savedTreeUri ->
-        val fileTarget = pendingFile
-        val folderPaneTarget = pendingFolderPane
-        pendingFile = null
-        pendingFolderPane = null
-        if (fileTarget != null) {
-            runtime.enqueueDownload(context, fileTarget, treeUriString = savedTreeUri)
-        } else if (folderPaneTarget != null) {
-            runtime.enqueueCurrentFolderDownload(context, folderPaneTarget, treeUriString = savedTreeUri)
-        }
-    }
-
-    val requestFileDownload: (TrackSummary) -> Unit = { target ->
-        if (runtime.committedSettings.exportTreeUri.isNullOrBlank()) {
-            pendingFolderPane = null
-            pendingFile = target
-            launchSafPicker()
-        } else {
-            runtime.enqueueDownload(context, target)
-        }
+    val runExport = rememberExportRunner(runtime)
+    val download: (TrackSummary) -> Unit = { file ->
+        runExport { treeUri -> runtime.enqueueDownload(context, file, treeUriString = treeUri) }
     }
 
     BrowserPage(
@@ -226,13 +216,7 @@ internal fun CloudBrowserContent(runtime: CloudTuneAppRuntime) {
         pane = pane,
         folderActions = {
             NeutralOutlineButton("下载此目录") {
-                if (runtime.committedSettings.exportTreeUri.isNullOrBlank()) {
-                    pendingFile = null
-                    pendingFolderPane = pane
-                    launchSafPicker()
-                } else {
-                    runtime.enqueueCurrentFolderDownload(context, pane)
-                }
+                runExport { treeUri -> runtime.enqueueCurrentFolderDownload(context, pane, treeUriString = treeUri) }
             }
             PineActionButton("设为音乐库") { runtime.setCurrentFolderAsMusicLibrary(pane) }
         }
@@ -246,20 +230,18 @@ internal fun CloudBrowserContent(runtime: CloudTuneAppRuntime) {
                 contentType = { "track_row" }
             ) { track ->
                 val isActiveTrack = track.id == runtime.currentTrackId
+                val isPlayingRow = isActiveTrack && runtime.isPlaying
                 TrackListRow(
                     track = track,
                     isActive = isActiveTrack,
-                    trailingIcon = if (isActiveTrack && runtime.isPlaying) AppIcons.Pause else AppIcons.Play,
-                    trailingIconContentDescription = "试听",
-                    cachedThumbnailRuntime = runtime,
-                    activeArtworkBitmap = if (isActiveTrack) runtime.nowPlayingArtwork else null,
+                    runtime = runtime,
                     onPlay = {
                         runtime.playOrToggle(track) { runtime.playTrackFromCloudFolder(it, audioFiles) }
-                    },
-                    onPlayNext = { runtime.playNext(track) },
-                    playNextActionTitle = "下一首",
-                    onDownload = { requestFileDownload(track) }
-                )
+                    }
+                ) {
+                    RowPlayIcon(isPlaying = isPlayingRow, description = if (isPlayingRow) "暂停" else "试听")
+                    TrackMoreMenu(runtime, track, onDownload = { download(track) })
+                }
             }
         }
 
@@ -275,18 +257,16 @@ internal fun CloudBrowserContent(runtime: CloudTuneAppRuntime) {
                 TrackListRow(
                     track = file,
                     isActive = isVideo && runtime.activeVideoTrack?.id == file.id,
-                    trailingIcon = if (isVideo) AppIcons.Play else null,
-                    trailingIconContentDescription = if (isVideo) "播放" else null,
-                    trailingLabel = if (isVideo) null else "导出",
-                    onPlay = {
-                        if (isVideo) {
-                            runtime.openVideoInApp(file)
-                        } else {
-                            requestFileDownload(file)
-                        }
-                    },
-                    onDownload = { requestFileDownload(file) }
-                )
+                    runtime = runtime,
+                    onPlay = { if (isVideo) runtime.openVideoInApp(file) else download(file) }
+                ) {
+                    if (isVideo) {
+                        RowPlayIcon(isPlaying = false, description = "播放")
+                        TrackMoreMenu(runtime, file, onDownload = { download(file) })
+                    } else {
+                        Box(Modifier.padding(horizontal = 10.dp)) { RowLabel("导出") }
+                    }
+                }
             }
         }
 

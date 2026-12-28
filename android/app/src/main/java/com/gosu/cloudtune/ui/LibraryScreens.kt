@@ -22,7 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -43,7 +43,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -67,44 +66,15 @@ internal fun LibraryViewModeCapsule(
             .clip(ShapeRounded12)
             .background(colors.surfaceSecondary)
             .border(0.5.dp, colors.separator, ShapeRounded12)
-            .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(4.dp)
+            .selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        val options = remember {
-            listOf(
-                Triple(LibraryViewMode.LIST, "列表", AppIcons.TrackList),
-                Triple(LibraryViewMode.ALBUMS, "专辑", AppIcons.AlbumGrid)
-            )
+        SegmentTab(AppIcons.TrackList, "列表", mode == LibraryViewMode.LIST, Modifier.fillMaxHeight()) {
+            onModeSelected(LibraryViewMode.LIST)
         }
-        for ((targetMode, label, icon) in options) {
-            val active = mode == targetMode
-            Row(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .clip(ShapeRounded9)
-                    .background(if (active) colors.surfaceElevated else Color.Transparent)
-                    .then(if (active) Modifier.border(0.5.dp, colors.rowActiveBorder, ShapeRounded9) else Modifier)
-                    .clickable { onModeSelected(targetMode) }
-                    .padding(horizontal = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = label,
-                    tint = if (active) colors.accent else colors.inkSecondary,
-                    modifier = Modifier.size(15.dp)
-                )
-                Text(
-                    text = label,
-                    color = if (active) colors.accent else colors.inkSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false
-                )
-            }
+        SegmentTab(AppIcons.AlbumGrid, "专辑", mode == LibraryViewMode.ALBUMS, Modifier.fillMaxHeight()) {
+            onModeSelected(LibraryViewMode.ALBUMS)
         }
     }
 }
@@ -149,8 +119,7 @@ internal fun AlbumGridCard(
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(6.dp)
-                            .size(36.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
                             .clickable(
                                 onClickLabel = if (isActive && isPlaying) "暂停专辑 ${album.title}" else "播放专辑 ${album.title}",
@@ -272,10 +241,7 @@ internal fun AlbumDetailBottomSheet(
                 PineActionButton("按序播放全部") {
                     runtime.playAlbum(album)
                 }
-                NeutralOutlineButton("全部加入待播") {
-                    album.tracks.forEach { runtime.appendToQueue(it) }
-                }
-                NeutralOutlineButton("关闭", onClick = onDismiss)
+                NeutralOutlineButton("全部加入待播") { runtime.appendAllToQueue(album.tracks) }
             }
 
             LazyColumn(
@@ -290,19 +256,16 @@ internal fun AlbumDetailBottomSheet(
                     key = { "album-detail-${it.id}" },
                     contentType = { "track_row" }
                 ) { track ->
-                    val isActiveTrack = track.id == runtime.currentTrackId
                     TrackListRow(
                         track = track,
-                        isActive = isActiveTrack,
-                        cachedThumbnailRuntime = runtime,
-                        activeArtworkBitmap = if (isActiveTrack) runtime.nowPlayingArtwork else null,
+                        isActive = track.id == runtime.currentTrackId,
+                        runtime = runtime,
                         onPlay = {
                             runtime.playOrToggle(track) { runtime.playTrackFromCloudFolder(it, album.tracks) }
-                        },
-                        onPlayNext = { runtime.playNext(track) },
-                        playNextActionTitle = "下一首",
-                        onDownload = { onDownloadTrack(track) }
-                    )
+                        }
+                    ) {
+                        TrackMoreMenu(runtime, track, onDownload = { onDownloadTrack(track) })
+                    }
                 }
             }
         }
@@ -321,21 +284,11 @@ internal fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
         config.screenWidthDp - 28
     }
     val gridColumns = (paneWidthDp / 172).coerceIn(2, 5)
-    var pendingTrack by remember { mutableStateOf<TrackSummary?>(null) }
     var selectedAlbum by remember { mutableStateOf<AlbumGroup?>(null) }
     var isSortMenuExpanded by remember { mutableStateOf(false) }
-
-    val launchSafPicker = rememberSafDirectoryLauncher(runtime, context) { savedTreeUri ->
-        val queued = pendingTrack
-        pendingTrack = null
-        if (queued != null) {
-            runtime.enqueueDownload(context, queued, treeUriString = savedTreeUri)
-        }
-    }
-
-    val visibleAlbums = runtime.visibleAlbumGroups
-    val albumRows = remember(visibleAlbums, gridColumns) {
-        visibleAlbums.chunked(gridColumns)
+    val runExport = rememberExportRunner(runtime)
+    val download: (TrackSummary) -> Unit = { track ->
+        runExport { treeUri -> runtime.enqueueDownload(context, track, treeUriString = treeUri) }
     }
 
     LazyColumn(
@@ -376,13 +329,8 @@ internal fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
                     isActive = runtime.shuffle,
                     onClick = { runtime.toggleShuffle() }
                 )
-                val loopTitle = when (runtime.loopMode) {
-                    LoopMode.OFF -> "不循环"
-                    LoopMode.ALL -> "列表循环"
-                    LoopMode.ONE -> "单曲循环"
-                }
                 NeutralOutlineButton(
-                    text = loopTitle,
+                    text = runtime.loopMode.label,
                     isActive = runtime.loopMode != LoopMode.OFF,
                     onClick = { runtime.cycleLoopMode() }
                 )
@@ -452,27 +400,18 @@ internal fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
                 return@LazyColumn
             }
             item(key = "music-empty", contentType = "empty_state") {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = ShapeRounded14,
-                    color = colors.surface,
-                    border = BorderStroke(0.5.dp, colors.separator)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text("当前曲库为空", color = colors.inkPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                        Text("前往「云盘」浏览您的音乐目录并点击「设为音乐库」即可自动扫描。", color = colors.inkSecondary, fontSize = 13.sp)
-                    }
+                CardSurface(padding = 20.dp, spacing = 8.dp) {
+                    Text("当前曲库为空", color = colors.inkPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Text("前往「云盘」浏览您的音乐目录并点击「设为音乐库」即可自动扫描。", color = colors.inkSecondary, fontSize = 13.sp)
                 }
             }
         } else if (runtime.libraryViewMode == LibraryViewMode.ALBUMS) {
-            itemsIndexed(
-                items = albumRows,
-                key = { rowIdx, row -> "album-row-$rowIdx-${row.first().id}" },
-                contentType = { _, _ -> "album_grid_row" }
-            ) { _, rowAlbums ->
+            // Grouped only here: the list view must not pay for it on every search keystroke.
+            items(
+                items = runtime.visibleAlbumGroups.chunked(gridColumns),
+                key = { row -> row.first().id },
+                contentType = { "album_grid_row" }
+            ) { rowAlbums ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -508,25 +447,14 @@ internal fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
                 key = { it.id },
                 contentType = { "track_row" }
             ) { track ->
-                val isActiveTrack = track.id == runtime.currentTrackId
                 TrackListRow(
                     track = track,
-                    isActive = isActiveTrack,
-                    trailingLabel = if (runtime.loadingTrackId == track.id) "加载中" else null,
-                    cachedThumbnailRuntime = runtime,
-                    activeArtworkBitmap = if (isActiveTrack) runtime.nowPlayingArtwork else null,
-                    onPlay = { runtime.playOrToggle(track) },
-                    onPlayNext = { runtime.playNext(track) },
-                    playNextActionTitle = "下一首",
-                    onDownload = {
-                        if (runtime.committedSettings.exportTreeUri.isNullOrBlank()) {
-                            pendingTrack = track
-                            launchSafPicker()
-                        } else {
-                            runtime.enqueueDownload(context, track)
-                        }
-                    }
-                )
+                    isActive = track.id == runtime.currentTrackId,
+                    runtime = runtime,
+                    onPlay = { runtime.playOrToggle(track) }
+                ) {
+                    TrackMoreMenu(runtime, track, onDownload = { download(track) })
+                }
             }
         }
     }
@@ -536,14 +464,7 @@ internal fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
             runtime = runtime,
             album = album,
             onDismiss = { selectedAlbum = null },
-            onDownloadTrack = { track ->
-                if (runtime.committedSettings.exportTreeUri.isNullOrBlank()) {
-                    pendingTrack = track
-                    launchSafPicker()
-                } else {
-                    runtime.enqueueDownload(context, track)
-                }
-            }
+            onDownloadTrack = download
         )
     }
 }

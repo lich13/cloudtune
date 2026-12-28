@@ -1771,6 +1771,64 @@ class TransferAndRuntimeLifecycleTest {
     }
 
     @Test
+    fun verifyQueuedExportSurvivesAPauseOrDeleteThatCannotBeSaved(): Unit = runBlocking {
+        val actions = listOf<TransferEngine.(String, AccountPaths, File) -> Unit>(
+            { id, _, manifestsFile -> pauseTransfer(id, manifestsFile) },
+            { id, paths, manifestsFile -> deleteTransfer(id, paths.stagingDir, manifestsFile) }
+        )
+        for (action in actions) {
+            val tempRoot = Files.createTempDirectory("cloudtune-export-unsaved").toFile()
+            try {
+                val online = AtomicBoolean(true)
+                val backOnline = CompletableDeferred<Unit>()
+                val releaseSlots = CompletableDeferred<Unit>()
+                val engine = TransferEngine(
+                    limiter = GlobalTransferLimiter(8),
+                    opener = { _, _ -> OpenedUpstreamStream(200, mapOf("content-length" to "4"), ByteArrayInputStream(ByteArray(4))) },
+                    isOnline = { online.get() },
+                    awaitOnline = { backOnline.await() },
+                    urlResolver = {
+                        if (!releaseSlots.isCompleted) {
+                            releaseSlots.await()
+                            throw IOException("connection lost")
+                        }
+                        "https://media.example.invalid/$it.flac"
+                    }
+                )
+                val paths = AccountStore(tempRoot).paths("unsaved@example.invalid")
+                val ids = engine.enqueueExportDownloads(
+                    accountId = "unsaved@example.invalid",
+                    items = (0..TransferEngine.MAX_CONCURRENT_EXPORT_JOBS).map {
+                        ExportDownloadItem(TrackSummary("t$it", "t$it.flac", "Q", 4L), "Q/t$it.flac")
+                    },
+                    parallelThreads = 1,
+                    stagingRootDir = paths.stagingDir,
+                    manifestsFile = paths.transfersFile
+                ) { _, _, _, _ -> "ok" }
+                fun stateOf(id: String) = engine.snapshot().items.firstOrNull { it.id == id }?.state
+                awaitUntil { ids.dropLast(1).all { stateOf(it) == "running" } && stateOf(ids.last()) == "queued" }
+
+                // The write fails only after the slots ahead were given up and the queued task had its turn.
+                val fullDisk = object : File(paths.transfersFile.path) {
+                    override fun isDirectory(): Boolean {
+                        online.set(false)
+                        releaseSlots.complete(Unit)
+                        val deadline = System.nanoTime() + 2_000_000_000L
+                        while (stateOf(ids.last()) != "waiting_network" && System.nanoTime() < deadline) Thread.sleep(5L)
+                        return true
+                    }
+                }
+                assertThrows(IOException::class.java) { engine.action(ids.last(), paths, fullDisk) }
+                online.set(true)
+                backOnline.complete(Unit)
+                awaitUntil { ids.all { stateOf(it) == "completed" } }
+            } finally {
+                tempRoot.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
     fun verifyExportQueueWaitsOfflineKeepsOrderAndSurvivesManifestWriteFailure(): Unit = runBlocking {
         val tempRoot = Files.createTempDirectory("cloudtune-export-queue").toFile()
         try {

@@ -1023,46 +1023,43 @@ class TransferEngine(
         return taskIds
     }
 
+    /**
+     * Saves the list with [change] made to task [id] (null removes it) and applies it in memory only after that:
+     * a full disk then changes nothing, and the task's job never acts on a state that has to be taken back.
+     */
+    private fun commitManifest(
+        id: String,
+        manifestsFile: File,
+        change: (StagedDownloadManifest) -> StagedDownloadManifest?
+    ) {
+        synchronized(persistLock) {
+            val current = manifests[id] ?: return
+            persistManifests(current.accountHash, manifestsFile) { if (it.taskId == id) change(it) else it }
+            manifests.computeIfPresent(id) { _, latest -> change(latest) }
+        }
+    }
+
     fun pauseTransfer(id: String, manifestsFile: File) {
-        val m = manifests[id] ?: return
+        if (!manifests.containsKey(id)) return
         val liveStaging = activeStagingFiles[id]
         liveStaging?.flushSidecarNow()
-        val stagingDir = manifestsFile.parentFile?.let { File(it, "staging") }
-        val resolvedIntervalsObj = liveStaging?.currentIntervalsSnapshot()
-            ?: if (stagingDir != null && stagingDir.isDirectory) {
-                loadEffectiveIntervalsForManifest(m, stagingDir)
-            } else {
-                DisjointByteIntervals(m.completedIntervals)
-            }
-        val intervals = resolvedIntervalsObj.intervals
-        val completedBytes = if (m.totalSize > 0L) {
-            minOf(resolvedIntervalsObj.totalCoveredBytes, m.totalSize)
-        } else {
-            resolvedIntervalsObj.totalCoveredBytes
+        commitManifest(id, manifestsFile) { latest ->
+            latest.copy(
+                state = "paused",
+                completedIntervals = activeStagingFiles[id]?.currentIntervalsSnapshot()?.intervals ?: latest.completedIntervals
+            )
         }
-        val previousStatus = statuses[id]
-        val previousAccountHash = statusAccountHashes[id]
-        val pausedManifest = m.copy(state = "paused", completedIntervals = intervals)
-        manifests[id] = pausedManifest
-        statusAccountHashes[id] = m.accountHash
-        previousStatus?.let {
-            statuses[id] = it.copy(
+        val stagedBytes = liveStaging?.currentIntervalsSnapshot()?.totalCoveredBytes ?: 0L
+        statuses.computeIfPresent(id) { _, prev ->
+            // It may have finished or failed meanwhile.
+            if (!prev.canPause) return@computeIfPresent prev
+            prev.copy(
                 state = "paused",
                 canPause = false,
                 canResume = true,
                 bytesPerSecond = 0L,
-                transferredBytes = maxOf(it.transferredBytes, completedBytes)
+                transferredBytes = maxOf(prev.transferredBytes, stagedBytes)
             )
-        }
-        try {
-            persistManifests(m.accountHash, manifestsFile)
-        } catch (err: Throwable) {
-            // Disk full (ENOSPC): the job was not cancelled yet, so roll back and let it keep running.
-            manifests[id] = m
-            if (previousStatus != null) statuses[id] = previousStatus else statuses.remove(id)
-            if (previousAccountHash != null) statusAccountHashes[id] = previousAccountHash else statusAccountHashes.remove(id)
-            notifyActivityChanged(force = true)
-            throw err
         }
         jobs[id]?.cancel()
         speedCounters.remove(id)
@@ -1077,47 +1074,19 @@ class TransferEngine(
         exporter: StagedFileExporter
     ) {
         val current = manifests[id] ?: return
-        val previousStatus = statuses[id]
-        val previousAccountHash = statusAccountHashes[id]
-        val nextTreeUri = updatedExportTreeUri?.takeIf { it.isNotBlank() } ?: current.exportTreeUri
-        val m = current.copy(state = "running", exportTreeUri = nextTreeUri)
-        val accountKey = manifestAccountKeys[id] ?: m.accountHash
-        manifests[id] = m
-        statusAccountHashes[id] = m.accountHash
-        previousStatus?.let {
-            statuses[id] = it.copy(state = "queued", canPause = true, canResume = false)
+        commitManifest(id, manifestsFile) {
+            it.copy(state = "running", exportTreeUri = updatedExportTreeUri?.takeIf(String::isNotBlank) ?: it.exportTreeUri)
         }
-        try {
-            persistManifests(m.accountHash, manifestsFile)
-        } catch (err: Throwable) {
-            manifests[id] = current
-            if (previousStatus != null) statuses[id] = previousStatus else statuses.remove(id)
-            if (previousAccountHash != null) statusAccountHashes[id] = previousAccountHash else statusAccountHashes.remove(id)
-            notifyActivityChanged(force = true)
-            throw err
-        }
+        statuses.computeIfPresent(id) { _, prev -> prev.copy(state = "queued", canPause = true, canResume = false) }
         notifyActivityChanged(force = true)
-        launchExport(id, accountKey, stagingRootDir, manifestsFile, exporter)
+        launchExport(id, manifestAccountKeys[id] ?: current.accountHash, stagingRootDir, manifestsFile, exporter)
     }
 
     fun deleteTransfer(id: String, stagingRootDir: File, manifestsFile: File) {
-        val removedManifest = manifests.remove(id)
-        val removedAccountKey = manifestAccountKeys.remove(id)
-        val removedStatus = statuses.remove(id)
-        val removedStatusHash = statusAccountHashes.remove(id)
-        if (removedManifest != null) {
-            try {
-                // Persist updated manifest BEFORE removing staging files so ENOSPC rolls back cleanly without orphan loss!
-                persistManifests(removedManifest.accountHash, manifestsFile)
-            } catch (err: Throwable) {
-                manifests[id] = removedManifest
-                if (removedAccountKey != null) manifestAccountKeys[id] = removedAccountKey
-                if (removedStatus != null) statuses[id] = removedStatus
-                if (removedStatusHash != null) statusAccountHashes[id] = removedStatusHash
-                notifyActivityChanged(force = true)
-                throw err
-            }
-        }
+        commitManifest(id, manifestsFile) { null }
+        manifestAccountKeys.remove(id)
+        statuses.remove(id)
+        statusAccountHashes.remove(id)
         speedCounters.remove(id)
         val job = jobs[id]
         job?.cancel()
@@ -1598,10 +1567,14 @@ class TransferEngine(
         return resolved
     }
 
-    private fun persistManifests(accountHash: String, manifestsFile: File) {
+    private fun persistManifests(
+        accountHash: String,
+        manifestsFile: File,
+        change: (StagedDownloadManifest) -> StagedDownloadManifest? = { it }
+    ) {
         synchronized(persistLock) {
             val arr = JSONArray()
-            manifests.values.filter { it.accountHash == accountHash }.sortedBy { it.order }.forEach { m ->
+            manifests.values.filter { it.accountHash == accountHash }.mapNotNull(change).sortedBy { it.order }.forEach { m ->
                 val obj = JSONObject()
                     .put("schemaVersion", StagedDownloadManifest.CURRENT_SCHEMA_VERSION)
                     .put("taskId", m.taskId)

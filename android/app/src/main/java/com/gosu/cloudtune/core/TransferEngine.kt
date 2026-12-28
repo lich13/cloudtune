@@ -342,7 +342,6 @@ private class DynamicLeaseCoordinator(
 class TransferEngine(
     private val limiter: GlobalTransferLimiter,
     private val opener: UpstreamStreamOpener = OkHttpUpstreamStreamOpener(),
-    private val onActivityChangeInitial: ((TransferSnapshotPayload, Boolean) -> Unit)? = null,
     private val nanoClock: () -> Long = { System.nanoTime() },
     private val urlRefresher: (suspend (String, String?) -> String)? = null,
     private val edgeUrlRecorder: ((String, String) -> Unit)? = null,
@@ -391,18 +390,13 @@ class TransferEngine(
         fun addDelta(delta: Long, nowNs: Long): Boolean {
             transferredBytes.addAndGet(delta)
             windowDeltaBytes.addAndGet(delta)
-            return sampleIfElapsed(nowNs, minWindowNs = SPEED_SAMPLE_WINDOW_NS, allowProvisional = true)
+            return sampleIfElapsed(nowNs)
         }
 
-        fun sampleForSnapshot(nowNs: Long): Long {
-            sampleIfElapsed(nowNs, minWindowNs = SPEED_SAMPLE_WINDOW_NS, allowProvisional = true)
-            return currentSpeedBps
-        }
-
-        private fun sampleIfElapsed(nowNs: Long, minWindowNs: Long, allowProvisional: Boolean): Boolean {
+        fun sampleIfElapsed(nowNs: Long): Boolean {
             synchronized(this) {
                 val elapsedNs = nowNs - lastSampleNs
-                if (elapsedNs >= minWindowNs) {
+                if (elapsedNs >= SPEED_SAMPLE_WINDOW_NS) {
                     val delta = windowDeltaBytes.getAndSet(0L)
                     lastSampleNs = nowNs
                     val dtSec = elapsedNs.toDouble() / 1_000_000_000.0
@@ -421,7 +415,7 @@ class TransferEngine(
                         currentSpeedBps = emaSpeedBps.roundToLong().coerceAtLeast(0L)
                     }
                     return true
-                } else if (allowProvisional && currentSpeedBps == 0L) {
+                } else if (currentSpeedBps == 0L) {
                     val pending = windowDeltaBytes.get()
                     if (pending > 0L) {
                         val safeElapsed = elapsedNs.coerceAtLeast(10_000_000L)
@@ -455,7 +449,7 @@ class TransferEngine(
     private val exportTaskSemaphore = Semaphore(MAX_CONCURRENT_EXPORT_JOBS)
     private val exportOrder = AtomicLong(0L)
     private val inFlightCacheDownloads = HashMap<String, InFlightCacheDownload>()
-    @Volatile private var onActivityChange: ((TransferSnapshotPayload, Boolean) -> Unit)? = onActivityChangeInitial
+    @Volatile private var onActivityChange: ((TransferSnapshotPayload, Boolean) -> Unit)? = null
     private var lastNotifiedHasActive: Boolean = false
     private var lastThrottledPushNs: Long = 0L
     internal var retryDelayBaseMs: Long = 250L
@@ -504,21 +498,22 @@ class TransferEngine(
     fun snapshot(): TransferSnapshotPayload {
         val nowNs = nanoClock()
         for ((taskId, counter) in speedCounters.entries) {
-            val sampledBps = counter.sampleForSnapshot(nowNs)
-            val totalDone = counter.transferredBytes.get()
-            statuses.computeIfPresent(taskId) { _, prev ->
-                if (prev.state == "running") {
-                    val clamped = prev.totalBytes?.let { minOf(totalDone, it) } ?: totalDone
-                    prev.copy(transferredBytes = maxOf(prev.transferredBytes, clamped), bytesPerSecond = sampledBps)
-                } else {
-                    prev
-                }
-            }
+            counter.sampleIfElapsed(nowNs)
+            publishSample(taskId, counter)
         }
         val list = statuses.values.sortedWith(compareBy({ it.state == "completed" }, { it.order }, { it.id }))
         val speed = list.filter { it.state == "running" || it.state == "streaming" }
             .sumOf { it.bytesPerSecond }
         return TransferSnapshotPayload(speed, list)
+    }
+
+    private fun publishSample(taskId: String, counter: TaskSpeedCounter) {
+        statuses.computeIfPresent(taskId) { _, prev ->
+            if (prev.state != "running") return@computeIfPresent prev
+            val done = counter.transferredBytes.get()
+            val clamped = prev.totalBytes?.let { minOf(done, it) } ?: done
+            prev.copy(transferredBytes = maxOf(prev.transferredBytes, clamped), bytesPerSecond = counter.currentSpeedBps)
+        }
     }
 
     fun updateExternalTransferStatus(id: String, status: TransferStatus?, accountHash: String? = null) {
@@ -638,54 +633,20 @@ class TransferEngine(
 
     fun cancelAll(accountId: String) {
         val targetHash = Cloud189Protocol.accountBucketHash(accountId)
-        val manifestIter = manifests.entries.iterator()
-        while (manifestIter.hasNext()) {
-            val (id, m) = manifestIter.next()
-            if (m.accountHash == targetHash) {
-                jobs[id]?.cancel()
-                speedCounters.remove(id)
-                statuses.remove(id)
-                statusAccountHashes.remove(id)
-                manifests.remove(id)
-                manifestAccountKeys.remove(id)
-            }
+        val cacheDownloads = synchronized(cacheDownloadLock) {
+            inFlightCacheDownloads.values.filter { it.accountHash == null || it.accountHash == targetHash }
+                .onEach { inFlightCacheDownloads.remove(it.cacheKey) }
         }
-        val cacheTasksToCancel = ArrayList<InFlightCacheDownload>()
-        synchronized(cacheDownloadLock) {
-            val iter = inFlightCacheDownloads.entries.iterator()
-            while (iter.hasNext()) {
-                val entry = iter.next().value
-                if (entry.accountHash == null || entry.accountHash == targetHash) {
-                    cacheTasksToCancel.add(entry)
-                    iter.remove()
-                }
-            }
-        }
-        for (entry in cacheTasksToCancel) {
-            entry.deferred.cancel()
-            speedCounters.remove(entry.statusId)
-            statuses.remove(entry.statusId)
-            statusAccountHashes.remove(entry.statusId)
-        }
-        val hashIter = statusAccountHashes.entries.iterator()
-        while (hashIter.hasNext()) {
-            val (id, ownerHash) = hashIter.next()
-            if (ownerHash == targetHash) {
-                jobs[id]?.cancel()
-                speedCounters.remove(id)
-                statuses.remove(id)
-                statusAccountHashes.remove(id)
-            }
-        }
-        for (key in statuses.keys().toList()) {
-            if (key.startsWith("stream:") || key.startsWith("prefetch:") || key.startsWith("playback:")) {
-                val owner = statusAccountHashes[key]
-                if (owner == null || owner == targetHash) {
-                    speedCounters.remove(key)
-                    statuses.remove(key)
-                    statusAccountHashes.remove(key)
-                }
-            }
+        cacheDownloads.forEach { it.deferred.cancel() }
+        // Statuses without an owner cannot be attributed to another account, so they go as well.
+        for (id in statuses.keys.toList()) {
+            if ((statusAccountHashes[id] ?: targetHash) != targetHash) continue
+            jobs[id]?.cancel()
+            speedCounters.remove(id)
+            statuses.remove(id)
+            statusAccountHashes.remove(id)
+            manifests.remove(id)
+            manifestAccountKeys.remove(id)
         }
         notifyActivityChanged(force = true)
     }
@@ -1578,27 +1539,10 @@ class TransferEngine(
     }
 
     private fun recordProgressDelta(taskId: String, delta: Long) {
-        if (delta <= 0L) return
-        val nowNs = nanoClock()
-        val counter = speedCounters[taskId]
-        if (counter != null) {
-            val sampledNow = counter.addDelta(delta, nowNs)
-            if (sampledNow) {
-                val total = counter.transferredBytes.get()
-                val speed = counter.currentSpeedBps
-                statuses.computeIfPresent(taskId) { _, prev ->
-                    val clamped = prev.totalBytes?.let { minOf(total, it) } ?: total
-                    prev.copy(transferredBytes = maxOf(prev.transferredBytes, clamped), bytesPerSecond = speed)
-                }
-                notifyActivityChanged(force = false)
-            }
-        } else {
-            statuses.computeIfPresent(taskId) { _, prev ->
-                val nextTransferred = prev.totalBytes?.let { minOf(prev.transferredBytes + delta, it) }
-                    ?: (prev.transferredBytes + delta)
-                prev.copy(transferredBytes = nextTransferred)
-            }
-            notifyActivityChanged(force = false)
+        val counter = speedCounters[taskId] ?: return
+        if (counter.addDelta(delta, nanoClock())) {
+            publishSample(taskId, counter)
+            notifyActivityChanged()
         }
     }
 

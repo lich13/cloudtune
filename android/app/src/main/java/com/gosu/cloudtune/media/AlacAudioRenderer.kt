@@ -261,7 +261,6 @@ class AlacDecoder(
     private val shiftV = IntArray(config.frameLength)
     private val coefsU = ShortArray(32)
     private val coefsV = ShortArray(32)
-    private var scratchArray = ByteArray(0)
     private var lastPassSawClampAmbiguity = false
 
     init {
@@ -307,21 +306,9 @@ class AlacDecoder(
             return null
         }
 
-        val packetBytes: ByteArray
-        val packetOffset: Int
-        if (inData.hasArray()) {
-            packetBytes = inData.array()
-            packetOffset = inData.arrayOffset() + inData.position()
-        } else {
-            if (scratchArray.size < byteLen) {
-                scratchArray = ByteArray(byteLen)
-            }
-            val savedPos = inData.position()
-            inData.get(scratchArray, 0, byteLen)
-            inData.position(savedPos)
-            packetBytes = scratchArray
-            packetOffset = 0
-        }
+        // BUFFER_REPLACEMENT_MODE_NORMAL always allocates heap buffers.
+        val packetBytes = inData.array()
+        val packetOffset = inData.arrayOffset() + inData.position()
 
         return try {
             val frameSamples = decodePacketIntoChannels(packetBytes, packetOffset, byteLen)

@@ -85,11 +85,7 @@ data class ExtractedAudioMetadata(
     val hiResArtworkBytes: ByteArray? = null,
     val embeddedLyrics: String? = null,
     val durationSeconds: Double? = null,
-    val qualityBadge: String? = null,
-    val sampleRateHz: Int? = null,
-    val bitDepth: Int? = null,
-    val channels: Int? = null,
-    val codecLabel: String? = null
+    val qualityBadge: String? = null
 )
 
 internal data class StreamingPrefixParseResult(
@@ -197,9 +193,9 @@ object AudioMetadataHelper {
         }
     }
 
-    fun formatLosslessQualityBadge(bitDepth: Int?, sampleRateHz: Int?, codec: String): String {
-        val rateLabel = sampleRateHz?.let(::formatSampleRateKHz).orEmpty()
-        if (bitDepth != null && bitDepth > 0 && rateLabel.isNotEmpty()) {
+    fun formatLosslessQualityBadge(bitDepth: Int, sampleRateHz: Int, codec: String): String {
+        val rateLabel = formatSampleRateKHz(sampleRateHz)
+        if (bitDepth > 0 && rateLabel.isNotEmpty()) {
             return "$bitDepth-bit / $rateLabel · $codec"
         }
         if (rateLabel.isNotEmpty()) {
@@ -293,11 +289,7 @@ object AudioMetadataHelper {
         var album: String? = null
         var rawArtwork: ByteArray? = null
         var embeddedLyrics: String? = null
-        var sampleRateHz: Int? = null
-        var bitDepth: Int? = null
-        var channels: Int? = null
         var durationSeconds: Double? = null
-        var codecLabel: String? = null
         var qualityBadge: String? = null
 
         fun mergeFrom(other: MutableParsedAudio) {
@@ -306,11 +298,7 @@ object AudioMetadataHelper {
             if (album == null) album = other.album
             if (rawArtwork == null) rawArtwork = other.rawArtwork
             if (embeddedLyrics == null) embeddedLyrics = other.embeddedLyrics
-            if (sampleRateHz == null) sampleRateHz = other.sampleRateHz
-            if (bitDepth == null) bitDepth = other.bitDepth
-            if (channels == null) channels = other.channels
             if (durationSeconds == null) durationSeconds = other.durationSeconds
-            if (codecLabel == null) codecLabel = other.codecLabel
             if (qualityBadge == null) qualityBadge = other.qualityBadge
         }
     }
@@ -324,9 +312,6 @@ object AudioMetadataHelper {
         }
         return compactArtworkBytes(hiRes) to hiRes
     }
-
-    fun parsePrefixBytes(bytes: ByteArray, fileName: String): ExtractedAudioMetadata =
-        parsePrefixForStreaming(bytes, fileName).metadata
 
     internal fun parsePrefixForStreaming(
         bytes: ByteArray,
@@ -354,11 +339,7 @@ object AudioMetadataHelper {
             hiResArtworkBytes = hiRes,
             embeddedLyrics = raw.embeddedLyrics,
             durationSeconds = raw.durationSeconds,
-            qualityBadge = raw.qualityBadge,
-            sampleRateHz = raw.sampleRateHz,
-            bitDepth = raw.bitDepth,
-            channels = raw.channels,
-            codecLabel = raw.codecLabel
+            qualityBadge = raw.qualityBadge
         )
         return StreamingPrefixParseResult(
             metadata = extracted,
@@ -450,11 +431,7 @@ object AudioMetadataHelper {
             hiResArtworkBytes = hiResArt,
             embeddedLyrics = raw.embeddedLyrics,
             durationSeconds = raw.durationSeconds,
-            qualityBadge = raw.qualityBadge,
-            sampleRateHz = raw.sampleRateHz,
-            bitDepth = raw.bitDepth,
-            channels = raw.channels,
-            codecLabel = raw.codecLabel
+            qualityBadge = raw.qualityBadge
         )
     }
 
@@ -551,7 +528,6 @@ object AudioMetadataHelper {
                         else -> parseMP3FrameIfPresent(bytes, afterId3, fileName, out)
                     }
                 } else if (fileName.lowercase(Locale.ROOT).endsWith(".mp3")) {
-                    if (out.codecLabel == null) out.codecLabel = "MP3"
                     if (out.qualityBadge == null) out.qualityBadge = "MP3"
                 }
             }
@@ -604,7 +580,6 @@ object AudioMetadataHelper {
 
     private fun parseFLAC(b: ByteArray, startOffset: Int, out: MutableParsedAudio) {
         if (startOffset < 0 || 4 > b.size - startOffset || !matchesAscii(b, startOffset, "fLaC")) return
-        out.codecLabel = "FLAC"
         var pos = startOffset + 4
         var fallbackAlbumArtist: String? = null
         var fallbackUnsyncedLyrics: String? = null
@@ -628,13 +603,9 @@ object AudioMetadataHelper {
                         val b12 = u8(b, blockStart + 12)
                         val b13 = u8(b, blockStart + 13)
                         val sampleRate = (b10 shl 12) or (b11 shl 4) or (b12 ushr 4)
-                        val channels = ((b12 ushr 1) and 0x07) + 1
                         val bitDepth = (((b12 and 0x01) shl 4) or (b13 ushr 4)) + 1
                         val totalSamples = ((b13 and 0x0F).toLong() shl 32) or readU32BE(b, blockStart + 14)
                         if (sampleRate > 0) {
-                            out.sampleRateHz = sampleRate
-                            out.channels = channels
-                            out.bitDepth = bitDepth
                             if (totalSamples > 0L) {
                                 out.durationSeconds = totalSamples.toDouble() / sampleRate.toDouble()
                             }
@@ -727,7 +698,6 @@ object AudioMetadataHelper {
             !matchesAscii(b, startOffset, "RIFF") ||
             !matchesAscii(b, startOffset + 8, "WAVE")
         ) return
-        out.codecLabel = "WAV"
         var pos = startOffset + 12
         var byteRate = 0L
 
@@ -738,34 +708,21 @@ object AudioMetadataHelper {
             if (matchesAscii(b, pos, "fmt ")) {
                 if (chunkSizeL >= 16L && 16 <= b.size - dataStart) {
                     val audioFormat = readU16LE(b, dataStart)
-                    val channels = readU16LE(b, dataStart + 2)
                     val sampleRate = readU32LE(b, dataStart + 4).toInt()
                     byteRate = readU32LE(b, dataStart + 8)
+                    if (byteRate == 0L) {
+                        byteRate = readU16LE(b, dataStart + 2) * sampleRate.toLong() * readU16LE(b, dataStart + 14) / 8L
+                    }
                     var bitsPerSample = readU16LE(b, dataStart + 14)
                     if (audioFormat == 0xFFFE && chunkSizeL >= 26L && 20 <= b.size - dataStart) {
                         val validBits = readU16LE(b, dataStart + 18)
                         if (validBits > 0) bitsPerSample = validBits
                     }
-                    if (channels > 0) out.channels = channels
-                    if (sampleRate > 0) out.sampleRateHz = sampleRate
-                    if (bitsPerSample > 0) out.bitDepth = bitsPerSample
-                    out.qualityBadge = formatLosslessQualityBadge(out.bitDepth, out.sampleRateHz, "WAV")
+                    out.qualityBadge = formatLosslessQualityBadge(bitsPerSample, sampleRate, "WAV")
                 }
             } else if (matchesAscii(b, pos, "data")) {
-                if (chunkSizeL > 0L) {
-                    if (byteRate > 0L) {
-                        out.durationSeconds = chunkSizeL.toDouble() / byteRate.toDouble()
-                    } else {
-                        val sr = out.sampleRateHz ?: 0
-                        val ch = out.channels ?: 0
-                        val bd = out.bitDepth ?: 0
-                        if (sr > 0 && ch > 0 && bd > 0) {
-                            val computedRate = sr.toDouble() * ch.toDouble() * bd.toDouble() / 8.0
-                            if (computedRate > 0.0) {
-                                out.durationSeconds = chunkSizeL.toDouble() / computedRate
-                            }
-                        }
-                    }
+                if (chunkSizeL > 0L && byteRate > 0L) {
+                    out.durationSeconds = chunkSizeL.toDouble() / byteRate.toDouble()
                 }
             } else if (matchesAscii(b, pos, "ID3 ") || matchesAscii(b, pos, "id3 ")) {
                 if (dataStart < b.size && chunkSizeL > 0L) {
@@ -1026,30 +983,15 @@ object AudioMetadataHelper {
                 val b2 = u8(b, p + 2)
                 val brIdx = (b2 ushr 4) and 0x0F
                 val srIdx = (b2 ushr 2) and 0x03
-                val chMode = (u8(b, p + 3) ushr 6) and 0x03
                 if (versionBits != 1 && layerBits == 1 && brIdx in 1..14 && srIdx < 3) {
-                    val baseSr = when (srIdx) {
-                        0 -> 44_100
-                        1 -> 48_000
-                        else -> 32_000
-                    }
-                    val sr = when (versionBits) {
-                        3 -> baseSr
-                        2 -> baseSr / 2
-                        else -> baseSr / 4
-                    }
                     val kbps = (if (versionBits == 3) kbpsMpeg1L3 else kbpsMpeg2L3)[brIdx]
-                    if (out.sampleRateHz == null) out.sampleRateHz = sr
-                    if (out.channels == null) out.channels = if (chMode == 3) 1 else 2
-                    out.codecLabel = "MP3"
-                    out.qualityBadge = if (kbps > 0) "$kbps kbps · MP3" else "${formatSampleRateKHz(sr)} · MP3"
+                    out.qualityBadge = "$kbps kbps · MP3"
                     return
                 }
             }
             p += 1
         }
         if (fileName.lowercase(Locale.ROOT).endsWith(".mp3")) {
-            if (out.codecLabel == null) out.codecLabel = "MP3"
             if (out.qualityBadge == null) out.qualityBadge = "MP3"
         }
     }
@@ -1226,7 +1168,6 @@ object AudioMetadataHelper {
         val bodyStart = entryPos + hdr.headerSize
         if (28 > entryEnd - bodyStart) return
         val soundVersion = readU16BE(b, bodyStart + 8)
-        var channels = readU16BE(b, bodyStart + 16)
         var sampleSize = readU16BE(b, bodyStart + 18)
         var sampleRate = (readU32BE(b, bodyStart + 24) ushr 16).toInt()
 
@@ -1236,7 +1177,6 @@ object AudioMetadataHelper {
         } else if (soundVersion == 2 && 64 <= entryEnd - bodyStart) {
             val srDouble = Double.fromBits(readU64BE(b, bodyStart + 32))
             if (srDouble.isFinite() && srDouble > 0.0) sampleRate = srDouble.roundToInt()
-            channels = readU32BE(b, bodyStart + 40).toInt()
             subStart += 36
         }
 
@@ -1246,23 +1186,14 @@ object AudioMetadataHelper {
                     if (matchesAscii(b, cOff, "alac") && !cTrunc && 28 <= cEnd - cStart) {
                         val cfg = cStart + 4
                         val bd = u8(b, cfg + 5)
-                        val ch = u8(b, cfg + 9)
                         val sr = readU32BE(b, cfg + 20).toInt()
                         if (bd > 0) sampleSize = bd
-                        if (ch > 0) channels = ch
                         if (sr > 0) sampleRate = sr
                     }
                 }
             }
-            if (sampleRate > 0) out.sampleRateHz = sampleRate
-            if (sampleSize > 0) out.bitDepth = sampleSize
-            if (channels > 0) out.channels = channels
-            out.codecLabel = "ALAC"
-            out.qualityBadge = formatLosslessQualityBadge(out.bitDepth, out.sampleRateHz, "ALAC")
+            out.qualityBadge = formatLosslessQualityBadge(sampleSize, sampleRate, "ALAC")
         } else {
-            if (sampleRate > 0) out.sampleRateHz = sampleRate
-            if (channels > 0) out.channels = channels
-            out.codecLabel = "AAC"
             out.qualityBadge = "AAC · M4A"
         }
     }
@@ -1843,33 +1774,19 @@ object QrCodeHelper {
             val fullDim = qrDim + quietZone * 2
             val pixels = IntArray(sizePx * sizePx) { QR_WARM_LIGHT }
             val scale = sizePx / fullDim
-            if (scale >= 1) {
-                val renderedSize = fullDim * scale
-                val marginOffset = (sizePx - renderedSize) / 2
-                for (my in 0 until qrDim) {
-                    val rowModules = modules[my]
-                    val startY = marginOffset + (my + quietZone) * scale
-                    for (mx in 0 until qrDim) {
-                        if (!rowModules[mx]) continue
-                        val startX = marginOffset + (mx + quietZone) * scale
-                        for (dy in 0 until scale) {
-                            val rowBase = (startY + dy) * sizePx + startX
-                            for (dx in 0 until scale) {
-                                pixels[rowBase + dx] = QR_DARK_PINE
-                            }
-                        }
-                    }
-                }
-            } else {
-                for (py in 0 until sizePx) {
-                    val my = (py * fullDim) / sizePx - quietZone
-                    if (my !in 0 until qrDim) continue
-                    val rowModules = modules[my]
-                    val rowBase = py * sizePx
-                    for (px in 0 until sizePx) {
-                        val mx = (px * fullDim) / sizePx - quietZone
-                        if (mx in 0 until qrDim && rowModules[mx]) {
-                            pixels[rowBase + px] = QR_DARK_PINE
+            if (scale < 1) return null
+            val renderedSize = fullDim * scale
+            val marginOffset = (sizePx - renderedSize) / 2
+            for (my in 0 until qrDim) {
+                val rowModules = modules[my]
+                val startY = marginOffset + (my + quietZone) * scale
+                for (mx in 0 until qrDim) {
+                    if (!rowModules[mx]) continue
+                    val startX = marginOffset + (mx + quietZone) * scale
+                    for (dy in 0 until scale) {
+                        val rowBase = (startY + dy) * sizePx + startX
+                        for (dx in 0 until scale) {
+                            pixels[rowBase + dx] = QR_DARK_PINE
                         }
                     }
                 }

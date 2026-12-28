@@ -428,10 +428,10 @@ class MediaAndLyricsTest {
             val tag = "ID3".toByteArray() + byteArrayOf(3, 0, 0, 0, 0, 0, frame.size.toByte()) + frame
             return parsePrefixBytes(tag + ByteArray(64), "fallback.mp3").title
         }
-        for (title in listOf("月亮代表我的心", "李娜", "鄧麗君", "DJ阿杰", "黄家驹 - 海阔天空 (Live)")) {
+        for (title in listOf("月亮代表我的心", "李娜", "鄧麗君", "DJ阿杰", "黄家驹 - 海阔天空 (Live)", "Love 爱", "張學友 LIVE")) {
             assertEquals(title, latin1TaggedTitle(title.toByteArray(Charset.forName("GB18030"))))
         }
-        for (title in listOf("Beyoncé", "Amélie", "créée", "Größe", "Ação", "CANÇÃO DO CORAÇÃO", "Nº 1")) {
+        for (title in listOf("Beyoncé", "Amélie", "créée", "Größe", "Ação", "CANÇÃO DO CORAÇÃO", "Nº 1", "BÊNÇÃOS", "2ª CANÇÃO", "«CANÇÕES»")) {
             assertEquals(title, latin1TaggedTitle(title.toByteArray(Charsets.ISO_8859_1)))
         }
 

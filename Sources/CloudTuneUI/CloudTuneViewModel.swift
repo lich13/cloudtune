@@ -227,13 +227,17 @@ public final class CloudTuneViewModel {
     package var credentialIssue: CredentialIssue?
     package private(set) var canRetryStoredSessionRestore: Bool = false
 
+    /// Info messages dismiss themselves once signed in; the login page keeps them because they carry the QR state.
     package func setStatus(_ message: String?, kind: StatusKind = .info) {
-        if let message {
-            statusKind = kind
-            statusMessage = message
-        } else {
-            statusMessage = nil
-            statusKind = .info
+        statusClearTask?.cancel()
+        statusClearTask = nil
+        statusMessage = message
+        statusKind = message == nil ? .info : kind
+        guard message != nil, kind == .info, isAuthenticated else { return }
+        statusClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            self?.statusMessage = nil
         }
     }
 
@@ -494,6 +498,7 @@ public final class CloudTuneViewModel {
     private var retrySleepTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
     private var sidecarLoadTask: Task<Void, Never>?
+    private var statusClearTask: Task<Void, Never>?
     private var libraryPersistTask: Task<Void, Never>?
     private var libraryScanTask: Task<[TrackSummary], Error>?
     private var externalVideoTask: Task<URL, Error>?
@@ -919,7 +924,7 @@ public final class CloudTuneViewModel {
             if scene == .errorBanner {
                 vm.setStatus(fixture.errorBanner.statusMessage, kind: .error)
             } else {
-                vm.setStatus(fixture.nowPlaying.statusMessage, kind: .info)
+                vm.statusMessage = fixture.nowPlaying.statusMessage
             }
 
             switch scene {
@@ -2723,9 +2728,7 @@ public final class CloudTuneViewModel {
             }
             return
         }
-        if let audioSessionWarning = nowPlayingCoordinator.configureAudioSessionIfNeeded() {
-            setStatus(audioSessionWarning, kind: .error)
-        }
+        let audioSessionWarning = nowPlayingCoordinator.configureAudioSessionIfNeeded()
         currentPlaybackIsLoopback = isLoopback
         let item = AVPlayerItem(url: url)
         item.preferredForwardBufferDuration = isLoopback ? 12.0 : 0
@@ -2804,9 +2807,7 @@ public final class CloudTuneViewModel {
             player.play()
             isPlaying = true
         }
-        if statusMessage == nil || !statusMessage!.hasPrefix("音频会话配置失败") {
-            setStatus(isLoopback ? "边播边缓存《\(track.name)》" : "正在播放《\(track.name)》", kind: .info)
-        }
+        setStatus(audioSessionWarning, kind: .error)
 
         let fallbackAlbum = track.folderPath.isEmpty
             ? (committedSettings.musicFolder?.name ?? "天翼云盘")
@@ -4016,7 +4017,6 @@ public final class CloudTuneViewModel {
                     }
                     self.activeVideoTrack = video
                     self.activeVideoURL = cached
-                    self.setStatus("正在播放已缓存视频：\(video.name)", kind: .info)
                     return
                 }
                 let remoteURL = try await self.cloudClient.resolveDownloadURL(fileId: video.id)
@@ -4070,7 +4070,6 @@ public final class CloudTuneViewModel {
                 }
                 self.activeVideoTrack = video
                 self.activeVideoURL = playbackURL
-                self.setStatus("正在应用内播放视频：\(video.name)", kind: .info)
             } catch is CancellationError {
                 return
             } catch {
@@ -4299,7 +4298,7 @@ public final class CloudTuneViewModel {
     package func enqueueTrackDownload(_ track: TrackSummary, explicitDirectoryURL: URL? = nil) async {
         guard let accountId = activeAccountKey else { return }
         do {
-            let taskId = try await transferEngine.enqueueExportDownload(
+            try await transferEngine.enqueueExportDownload(
                 accountId: accountId,
                 track: track,
                 relativeExportSubpath: track.name,
@@ -4308,7 +4307,7 @@ public final class CloudTuneViewModel {
                 accountStore: accountStore
             )
             transferSnapshot = await transferEngine.snapshot()
-            setStatus("已创建下载任务 \(taskId)", kind: .info)
+            setStatus("已开始导出《\(track.name)》", kind: .info)
         } catch is CancellationError {
             return
         } catch {

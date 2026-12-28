@@ -99,6 +99,7 @@ package struct MacMiniPlayerView: View {
         let track = viewModel.currentTrack
         let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
         let subtitle = viewModel.nowPlayingSubtitle
+        let controls = PlayerControlStyle.desktop(palette)
         let showControls = alwaysShowOverlayControls || isHoveringSquare || !viewModel.isPlaying
         let outerShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
 
@@ -175,58 +176,14 @@ package struct MacMiniPlayerView: View {
                     }
 
                     HStack(spacing: 14) {
-                        miniIconButton(
-                            systemImage: "shuffle",
-                            accessibilityTitle: "随机播放",
-                            isActive: viewModel.shuffle,
-                            size: 26,
-                            palette: palette
-                        ) {
-                            viewModel.toggleShuffle()
-                        }
-
-                        miniIconButton(
-                            systemImage: "backward.fill",
-                            accessibilityTitle: "上一首",
-                            isDisabled: !viewModel.canSkipPrevious,
-                            size: 28,
-                            palette: palette
-                        ) {
-                            Task { await viewModel.playAdjacent(direction: -1) }
-                        }
-
-                        Button {
-                            Task { await viewModel.togglePlayback() }
-                        } label: {
-                            Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 13.5, weight: .bold))
-                                .foregroundStyle(palette.primaryForeground)
-                                .frame(width: 34, height: 34)
-                                .background(Circle().fill(palette.accent))
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.10), cornerRadius: 17))
-                        .accessibilityLabel(viewModel.isPlaying ? "暂停" : "播放")
-
-                        miniIconButton(
-                            systemImage: "forward.fill",
-                            accessibilityTitle: "下一首",
-                            isDisabled: !viewModel.canSkipNext,
-                            size: 28,
-                            palette: palette
-                        ) {
-                            Task { await viewModel.playAdjacent(direction: 1) }
-                        }
-
-                        miniIconButton(
-                            systemImage: viewModel.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                            accessibilityTitle: viewModel.isMuted ? "取消静音" : "静音",
-                            isActive: viewModel.isMuted,
-                            size: 26,
-                            palette: palette
-                        ) {
-                            viewModel.toggleMute()
-                        }
+                        ShuffleButton(viewModel: viewModel, size: 26, iconSize: 12, style: controls)
+                        TransportControls(
+                            viewModel: viewModel,
+                            metrics: .init(skipIcon: 12, playIcon: 13.5),
+                            showsModes: false,
+                            style: controls
+                        )
+                        MuteButton(viewModel: viewModel, size: 26, iconSize: 12, style: controls)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -258,6 +215,7 @@ package struct MacMiniPlayerView: View {
         let track = viewModel.currentTrack
         let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
         let subtitle = viewModel.nowPlayingSubtitle
+        let controls = PlayerControlStyle.desktop(palette)
         let outerShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
 
         VStack(spacing: 0) {
@@ -281,32 +239,35 @@ package struct MacMiniPlayerView: View {
                                 .truncationMode(.tail)
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                            miniIconButton(
+                            PlayerIconButton(
                                 systemImage: viewModel.isMiniPlayerPinnedOnTop ? "pin.fill" : "pin",
-                                accessibilityTitle: viewModel.isMiniPlayerPinnedOnTop ? "取消置顶" : "置顶窗口",
-                                isActive: viewModel.isMiniPlayerPinnedOnTop,
+                                label: viewModel.isMiniPlayerPinnedOnTop ? "取消置顶" : "置顶窗口",
+                                isOn: viewModel.isMiniPlayerPinnedOnTop,
                                 size: 24,
-                                palette: palette
+                                iconSize: 12,
+                                style: controls
                             ) {
                                 viewModel.isMiniPlayerPinnedOnTop.toggle()
                             }
 
-                            miniIconButton(
+                            PlayerIconButton(
                                 systemImage: "square.inset.filled",
-                                accessibilityTitle: "切换到纯封面方形模式",
+                                label: "切换到纯封面方形模式",
                                 size: 24,
-                                palette: palette
+                                iconSize: 12,
+                                style: controls
                             ) {
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                                     style = .artworkSquare
                                 }
                             }
 
-                            miniIconButton(
+                            PlayerIconButton(
                                 systemImage: "pip.exit",
-                                accessibilityTitle: "返回主窗口",
+                                label: "返回主窗口",
                                 size: 24,
-                                palette: palette,
+                                iconSize: 12,
+                                style: controls,
                                 action: onExpandMainWindow
                             )
                         }
@@ -331,55 +292,20 @@ package struct MacMiniPlayerView: View {
                             Spacer(minLength: 4)
 
                             HStack(spacing: 4) {
-                                miniIconButton(
-                                    systemImage: "backward.fill",
-                                    accessibilityTitle: "上一首",
-                                    isDisabled: !viewModel.canSkipPrevious,
-                                    size: 24,
-                                    palette: palette
-                                ) {
-                                    Task { await viewModel.playAdjacent(direction: -1) }
-                                }
-
-                                Button {
-                                    Task { await viewModel.togglePlayback() }
-                                } label: {
-                                    Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                                        .font(.system(size: 12, weight: .bold))
-                                        .foregroundStyle(palette.primaryForeground)
-                                        .frame(width: 28, height: 28)
-                                        .background(Circle().fill(palette.accent))
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.10), cornerRadius: 14))
-                                .accessibilityLabel(viewModel.isPlaying ? "暂停" : "播放")
-
-                                miniIconButton(
-                                    systemImage: "forward.fill",
-                                    accessibilityTitle: "下一首",
-                                    isDisabled: !viewModel.canSkipNext,
-                                    size: 24,
-                                    palette: palette
-                                ) {
-                                    Task { await viewModel.playAdjacent(direction: 1) }
-                                }
-
-                                miniIconButton(
-                                    systemImage: viewModel.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                                    accessibilityTitle: viewModel.isMuted ? "取消静音" : "静音",
-                                    isActive: viewModel.isMuted,
-                                    size: 24,
-                                    palette: palette
-                                ) {
-                                    viewModel.toggleMute()
-                                }
-
-                                miniIconButton(
+                                TransportControls(
+                                    viewModel: viewModel,
+                                    metrics: .init(skip: 24, skipIcon: 12, play: 28, playIcon: 12, spacing: 4),
+                                    showsModes: false,
+                                    style: controls
+                                )
+                                MuteButton(viewModel: viewModel, size: 24, iconSize: 12, style: controls)
+                                PlayerIconButton(
                                     systemImage: "quote.bubble",
-                                    accessibilityTitle: isDrawerExpanded ? "收起抽屉" : "展开歌词与待播抽屉",
-                                    isActive: isDrawerExpanded,
+                                    label: isDrawerExpanded ? "收起抽屉" : "展开歌词与待播抽屉",
+                                    isOn: isDrawerExpanded,
                                     size: 24,
-                                    palette: palette
+                                    iconSize: 12,
+                                    style: controls
                                 ) {
                                     withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                                         isDrawerExpanded.toggle()
@@ -501,33 +427,6 @@ package struct MacMiniPlayerView: View {
         .accessibilityLabel(accessibilityTitle)
     }
 
-    @ViewBuilder
-    private func miniIconButton(
-        systemImage: String,
-        accessibilityTitle: String,
-        isActive: Bool = false,
-        isDisabled: Bool = false,
-        size: CGFloat = 26,
-        palette: CloudTunePalette,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 12, weight: isActive ? .bold : .medium))
-                .foregroundStyle(isActive ? palette.accent : palette.inkSecondary)
-                .frame(width: size, height: size)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isActive ? palette.accentSoft : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 6))
-        .disabled(isDisabled)
-        .opacity(isDisabled ? 0.40 : 1.0)
-        .help(accessibilityTitle)
-        .accessibilityLabel(accessibilityTitle)
-    }
 }
 
 package struct MacMenuBarPopoverView: View {
@@ -572,6 +471,7 @@ package struct MacMenuBarPopoverView: View {
         let track = viewModel.currentTrack
         let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
         let subtitle = viewModel.nowPlayingSubtitle
+        let controls = PlayerControlStyle.desktop(palette)
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
@@ -614,81 +514,17 @@ package struct MacMenuBarPopoverView: View {
                 await viewModel.seekPlayback(to: target)
             }
 
-            HStack(spacing: 14) {
-                popoverControlButton(
-                    systemImage: "shuffle",
-                    help: "随机播放 (⌥⌘S)",
-                    isActive: viewModel.shuffle,
-                    isDisabled: !viewModel.isAuthenticated,
-                    palette: palette
-                ) {
-                    viewModel.toggleShuffle()
-                }
-
-                popoverControlButton(
-                    systemImage: "backward.fill",
-                    help: "上一首",
-                    isDisabled: !viewModel.isAuthenticated || !viewModel.canSkipPrevious,
-                    palette: palette
-                ) {
-                    Task { await viewModel.playAdjacent(direction: -1) }
-                }
-
-                Button {
-                    Task { await viewModel.togglePlayback() }
-                } label: {
-                    Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(palette.primaryForeground)
-                        .frame(width: 34, height: 34)
-                        .background(Circle().fill(palette.accent))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.10), cornerRadius: 17))
-                .disabled(!viewModel.isAuthenticated)
-                .opacity(viewModel.isAuthenticated ? 1.0 : 0.45)
-                .help(viewModel.isPlaying ? "暂停" : "播放")
-
-                popoverControlButton(
-                    systemImage: "forward.fill",
-                    help: "下一首",
-                    isDisabled: !viewModel.isAuthenticated || !viewModel.canSkipNext,
-                    palette: palette
-                ) {
-                    Task { await viewModel.playAdjacent(direction: 1) }
-                }
-
-                popoverControlButton(
-                    systemImage: viewModel.loopMode == .one ? "repeat.1" : "repeat",
-                    help: "循环模式 (⌥⌘R)",
-                    isActive: viewModel.loopMode != .off,
-                    isDisabled: !viewModel.isAuthenticated,
-                    palette: palette
-                ) {
-                    viewModel.cycleLoopMode()
-                }
-            }
+            TransportControls(
+                viewModel: viewModel,
+                metrics: .init(skip: 26, skipIcon: 12.5, playIcon: 13.5, mode: 26, modeIcon: 12.5),
+                style: controls
+            )
+            .disabled(!viewModel.isAuthenticated)
             .frame(maxWidth: .infinity)
 
             HStack(spacing: 8) {
-                popoverControlButton(
-                    systemImage: viewModel.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                    help: viewModel.isMuted ? "取消静音" : "静音",
-                    isActive: viewModel.isMuted,
-                    palette: palette
-                ) {
-                    viewModel.toggleMute()
-                }
-
-                Slider(
-                    value: Binding(
-                        get: { viewModel.volume },
-                        set: { viewModel.setVolume($0) }
-                    ),
-                    in: 0.0...1.0
-                )
-                .tint(palette.accent)
-
+                MuteButton(viewModel: viewModel, size: 26, iconSize: 12.5, style: controls)
+                VolumeSlider(viewModel: viewModel, palette: palette)
                 AirPlayRoutePicker()
                     .frame(width: 24, height: 24)
             }
@@ -743,33 +579,6 @@ package struct MacMenuBarPopoverView: View {
             }
         }
         .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
-    }
-
-    @ViewBuilder
-    private func popoverControlButton(
-        systemImage: String,
-        help: String,
-        isActive: Bool = false,
-        isDisabled: Bool = false,
-        palette: CloudTunePalette,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 12.5, weight: isActive ? .bold : .medium))
-                .foregroundStyle(isActive ? palette.accent : palette.inkSecondary)
-                .frame(width: 26, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isActive ? palette.accentSoft : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 6))
-        .disabled(isDisabled)
-        .opacity(isDisabled ? 0.40 : 1.0)
-        .help(help)
-        .accessibilityLabel(help)
     }
 
     @ViewBuilder

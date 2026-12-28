@@ -1956,6 +1956,7 @@ package struct MacNowPlayingBarView: View {
         let track = viewModel.currentTrack
         let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
         let subtitle = viewModel.nowPlayingSubtitle
+        let controls = PlayerControlStyle.desktop(palette)
 
         HStack(spacing: 14) {
             HStack(spacing: 10) {
@@ -2014,49 +2015,7 @@ package struct MacNowPlayingBarView: View {
             .frame(width: 276, alignment: .leading)
 
             VStack(spacing: 4) {
-                HStack(spacing: 14) {
-                    barIconButton(
-                        systemImage: "shuffle",
-                        help: "随机播放 (⌥⌘S)",
-                        isActive: viewModel.shuffle
-                    ) {
-                        viewModel.toggleShuffle()
-                    }
-                    barIconButton(
-                        systemImage: "backward.fill",
-                        help: "上一首",
-                        isDisabled: !viewModel.canSkipPrevious
-                    ) {
-                        Task { await viewModel.playAdjacent(direction: -1) }
-                    }
-                    Button {
-                        Task { await viewModel.togglePlayback() }
-                    } label: {
-                        Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(palette.primaryForeground)
-                            .frame(width: 34, height: 34)
-                            .background(Circle().fill(palette.accent))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.08), cornerRadius: 17))
-                    .help(viewModel.isPlaying ? "暂停" : "播放")
-
-                    barIconButton(
-                        systemImage: "forward.fill",
-                        help: "下一首",
-                        isDisabled: !viewModel.canSkipNext
-                    ) {
-                        Task { await viewModel.playAdjacent(direction: 1) }
-                    }
-                    barIconButton(
-                        systemImage: viewModel.loopMode == .one ? "repeat.1" : "repeat",
-                        help: "循环模式 (⌥⌘R)",
-                        isActive: viewModel.loopMode != .off
-                    ) {
-                        viewModel.cycleLoopMode()
-                    }
-                }
+                TransportControls(viewModel: viewModel, style: controls)
 
                 NowPlayingScrubberView(
                     timeline: viewModel.timeline,
@@ -2069,31 +2028,20 @@ package struct MacNowPlayingBarView: View {
             .frame(minWidth: 220, maxWidth: .infinity)
 
             HStack(spacing: 6) {
-                barIconButton(
-                    systemImage: viewModel.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                    help: viewModel.isMuted ? "取消静音" : "静音",
-                    isActive: viewModel.isMuted
-                ) {
-                    viewModel.toggleMute()
-                }
+                MuteButton(viewModel: viewModel, style: controls)
 
-                Slider(
-                    value: Binding(
-                        get: { viewModel.volume },
-                        set: { viewModel.setVolume($0) }
-                    ),
-                    in: 0.0...1.0
-                )
-                .tint(palette.accent)
-                .frame(width: 72)
+                VolumeSlider(viewModel: viewModel, palette: palette)
+                    .frame(width: 72)
 
                 AirPlayRoutePicker()
                     .frame(width: 26, height: 26)
 
-                barIconButton(
+                PlayerIconButton(
                     systemImage: "quote.bubble",
-                    help: "显示 / 隐藏同步歌词 (⌘')",
-                    isActive: viewModel.isShowingNowPlaying && viewModel.inspectorTab == .lyrics
+                    label: "显示 / 隐藏同步歌词",
+                    shortcut: "⌘'",
+                    isOn: viewModel.isShowingNowPlaying && viewModel.inspectorTab == .lyrics,
+                    style: controls
                 ) {
                     if viewModel.isShowingNowPlaying && viewModel.inspectorTab == .lyrics {
                         viewModel.isShowingNowPlaying = false
@@ -2103,10 +2051,12 @@ package struct MacNowPlayingBarView: View {
                     }
                 }
 
-                barIconButton(
+                PlayerIconButton(
                     systemImage: "list.bullet",
-                    help: "显示 / 隐藏待播队列 (⌘U)",
-                    isActive: viewModel.isShowingNowPlaying && viewModel.inspectorTab == .queue
+                    label: "显示 / 隐藏待播队列",
+                    shortcut: "⌘U",
+                    isOn: viewModel.isShowingNowPlaying && viewModel.inspectorTab == .queue,
+                    style: controls
                 ) {
                     if viewModel.isShowingNowPlaying && viewModel.inspectorTab == .queue {
                         viewModel.isShowingNowPlaying = false
@@ -2116,18 +2066,22 @@ package struct MacNowPlayingBarView: View {
                     }
                 }
 
-                barIconButton(
+                PlayerIconButton(
                     systemImage: "pip.enter",
-                    help: "进入迷你播放器 (⇧⌘M)",
-                    isActive: viewModel.isShowingMiniPlayer
+                    label: "进入迷你播放器",
+                    shortcut: "⇧⌘M",
+                    isOn: viewModel.isShowingMiniPlayer,
+                    style: controls
                 ) {
                     viewModel.isShowingMiniPlayer = true
                 }
 
-                barIconButton(
+                PlayerIconButton(
                     systemImage: "arrow.up.left.and.arrow.down.right",
-                    help: "大屏播放 (⇧⌘F)",
-                    isActive: viewModel.isShowingFullScreenPlayer
+                    label: "大屏播放",
+                    shortcut: "⇧⌘F",
+                    isOn: viewModel.isShowingFullScreenPlayer,
+                    style: controls
                 ) {
                     viewModel.isShowingFullScreenPlayer = true
                 }
@@ -2137,32 +2091,6 @@ package struct MacNowPlayingBarView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
         .background(palette.surfacePrimary)
-    }
-
-    @ViewBuilder
-    private func barIconButton(
-        systemImage: String,
-        help: String = "",
-        isActive: Bool = false,
-        isDisabled: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 13, weight: isActive ? .bold : .medium))
-                .foregroundStyle(isActive ? palette.accent : palette.inkSecondary)
-                .frame(width: 28, height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isActive ? palette.accentSoft : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 6))
-        .disabled(isDisabled)
-        .opacity(isDisabled ? 0.4 : 1.0)
-        .help(help)
-        .accessibilityLabel(help.isEmpty ? systemImage : help)
     }
 }
 

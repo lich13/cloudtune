@@ -15,6 +15,7 @@ public struct IOSRootView: View {
     @State private var exportRequest: IOSExportRequest?
     @State private var isShowingShareSheet = false
     @State private var splitVisibility: NavigationSplitViewVisibility = .all
+    @State private var isIPadInspectorVisible = true
     @State private var pendingIPadSearchFocus: Bool = false
     @State private var presentedAlbumGroup: AlbumGroup?
     @FocusState private var isIPadSearchFocused: Bool
@@ -242,18 +243,7 @@ public struct IOSRootView: View {
                 ForEach(iphoneTabs) { tab in
                     NavigationStack {
                         moduleBody(for: tab, palette: palette)
-                            .safeAreaInset(edge: .bottom, spacing: 0) {
-                                VStack(spacing: 0) {
-                                    Divider().overlay(palette.separator)
-                                    IOSMiniPlayerBarView(
-                                        viewModel: viewModel,
-                                        palette: palette
-                                    )
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                }
-                                .background(palette.canvasBackground)
-                            }
+                            .safeAreaInset(edge: .bottom, spacing: 0) { miniPlayerBar(palette: palette) }
                             .navigationTitle(tab.title)
                             .navigationBarTitleDisplayMode(.inline)
                             .toolbarBackground(.visible, for: .navigationBar)
@@ -276,6 +266,16 @@ public struct IOSRootView: View {
                 }
             }
         }
+    }
+
+    private func miniPlayerBar(palette: CloudTunePalette) -> some View {
+        VStack(spacing: 0) {
+            Divider().overlay(palette.separator)
+            IOSMiniPlayerBarView(viewModel: viewModel, palette: palette)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+        }
+        .background(palette.canvasBackground)
     }
 
     // MARK: - iPadOS Native Sidebar SplitView + Hardware Keyboard Shortcuts
@@ -346,13 +346,18 @@ public struct IOSRootView: View {
             HStack(spacing: 0) {
                 moduleBody(for: effectiveDetailTab, palette: palette)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        if !isIPadInspectorVisible { miniPlayerBar(palette: palette) }
+                    }
 
-                Divider().overlay(palette.separator)
-                IPadNowPlayingInspectorView(
-                    viewModel: viewModel,
-                    palette: palette
-                )
-                .frame(width: 320)
+                if isIPadInspectorVisible {
+                    Divider().overlay(palette.separator)
+                    IPadNowPlayingInspectorView(
+                        viewModel: viewModel,
+                        palette: palette
+                    )
+                    .frame(width: 320)
+                }
             }
             .background(palette.canvasBackground)
             .background {
@@ -367,6 +372,14 @@ public struct IOSRootView: View {
                     Text(effectiveDetailTab.title)
                         .font(.system(size: 17, weight: .bold))
                         .foregroundStyle(palette.inkPrimary)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        isIPadInspectorVisible.toggle()
+                    } label: {
+                        Image(systemName: "sidebar.trailing")
+                    }
+                    .accessibilityLabel(isIPadInspectorVisible ? "收起正在播放" : "展开正在播放")
                 }
             }
         }
@@ -1710,6 +1723,20 @@ private struct IOSMiniPlayerSubtitleView: View {
     }
 }
 
+private struct IOSMiniPlayerProgressLine: View {
+    let timeline: PlaybackTimeline
+    let palette: CloudTunePalette
+
+    var body: some View {
+        let fraction = timeline.duration > 0 ? Double(timeline.displaySecond) / timeline.duration : 0
+        Rectangle()
+            .fill(palette.accent)
+            .frame(height: 2)
+            .scaleEffect(x: min(1, fraction), anchor: .leading)
+            .accessibilityHidden(true)
+    }
+}
+
 package struct IOSMiniPlayerBarView: View {
     @Bindable package var viewModel: CloudTuneViewModel
     package let palette: CloudTunePalette
@@ -1718,7 +1745,7 @@ package struct IOSMiniPlayerBarView: View {
         let track = viewModel.currentTrack
         let title = viewModel.nowPlayingTitle ?? "点击选择或随机播放"
 
-        HStack(spacing: 10) {
+        HStack(spacing: 2) {
             Button {
                 Haptics.selection()
                 viewModel.isShowingNowPlaying = true
@@ -1761,38 +1788,20 @@ package struct IOSMiniPlayerBarView: View {
             }
             .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 10, pressScale: 0.992))
 
-            Button {
-                Haptics.selection()
-                Task { await viewModel.togglePlayback() }
-            } label: {
-                Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(palette.primaryForeground)
-                    .frame(width: 36, height: 36)
-                    .background(Circle().fill(palette.accent))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 18))
-
-            Button {
-                Haptics.selection()
+            PlayPauseButton(viewModel: viewModel, size: 36, iconSize: 15, style: .touch(palette))
+            PlayerIconButton(systemImage: "forward.fill", label: "下一首", iconSize: 15, style: .touch(palette)) {
                 Task { await viewModel.playAdjacent(direction: 1) }
-            } label: {
-                Image(systemName: "forward.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(palette.inkPrimary)
-                    .frame(width: 36, height: 36)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 18))
             .disabled(!viewModel.canSkipNext)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .fill(palette.surfaceElevated)
-        )
+        .padding(.leading, 12)
+        .padding(.trailing, 6)
+        .padding(.vertical, 5)
+        .background(palette.surfaceElevated)
+        .overlay(alignment: .top) {
+            IOSMiniPlayerProgressLine(timeline: viewModel.timeline, palette: palette)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .strokeBorder(palette.cardBorder, lineWidth: 1)
@@ -1984,18 +1993,13 @@ package struct IPadNowPlayingInspectorView: View {
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(palette.inkPrimary)
                 Spacer()
-                Button {
-                    Haptics.selection()
+                PlayerIconButton(
+                    systemImage: "arrow.up.left.and.arrow.down.right",
+                    label: "全屏播放页",
+                    style: .touch(palette)
+                ) {
                     viewModel.isShowingNowPlaying = true
-                } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(palette.inkSecondary)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 8))
-                .accessibilityLabel("全屏播放页")
 
                 AirPlayRoutePicker(tint: UIColor(palette.inkSecondary))
                     .frame(width: 28, height: 28)
@@ -2048,70 +2052,11 @@ package struct IPadNowPlayingInspectorView: View {
                 await viewModel.seekPlayback(to: sec)
             }
 
-            HStack(spacing: 16) {
-                Button {
-                    Haptics.selection()
-                    viewModel.toggleShuffle()
-                } label: {
-                    Image(systemName: "shuffle")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(viewModel.shuffle ? palette.accent : palette.inkTertiary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 18))
-
-                Button {
-                    Haptics.selection()
-                    Task { await viewModel.playAdjacent(direction: -1) }
-                } label: {
-                    Image(systemName: "backward.fill")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(palette.inkPrimary)
-                        .frame(width: 38, height: 38)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 19))
-                .disabled(!viewModel.canSkipPrevious)
-
-                Button {
-                    Haptics.selection()
-                    Task { await viewModel.togglePlayback() }
-                } label: {
-                    Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(palette.primaryForeground)
-                        .frame(width: 46, height: 46)
-                        .background(Circle().fill(palette.accent))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 23))
-
-                Button {
-                    Haptics.selection()
-                    Task { await viewModel.playAdjacent(direction: 1) }
-                } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(palette.inkPrimary)
-                        .frame(width: 38, height: 38)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 19))
-                .disabled(!viewModel.canSkipNext)
-
-                Button {
-                    Haptics.selection()
-                    viewModel.cycleLoopMode()
-                } label: {
-                    Image(systemName: viewModel.loopMode == .one ? "repeat.1" : "repeat")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(viewModel.loopMode != .off ? palette.accent : palette.inkTertiary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 18))
-            }
+            TransportControls(
+                viewModel: viewModel,
+                metrics: .init(skipIcon: 17, play: 46, playIcon: 18, modeIcon: 14, spacing: 8),
+                style: .touch(palette)
+            )
 
             Divider().overlay(palette.separator)
 
@@ -2243,7 +2188,8 @@ package struct IOSFullPlayerView: View {
         artistLine: String
     ) -> some View {
         let leftColumnWidth = min(420, max(320, size.width * 0.39))
-        let artworkSize = min(276, max(196, min(leftColumnWidth - 44, size.height * 0.34)))
+        // 460pt holds the top bar, titles, scrubber, transport and volume rows below the cover.
+        let artworkSize = max(196, min(leftColumnWidth - 44, size.height - 460))
 
         VStack(spacing: 16) {
             playerTopBar
@@ -2383,7 +2329,7 @@ package struct IOSFullPlayerView: View {
         artistLine: String
     ) -> some View {
         let isShortHeight = size.height < 560
-        let artworkSize = min(228, max(isShortHeight ? 120 : 172, min(size.width - 124, size.height * 0.28)))
+        let artworkSize = max(120, min(size.width - 64, size.height * 0.42))
 
         VStack(spacing: 0) {
             playerTopBar
@@ -2668,78 +2614,24 @@ package struct IOSFullPlayerView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    @ViewBuilder
     private func transportControls(
         playButtonSize: CGFloat,
         skipIconSize: CGFloat,
         playIconSize: CGFloat,
         spacing: CGFloat
     ) -> some View {
-        HStack(spacing: spacing) {
-            Button {
-                Haptics.selection()
-                viewModel.toggleShuffle()
-            } label: {
-                Image(systemName: "shuffle")
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(viewModel.shuffle ? palette.accent : palette.inkTertiary)
-                    .frame(width: 42, height: 42)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 21))
-
-            Button {
-                Haptics.selection()
-                Task { await viewModel.playAdjacent(direction: -1) }
-            } label: {
-                Image(systemName: "backward.fill")
-                    .font(.system(size: skipIconSize, weight: .semibold))
-                    .foregroundStyle(palette.inkPrimary)
-                    .frame(width: 46, height: 46)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 23))
-            .disabled(!viewModel.canSkipPrevious)
-
-            Button {
-                Haptics.selection()
-                Task { await viewModel.togglePlayback() }
-            } label: {
-                Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: playIconSize, weight: .bold))
-                    .foregroundStyle(palette.primaryForeground)
-                    .frame(width: playButtonSize, height: playButtonSize)
-                    .background(Circle().fill(palette.accent))
-                    .shadow(color: palette.accent.opacity(palette.isDark ? 0.36 : 0.22), radius: 8, x: 0, y: 3)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: playButtonSize * 0.5))
-
-            Button {
-                Haptics.selection()
-                Task { await viewModel.playAdjacent(direction: 1) }
-            } label: {
-                Image(systemName: "forward.fill")
-                    .font(.system(size: skipIconSize, weight: .semibold))
-                    .foregroundStyle(palette.inkPrimary)
-                    .frame(width: 46, height: 46)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 23))
-            .disabled(!viewModel.canSkipNext)
-
-            Button {
-                Haptics.selection()
-                viewModel.cycleLoopMode()
-            } label: {
-                Image(systemName: viewModel.loopMode == .one ? "repeat.1" : "repeat")
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(viewModel.loopMode != .off ? palette.accent : palette.inkTertiary)
-                    .frame(width: 42, height: 42)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 21))
-        }
+        TransportControls(
+            viewModel: viewModel,
+            metrics: .init(
+                skip: 46,
+                skipIcon: skipIconSize,
+                play: playButtonSize,
+                playIcon: playIconSize,
+                modeIcon: 15.5,
+                spacing: spacing
+            ),
+            style: .touch(palette, playShadow: palette.accent.opacity(palette.isDark ? 0.36 : 0.22))
+        )
     }
 
     @ViewBuilder
@@ -2748,14 +2640,7 @@ package struct IOSFullPlayerView: View {
             Image(systemName: "speaker.fill")
                 .font(.system(size: 12))
                 .foregroundStyle(palette.inkTertiary)
-            Slider(
-                value: Binding(
-                    get: { viewModel.volume },
-                    set: { viewModel.setVolume($0) }
-                ),
-                in: 0.0...1.0
-            )
-            .tint(palette.accent)
+            VolumeSlider(viewModel: viewModel, palette: palette)
             Image(systemName: "speaker.wave.3.fill")
                 .font(.system(size: 12))
                 .foregroundStyle(palette.inkTertiary)

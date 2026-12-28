@@ -425,6 +425,7 @@ package struct ArtworkView: View {
                     .resizable()
                     .scaledToFill()
                     .frame(width: size, height: size)
+                    .id(artworkDigest)
                     .transition(.opacity)
             } else {
                 let tones = mineralTones

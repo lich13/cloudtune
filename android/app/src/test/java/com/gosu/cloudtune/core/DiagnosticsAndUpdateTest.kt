@@ -587,13 +587,14 @@ class DiagnosticsAndUpdateTest {
         assertFalse(CloudTuneDiagLog.isAuthExpiredCause(cycA))
         assertFalse(RecoveryRetryPolicy.isTerminalNonRetryableError(cycA))
 
-        // 7) Regression: stdlib exception subclasses retain parent stdlib type (not OtherException) while private RuntimeException subclasses remain OtherException
+        // 7) Platform exceptions keep their own name, app subclasses fall back to the nearest platform ancestor,
+        //    and private RuntimeException subclasses remain OtherException
         assertEquals(
-            "IllegalArgumentException",
+            "PatternSyntaxException",
             CloudTuneDiagLog.describeExceptionChain(java.util.regex.PatternSyntaxException("bad", "[", 0))
         )
         assertEquals(
-            "UnsupportedOperationException",
+            "ReadOnlyFileSystemException",
             CloudTuneDiagLog.describeExceptionChain(java.nio.file.ReadOnlyFileSystemException())
         )
         assertEquals(
@@ -649,8 +650,7 @@ class DiagnosticsAndUpdateTest {
             stage = "api",
             op = "http_send",
             urlForHost = Cloud189Constants.API_URL,
-            reasonCode = CloudTuneDiagLog.classifyThrowableReason(nomtDirect),
-            exc = CloudTuneDiagLog.describeExceptionChain(nomtDirect),
+            err = nomtDirect,
             durMs = 1L
         )
         assertEquals("NETWORK_ON_MAIN", nomtLogged.reasonCode)

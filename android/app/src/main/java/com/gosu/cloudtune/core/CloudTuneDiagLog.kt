@@ -2,10 +2,8 @@ package com.gosu.cloudtune.core
 
 import android.media.MediaCodec
 import android.media.MediaDrmException
-import android.os.DeadObjectException
 import android.os.NetworkOnMainThreadException
 import android.os.RemoteException
-import android.os.TransactionTooLargeException
 import android.system.ErrnoException
 import android.system.OsConstants
 import android.util.Log
@@ -53,7 +51,7 @@ import org.json.JSONException
  * zero background jobs). Mirrors each sanitized line to [Log].
  *
  * Privacy-by-construction:
- * - Every field is either numeric or strictly validated against closed allowlists / controlled tokens.
+ * - Every field is numeric, checked against a closed allowlist, or limited to a format that rejects free text.
  * - Raw URIs, query strings, signatures, tokens, cookies, account hashes, filenames, obfuscated
  *   app class names, and unsanitized exception messages are NEVER accepted or written to the buffer or logcat.
  */
@@ -64,58 +62,13 @@ object CloudTuneDiagLog {
     private val SAFE_HOST_REGEX = Regex("^[A-Za-z0-9.-]{1,120}$")
     private val SAFE_EXT_REGEX = Regex("^\\.[a-z0-9]{1,10}$")
     private val SAFE_VERSION_REGEX = Regex("^[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,4}(?:-[0-9A-Za-z.-]{1,32})?$")
-    private val ALLOWED_STAGES: Set<String> = setOf(
-        "network",
-        "api",
-        "upstream",
-        "cache",
-        "proxy",
-        "prep",
-        "playback",
-        "auth",
-        "update",
-        "general"
-    )
-    private val ALLOWED_OPS: Set<String> = setOf(
-        "prep_start",
-        "prep_queued",
-        "prep_handoff",
-        "cache_lookup",
-        "url_resolve",
-        "url_refresh",
-        "api_sign",
-        "http_send",
-        "cookie_sanitize",
-        "session_acquire",
-        "cache_download",
-        "metadata_extract",
-        "proxy_register",
-        "controller_start",
-        "post_start",
-        "ds_open",
-        "probe",
-        "slice_read",
-        "version_reset",
-        "retry_sched",
-        "retry_stop",
-        "fallback_stream",
-        "fallback_download",
-        "wait_network",
-        "player_error",
-        "ctrl_connect",
-        "ctrl_disconnect",
-        "uncaught_runtime",
-        "index_rebuild",
-        "cache_evict",
-        "promote_fail"
-    )
-    private val ALLOWED_MODES: Set<String> = setOf(
-        "cached",
-        "stream",
-        "download_first",
-        "stream_fallback",
-        "download_fallback"
-    )
+    // stage / op / mode / reason are literals from this code base; the formats only need to reject free text.
+    private val WORD_TOKEN_REGEX = Regex("^[a-z]{2,24}(?:_[a-z]{2,24}){0,3}$")
+    private val REASON_REGEX = Regex("^[A-Z]{2,24}(?:_-?[A-Z0-9]{1,24}){0,8}$")
+    private val EXC_CHAIN_REGEX = run {
+        val hop = "[A-Za-z][A-Za-z0-9.]{0,60}(?:Exception|Error)(?:\\((?:E[A-Z0-9]{1,16}|-?[0-9]{1,6})\\))?"
+        Regex("^$hop(?:>$hop){0,2}$")
+    }
     private val ALLOWED_RENDERERS: Set<String> = setOf(
         "CloudTuneAlacAudioRenderer",
         "MediaCodecAudioRenderer",
@@ -208,213 +161,14 @@ object CloudTuneDiagLog {
         "x86",
         "unknown"
     )
-    private val ALLOWED_ERRNO_NAMES: Set<String> = setOf(
-        "ENOSPC",
-        "EDQUOT",
-        "EACCES",
-        "EPERM",
-        "ENOENT",
-        "EROFS",
-        "ECONNRESET",
-        "ECONNREFUSED",
-        "ECONNABORTED",
-        "ETIMEDOUT",
-        "EPIPE",
-        "EHOSTUNREACH",
-        "ENETUNREACH",
-        "EMFILE",
-        "ENFILE",
-        "ENOMEM",
-        "EIO",
-        "EINVAL"
-    )
-    private val STDLIB_EXCEPTION_MAP: Map<String, String> = mapOf(
-        "java.lang.IllegalArgumentException" to "IllegalArgumentException",
-        "java.lang.IllegalStateException" to "IllegalStateException",
-        "java.lang.SecurityException" to "SecurityException",
-        "java.lang.UnsupportedOperationException" to "UnsupportedOperationException",
-        "java.lang.NullPointerException" to "NullPointerException",
-        "java.lang.IndexOutOfBoundsException" to "IndexOutOfBoundsException",
-        "java.lang.ArrayIndexOutOfBoundsException" to "ArrayIndexOutOfBoundsException",
-        "java.lang.StringIndexOutOfBoundsException" to "StringIndexOutOfBoundsException",
-        "java.lang.ClassCastException" to "ClassCastException",
-        "java.lang.NumberFormatException" to "NumberFormatException",
-        "java.lang.ArithmeticException" to "ArithmeticException",
-        "java.lang.RuntimeException" to "RuntimeException",
-        "java.lang.Exception" to "Exception",
-        "java.lang.OutOfMemoryError" to "OutOfMemoryError",
-        "java.lang.StackOverflowError" to "StackOverflowError",
-        "java.lang.LinkageError" to "LinkageError",
-        "java.lang.NoClassDefFoundError" to "NoClassDefFoundError",
-        "java.lang.NoSuchMethodError" to "NoSuchMethodError",
-        "java.lang.UnsatisfiedLinkError" to "UnsatisfiedLinkError",
-        "java.lang.AssertionError" to "AssertionError",
-        "java.net.URISyntaxException" to "URISyntaxException",
-        "java.net.MalformedURLException" to "MalformedURLException",
-        "java.net.UnknownHostException" to "UnknownHostException",
-        "java.net.SocketTimeoutException" to "SocketTimeoutException",
-        "java.net.ConnectException" to "ConnectException",
-        "java.net.SocketException" to "SocketException",
-        "java.net.BindException" to "BindException",
-        "java.net.NoRouteToHostException" to "NoRouteToHostException",
-        "java.net.ProtocolException" to "ProtocolException",
-        "java.net.UnknownServiceException" to "UnknownServiceException",
-        "javax.net.ssl.SSLHandshakeException" to "SSLHandshakeException",
-        "javax.net.ssl.SSLPeerUnverifiedException" to "SSLPeerUnverifiedException",
-        "javax.net.ssl.SSLProtocolException" to "SSLProtocolException",
-        "javax.net.ssl.SSLException" to "SSLException",
-        "java.security.cert.CertPathValidatorException" to "CertPathValidatorException",
-        "java.security.cert.CertificateExpiredException" to "CertificateExpiredException",
-        "java.security.cert.CertificateException" to "CertificateException",
-        "java.security.InvalidKeyException" to "InvalidKeyException",
-        "java.security.NoSuchAlgorithmException" to "NoSuchAlgorithmException",
-        "java.security.GeneralSecurityException" to "GeneralSecurityException",
-        "javax.crypto.AEADBadTagException" to "AEADBadTagException",
-        "javax.crypto.BadPaddingException" to "BadPaddingException",
-        "javax.crypto.IllegalBlockSizeException" to "IllegalBlockSizeException",
-        "java.io.EOFException" to "EOFException",
-        "java.io.FileNotFoundException" to "FileNotFoundException",
-        "java.io.InterruptedIOException" to "InterruptedIOException",
-        "java.io.SyncFailedException" to "SyncFailedException",
-        "java.io.UnsupportedEncodingException" to "UnsupportedEncodingException",
-        "java.io.IOException" to "IOException",
-        "java.nio.channels.ClosedChannelException" to "ClosedChannelException",
-        "java.nio.channels.ClosedByInterruptException" to "ClosedByInterruptException",
-        "java.util.concurrent.TimeoutException" to "TimeoutException",
-        "java.util.concurrent.ExecutionException" to "ExecutionException",
-        "java.util.concurrent.RejectedExecutionException" to "RejectedExecutionException",
-        "java.util.ConcurrentModificationException" to "ConcurrentModificationException",
-        "java.util.NoSuchElementException" to "NoSuchElementException",
-        "android.content.ActivityNotFoundException" to "ActivityNotFoundException",
-        "android.database.SQLException" to "SQLException",
-        "android.app.ForegroundServiceStartNotAllowedException" to "ForegroundServiceStartNotAllowedException",
-        "android.app.BackgroundServiceStartNotAllowedException" to "BackgroundServiceStartNotAllowedException",
-        "android.media.MediaCodec\$CryptoException" to "MediaCodecCryptoException",
-        "android.os.NetworkOnMainThreadException" to "NetworkOnMainThreadException"
-    )
-    private val ALLOWED_EXC_TOKENS: Set<String> = buildSet {
-        addAll(STDLIB_EXCEPTION_MAP.values)
-        add("CloudTuneException")
-        add("AlacDecoderException")
-        add("ExoPlaybackException")
-        add("PlaybackException")
-        add("DecoderInitializationException")
-        add("MediaCodecDecoderException")
-        add("DecoderException")
-        add("AudioSinkInitException")
-        add("AudioSinkWriteException")
-        add("AudioSinkConfigException")
-        add("UnhandledAudioFormatException")
-        add("CleartextNotPermittedException")
-        add("InvalidResponseCodeException")
-        add("InvalidContentTypeException")
-        add("HttpDataSourceException")
-        add("DataSourceException")
-        add("UnexpectedLoaderException")
-        add("ParserException")
-        add("DrmSessionException")
-        add("TimeoutCancellationException")
-        add("CancellationException")
-        add("ErrnoException")
-        add("JSONException")
-        add("DeadObjectException")
-        add("TransactionTooLargeException")
-        add("RemoteException")
-        add("MediaCodecException")
-        add("MediaDrmException")
-        add("OtherException")
-        add("OtherError")
-    }
-    private val ERRNO_INT_REGEX = Regex("^-?[0-9]{1,6}$")
-    private val ALLOWED_REASON_CODES: Set<String> = setOf(
-        "OFFLINE",
-        "RECONNECTED",
-        "HANDOFF",
-        "SESSION_EXPIRED",
-        "CLOUD_ERR",
-        "NO_SESSION",
-        "EMPTY_DOWNLOAD_URL",
-        "INVALID_MEDIA_URL",
-        "INVALID_HEADER",
-        "SESSION_CHANGED",
-        "SERVER_CLOSED",
-        "INVALID_API_JSON",
-        "REDIRECT_BLOCKED",
-        "BAD_CONTENT_RANGE",
-        "SIZE_MISMATCH",
-        "CLEARTEXT",
-        "CLEARTEXT_OR_SERVICE",
-        "TLS_ERROR",
-        "DNS_ERROR",
-        "TIMEOUT",
-        "CONNECT_REFUSED",
-        "PREMATURE_EOF",
-        "SOCKET_ERROR",
-        "IO_INTERRUPTED",
-        "FILE_NOT_FOUND",
-        "NO_PERMISSION",
-        "OUT_OF_RANGE",
-        "RUNTIME_CHECK",
-        "CANCELLED",
-        "PARSER_ERROR",
-        "IO_ERROR",
-        "UNKNOWN_ERROR",
-        "ILLEGAL_ARG",
-        "ILLEGAL_STATE",
-        "SECURITY_ERROR",
-        "UNSUPPORTED_OP",
-        "NULL_POINTER",
-        "INDEX_BOUNDS",
-        "URI_SYNTAX",
-        "JSON_PARSE",
-        "CRYPTO_ERROR",
-        "BINDER_IPC",
-        "NETWORK_ON_MAIN",
-        "ENOSPC",
-        "ERRNO_OTHER",
-        "DECODER_INIT",
-        "DECODER_ERROR",
-        "AUDIO_SINK_ERROR",
-        "UNHANDLED_AUDIO_FORMAT",
-        "DRM_ERROR",
-        "STALE_EPOCH",
-        "VERSION_RESET",
-        "PROMOTE_TIMEOUT",
-        "PROMOTE_FAILED",
-        "INDEX_CORRUPT",
-        "CACHE_CORRUPT",
-        "LEASE_INVALID",
-        "PROTOCOL_INVALID",
-        "CONTROLLER_DISCONNECTED",
-        "CONTROLLER_CONNECT_FAILED",
-        "UNCAUGHT_RUNTIME",
-        "MAX_RETRIES",
-        "UNSUPPORTED_CODEC",
-        "INVALID_REDIRECT",
-        "TOO_MANY_REDIRECTS",
-        "INVALID_RELEASE_JSON",
-        "UPDATE_AVAILABLE",
-        "UP_TO_DATE",
-        "QR_START_FAILED",
-        "QR_POLL_FAILED",
-        "QR_EXPIRED",
-        "WEB_LOGIN_FAILED",
-        "CREDENTIAL_SAVE_FAILED",
-        "ALAC_DECODE_ERROR",
-        "ALAC_DECODER_ERROR",
-        "ALAC_BITSTREAM_TRUNCATED",
-        "ALAC_UNEXPECTED_ERROR",
-        "ALAC_CHANNEL_MISMATCH",
-        "ALAC_SAMPLE_COUNT_MISMATCH",
-        "ALAC_UNSUPPORTED_TAG",
-        "ALAC_MISSING_END_TAG",
-        "ALAC_DRM_UNSUPPORTED",
-        "ALAC_BAD_CONFIG"
+    private val PLATFORM_PACKAGES = listOf("java.", "javax.", "android.", "org.json.")
+    private val GENERIC_THROWABLES: Set<Class<*>> = setOf(
+        Throwable::class.java,
+        Exception::class.java,
+        RuntimeException::class.java,
+        Error::class.java
     )
     private val ERROR_CODE_NAME_REGEX = Regex("^ERROR_CODE_[A-Z0-9_]{1,64}$")
-    private val HTTP_REASON_REGEX = Regex("^(?:UPSTREAM_)?HTTP_[1-5][0-9]{2}$")
-    private val DATASOURCE_REASON_REGEX = Regex("^DATASOURCE_-?[0-9]{1,6}$")
-    private val ALAC_REASON_REGEX = Regex("^ALAC_[A-Z0-9_]{1,40}$")
     private val TIME_FORMATTER: DateTimeFormatter =
         DateTimeFormatter.ofPattern("HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)
 
@@ -485,20 +239,11 @@ object CloudTuneDiagLog {
     private var nextEntryId: Long = 1L
     private val listeners = CopyOnWriteArrayList<Pair<UUID, () -> Unit>>()
 
-    fun sanitizeStage(raw: String?): String {
-        val candidate = raw?.trim()?.lowercase(Locale.ROOT) ?: return "general"
-        return if (candidate in ALLOWED_STAGES) candidate else "general"
-    }
+    fun sanitizeStage(raw: String?): String = raw?.takeIf(WORD_TOKEN_REGEX::matches) ?: "general"
 
-    fun sanitizeOp(raw: String?): String? {
-        val candidate = raw?.trim()?.lowercase(Locale.ROOT) ?: return null
-        return if (candidate in ALLOWED_OPS) candidate else null
-    }
+    fun sanitizeOp(raw: String?): String? = raw?.takeIf(WORD_TOKEN_REGEX::matches)
 
-    fun sanitizeMode(raw: String?): String? {
-        val candidate = raw?.trim()?.lowercase(Locale.ROOT) ?: return null
-        return if (candidate in ALLOWED_MODES) candidate else null
-    }
+    fun sanitizeMode(raw: String?): String? = raw?.takeIf(WORD_TOKEN_REGEX::matches)
 
     fun sanitizeRenderer(raw: String?): String? {
         val candidate = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -523,28 +268,7 @@ object CloudTuneDiagLog {
         return candidate
     }
 
-    fun sanitizeExc(raw: String?): String? {
-        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val parts = trimmed.split('>')
-        if (parts.isEmpty() || parts.size > 3) return null
-        val cleaned = ArrayList<String>(parts.size)
-        for (part in parts) {
-            val tok = part.trim()
-            if (tok in ALLOWED_EXC_TOKENS) {
-                cleaned.add(tok)
-            } else if (tok.startsWith("ErrnoException(") && tok.endsWith(")")) {
-                val inner = tok.substring("ErrnoException(".length, tok.length - 1)
-                if (inner in ALLOWED_ERRNO_NAMES || ERRNO_INT_REGEX.matches(inner)) {
-                    cleaned.add(tok)
-                } else {
-                    return null
-                }
-            } else {
-                return null
-            }
-        }
-        return cleaned.joinToString(">")
-    }
+    fun sanitizeExc(raw: String?): String? = raw?.takeIf(EXC_CHAIN_REGEX::matches)
 
     fun sanitizeHostOverride(raw: String?): String? {
         val candidate = raw?.trim()?.lowercase(Locale.ROOT) ?: return null
@@ -556,24 +280,7 @@ object CloudTuneDiagLog {
         return if (ERROR_CODE_NAME_REGEX.matches(candidate)) candidate else null
     }
 
-    fun sanitizeReasonCode(raw: String?): String? {
-        val candidate = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        if (candidate in ALLOWED_REASON_CODES ||
-            HTTP_REASON_REGEX.matches(candidate) ||
-            DATASOURCE_REASON_REGEX.matches(candidate) ||
-            ERROR_CODE_NAME_REGEX.matches(candidate) ||
-            ALAC_REASON_REGEX.matches(candidate)
-        ) {
-            return candidate
-        }
-        if (candidate.startsWith("ERRNO_")) {
-            val suffix = candidate.substring("ERRNO_".length)
-            if (suffix in ALLOWED_ERRNO_NAMES || ERRNO_INT_REGEX.matches(suffix)) {
-                return candidate
-            }
-        }
-        return null
-    }
+    fun sanitizeReasonCode(raw: String?): String? = raw?.takeIf(REASON_REGEX::matches)
 
     fun sanitizeTransport(raw: String?): String? {
         val candidate = raw?.trim()?.lowercase(Locale.ROOT) ?: return null
@@ -620,222 +327,102 @@ object CloudTuneDiagLog {
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    fun extractHttpStatus(err: Throwable?): Int? {
-        var cur: Throwable? = err
-        var depth = 0
-        val visited = ArrayList<Throwable>(8)
-        while (cur != null && depth < 8) {
-            if (visited.any { it === cur }) break
-            visited.add(cur)
-            when (cur) {
-                is CloudTuneException -> cur.httpStatusCode?.let { return it }
-                is HttpDataSource.InvalidResponseCodeException -> if (cur.responseCode in 100..599) return cur.responseCode
-            }
-            val next = cur.cause
-            if (next === cur) break
-            cur = next
-            depth += 1
-        }
-        return null
-    }
-
-    fun isAuthExpiredCause(err: Throwable?): Boolean {
-        var cur: Throwable? = err
-        var depth = 0
-        val visited = ArrayList<Throwable>(8)
-        while (cur != null && depth < 8) {
-            if (visited.any { it === cur }) break
-            visited.add(cur)
-            if (cur is CloudTuneException && cur.isSessionExpired) {
-                return true
-            }
-            val next = cur.cause
-            if (next === cur) break
-            cur = next
-            depth += 1
-        }
-        return false
-    }
-
-    private fun resolveErrnoSymbol(errno: Int): String? {
-        if (errno <= 0) return null
-        val useOs = OsConstants.ENOSPC != 0
-        if (useOs) {
-            return when (errno) {
-                OsConstants.ENOSPC -> "ENOSPC"
-                OsConstants.EDQUOT -> "EDQUOT"
-                OsConstants.EACCES -> "EACCES"
-                OsConstants.EPERM -> "EPERM"
-                OsConstants.ENOENT -> "ENOENT"
-                OsConstants.EROFS -> "EROFS"
-                OsConstants.ECONNRESET -> "ECONNRESET"
-                OsConstants.ECONNREFUSED -> "ECONNREFUSED"
-                OsConstants.ECONNABORTED -> "ECONNABORTED"
-                OsConstants.ETIMEDOUT -> "ETIMEDOUT"
-                OsConstants.EPIPE -> "EPIPE"
-                OsConstants.EHOSTUNREACH -> "EHOSTUNREACH"
-                OsConstants.ENETUNREACH -> "ENETUNREACH"
-                OsConstants.EMFILE -> "EMFILE"
-                OsConstants.ENFILE -> "ENFILE"
-                OsConstants.ENOMEM -> "ENOMEM"
-                OsConstants.EIO -> "EIO"
-                OsConstants.EINVAL -> "EINVAL"
-                else -> null
-            }
-        }
-        return when (errno) {
-            28 -> "ENOSPC"
-            122 -> "EDQUOT"
-            13 -> "EACCES"
-            1 -> "EPERM"
-            2 -> "ENOENT"
-            30 -> "EROFS"
-            104 -> "ECONNRESET"
-            111 -> "ECONNREFUSED"
-            103 -> "ECONNABORTED"
-            110 -> "ETIMEDOUT"
-            32 -> "EPIPE"
-            113 -> "EHOSTUNREACH"
-            101 -> "ENETUNREACH"
-            24 -> "EMFILE"
-            23 -> "ENFILE"
-            12 -> "ENOMEM"
-            5 -> "EIO"
-            22 -> "EINVAL"
+    fun extractHttpStatus(err: Throwable?): Int? = err?.causeChain()?.firstNotNullOfOrNull { t ->
+        when (t) {
+            is CloudTuneException -> t.httpStatusCode
+            is HttpDataSource.InvalidResponseCodeException -> t.responseCode.takeIf { it in 100..599 }
             else -> null
         }
     }
 
-    private fun classifyErrnoReason(errno: Int): String {
-        val sym = resolveErrnoSymbol(errno)
-        if (sym == "ENOSPC") return "ENOSPC"
-        if (sym != null) return "ERRNO_$sym"
-        return if (errno in -999_999..999_999) "ERRNO_$errno" else "ERRNO_OTHER"
+    fun isAuthExpiredCause(err: Throwable?): Boolean =
+        err?.causeChain().orEmpty().any { it is CloudTuneException && it.isSessionExpired }
+
+    private fun isLoggableErrno(errno: Int): Boolean = errno in -999_999..999_999
+
+    private fun classifyErrnoReason(errno: Int): String = when (val symbol = OsConstants.errnoName(errno)) {
+        "ENOSPC" -> symbol
+        null -> if (isLoggableErrno(errno)) "ERRNO_$errno" else "ERRNO_OTHER"
+        else -> "ERRNO_$symbol"
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    private fun describeSingleThrowable(t: Throwable): String {
-        return when (t) {
-            is CloudTuneException -> "CloudTuneException"
-            is AlacDecoderException -> "AlacDecoderException"
-            is ExoPlaybackException -> "ExoPlaybackException"
-            is PlaybackException -> "PlaybackException"
-            is MediaCodecRenderer.DecoderInitializationException -> "DecoderInitializationException"
-            is MediaCodecDecoderException -> "MediaCodecDecoderException"
-            is DecoderException -> "DecoderException"
-            is AudioSink.InitializationException -> "AudioSinkInitException"
-            is AudioSink.WriteException -> "AudioSinkWriteException"
-            is AudioSink.ConfigurationException -> "AudioSinkConfigException"
-            is AudioProcessor.UnhandledAudioFormatException -> "UnhandledAudioFormatException"
-            is HttpDataSource.CleartextNotPermittedException -> "CleartextNotPermittedException"
-            is HttpDataSource.InvalidResponseCodeException -> "InvalidResponseCodeException"
-            is HttpDataSource.InvalidContentTypeException -> "InvalidContentTypeException"
-            is HttpDataSource.HttpDataSourceException -> "HttpDataSourceException"
-            is DataSourceException -> "DataSourceException"
-            is Loader.UnexpectedLoaderException -> "UnexpectedLoaderException"
-            is ParserException -> "ParserException"
-            is DrmSession.DrmSessionException -> "DrmSessionException"
-            is TimeoutCancellationException -> "TimeoutCancellationException"
-            is CancellationException -> "CancellationException"
-            is ErrnoException -> {
-                val sym = resolveErrnoSymbol(t.errno)
-                when {
-                    sym != null -> "ErrnoException($sym)"
-                    t.errno in -999_999..999_999 -> "ErrnoException(${t.errno})"
-                    else -> "ErrnoException"
-                }
-            }
-            is JSONException -> "JSONException"
-            is DeadObjectException -> "DeadObjectException"
-            is TransactionTooLargeException -> "TransactionTooLargeException"
-            is RemoteException -> "RemoteException"
-            is NetworkOnMainThreadException -> "NetworkOnMainThreadException"
-            is MediaCodec.CodecException -> "MediaCodecException"
-            is MediaDrmException -> "MediaDrmException"
-            else -> {
-                STDLIB_EXCEPTION_MAP[t.javaClass.name]?.let { return it }
-                when (t) {
-                    is SSLException -> "SSLException"
-                    is CertificateException -> "CertificateException"
-                    is GeneralSecurityException -> "GeneralSecurityException"
-                    is SocketException -> "SocketException"
-                    is InterruptedIOException -> "InterruptedIOException"
-                    is IOException -> "IOException"
-                    is IllegalArgumentException -> "IllegalArgumentException"
-                    is IllegalStateException -> "IllegalStateException"
-                    is SecurityException -> "SecurityException"
-                    is UnsupportedOperationException -> "UnsupportedOperationException"
-                    is NullPointerException -> "NullPointerException"
-                    is IndexOutOfBoundsException -> "IndexOutOfBoundsException"
-                    is Error -> "OtherError"
-                    else -> "OtherException"
-                }
-            }
+    private fun describeSingleThrowable(t: Throwable): String = when (t) {
+        is CloudTuneException -> "CloudTuneException"
+        is AlacDecoderException -> "AlacDecoderException"
+        is ExoPlaybackException -> "ExoPlaybackException"
+        is PlaybackException -> "PlaybackException"
+        is MediaCodecRenderer.DecoderInitializationException -> "DecoderInitializationException"
+        is MediaCodecDecoderException -> "MediaCodecDecoderException"
+        is DecoderException -> "DecoderException"
+        is AudioSink.InitializationException -> "AudioSinkInitException"
+        is AudioSink.WriteException -> "AudioSinkWriteException"
+        is AudioSink.ConfigurationException -> "AudioSinkConfigException"
+        is AudioProcessor.UnhandledAudioFormatException -> "UnhandledAudioFormatException"
+        is HttpDataSource.CleartextNotPermittedException -> "CleartextNotPermittedException"
+        is HttpDataSource.InvalidResponseCodeException -> "InvalidResponseCodeException"
+        is HttpDataSource.InvalidContentTypeException -> "InvalidContentTypeException"
+        is HttpDataSource.HttpDataSourceException -> "HttpDataSourceException"
+        is DataSourceException -> "DataSourceException"
+        is Loader.UnexpectedLoaderException -> "UnexpectedLoaderException"
+        is ParserException -> "ParserException"
+        is DrmSession.DrmSessionException -> "DrmSessionException"
+        is TimeoutCancellationException -> "TimeoutCancellationException"
+        is ErrnoException -> {
+            val detail = OsConstants.errnoName(t.errno) ?: t.errno.takeIf(::isLoggableErrno)
+            if (detail != null) "ErrnoException($detail)" else "ErrnoException"
+        }
+        else -> platformExceptionName(t)
+    }
+
+    /**
+     * R8 renames app and library classes but never platform ones, so anything not listed above is named after
+     * its nearest platform ancestor. A bare RuntimeException / Error ancestor says nothing, hence `Other*`.
+     */
+    private fun platformExceptionName(t: Throwable): String {
+        val named = generateSequence<Class<*>>(t.javaClass) { it.superclass }
+            .first { cls -> PLATFORM_PACKAGES.any(cls.name::startsWith) }
+        return when {
+            named === t.javaClass || named !in GENERIC_THROWABLES ->
+                named.name.substringAfterLast('.').replace('$', '.')
+            t is Error -> "OtherError"
+            else -> "OtherException"
         }
     }
 
     /**
      * Produces a privacy-safe, R8-safe up-to-3-hop exception chain (joined with `>`).
      * Collapses consecutive identical tokens (e.g. coroutine stack-trace recovery clones)
-     * so all 3 hops carry distinct diagnostic signal, never relies on obfuscated class
-     * simpleNames, and never reads `Throwable.message`.
+     * so all 3 hops carry distinct diagnostic signal, and never reads `Throwable.message`.
      */
     fun describeExceptionChain(err: Throwable?): String? {
         if (err == null) return null
         val hops = ArrayList<String>(3)
-        val visited = ArrayList<Throwable>(8)
-        var cur: Throwable? = err
-        var depth = 0
-        while (cur != null && hops.size < 3 && depth < 8) {
-            if (visited.any { it === cur }) break
-            visited.add(cur)
-            val tok = describeSingleThrowable(cur)
-            if (hops.lastOrNull() != tok) {
-                hops.add(tok)
-            }
-            val next = cur.cause
-            if (next === cur) break
-            cur = next
-            depth += 1
+        for (t in err.causeChain()) {
+            val token = describeSingleThrowable(t)
+            if (hops.lastOrNull() != token) hops.add(token)
+            if (hops.size == 3) break
         }
-        return if (hops.isEmpty()) null else hops.joinToString(">")
+        return hops.joinToString(">")
     }
 
     /**
-     * Walks the throwable cause chain (depth <= 8) and returns a controlled, R8-safe reason code.
-     * Penetrates generic wrapper exceptions (`PlaybackException`, `HttpDataSourceException`,
-     * `DataSourceException`, `Loader.UnexpectedLoaderException`) to find specific inner causes,
-     * falling back to the wrapper code only when no more specific cause exists.
+     * Walks the cause chain and returns a controlled, R8-safe reason code. Penetrates generic wrappers
+     * (`PlaybackException`, `DataSourceException`, `Loader.UnexpectedLoaderException`) to find specific inner
+     * causes, falling back to the wrapper code only when no more specific cause exists.
      */
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun classifyThrowableReason(err: Throwable?): String {
-        if (err == null) return "UNKNOWN_ERROR"
-        var cur: Throwable? = err
-        var depth = 0
-        val visited = ArrayList<Throwable>(8)
-        var fallbackSpecificDataSourceReason: String? = null
-        var fallbackSpecificPlaybackReason: String? = null
-        var fallbackDataSourceReason: String? = null
-        var fallbackPlaybackReason: String? = null
-        var fallbackIo = false
-        while (cur != null && depth < 8) {
-            if (visited.any { it === cur }) break
-            visited.add(cur)
-            when (cur) {
-                is CloudTuneException -> {
-                    cur.reasonCode?.let(::sanitizeReasonCode)?.let { return it }
-                    if (cur.isSessionExpired) return "SESSION_EXPIRED"
-                    val code = cur.httpStatusCode
-                    if (code != null && code in 100..599) return "HTTP_$code"
-                    return "CLOUD_ERR"
-                }
+        val chain = err?.causeChain().orEmpty()
+        for (t in chain) {
+            when (t) {
+                is CloudTuneException -> return sanitizeReasonCode(t.reasonCode)
+                    ?: if (t.isSessionExpired) "SESSION_EXPIRED"
+                    else t.httpStatusCode?.takeIf { it in 100..599 }?.let { "HTTP_$it" } ?: "CLOUD_ERR"
                 is HttpDataSource.CleartextNotPermittedException -> return "CLEARTEXT"
-                is HttpDataSource.InvalidResponseCodeException -> {
-                    if (cur.responseCode in 100..599) return "HTTP_${cur.responseCode}"
-                    if (fallbackDataSourceReason == null) fallbackDataSourceReason = "DATASOURCE_${cur.reason}"
-                    fallbackIo = true
-                }
-                is AlacDecoderException -> return sanitizeReasonCode(cur.reasonCode) ?: "ALAC_DECODE_ERROR"
+                is HttpDataSource.InvalidResponseCodeException ->
+                    if (t.responseCode in 100..599) return "HTTP_${t.responseCode}"
+                is AlacDecoderException -> return sanitizeReasonCode(t.reasonCode) ?: "ALAC_DECODE_ERROR"
                 is MediaCodecRenderer.DecoderInitializationException -> return "DECODER_INIT"
                 is MediaCodecDecoderException, is MediaCodec.CodecException, is DecoderException -> return "DECODER_ERROR"
                 is AudioSink.InitializationException,
@@ -852,7 +439,7 @@ object CloudTuneDiagLog {
                 is SocketException -> return "SOCKET_ERROR"
                 is InterruptedIOException -> return "IO_INTERRUPTED"
                 is FileNotFoundException -> return "FILE_NOT_FOUND"
-                is ErrnoException -> return classifyErrnoReason(cur.errno)
+                is ErrnoException -> return classifyErrnoReason(t.errno)
                 is CancellationException -> return "CANCELLED"
                 is ParserException -> return "PARSER_ERROR"
                 is URISyntaxException, is MalformedURLException -> return "URI_SYNTAX"
@@ -866,64 +453,28 @@ object CloudTuneDiagLog {
                 is UnsupportedOperationException -> return "UNSUPPORTED_OP"
                 is NullPointerException -> return "NULL_POINTER"
                 is IndexOutOfBoundsException -> return "INDEX_BOUNDS"
-                is PlaybackException -> {
-                    val specific = when (cur.errorCode) {
-                        PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED -> "CLEARTEXT"
-                        PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> "FILE_NOT_FOUND"
-                        PlaybackException.ERROR_CODE_IO_NO_PERMISSION -> "NO_PERMISSION"
-                        PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE -> "OUT_OF_RANGE"
-                        PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK -> "RUNTIME_CHECK"
-                        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "TIMEOUT"
-                        else -> null
-                    }
-                    if (specific != null && fallbackSpecificPlaybackReason == null) {
-                        fallbackSpecificPlaybackReason = specific
-                    } else if (fallbackPlaybackReason == null) {
-                        fallbackPlaybackReason = sanitizeErrorCodeName(cur.errorCodeName)
-                    }
-                }
-                is HttpDataSource.HttpDataSourceException -> {
-                    val specific = mapSpecificDataSourceReason(cur.reason)
-                    if (specific != null && fallbackSpecificDataSourceReason == null) {
-                        fallbackSpecificDataSourceReason = specific
-                    } else if (fallbackDataSourceReason == null) {
-                        fallbackDataSourceReason = "DATASOURCE_${cur.reason}"
-                    }
-                    fallbackIo = true
-                }
-                is DataSourceException -> {
-                    val specific = mapSpecificDataSourceReason(cur.reason)
-                    if (specific != null && fallbackSpecificDataSourceReason == null) {
-                        fallbackSpecificDataSourceReason = specific
-                    } else if (fallbackDataSourceReason == null) {
-                        fallbackDataSourceReason = "DATASOURCE_${cur.reason}"
-                    }
-                    fallbackIo = true
-                }
-                is Loader.UnexpectedLoaderException -> fallbackIo = true
-                is IOException -> fallbackIo = true
             }
-            val next = cur.cause
-            if (next === cur) break
-            cur = next
-            depth += 1
         }
-        return fallbackSpecificDataSourceReason
-            ?: fallbackSpecificPlaybackReason
-            ?: fallbackDataSourceReason
-            ?: fallbackPlaybackReason
-            ?: if (fallbackIo) "IO_ERROR" else "UNKNOWN_ERROR"
+        val sourceCodes = chain.filterIsInstance<DataSourceException>().map { it.reason }
+        val playerErrors = chain.filterIsInstance<PlaybackException>()
+        return sourceCodes.firstNotNullOfOrNull(::specificIoReason)
+            ?: playerErrors.firstNotNullOfOrNull { specificIoReason(it.errorCode) }
+            ?: sourceCodes.firstOrNull()?.let { "DATASOURCE_$it" }
+            ?: playerErrors.firstNotNullOfOrNull { sanitizeErrorCodeName(it.errorCodeName) }
+            ?: if (chain.any { it is IOException }) "IO_ERROR" else "UNKNOWN_ERROR"
     }
 
-    private fun mapSpecificDataSourceReason(reason: Int): String? = when (reason) {
+    private fun specificIoReason(code: Int): String? = when (code) {
         PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "TIMEOUT"
         PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> "FILE_NOT_FOUND"
         PlaybackException.ERROR_CODE_IO_NO_PERMISSION -> "NO_PERMISSION"
         PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED -> "CLEARTEXT"
         PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE -> "OUT_OF_RANGE"
+        PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK -> "RUNTIME_CHECK"
         else -> null
     }
 
+    /** [err] fills in `httpStatus`, `reasonCode` and `exc` where the caller does not pass them explicitly. */
     fun record(
         level: Level,
         stage: String,
@@ -946,7 +497,8 @@ object CloudTuneDiagLog {
         durMs: Long? = null,
         gen: Int? = null,
         codeNum: Int? = null,
-        timestampMs: Long = System.currentTimeMillis()
+        timestampMs: Long = System.currentTimeMillis(),
+        err: Throwable? = null
     ): Entry {
         val safeStage = sanitizeStage(stage)
         val safeOp = sanitizeOp(op)
@@ -954,8 +506,8 @@ object CloudTuneDiagLog {
         val safeHost = hostCategoryOverride?.let { sanitizeHostOverride(it) }
             ?: if (hostCategoryOverride == null) categorizeHost(urlForHost) else null
         val safeErrorCode = sanitizeErrorCodeName(errorCodeName)
-        val safeReason = sanitizeReasonCode(reasonCode)
-        val safeExc = sanitizeExc(exc)
+        val safeReason = sanitizeReasonCode(reasonCode ?: err?.let(::classifyThrowableReason))
+        val safeExc = sanitizeExc(exc ?: describeExceptionChain(err))
         val safeRenderer = sanitizeRenderer(renderer)
         val safeMime = sanitizeMime(mime)
         val safeCodec = sanitizeCodec(codec)
@@ -965,7 +517,7 @@ object CloudTuneDiagLog {
             candidate?.takeIf { SAFE_EXT_REGEX.matches(it) }
         }
         val safeRedirects = redirectCount?.takeIf { it >= 0 }
-        val safeHttp = httpStatus?.takeIf { it in 100..599 }
+        val safeHttp = (httpStatus ?: extractHttpStatus(err))?.takeIf { it in 100..599 }
         val safeAttempt = attempt?.takeIf { it >= 0 }
         val safeEpoch = networkEpoch?.takeIf { it >= 0L }
         val safeDurMs = durMs?.takeIf { it >= 0L }
@@ -1096,4 +648,15 @@ object CloudTuneDiagLog {
             runCatching { listener() }
         }
     }
+}
+
+/** The throwable and its causes, outermost first; bounded and safe against cause cycles. */
+internal fun Throwable.causeChain(): List<Throwable> {
+    val chain = ArrayList<Throwable>(4)
+    var cur: Throwable? = this
+    while (cur != null && chain.size < 8 && chain.none { it === cur }) {
+        chain.add(cur)
+        cur = cur.cause
+    }
+    return chain
 }

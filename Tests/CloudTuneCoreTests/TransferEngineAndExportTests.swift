@@ -1462,13 +1462,10 @@ struct TransferEngineAndExportTests {
 
         let payload = makePeriodicData(count: 1_048_576, mul: 7)
         let secondHalfFailures = LockedBox(0)
-        let bodyRequests = LockedBox(0)
+        let offline = LockedBox(false)
         let engine = TransferEngine(
             semaphore: GlobalTransferSemaphore(maxPermits: 4),
             fetcher: MockUpstreamFetcher { _, rangeHeader in
-                if rangeHeader != "bytes=0-0" {
-                    bodyRequests.withValue { $0 += 1 }
-                }
                 if rangeHeader == "bytes=524288-1048575", secondHalfFailures.withValue({ $0 += 1; return $0 <= 5 }) {
                     throw CloudTuneError.httpStatus(500, "flaky range")
                 }
@@ -1482,7 +1479,10 @@ struct TransferEngineAndExportTests {
                 return try Self.rangeResponse(payload, rangeHeader)
             },
             retryBaseDelayMs: 1,
-            urlResolver: { _ in URL(string: "https://media.example.invalid/flaky.flac")! }
+            urlResolver: { _ in
+                if offline.withValue({ $0 }) { throw URLError(.notConnectedToInternet) }
+                return URL(string: "https://media.example.invalid/flaky.flac")!
+            }
         )
 
         let taskId = try await engine.enqueueExportDownload(
@@ -1499,12 +1499,11 @@ struct TransferEngineAndExportTests {
         #expect(failed.state.hasPrefix("failed"))
         #expect(failed.canResume)
 
-        // Every byte arrived before the export folder was rejected, so only the length probe may go out again.
-        let requestsBeforeResume = bodyRequests.withValue { $0 }
+        // Every byte arrived before the export folder was rejected, so picking another one works even without a network.
+        offline.withValue { $0 = true }
         await engine.resumeTransfer(id: taskId, explicitDirectoryURL: exportDir, accountStore: store)
         try await Self.waitUntilIdle(engine)
         #expect(await engine.snapshot().items.first { $0.id == taskId }?.state == "completed")
-        #expect(bodyRequests.withValue { $0 } == requestsBeforeResume)
         let exported = exportDir.appendingPathComponent("sub/Flaky.flac")
         #expect(try Data(contentsOf: exported) == payload)
         let mode = try FileManager.default.attributesOfItem(atPath: exported.path)[.posixPermissions] as? NSNumber
@@ -1798,6 +1797,73 @@ struct TransferEngineAndExportTests {
                 #expect(ranges.withValue { $0.filter { $0.hasPrefix("bytes=0-") }.count } == (keepsBytes ? 1 : 2), "\(fileName)")
             }
         }
+    }
+
+    @Test("Quitting while the finished file is being exported keeps every downloaded byte for the next launch")
+    func verifyQuittingDuringExportKeepsTheDownload() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-quit-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let exportDir = root.appendingPathComponent("exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        let storeRoot = root.appendingPathComponent("store", isDirectory: true)
+        let store = try AccountScopedStore(rootDirectory: storeRoot)
+        let accountId = "quit@example.invalid"
+        let payload = makePeriodicData(count: 600_000, mul: 7)
+        let engine = TransferEngine(
+            semaphore: GlobalTransferSemaphore(maxPermits: 4),
+            fetcher: MockUpstreamFetcher { _, rangeHeader in try Self.rangeResponse(payload, rangeHeader) },
+            urlResolver: { _ in URL(string: "https://media.example.invalid/quit.flac")! }
+        )
+
+        // Another app holding the target keeps the export waiting after the last byte has been downloaded.
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        await withCheckedContinuation { held in
+            DispatchQueue.global().async {
+                NSFileCoordinator().coordinate(writingItemAt: exportDir.appendingPathComponent("Quit.flac"), options: .forReplacing, error: nil) { _ in
+                    held.resume()
+                    _ = release.wait(timeout: .now() + 10)
+                }
+            }
+        }
+        let taskId = try await engine.enqueueExportDownload(
+            accountId: accountId,
+            track: TrackSummary(id: "quit", name: "Quit.flac", folderPath: "M", sizeBytes: UInt64(payload.count)),
+            relativeExportSubpath: "Quit.flac",
+            parallelThreads: 2,
+            explicitDirectoryURL: exportDir,
+            accountStore: store
+        )
+        let sidecarURL = try await store.paths(for: accountId).stagingDir
+            .appendingPathComponent("\(Cloud189Protocol.sanitizeFileName(taskId)).part.intervals.json")
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if let data = try? Data(contentsOf: sidecarURL),
+               try JSONDecoder().decode(DisjointByteIntervals.self, from: data).isComplete(totalSize: UInt64(payload.count)) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        // What is on disk now is what the next launch would find.
+        let restartedRoot = root.appendingPathComponent("restarted", isDirectory: true)
+        try FileManager.default.copyItem(at: storeRoot, to: restartedRoot)
+        let restartedStore = try AccountScopedStore(rootDirectory: restartedRoot)
+        let restarted = TransferEngine(
+            semaphore: GlobalTransferSemaphore(maxPermits: 4),
+            fetcher: MockUpstreamFetcher { _, _ in throw URLError(.notConnectedToInternet) },
+            retryBaseDelayMs: 1,
+            urlResolver: { _ in throw URLError(.notConnectedToInternet) }
+        )
+        await restarted.restorePersistedDownloads(for: accountId, accountStore: restartedStore)
+        let otherDir = root.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+        await restarted.resumeTransfer(id: taskId, explicitDirectoryURL: otherDir, accountStore: restartedStore)
+        try await Self.waitUntilIdle(restarted)
+        #expect(await restarted.snapshot().items.first { $0.id == taskId }?.state == "completed")
+        #expect(try Data(contentsOf: otherDir.appendingPathComponent("Quit.flac")) == payload)
+
+        release.signal()
+        try await Self.waitUntilIdle(engine)
+        #expect(try Data(contentsOf: exportDir.appendingPathComponent("Quit.flac")) == payload)
     }
 
     @Test("waitUntilOnline returns at once while online, resumes on reconnect and stops waiting when cancelled")

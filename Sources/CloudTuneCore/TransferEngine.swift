@@ -312,6 +312,8 @@ private final class PositionedStagingFile: @unchecked Sendable {
             if Darwin.fsync(currentFD) != 0 {
                 CoreDiagLog.ioErrno("PositionedStagingFile.fsync", code: errno)
             }
+            // The export that follows can take minutes; quitting meanwhile must not cost the download.
+            persistLatestSidecar()
             _ = Darwin.close(currentFD)
         }
     }
@@ -1341,70 +1343,32 @@ package actor TransferEngine {
             let stagedFileURL = paths.stagingDir.appendingPathComponent("\(safeKey).part", isDirectory: false)
             let sidecarURL = paths.stagingDir.appendingPathComponent("\(safeKey).part.intervals.json", isDirectory: false)
 
-            // Fast-path: if the track is already present in local media cache, export directly with 0 network bytes!
-            if let cachedURL = await cachedFileResolver?(accountKey, manifest.trackId),
-               let cachedAttrs = try? fm.attributesOfItem(atPath: cachedURL.path),
-               let cachedNum = cachedAttrs[.size] as? NSNumber,
-               cachedNum.uint64Value > 0 {
-                let cachedSize = cachedNum.uint64Value
-                let exportedURL = try await accountStore.exportStagedParts(
-                    partURLs: [cachedURL],
-                    expectedTotalBytes: cachedSize,
-                    relativeSubpath: manifest.relativeExportSubpath,
-                    explicitDirectoryURL: explicitDirectoryURL,
-                    manifestBookmarkData: manifest.exportBookmarkData,
-                    consumeSingleStagedFile: false,
-                    for: accountKey
-                )
-                guard isActiveExportRun(id: id, runToken: runToken) else {
-                    speedSamples.removeValue(forKey: id)
-                    return
-                }
-                try? fm.removeItem(at: stagedFileURL)
-                try? fm.removeItem(at: sidecarURL)
-                speedSamples.removeValue(forKey: id)
-                manifests.removeValue(forKey: id)
-                manifestAccountKeys.removeValue(forKey: id)
-                writePersistedManifestsBestEffort(accountHash: manifest.accountHash, to: paths.transfersURL, context: "TransferEngine.manifestTransition")
-                statusAccountHashes[id] = manifest.accountHash
-                statuses[id] = TransferStatus(
-                    id: id,
-                    label: manifest.fileName,
-                    kind: "download",
-                    state: "completed",
-                    path: exportedURL.path,
-                    canPause: false,
-                    canResume: false,
-                    canDelete: true,
-                    bytesPerSecond: 0,
-                    transferredBytes: cachedSize,
-                    totalBytes: cachedSize
-                )
-                notifyActivityChanged(force: true)
-                return
-            }
-
+            let sourceURL: URL
             let totalSize: UInt64
-            do {
-                totalSize = try await downloadToStaging(manifest, runToken: runToken, paths: paths, stagedFileURL: stagedFileURL, sidecarURL: sidecarURL)
-            } catch is RemoteFileReplacedError {
-                // The next probe finds the new version and starts over with an empty staging file.
-                totalSize = try await downloadToStaging(manifest, runToken: runToken, paths: paths, stagedFileURL: stagedFileURL, sidecarURL: sidecarURL)
+            if let cachedURL = await cachedFileResolver?(accountKey, manifest.trackId),
+               let cachedSize = fileSize(at: cachedURL), cachedSize > 0 {
+                sourceURL = cachedURL
+                totalSize = cachedSize
+            } else {
+                sourceURL = stagedFileURL
+                do {
+                    totalSize = try await downloadToStaging(manifest, runToken: runToken, paths: paths, stagedFileURL: stagedFileURL, sidecarURL: sidecarURL)
+                } catch is RemoteFileReplacedError {
+                    // The next probe finds the new version and starts over with an empty staging file.
+                    totalSize = try await downloadToStaging(manifest, runToken: runToken, paths: paths, stagedFileURL: stagedFileURL, sidecarURL: sidecarURL)
+                }
             }
 
             let exportedURL = try await accountStore.exportStagedParts(
-                partURLs: [stagedFileURL],
+                partURLs: [sourceURL],
                 expectedTotalBytes: totalSize,
                 relativeSubpath: manifest.relativeExportSubpath,
                 explicitDirectoryURL: explicitDirectoryURL,
                 manifestBookmarkData: manifest.exportBookmarkData,
-                consumeSingleStagedFile: true,
+                consumeSingleStagedFile: sourceURL == stagedFileURL,
                 for: accountKey
             )
-            guard isActiveExportRun(id: id, runToken: runToken) else {
-                speedSamples.removeValue(forKey: id)
-                return
-            }
+            guard isActiveExportRun(id: id, runToken: runToken) else { throw CancellationError() }
             try? fm.removeItem(at: stagedFileURL)
             try? fm.removeItem(at: sidecarURL)
 
@@ -1468,6 +1432,11 @@ package actor TransferEngine {
         sidecarURL: URL
     ) async throws -> UInt64 {
         let id = manifest.taskId
+        if fileSize(at: stagedFileURL) == manifest.totalSize,
+           loadEffectiveIntervalsForManifest(manifest, stagingDir: paths.stagingDir).isComplete(totalSize: manifest.totalSize) {
+            // Only the export is left to do, and that works without a network.
+            return manifest.totalSize
+        }
         let probe = try await resolveAndProbeExport(manifest)
         guard isActiveExportRun(id: id, runToken: runToken), let saved = manifests[id] else {
             throw CancellationError()
@@ -1518,9 +1487,12 @@ package actor TransferEngine {
             stagingFile: stagingFile
         )
         guard isActiveExportRun(id: id, runToken: runToken) else { throw CancellationError() }
-        // If the export fails, resuming must find the whole file already downloaded.
+        // If the export fails or the app quits meanwhile, resuming must find the whole file already downloaded.
         manifests[id]?.completedIntervals = stagingFile.currentIntervals
-        manifests[id]?.totalSize = totalSize
+        if totalSize != probe.totalSize {
+            manifests[id]?.totalSize = totalSize
+            writePersistedManifestsBestEffort(accountHash: manifest.accountHash, to: paths.transfersURL, context: "TransferEngine.manifestTransition")
+        }
         return totalSize
     }
 
@@ -2008,6 +1980,10 @@ package actor TransferEngine {
         }
     }
 
+    private func fileSize(at url: URL) -> UInt64? {
+        ((try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.uint64Value
+    }
+
     private func loadEffectiveIntervalsForManifest(_ manifest: StagedDownloadManifest, stagingDir: URL) -> DisjointByteIntervals {
         let safeKey = Cloud189Protocol.sanitizeFileName(manifest.taskId)
         let stagedFileURL = stagingDir.appendingPathComponent("\(safeKey).part", isDirectory: false)
@@ -2021,7 +1997,7 @@ package actor TransferEngine {
             }
         }
         if fm.fileExists(atPath: stagedFileURL.path) {
-            let diskSize = ((try? fm.attributesOfItem(atPath: stagedFileURL.path))?[.size] as? NSNumber)?.uint64Value ?? 0
+            let diskSize = fileSize(at: stagedFileURL) ?? 0
             let clampLimit = manifest.totalSize > 0 ? min(diskSize, manifest.totalSize) : diskSize
             resolved.clamp(to: clampLimit)
         } else if !resolved.isEmpty {

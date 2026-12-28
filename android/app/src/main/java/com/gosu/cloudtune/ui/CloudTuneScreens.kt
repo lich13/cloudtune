@@ -56,7 +56,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -271,6 +273,7 @@ fun CloudTuneRootApp(
 private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
     val colors = LocalCloudTuneColors.current
     var settingsBackProgress by remember { mutableFloatStateOf(0f) }
+    var settingsReturnTab by rememberSaveable { mutableStateOf(ModuleTab.MUSIC) }
 
     PredictiveBackHandler(
         enabled = runtime.activeModule == ModuleTab.SETTINGS &&
@@ -282,7 +285,7 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
                 settingsBackProgress = event.progress
             }
             settingsBackProgress = 0f
-            runtime.tryLeaveSettingsModule(ModuleTab.MUSIC)
+            runtime.tryLeaveSettingsModule(settingsReturnTab)
         } catch (_: CancellationException) {
             settingsBackProgress = 0f
         }
@@ -307,7 +310,7 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
                 ) {
                     if (runtime.activeModule == ModuleTab.SETTINGS) {
                         IconButton(
-                            onClick = { runtime.tryLeaveSettingsModule(ModuleTab.MUSIC) },
+                            onClick = { runtime.tryLeaveSettingsModule(settingsReturnTab) },
                             modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         ) {
                             Icon(AppIcons.ArrowBack, contentDescription = "返回", tint = colors.inkPrimary)
@@ -345,7 +348,10 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
 
                     if (runtime.activeModule != ModuleTab.SETTINGS) {
                         IconButton(
-                            onClick = { runtime.activeModule = ModuleTab.SETTINGS },
+                            onClick = {
+                                settingsReturnTab = runtime.activeModule
+                                runtime.activeModule = ModuleTab.SETTINGS
+                            },
                             modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         ) {
                             Icon(AppIcons.Settings, contentDescription = "设置", tint = colors.inkSecondary)

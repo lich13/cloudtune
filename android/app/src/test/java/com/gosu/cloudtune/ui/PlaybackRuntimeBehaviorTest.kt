@@ -452,18 +452,36 @@ class PlaybackRuntimeBehaviorTest {
         assertArrayEquals(embedded, bytesOf(shownCover()!!))
     }
 
+    private fun saveResumptionPoint(track: TrackSummary) {
+        val prefs = RuntimeEnvironment.getApplication().getSharedPreferences("behavior-resume", Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(CloudTuneAppRuntime.KEY_RESUME_ACCOUNT_HASH, accountHash)
+            .putString(CloudTuneAppRuntime.KEY_RESUME_TRACK_ID, track.id)
+            .putLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, 12_000L)
+            .commit()
+        rt.uiPrefs = prefs
+    }
+
+    @Test
+    fun signingInAgainLoadsTheLibraryScannedSinceAResumption() = runBlocking {
+        val track = TrackSummary("trk-saved", "Saved.mp3", "Music", 1_024L)
+        seedCache(track.id to ByteArray(1_024) { 1 })
+        saveResumptionPoint(track)
+        rt.preparePlaybackResumption(isForPlayback = false).get(5, TimeUnit.SECONDS)
+
+        rt.committedSettings = rt.committedSettings.copy(musicFolder = FolderSelection("dir-small", "Small"))
+        rt.scanMusicLibrary()
+        awaitUntil { rt.statusMessage == "已载入 1 首音乐" }
+        rt.logout()
+        rt.activateAccount("beh@example.invalid", "Behaviour")
+        assertEquals(listOf("in-dir-small"), rt.tracks.map { it.id })
+    }
+
     @Test
     fun resumptionServesTheSavedAccountOnly() = runBlocking {
         val track = TrackSummary("trk-saved", "Saved.mp3", "Music", 1_024L)
         seedCache(track.id to ByteArray(1_024) { 1 })
-        val prefs = RuntimeEnvironment.getApplication().getSharedPreferences("behavior-resume", Context.MODE_PRIVATE)
-        fun save() = prefs.edit()
-            .putString(CloudTuneAppRuntime.KEY_RESUME_ACCOUNT_HASH, Cloud189Protocol.accountBucketHash("beh@example.invalid"))
-            .putString(CloudTuneAppRuntime.KEY_RESUME_TRACK_ID, track.id)
-            .putLong(CloudTuneAppRuntime.KEY_RESUME_POSITION_MS, 12_000L)
-            .commit()
-        save()
-        rt.uiPrefs = prefs
+        saveResumptionPoint(track)
 
         val resumed = rt.preparePlaybackResumption(isForPlayback = true).get(5, TimeUnit.SECONDS)
         assertEquals(track.id, resumed.mediaItems.single().mediaId)
@@ -471,7 +489,7 @@ class PlaybackRuntimeBehaviorTest {
         assertEquals(track.id, rt.currentTrackId)
 
         rt.activateAccount("other@example.invalid", "Other")
-        save()
+        saveResumptionPoint(track)
         assertThrows(ExecutionException::class.java) {
             rt.preparePlaybackResumption(isForPlayback = true).get(5, TimeUnit.SECONDS)
         }

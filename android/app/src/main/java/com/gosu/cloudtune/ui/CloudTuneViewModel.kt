@@ -2117,6 +2117,7 @@ class CloudTuneAppRuntime(
         userPausedOrInterrupted = false
         dropQueuedStart()
         resumedAccountBucketHash = null
+        resumedLibrary = null
         clearResumptionPoint()
         prefetchedTrackId = null
         hasSidecarLyricsForCurrentTrack = false

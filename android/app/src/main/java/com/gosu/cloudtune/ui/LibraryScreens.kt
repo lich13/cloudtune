@@ -296,7 +296,7 @@ internal fun AlbumDetailBottomSheet(
                         cachedThumbnailRuntime = runtime,
                         activeArtworkBitmap = if (isActiveTrack) runtime.nowPlayingArtwork else null,
                         onPlay = {
-                            runtime.playTrackFromCloudFolder(track, album.tracks)
+                            runtime.playOrToggle(track) { runtime.playTrackFromCloudFolder(it, album.tracks) }
                         },
                         onPlayNext = { runtime.playNext(track) },
                         playNextActionTitle = "下一首",
@@ -494,7 +494,7 @@ internal fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
                     trailingLabel = if (runtime.loadingTrackId == track.id) "加载中" else null,
                     cachedThumbnailRuntime = runtime,
                     activeArtworkBitmap = if (isActiveTrack) runtime.nowPlayingArtwork else null,
-                    onPlay = { runtime.playTrack(track) },
+                    onPlay = { runtime.playOrToggle(track) },
                     onPlayNext = { runtime.playNext(track) },
                     playNextActionTitle = "下一首",
                     onDownload = {

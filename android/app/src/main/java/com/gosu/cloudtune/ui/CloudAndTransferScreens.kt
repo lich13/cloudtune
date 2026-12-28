@@ -210,11 +210,7 @@ internal fun CloudBrowserContent(runtime: CloudTuneAppRuntime) {
                     cachedThumbnailRuntime = runtime,
                     activeArtworkBitmap = if (isActiveTrack) runtime.nowPlayingArtwork else null,
                     onPlay = {
-                        if (isActiveTrack) {
-                            runtime.togglePlayback()
-                        } else {
-                            runtime.playTrackFromCloudFolder(track, audioFiles)
-                        }
+                        runtime.playOrToggle(track) { runtime.playTrackFromCloudFolder(it, audioFiles) }
                     },
                     onPlayNext = { runtime.playNext(track) },
                     playNextActionTitle = "下一首",

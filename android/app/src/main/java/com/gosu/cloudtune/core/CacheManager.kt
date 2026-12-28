@@ -488,12 +488,11 @@ class CacheManager(
         sizeBytes: Long,
         limitBytes: Long,
         sourceExpectedSizeBytes: Long? = null,
-        shouldCommit: (() -> Boolean)? = null
+        shouldCommit: () -> Boolean = { true }
     ): Long {
         return try {
             synchronized(lock) {
-                if (shouldCommit != null && !shouldCommit()) {
-                    runCatching { stagedPayloadFile.delete() }
+                if (!shouldCommit()) {
                     throw kotlinx.coroutines.CancellationException("缓存晋升已取消")
                 }
                 AtomicFileIO.replaceAtomically(stagedPayloadFile, destinationFile)

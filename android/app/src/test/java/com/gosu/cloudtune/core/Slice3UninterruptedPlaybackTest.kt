@@ -188,6 +188,123 @@ class Slice3UninterruptedPlaybackTest {
         }
     }
 
+    /** Holds the cache manager's lock on another thread, so a promotion can be frozen right before it commits. */
+    private class CacheLockGate(private val cm: () -> CacheManager) {
+        @Volatile private var armed = false
+        private val entered = java.util.concurrent.CountDownLatch(1)
+        private val release = java.util.concurrent.CountDownLatch(1)
+        private lateinit var holder: Thread
+
+        fun clockMs(): Long {
+            if (armed && Thread.currentThread() === holder) {
+                entered.countDown()
+                release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            return System.currentTimeMillis()
+        }
+
+        fun close() {
+            holder = Thread { cm().pruneToLimit(Long.MAX_VALUE) }
+            armed = true
+            holder.start()
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        }
+
+        fun open() {
+            release.countDown()
+            holder.join(5_000L)
+        }
+    }
+
+    @Test
+    fun verifyPromotionSurvivesReleaseButIsAbandonedOnInvalidation(): Unit = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-promotion").toFile()
+        try {
+            val total = 300_000L
+            val expected = makePeriodicBytes(total.toInt(), mul = 17L)
+
+            // 1) Logout-style revoke while the promotion is about to commit: nothing reaches the cache, and the payload
+            //    stays for the next session, which finishes the move on startup without any request.
+            lateinit var cm: CacheManager
+            val revokeGate = CacheLockGate { cm }
+            cm = CacheManager(File(root, "revoke"), clockMs = revokeGate::clockMs)
+            val bodyGate = CompletableDeferred<Unit>()
+            val opens = AtomicInteger(0)
+            val reg = trackRegistration(cm, "promo-revoke", "revoke.flac", total)
+            val doomed = MediaCacheSession(reg, cm, GlobalTransferLimiter(4), opener = { _, rangeHeader ->
+                opens.incrementAndGet()
+                if (rangeHeader != "bytes=0-0") bodyGate.await()
+                rangeAssetStream(rangeHeader, total)
+            })
+            doomed.attachReader(0L)
+            val reader = async(kotlinx.coroutines.Dispatchers.IO) { runCatching { readExact(doomed, 0L, total.toInt()) } }
+            awaitUntil { doomed.hasInFlightTransferWork }
+            revokeGate.close()
+            bodyGate.complete(Unit)
+            awaitUntil { doomed.promotionInFlight != null }
+            val promotion = doomed.promotionInFlight!!
+            val revoker = Thread { doomed.revokeAndCancelAll() }.apply { start() }
+            awaitUntil { doomed.isSessionRevoked }
+            revokeGate.open()
+            revoker.join(5_000L)
+            promotion.join()
+            reader.await()
+            assertNull("A revoked session must not write into the cache", cm.peekCachedFile("promo-revoke"))
+            assertFalse(reg.cacheDestination.exists())
+
+            val opensBefore = opens.get()
+            val resumed = MediaCacheSession(reg, cm, GlobalTransferLimiter(4), opener = { _, rangeHeader ->
+                opens.incrementAndGet()
+                rangeAssetStream(rangeHeader, total)
+            })
+            try {
+                awaitUntil { cm.peekCachedFile("promo-revoke") != null }
+                assertArrayEquals(expected, cm.peekCachedFile("promo-revoke")!!.readBytes())
+                assertEquals("A complete payload on disk needs no request", opensBefore, opens.get())
+            } finally {
+                resumed.revokeAndCancelAll()
+            }
+
+            // 2) Switching tracks during the promotion: the session is only released once the file is in the cache.
+            lateinit var releaseCm: CacheManager
+            val releaseGate = CacheLockGate { releaseCm }
+            releaseCm = CacheManager(File(root, "release"), clockMs = releaseGate::clockMs)
+            val releaseBody = CompletableDeferred<Unit>()
+            val completions = AtomicInteger(0)
+            val server = LocalStreamServer(
+                limiter = GlobalTransferLimiter(4),
+                opener = { _, rangeHeader ->
+                    if (rangeHeader != "bytes=0-0") releaseBody.await()
+                    rangeAssetStream(rangeHeader, total)
+                },
+                onWriteThroughCompleted = { _, _, _ -> completions.incrementAndGet() }
+            )
+            try {
+                val releaseReg = trackRegistration(releaseCm, "promo-release", "release.flac", total)
+                server.registerInProcessSource(releaseReg, releaseCm)
+                val lease = server.acquireInProcessLease(releaseReg.accountHash, releaseReg.token)!!
+                val session = lease.bindAndAttachSession(0L)
+                val releaseReader = async(kotlinx.coroutines.Dispatchers.IO) { runCatching { readExact(session, 0L, total.toInt()) } }
+                awaitUntil { session.hasInFlightTransferWork }
+                releaseGate.close()
+                releaseBody.complete(Unit)
+                awaitUntil { session.promotionInFlight != null }
+                releaseReader.await()
+                lease.close()
+                server.revokeSource(releaseReg.token)
+                assertFalse("Releasing must not abandon a finished download", session.isSessionRevoked)
+                releaseGate.open()
+                awaitUntil { !server.hasActiveOrWarmSession(releaseReg.accountHash, "promo-release") }
+                assertArrayEquals(expected, releaseCm.peekCachedFile("promo-release")!!.readBytes())
+                assertEquals(1, completions.get())
+            } finally {
+                server.close()
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     @Test
     fun verifyLinkExpirationDualPlatformContract() {
         // 1) expired= absolute epoch seconds (2030-01-01T00:00:00Z = 1893456000)

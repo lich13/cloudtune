@@ -961,7 +961,10 @@ class LocalStreamServer(
             val key = sessionKey(accountHash, trackId)
             val existing = cacheSessionsByKey[key] ?: return@synchronized null
             if (expectedSession != null && existing !== expectedSession) return@synchronized null
-            if (existing.hasActiveActivity) return@synchronized null
+            if (existing.hasActiveActivity) {
+                releaseAfterPromotion(existing)
+                return@synchronized null
+            }
             cacheSessionsByKey.remove(key)
             enqueueSessionRevokeLocked(key, existing)
         }
@@ -970,6 +973,16 @@ class LocalStreamServer(
             return true
         }
         return false
+    }
+
+    /** A session still moving a finished download into the cache is released once the move settles. */
+    private fun releaseAfterPromotion(session: MediaCacheSession): Boolean {
+        val promotion = session.promotionInFlight ?: return false
+        scope.launch {
+            promotion.join()
+            releaseSharedSessionIfUnreferenced(session.accountHash, session.trackId, session)
+        }
+        return true
     }
 
     @Volatile
@@ -1143,7 +1156,7 @@ class LocalStreamServer(
         if (stillUsed) return null
         val key = sessionKey(accountHash, trackId)
         val existing = cacheSessionsByKey[key] ?: return null
-        if (existing.isPrefetchingActive) return null
+        if (existing.isPrefetchingActive || releaseAfterPromotion(existing)) return null
         cacheSessionsByKey.remove(key)
         return enqueueSessionRevokeLocked(key, existing)
     }

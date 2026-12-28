@@ -1842,6 +1842,22 @@ class CloudTuneSnapshotTest {
                     "LazyColumn must auto-scroll to latest appended entry (gen=99 attempt=40)",
                     liveNodes.any { n -> n.allTexts().any { it.contains("gen=99") && it.contains("attempt=40") } }
                 )
+
+                findSemanticsNodes(dialogDecor).last { it.config.contains(SemanticsActions.ScrollToIndex) }
+                    .config[SemanticsActions.ScrollToIndex].action!!.invoke(0)
+                pumpSettings(dialogDecor, 4)
+                com.gosu.cloudtune.core.CloudTuneDiagLog.record(
+                    level = com.gosu.cloudtune.core.CloudTuneDiagLog.Level.INFO,
+                    stage = "prep"
+                )
+                rt.refreshDiagLogs()
+                pumpSettings(dialogDecor, 4)
+                val readingNodes = findSemanticsNodes(dialogDecor)
+                assertNotNull(findNodeByExactText(readingNodes, "诊断日志 (44)"))
+                assertTrue(
+                    "New entries must not pull a reader who scrolled up back to the end",
+                    readingNodes.any { n -> n.allTexts().any { it.contains("reason=HANDOFF") } }
+                )
                 diagDialog.dismiss()
                 rt.scope.cancel()
             } finally {

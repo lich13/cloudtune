@@ -4,15 +4,16 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import androidx.core.net.toUri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,6 +25,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
@@ -42,11 +45,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -56,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.net.toUri
 import com.gosu.cloudtune.core.AppUpdateChecker
 import com.gosu.cloudtune.core.AppearanceMode
 import com.gosu.cloudtune.core.CloudTuneDiagLog
@@ -69,22 +77,14 @@ internal fun SettingsWorkspaceContent(runtime: CloudTuneAppRuntime) {
     val colors = LocalCloudTuneColors.current
     val focusManager = LocalFocusManager.current
     val isCompactScreen = LocalConfiguration.current.screenWidthDp < 390
-    val numericKeyboardOptions = remember {
-        KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done)
+    val commitCacheLimit = {
+        focusManager.clearFocus()
+        runtime.commitCacheLimitDraft()
     }
-    val cacheKeyboardActions = remember(focusManager, runtime) {
-        KeyboardActions(onDone = {
-            focusManager.clearFocus()
-            runtime.commitCacheLimitDraft()
-        })
+    val commitThreads = {
+        focusManager.clearFocus()
+        runtime.commitTransferThreadsDraft()
     }
-    val threadsKeyboardActions = remember(focusManager, runtime) {
-        KeyboardActions(onDone = {
-            focusManager.clearFocus()
-            runtime.commitTransferThreadsDraft()
-        })
-    }
-    val numericInputStyle = LocalTextStyle.current.tabularNums()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -92,45 +92,38 @@ internal fun SettingsWorkspaceContent(runtime: CloudTuneAppRuntime) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item(key = "settings-appearance", contentType = "settings_card") {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = ShapeRounded14,
-                color = colors.surface,
-                border = BorderStroke(0.5.dp, colors.separator)
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+            CardSurface(padding = 16.dp, spacing = 12.dp) {
+                CardTitle("外观与主题")
+                Row(
+                    modifier = Modifier.selectableGroup(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("外观与主题", color = colors.inkPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        AppearanceMode.entries.forEach { mode ->
-                            NeutralOutlineButton(
-                                text = mode.title,
-                                isActive = runtime.themeMode == mode,
-                                modifier = Modifier.weight(1f),
-                                onClick = { runtime.updateAppearanceMode(mode) }
-                            )
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Material You 壁纸动态取色", color = colors.inkPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                            Text("开启后跟随 Android 12+ 系统壁纸色盘", color = colors.inkTertiary, fontSize = 12.sp)
-                        }
-                        Switch(
-                            checked = runtime.dynamicColorEnabled,
-                            onCheckedChange = { runtime.updateDynamicColorEnabled(it) }
+                    AppearanceMode.entries.forEach { mode ->
+                        NeutralOutlineButton(
+                            text = mode.title,
+                            isActive = runtime.themeMode == mode,
+                            modifier = Modifier.weight(1f),
+                            onClick = { runtime.updateAppearanceMode(mode) }
                         )
                     }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(ShapeRounded10)
+                        .toggleable(
+                            value = runtime.dynamicColorEnabled,
+                            role = Role.Switch,
+                            onValueChange = { runtime.updateDynamicColorEnabled(it) }
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Material You 壁纸动态取色", color = colors.inkPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("开启后跟随 Android 12+ 系统壁纸色盘", color = colors.inkTertiary, fontSize = 12.sp)
+                    }
+                    Switch(checked = runtime.dynamicColorEnabled, onCheckedChange = null)
                 }
             }
         }
@@ -138,204 +131,117 @@ internal fun SettingsWorkspaceContent(runtime: CloudTuneAppRuntime) {
         item(key = "settings-playback-cache", contentType = "settings_card") {
             val cacheDraftDirty = runtime.hasUncommittedCacheDraft
             val threadsDraftDirty = runtime.hasUncommittedThreadDrafts
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = ShapeRounded14,
-                color = colors.surface,
-                border = BorderStroke(0.5.dp, if (cacheDraftDirty || threadsDraftDirty) colors.rowActiveBorder else colors.separator)
+            CardSurface(
+                padding = 16.dp,
+                spacing = 12.dp,
+                borderColor = if (cacheDraftDirty || threadsDraftDirty) colors.rowActiveBorder else colors.separator
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
                 ) {
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        itemVerticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "播放与缓存配额",
-                            color = colors.inkPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        if (cacheDraftDirty) {
-                            UncommittedDraftBadge("缓存上限未保存")
-                        }
-                        if (threadsDraftDirty) {
-                            UncommittedDraftBadge("分片参数未保存")
-                        }
-                    }
-                    Text(
-                        "当前缓存占用：${CloudTuneFormatters.formatBytes(runtime.cacheUsageBytes)} / ${runtime.committedSettings.cacheLimitMb} MB",
-                        style = MaterialTheme.typography.bodyMedium.tabularNums(),
-                        color = colors.inkSecondary,
-                        fontSize = 13.sp
-                    )
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    CardTitle("播放与缓存配额")
+                    if (cacheDraftDirty) UncommittedDraftBadge("缓存上限未保存")
+                    if (threadsDraftDirty) UncommittedDraftBadge("分片参数未保存")
+                }
+                Text(
+                    "当前缓存占用：${CloudTuneFormatters.formatBytes(runtime.cacheUsageBytes)} / ${runtime.committedSettings.cacheLimitMb} MB",
+                    style = MaterialTheme.typography.bodyMedium.tabularNums(),
+                    color = colors.inkSecondary,
+                    fontSize = 13.sp
+                )
+                Row(
+                    modifier = Modifier.selectableGroup(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(PlaybackMode.DOWNLOAD_FIRST to "优先缓存", PlaybackMode.STREAM_CACHE to "边播边缓存").forEach { (mode, title) ->
                         NeutralOutlineButton(
-                            text = "优先缓存",
-                            isActive = runtime.committedSettings.playbackMode == PlaybackMode.DOWNLOAD_FIRST,
+                            text = title,
+                            isActive = runtime.committedSettings.playbackMode == mode,
                             modifier = Modifier.weight(1f),
-                            onClick = { runtime.updatePlaybackMode(PlaybackMode.DOWNLOAD_FIRST) }
+                            onClick = { runtime.updatePlaybackMode(mode) }
                         )
-                        NeutralOutlineButton(
-                            text = "边播边缓存",
-                            isActive = runtime.committedSettings.playbackMode == PlaybackMode.STREAM_CACHE,
-                            modifier = Modifier.weight(1f),
-                            onClick = { runtime.updatePlaybackMode(PlaybackMode.STREAM_CACHE) }
-                        )
-                    }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        OutlinedTextField(
-                            value = runtime.cacheLimitDraft,
-                            onValueChange = { runtime.cacheLimitDraft = it; runtime.noteDraftEdited() },
-                            label = { Text("缓存上限 (MB)", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
-                            singleLine = true,
-                            textStyle = numericInputStyle,
-                            keyboardOptions = numericKeyboardOptions,
-                            keyboardActions = cacheKeyboardActions,
-                            modifier = Modifier.weight(1f)
-                        )
-                        val applyBtnModifier = Modifier
-                            .padding(top = 8.dp)
-                            .height(56.dp)
-                        if (cacheDraftDirty) {
-                            PineActionButton("应用", modifier = applyBtnModifier) {
-                                focusManager.clearFocus()
-                                runtime.commitCacheLimitDraft()
-                            }
-                        } else {
-                            NeutralOutlineButton("应用", modifier = applyBtnModifier) {
-                                focusManager.clearFocus()
-                                runtime.commitCacheLimitDraft()
-                            }
-                        }
-                    }
-                    if (isCompactScreen) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                OutlinedTextField(
-                                    value = runtime.downloadThreadsDraft,
-                                    onValueChange = { runtime.downloadThreadsDraft = it; runtime.noteDraftEdited() },
-                                    label = { Text("下载分片", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
-                                    singleLine = true,
-                                    textStyle = numericInputStyle,
-                                    keyboardOptions = numericKeyboardOptions,
-                                    keyboardActions = threadsKeyboardActions,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedTextField(
-                                    value = runtime.cacheThreadsDraft,
-                                    onValueChange = { runtime.cacheThreadsDraft = it; runtime.noteDraftEdited() },
-                                    label = { Text("预取分片", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
-                                    singleLine = true,
-                                    textStyle = numericInputStyle,
-                                    keyboardOptions = numericKeyboardOptions,
-                                    keyboardActions = threadsKeyboardActions,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                            if (threadsDraftDirty) {
-                                PineActionButton(
-                                    text = "应用分片参数",
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    focusManager.clearFocus()
-                                    runtime.commitTransferThreadsDraft()
-                                }
-                            } else {
-                                NeutralOutlineButton(
-                                    text = "应用分片参数",
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    focusManager.clearFocus()
-                                    runtime.commitTransferThreadsDraft()
-                                }
-                            }
-                        }
-                    } else {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            OutlinedTextField(
-                                value = runtime.downloadThreadsDraft,
-                                onValueChange = { runtime.downloadThreadsDraft = it; runtime.noteDraftEdited() },
-                                label = { Text("下载分片", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
-                                singleLine = true,
-                                textStyle = numericInputStyle,
-                                keyboardOptions = numericKeyboardOptions,
-                                keyboardActions = threadsKeyboardActions,
-                                modifier = Modifier.weight(1f)
-                            )
-                            OutlinedTextField(
-                                value = runtime.cacheThreadsDraft,
-                                onValueChange = { runtime.cacheThreadsDraft = it; runtime.noteDraftEdited() },
-                                label = { Text("预取分片", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
-                                singleLine = true,
-                                textStyle = numericInputStyle,
-                                keyboardOptions = numericKeyboardOptions,
-                                keyboardActions = threadsKeyboardActions,
-                                modifier = Modifier.weight(1f)
-                            )
-                            val applyBtnModifier = Modifier
-                                .padding(top = 8.dp)
-                                .height(56.dp)
-                            if (threadsDraftDirty) {
-                                PineActionButton("应用", modifier = applyBtnModifier) {
-                                    focusManager.clearFocus()
-                                    runtime.commitTransferThreadsDraft()
-                                }
-                            } else {
-                                NeutralOutlineButton("应用", modifier = applyBtnModifier) {
-                                    focusManager.clearFocus()
-                                    runtime.commitTransferThreadsDraft()
-                                }
-                            }
-                        }
                     }
                 }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DraftNumberField(
+                        label = "缓存上限 (MB)",
+                        value = runtime.cacheLimitDraft,
+                        onValueChange = { runtime.cacheLimitDraft = it; runtime.noteDraftEdited() },
+                        onDone = commitCacheLimit
+                    )
+                    ApplyDraftButton("应用", cacheDraftDirty, FieldSideButton, commitCacheLimit)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DraftNumberField(
+                        label = "下载分片",
+                        value = runtime.downloadThreadsDraft,
+                        onValueChange = { runtime.downloadThreadsDraft = it; runtime.noteDraftEdited() },
+                        onDone = commitThreads
+                    )
+                    DraftNumberField(
+                        label = "预取分片",
+                        value = runtime.cacheThreadsDraft,
+                        onValueChange = { runtime.cacheThreadsDraft = it; runtime.noteDraftEdited() },
+                        onDone = commitThreads
+                    )
+                    if (!isCompactScreen) ApplyDraftButton("应用", threadsDraftDirty, FieldSideButton, commitThreads)
+                }
+                if (isCompactScreen) ApplyDraftButton("应用分片参数", threadsDraftDirty, Modifier.fillMaxWidth(), commitThreads)
             }
         }
 
         item(key = "settings-account", contentType = "settings_card") {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = ShapeRounded14,
-                color = colors.surface,
-                border = BorderStroke(0.5.dp, colors.separator)
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text("账号会话", color = colors.inkPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                    Text("已登录：${runtime.accountName ?: "未登录"}", color = colors.inkSecondary, fontSize = 13.sp)
-                    Text("音乐库目录：${runtime.committedSettings.musicFolder?.name ?: "尚未设置"}", color = colors.inkSecondary, fontSize = 13.sp)
-                    NeutralOutlineButton(
-                        text = "退出登录",
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = { runtime.logout() }
-                    )
-                }
+            CardSurface(padding = 16.dp) {
+                CardTitle("账号会话")
+                Text("已登录：${runtime.accountName ?: "未登录"}", color = colors.inkSecondary, fontSize = 13.sp)
+                Text("音乐库目录：${runtime.committedSettings.musicFolder?.name ?: "尚未设置"}", color = colors.inkSecondary, fontSize = 13.sp)
+                NeutralOutlineButton(
+                    text = "退出登录",
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { runtime.logout() }
+                )
             }
         }
 
         item(key = "settings-about-diagnostics", contentType = "settings_card") {
             AboutAndDiagnosticsCard(runtime)
         }
+    }
+}
+
+/** Lines a button up with the outline of the text field beside it, below the floating label. */
+private val FieldSideButton = Modifier
+    .padding(top = 8.dp)
+    .height(56.dp)
+
+@Composable
+private fun CardTitle(text: String) {
+    Text(text, color = LocalCloudTuneColors.current.inkPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+}
+
+@Composable
+private fun RowScope.DraftNumberField(label: String, value: String, onValueChange: (String) -> Unit, onDone: () -> Unit) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
+        singleLine = true,
+        textStyle = LocalTextStyle.current.tabularNums(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { onDone() }),
+        modifier = Modifier.weight(1f)
+    )
+}
+
+@Composable
+private fun ApplyDraftButton(text: String, isDirty: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    if (isDirty) {
+        PineActionButton(text, modifier, onClick = onClick)
+    } else {
+        NeutralOutlineButton(text, modifier, onClick = onClick)
     }
 }
 
@@ -383,103 +289,79 @@ internal fun UpdateCheckStatusPanel(
                 )
             }
         }
-        is UpdateCheckState.UpToDate -> {
-            Surface(
-                modifier = modifier.fillMaxWidth(),
-                shape = ShapeRounded10,
-                color = colors.surfaceSecondary,
-                border = BorderStroke(0.5.dp, colors.separator)
+        is UpdateCheckState.UpToDate -> UpdatePanel(colors.surfaceSecondary, colors.separator, modifier) {
+            Text(
+                "已是最新版本 (v${state.latestVersion})",
+                style = MaterialTheme.typography.bodyMedium.tabularNums(),
+                color = colors.inkPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium
+            )
+            ReleasesPageButton(context, runtime, state.releasePageUrl)
+        }
+        is UpdateCheckState.UpdateAvailable -> UpdatePanel(colors.noticeBackground, colors.rowActiveBorder, modifier) {
+            Text(
+                "发现新版本 v${state.latestVersion}",
+                style = MaterialTheme.typography.bodyMedium.tabularNums(),
+                color = colors.inkPrimary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            val assetSummary = listOfNotNull(
+                state.apkAssetName?.takeIf { it.isNotBlank() },
+                state.apkSizeBytes?.takeIf { it > 0L }?.let { CloudTuneFormatters.formatBytes(it) }
+            ).joinToString(" · ")
+            if (assetSummary.isNotBlank()) {
+                Text(
+                    assetSummary,
+                    style = MaterialTheme.typography.bodySmall.tabularNums(),
+                    color = colors.inkSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        "已是最新版本 (v${state.latestVersion})",
-                        style = MaterialTheme.typography.bodyMedium.tabularNums(),
-                        color = colors.inkPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    NeutralOutlineButton(
-                        text = "打开 Releases 页面",
-                        onClick = { openSafeGithubReleaseUrl(context, runtime, state.releasePageUrl) }
-                    )
-                }
+                PineActionButton(
+                    text = "前往下载",
+                    onClick = { openSafeGithubReleaseUrl(context, runtime, state.downloadUrl) }
+                )
+                ReleasesPageButton(context, runtime, state.releasePageUrl)
             }
         }
-        is UpdateCheckState.UpdateAvailable -> {
-            Surface(
-                modifier = modifier.fillMaxWidth(),
-                shape = ShapeRounded10,
-                color = colors.noticeBackground,
-                border = BorderStroke(1.dp, colors.rowActiveBorder)
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        "发现新版本 v${state.latestVersion}",
-                        style = MaterialTheme.typography.bodyMedium.tabularNums(),
-                        color = colors.inkPrimary,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    val assetSummary = listOfNotNull(
-                        state.apkAssetName?.takeIf { it.isNotBlank() },
-                        state.apkSizeBytes?.takeIf { it > 0L }?.let { CloudTuneFormatters.formatBytes(it) }
-                    ).joinToString(" · ")
-                    if (assetSummary.isNotBlank()) {
-                        Text(
-                            assetSummary,
-                            style = MaterialTheme.typography.bodySmall.tabularNums(),
-                            color = colors.inkSecondary,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        PineActionButton(
-                            text = "前往下载",
-                            onClick = { openSafeGithubReleaseUrl(context, runtime, state.downloadUrl) }
-                        )
-                        NeutralOutlineButton(
-                            text = "打开 Releases 页面",
-                            onClick = { openSafeGithubReleaseUrl(context, runtime, state.releasePageUrl) }
-                        )
-                    }
-                }
-            }
-        }
-        is UpdateCheckState.Failed -> {
-            Surface(
-                modifier = modifier.fillMaxWidth(),
-                shape = ShapeRounded10,
-                color = colors.destructive.copy(alpha = if (colors.isDark) 0.16f else 0.08f),
-                border = BorderStroke(1.dp, colors.destructive.copy(alpha = 0.35f))
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        state.userMessage,
-                        color = colors.inkPrimary,
-                        fontSize = 12.5.sp
-                    )
-                    NeutralOutlineButton(
-                        text = "打开 Releases 页面",
-                        onClick = { openSafeGithubReleaseUrl(context, runtime, state.releasePageUrl) }
-                    )
-                }
-            }
+        is UpdateCheckState.Failed -> UpdatePanel(
+            color = colors.destructive.copy(alpha = if (colors.isDark) 0.16f else 0.08f),
+            borderColor = colors.destructive.copy(alpha = 0.35f),
+            modifier = modifier
+        ) {
+            Text(state.userMessage, color = colors.inkPrimary, fontSize = 12.5.sp)
+            ReleasesPageButton(context, runtime, state.releasePageUrl)
         }
     }
+}
+
+@Composable
+private fun UpdatePanel(color: Color, borderColor: Color, modifier: Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = ShapeRounded10,
+        color = color,
+        border = BorderStroke(1.dp, borderColor)
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            content = content
+        )
+    }
+}
+
+@Composable
+private fun ReleasesPageButton(context: Context, runtime: CloudTuneAppRuntime, url: String) {
+    NeutralOutlineButton("打开 Releases 页面") { openSafeGithubReleaseUrl(context, runtime, url) }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -489,53 +371,38 @@ internal fun AboutAndDiagnosticsCard(runtime: CloudTuneAppRuntime) {
     val context = LocalContext.current
     var showDiagDialog by remember { mutableStateOf(false) }
     val isChecking = runtime.updateCheckState is UpdateCheckState.Checking
-    val logCount = runtime.diagLogs.size
 
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = ShapeRounded14,
-        color = colors.surface,
-        border = BorderStroke(0.5.dp, colors.separator)
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text("关于与诊断", color = colors.inkPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-            Text(
-                "版本：v${runtime.appVersionName} (${runtime.appVersionCode})",
-                style = MaterialTheme.typography.bodyMedium.tabularNums(),
-                color = colors.inkSecondary,
-                fontSize = 13.sp
+    CardSurface(padding = 16.dp) {
+        CardTitle("关于与诊断")
+        Text(
+            "版本：v${runtime.appVersionName} (${runtime.appVersionCode})",
+            style = MaterialTheme.typography.bodyMedium.tabularNums(),
+            color = colors.inkSecondary,
+            fontSize = 13.sp
+        )
+        Text(
+            "诊断日志 (${runtime.diagLogs.size})",
+            style = MaterialTheme.typography.bodyMedium.tabularNums(),
+            color = colors.inkSecondary,
+            fontSize = 13.sp
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            NeutralOutlineButton(
+                text = if (isChecking) "检查中…" else "检查更新",
+                enabled = !isChecking,
+                modifier = Modifier.weight(1f),
+                onClick = { runtime.checkForUpdates() }
             )
-            Text(
-                "诊断日志 ($logCount)",
-                style = MaterialTheme.typography.bodyMedium.tabularNums(),
-                color = colors.inkSecondary,
-                fontSize = 13.sp
+            NeutralOutlineButton(
+                text = "查看日志",
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    runtime.refreshDiagLogs()
+                    showDiagDialog = true
+                }
             )
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                NeutralOutlineButton(
-                    text = if (isChecking) "检查中…" else "检查更新",
-                    enabled = !isChecking,
-                    modifier = Modifier.weight(1f),
-                    onClick = { runtime.checkForUpdates() }
-                )
-                NeutralOutlineButton(
-                    text = "查看日志",
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        runtime.refreshDiagLogs()
-                        showDiagDialog = true
-                    }
-                )
-            }
-            UpdateCheckStatusPanel(runtime = runtime, context = context)
         }
+        UpdateCheckStatusPanel(runtime = runtime, context = context)
     }
 
     if (showDiagDialog) {
@@ -608,9 +475,7 @@ internal fun LoginAboutFooter(runtime: CloudTuneAppRuntime) {
             }
         }
 
-        if (runtime.updateCheckState !is UpdateCheckState.Idle) {
-            UpdateCheckStatusPanel(runtime = runtime, context = context)
-        }
+        UpdateCheckStatusPanel(runtime = runtime, context = context)
     }
 
     if (showDiagDialog) {
@@ -638,10 +503,12 @@ internal fun DiagnosticLogDialog(
     ) {
         val listState = rememberLazyListState()
         val latestEntryId = entries.lastOrNull()?.id
+        // Read before the new entry is laid out: follow the log only from its end, not while reading further up.
+        val followsLatest = remember(latestEntryId, entries.size) {
+            Snapshot.withoutReadObservation { !listState.canScrollForward }
+        }
         LaunchedEffect(latestEntryId, entries.size) {
-            if (entries.isNotEmpty()) {
-                listState.scrollToItem(entries.lastIndex)
-            }
+            if (followsLatest && entries.isNotEmpty()) listState.scrollToItem(entries.lastIndex)
             copiedNotice = false
         }
         Surface(

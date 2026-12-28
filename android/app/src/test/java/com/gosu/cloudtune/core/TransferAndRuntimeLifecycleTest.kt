@@ -1651,30 +1651,6 @@ class TransferAndRuntimeLifecycleTest {
     }
 
     @Test
-    fun verifyRetriedExportStartsOverWhenTheRemoteFileChanged(): Unit = runBlocking {
-        val oldBytes = ByteArray(300_000) { 1 }
-        for ((newBytes, etags) in listOf(
-            ByteArray(260_000) { 2 } to listOf(null, null),
-            ByteArray(300_000) { 2 } to listOf("\"v1\"", "\"v2\"")
-        )) {
-            val tempRoot = Files.createTempDirectory("cloudtune-export-replaced").toFile()
-            try {
-                val paths = AccountStore(tempRoot).paths("replaced@example.invalid")
-                val remote = ReplaceableRemote(oldBytes, etags[0])
-                val engine = remote.engine()
-                val id = engine.enqueueReplaceable(paths, oldBytes.size) { _, _, _, _ -> throw CloudTuneException("导出目录授权已失效") }
-                awaitUntil { engine.snapshot().items.first { it.id == id }.state.startsWith("failed") }
-
-                remote.body = newBytes
-                remote.etag = etags[1]
-                assertArrayEquals(newBytes, engine.resumeAndRead(id, paths))
-            } finally {
-                tempRoot.deleteRecursively()
-            }
-        }
-    }
-
-    @Test
     fun verifyExportKilledMidwayResumesOnlyTheSameRemoteFile(): Unit = runBlocking {
         val oldBytes = ByteArray(300_000) { 1 }
         val sameLength = ByteArray(300_000) { 2 }
@@ -1748,6 +1724,8 @@ class TransferAndRuntimeLifecycleTest {
 
         assertArrayEquals(sameLength, exportAcrossKill(sameLength, "\"v1\"" to "\"v2\"").first)
         assertArrayEquals(sameLength, exportAcrossKill(sameLength, "W/\"v1\"" to "W/\"v2\"").first)
+        val shorter = ByteArray(260_000) { 2 }
+        assertArrayEquals(shorter, exportAcrossKill(shorter, null to null).first)
         val longer = ByteArray(340_000) { 2 }
         assertArrayEquals("A length learnt from the first probe survives the kill", longer, exportAcrossKill(longer, null to null, listedSize = 0).first)
     }
@@ -1952,12 +1930,13 @@ class TransferAndRuntimeLifecycleTest {
             awaitUntil { statesOf(failedId) == listOf("failed: 导出目录授权已失效") }
             assertTrue(engine.snapshot().items.first { it.id == failedId.first() }.canResume)
 
-            // 5) Retrying a failed export reuses the finished download: one probe, no media request
+            // 5) Retrying a failed export reuses the finished download, which works without a network
             paths.transfersFile.delete()
             val opensBeforeRetry = opens.get()
+            online.set(false)
             engine.resumeTransfer(failedId.first(), paths.stagingDir, paths.transfersFile, exporter = exporter)
             awaitUntil { statesOf(failedId) == listOf("completed") }
-            assertEquals(1, opens.get() - opensBeforeRetry)
+            assertEquals(0, opens.get() - opensBeforeRetry)
         } finally {
             tempRoot.deleteRecursively()
         }

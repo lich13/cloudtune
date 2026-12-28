@@ -1154,23 +1154,27 @@ class TransferEngine(
         stagingRootDir.mkdirs()
         var inNetworkPhase = false
         try {
-            // Fast-path: if the track is already present in local media cache, export directly with 0 network bytes!
-            val cachedFile = cachedFileResolver?.invoke(
+            // The media cache or an earlier run may already hold the whole file; the export itself needs no network.
+            val readyFile = cachedFileResolver?.invoke(
                 accountKey,
                 manifest.trackId,
                 manifest.totalSize.takeIf { it > 0L }
-            )
-            if (cachedFile != null && cachedFile.isFile && cachedFile.length() > 0L) {
-                val cachedLen = cachedFile.length()
+            )?.takeIf { it.isFile && it.length() > 0L }
+                ?: stagedFile.takeIf {
+                    it.length() == manifest.totalSize &&
+                        DisjointByteIntervals(manifest.completedIntervals).isComplete(manifest.totalSize)
+                }
+            if (readyFile != null) {
+                val readyLength = readyFile.length()
                 exporter.export(
-                    stagedFile = cachedFile,
+                    stagedFile = readyFile,
                     relativeSubpath = manifest.relativeSubpath,
                     accountId = accountKey,
                     exportTreeUri = manifest.exportTreeUri
                 )
                 stagedFile.delete()
                 sidecarFile.delete()
-                markExportCompleted(manifest, cachedLen, manifestsFile)
+                markExportCompleted(manifest, readyLength, manifestsFile)
                 return true
             }
 

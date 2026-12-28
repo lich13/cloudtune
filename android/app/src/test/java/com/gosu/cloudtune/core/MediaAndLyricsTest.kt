@@ -617,6 +617,7 @@ class MediaAndLyricsTest {
         val tempDir = Files.createTempDirectory("cloudtune-ds-contract").toFile()
         val upstreamSocket = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
         val assetBytes = ByteArray(1024) { ((it * 13 + 7) and 0xFF).toByte() }
+        val served = java.util.concurrent.atomic.AtomicReference(assetBytes)
         val serverThread = Thread {
             while (!upstreamSocket.isClosed) {
                 val client = runCatching { upstreamSocket.accept() }.getOrNull() ?: break
@@ -633,12 +634,13 @@ class MediaAndLyricsTest {
                                 }
                             }
                             val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
-                            val resolved = parsed?.resolve(assetBytes.size.toLong()) ?: (0L to (assetBytes.size - 1).toLong())
-                            val slice = assetBytes.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
+                            val asset = served.get()
+                            val resolved = parsed?.resolve(asset.size.toLong()) ?: (0L to (asset.size - 1).toLong())
+                            val slice = asset.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
                             val out = s.getOutputStream()
                             val hdr = "HTTP/1.1 206 Partial Content\r\n" +
                                 "Accept-Ranges: bytes\r\n" +
-                                "Content-Range: bytes ${resolved.first}-${resolved.second}/${assetBytes.size}\r\n" +
+                                "Content-Range: bytes ${resolved.first}-${resolved.second}/${asset.size}\r\n" +
                                 "Content-Length: ${slice.size}\r\n" +
                                 "Connection: close\r\n\r\n"
                             out.write(hdr.toByteArray(Charsets.ISO_8859_1))
@@ -782,6 +784,35 @@ class MediaAndLyricsTest {
                 cm
             )
             assertMedia3DataSourceContract(cachedUri)
+
+            // Branch 3: Opened in the middle, the file is probed first. It grows before the first read -> that read fails, and
+            // opening again gets all of it
+            val replacedUri = android.net.Uri.parse(
+                srv.registerInProcessSource(
+                    StreamSourceRegistration(
+                        token = "tok-replaced-ds",
+                        accountHash = acctHash,
+                        trackId = "track-replaced-ds",
+                        remoteUrl = "http://127.0.0.1:${upstreamSocket.localPort}/replaced.flac",
+                        cacheDestination = cm.cacheFile("track-replaced-ds", "replaced.flac"),
+                        expectedSize = 0L,
+                        fileName = "replaced.flac",
+                        cacheLimitBytes = 16L * 1024 * 1024,
+                        cacheThreads = 2
+                    ),
+                    cm
+                )
+            )
+            val fromMiddle = androidx.media3.datasource.DataSpec.Builder().setUri(replacedUri).setPosition(100L).build()
+            val dsReplaced = com.gosu.cloudtune.media.CloudTuneCacheDataSource(rt)
+            assertEquals(924L, dsReplaced.open(fromMiddle))
+            val grown = ByteArray(1500) { ((it * 29 + 3) and 0xFF).toByte() }
+            served.set(grown)
+            org.junit.Assert.assertThrows(java.io.IOException::class.java) { dsReplaced.read(ByteArray(64), 0, 64) }
+            dsReplaced.close()
+            assertEquals(1400L, dsReplaced.open(fromMiddle))
+            assertEquals(64, dsReplaced.read(ByteArray(64), 0, 64))
+            dsReplaced.close()
         } finally {
             rt.streamServer?.close()
             rt.scope.cancel()

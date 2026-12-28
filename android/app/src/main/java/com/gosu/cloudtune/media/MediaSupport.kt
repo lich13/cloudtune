@@ -1291,6 +1291,7 @@ class CloudTuneCacheDataSource(
     private var cursorOffset: Long = 0L
     private var endOffsetExclusive: Long? = null
     private var deliveredStorageEpoch: Long? = null
+    private var openedTotalSize: Long? = null
     private var opened: Boolean = false
 
     override fun open(dataSpec: DataSpec): Long {
@@ -1389,6 +1390,7 @@ class CloudTuneCacheDataSource(
                 throw IOException("媒体流令牌已失效")
             }
             val total = session.knownTotalSize
+            openedTotalSize = total
             if (total != null && dataSpec.position > total) {
                 throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
             }
@@ -1483,7 +1485,15 @@ class CloudTuneCacheDataSource(
             isLeaseRevoked = lease?.let { l -> { l.isClosedOrRevoked } },
             registerCancelHook = lease?.let { l -> { cb -> l.registerRevokeHook(cb) } },
             expectedDeliveredEpoch = deliveredStorageEpoch,
-            onEpochObserved = { ep -> if (deliveredStorageEpoch == null) deliveredStorageEpoch = ep }
+            onEpochObserved = { ep ->
+                if (deliveredStorageEpoch == null) {
+                    // Only the first bytes tell that the file was replaced since it was probed. The player opens again.
+                    if (openedTotalSize != null && session.knownTotalSize != openedTotalSize) {
+                        throw IOException("媒体资源长度已变更，需重新打开流")
+                    }
+                    deliveredStorageEpoch = ep
+                }
+            }
         )
         if (n < 0) return C.RESULT_END_OF_INPUT
         cursorOffset += n.toLong()

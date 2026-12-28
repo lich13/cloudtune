@@ -368,6 +368,23 @@ class PlaybackRuntimeBehaviorTest {
     }
 
     @Test
+    fun lastTapBeforeTheControllerConnectsDecidesWhetherAPreparedTrackPlays() = runBlocking {
+        for (taps in 0..3) {
+            restartWithAndroidContext()
+            controller = ScriptedController(exo)
+            rt.playTrack(trackA, modeOverride = PlaybackMode.STREAM_CACHE)
+            rt.lastPlaybackJob?.join()
+            repeat(taps) { rt.togglePlayback() }
+
+            rt.attachAudioPlayer(controller)
+            controller.moveTo(Player.STATE_READY)
+            assertEquals(trackA.id, controller.item?.mediaId)
+            assertEquals("after $taps taps", taps % 2 == 0, controller.wantsPlay)
+            assertEquals("after $taps taps", taps % 2 == 0, rt.isPlaying)
+        }
+    }
+
+    @Test
     fun videoPausedBeforeItsFirstFrameIsNotShownAsPlaying() = runBlocking {
         // The player insists on the main thread.
         restartWithAndroidContext(Dispatchers.Main.immediate)

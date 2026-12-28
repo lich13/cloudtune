@@ -182,7 +182,7 @@ private struct MacTransfersWorkspacePaneView: View {
                         Text("导出下载 (\(downloads.count))")
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
                             .foregroundStyle(palette.inkTertiary)
-                        VStack(spacing: 8) {
+                        LazyVStack(spacing: 8) {
                             ForEach(downloads) { item in
                                 TransferRowCardView(
                                     item: item,
@@ -201,7 +201,7 @@ private struct MacTransfersWorkspacePaneView: View {
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
                             .foregroundStyle(palette.inkTertiary)
                             .padding(.top, 6)
-                        VStack(spacing: 8) {
+                        LazyVStack(spacing: 8) {
                             ForEach(streamCaches) { item in
                                 TransferRowCardView(
                                     item: item,
@@ -1452,7 +1452,7 @@ package struct MacWorkspaceView: View {
                         .foregroundStyle(palette.inkTertiary)
                         .padding(.vertical, 12)
                 } else {
-                    VStack(spacing: 8) {
+                    LazyVStack(spacing: 8) {
                         ForEach(videos) { video in
                             HStack(spacing: 12) {
                                 ZStack {
@@ -1557,7 +1557,7 @@ package struct MacWorkspaceView: View {
                         .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         .foregroundStyle(palette.inkTertiary)
                         .padding(.top, 4)
-                    VStack(spacing: 6) {
+                    LazyVStack(spacing: 6) {
                         ForEach(audios) { track in
                             TrackRowButton(
                                 track: track,
@@ -1598,7 +1598,7 @@ package struct MacWorkspaceView: View {
                         .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         .foregroundStyle(palette.inkTertiary)
                         .padding(.top, 4)
-                    VStack(spacing: 6) {
+                    LazyVStack(spacing: 6) {
                         ForEach(others) { item in
                             TrackRowButton(track: item, actionLabel: "导出下载", palette: palette) {
                                 Task { await enqueueDownloadEnsuringDirectory([item]) }
@@ -1833,7 +1833,7 @@ package struct MacWorkspaceView: View {
 
             case .queue:
                 HStack {
-                    Text("接下来播放 (\(viewModel.upcomingTracks.count))")
+                    Text("接下来播放 (\(viewModel.upcomingCount))")
                         .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
                         .foregroundStyle(palette.inkSecondary)
                     Spacer()

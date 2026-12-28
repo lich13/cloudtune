@@ -14,21 +14,11 @@ package final class DecodedImageCache: @unchecked Sendable {
     package static let maxMemoryBytes = 64 * 1024 * 1024
     package static let backdropPixelBucket = 96
 
-    #if os(macOS)
-    private let cache: NSCache<NSString, NSImage> = {
-        let c = NSCache<NSString, NSImage>()
-        c.countLimit = 128
-        c.totalCostLimit = DecodedImageCache.maxMemoryBytes
-        return c
+    private let cache: NSCache<NSData, CGImage> = {
+        let cache = NSCache<NSData, CGImage>()
+        cache.totalCostLimit = DecodedImageCache.maxMemoryBytes
+        return cache
     }()
-    #elseif os(iOS)
-    private let cache: NSCache<NSString, UIImage> = {
-        let c = NSCache<NSString, UIImage>()
-        c.countLimit = 128
-        c.totalCostLimit = DecodedImageCache.maxMemoryBytes
-        return c
-    }()
-    #endif
 
     package static func pixelBucket(forPointSize pointSize: CGFloat, displayScale: CGFloat) -> Int {
         let requestedPx = max(1, Int(ceil(pointSize * max(1.0, displayScale))))
@@ -37,44 +27,30 @@ package final class DecodedImageCache: @unchecked Sendable {
         return 768
     }
 
-    private static func hexString(for digest: SHA256Digest) -> String {
-        var hex = ""
-        hex.reserveCapacity(64)
-        for byte in digest {
-            let hi = Int(byte >> 4)
-            let lo = Int(byte & 0x0F)
-            hex.append(Character(UnicodeScalar(hi < 10 ? 48 + hi : 87 + hi)!))
-            hex.append(Character(UnicodeScalar(lo < 10 ? 48 + lo : 87 + lo)!))
-        }
-        return hex
-    }
-
     package func image(
         for data: Data,
         digest: SHA256Digest? = nil,
         maxPixelSize: Int?
     ) -> Image? {
-        guard !data.isEmpty else { return nil }
-        let resolvedDigest = digest ?? SHA256.hash(data: data)
-        let hex = Self.hexString(for: resolvedDigest)
-        let bucketTag = maxPixelSize ?? 0
-        let key = "\(data.count):\(hex):\(bucketTag)" as NSString
+        cgImage(for: data, digest: digest, maxPixelSize: maxPixelSize).map { Image(decorative: $0, scale: 1) }
+    }
 
-        #if os(macOS)
-        if let cached = cache.object(forKey: key) {
-            return Image(nsImage: cached)
-        }
-        #elseif os(iOS)
-        if let cached = cache.object(forKey: key) {
-            return Image(uiImage: cached)
-        }
-        #endif
+    package func cgImage(
+        for data: Data,
+        digest: SHA256Digest? = nil,
+        maxPixelSize: Int?
+    ) -> CGImage? {
+        guard !data.isEmpty else { return nil }
+        var keyBytes = Data(digest ?? SHA256.hash(data: data))
+        withUnsafeBytes(of: maxPixelSize ?? 0) { keyBytes.append(contentsOf: $0) }
+        let key = keyBytes as NSData
+        if let cached = cache.object(forKey: key) { return cached }
 
         let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithData(data as CFData, srcOptions as CFDictionary) else {
             return nil
         }
-        let cgImage: CGImage?
+        let decoded: CGImage?
         if let bucket = maxPixelSize, bucket > 0 {
             let thumbOptions: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -82,60 +58,29 @@ package final class DecodedImageCache: @unchecked Sendable {
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: bucket
             ]
-            cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+            decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
         } else {
             let fullOptions: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
-            cgImage = CGImageSourceCreateImageAtIndex(source, 0, fullOptions as CFDictionary)
+            decoded = CGImageSourceCreateImageAtIndex(source, 0, fullOptions as CFDictionary)
         }
-        guard let cgImage else { return nil }
-        let byteCost = max(1, cgImage.width * cgImage.height * 4)
-
-        #if os(macOS)
-        let decoded = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        cache.setObject(decoded, forKey: key, cost: byteCost)
-        return Image(nsImage: decoded)
-        #elseif os(iOS)
-        let decoded = UIImage(cgImage: cgImage)
-        cache.setObject(decoded, forKey: key, cost: byteCost)
-        return Image(uiImage: decoded)
-        #else
-        return nil
-        #endif
-    }
-
-    package func cachedPixelDimensions(
-        for data: Data,
-        digest: SHA256Digest? = nil,
-        maxPixelSize: Int?
-    ) -> (width: Int, height: Int)? {
-        guard !data.isEmpty else { return nil }
-        let resolvedDigest = digest ?? SHA256.hash(data: data)
-        let hex = Self.hexString(for: resolvedDigest)
-        let key = "\(data.count):\(hex):\(maxPixelSize ?? 0)" as NSString
-        #if os(macOS)
-        guard let cached = cache.object(forKey: key),
-              let cg = cached.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            return nil
-        }
-        return (cg.width, cg.height)
-        #elseif os(iOS)
-        guard let cached = cache.object(forKey: key),
-              let cg = cached.cgImage else {
-            return nil
-        }
-        return (cg.width, cg.height)
-        #else
-        return nil
-        #endif
+        guard let decoded else { return nil }
+        cache.setObject(decoded, forKey: key, cost: max(1, decoded.width * decoded.height * 4))
+        return decoded
     }
 }
 
-private func decodePlatformImage(
-    _ data: Data,
-    digest: SHA256Digest? = nil,
-    maxPixelSize: Int?
-) -> Image? {
-    DecodedImageCache.shared.image(for: data, digest: digest, maxPixelSize: maxPixelSize)
+/// A light tick on iPhone and iPad, nothing on the Mac.
+@MainActor
+package enum Haptics {
+    #if os(iOS)
+    private static let generator = UISelectionFeedbackGenerator()
+    #endif
+
+    package static func selection() {
+        #if os(iOS)
+        generator.selectionChanged()
+        #endif
+    }
 }
 
 package struct InteractiveSurfaceButtonStyle: ButtonStyle {
@@ -452,7 +397,7 @@ package struct ArtworkView: View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let bucket = DecodedImageCache.pixelBucket(forPointSize: size, displayScale: displayScale)
         ZStack {
-            if let artworkData, let decoded = decodePlatformImage(artworkData, digest: artworkDigest, maxPixelSize: bucket) {
+            if let artworkData, let decoded = DecodedImageCache.shared.image(for: artworkData, digest: artworkDigest, maxPixelSize: bucket) {
                 decoded
                     .resizable()
                     .scaledToFill()
@@ -572,7 +517,10 @@ package struct AlbumGridCard: View {
 
     package var body: some View {
         let isCurrent = viewModel.currentTrackId.map { album.containsTrack(id: $0) } ?? false
-        Button(action: onOpen) {
+        Button {
+            Haptics.selection()
+            onOpen()
+        } label: {
             VStack(alignment: .leading, spacing: 8) {
                 GeometryReader { geo in
                     CachedTrackArtworkView(
@@ -660,6 +608,7 @@ package struct AlbumGridCard: View {
         let diameter: CGFloat = 36
         #endif
         Button {
+            Haptics.selection()
             Task {
                 if isCurrent {
                     await viewModel.togglePlayback()
@@ -813,8 +762,8 @@ package struct FluidArtworkBackdropView: View {
                     )
 
                     if let artworkData,
-                       let decoded = decodePlatformImage(
-                           artworkData,
+                       let decoded = DecodedImageCache.shared.image(
+                           for: artworkData,
                            digest: artworkDigest,
                            maxPixelSize: DecodedImageCache.backdropPixelBucket
                        ) {
@@ -853,8 +802,8 @@ package struct FluidArtworkBackdropView: View {
                     Color(red: 0xF6 / 255.0, green: 0xF8 / 255.0, blue: 0xFA / 255.0)
 
                     if let artworkData,
-                       let decoded = decodePlatformImage(
-                           artworkData,
+                       let decoded = DecodedImageCache.shared.image(
+                           for: artworkData,
                            digest: artworkDigest,
                            maxPixelSize: DecodedImageCache.backdropPixelBucket
                        ) {
@@ -1541,6 +1490,8 @@ package struct UpcomingQueueListView: View {
     package let showRecentlyPlayed: Bool
     package let embedInScrollView: Bool
 
+    private static let previewLimit = 200
+
     package init(
         viewModel: CloudTuneViewModel,
         palette: CloudTunePalette,
@@ -1556,7 +1507,7 @@ package struct UpcomingQueueListView: View {
     }
 
     package var body: some View {
-        let upcoming = viewModel.upcomingTracks
+        let upcoming = Array(viewModel.upcomingTracks.prefix(Self.previewLimit))
         if upcoming.isEmpty && (!showRecentlyPlayed || viewModel.recentlyPlayedTracks.isEmpty) {
             emptyState
         } else if embedInScrollView {
@@ -1610,14 +1561,8 @@ package struct UpcomingQueueListView: View {
         case .macTheater, .iosFullPlayer: 8
         default: 6
         }
-        if upcoming.count > 60 {
-            LazyVStack(alignment: .leading, spacing: rowSpacing) {
-                rowsContent(upcoming: upcoming)
-            }
-        } else {
-            VStack(alignment: .leading, spacing: rowSpacing) {
-                rowsContent(upcoming: upcoming)
-            }
+        LazyVStack(alignment: .leading, spacing: rowSpacing) {
+            rowsContent(upcoming: upcoming)
         }
     }
 
@@ -1625,6 +1570,14 @@ package struct UpcomingQueueListView: View {
     private func rowsContent(upcoming: [TrackSummary]) -> some View {
         ForEach(upcoming) { item in
             queueRow(item: item)
+        }
+        let hiddenCount = viewModel.upcomingCount - upcoming.count
+        if hiddenCount > 0 {
+            Text("另有 \(hiddenCount) 首")
+                .font(.system(size: 12).monospacedDigit())
+                .foregroundStyle(palette.inkTertiary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
         }
 
         if showRecentlyPlayed && !viewModel.recentlyPlayedTracks.isEmpty {
@@ -2098,76 +2051,36 @@ package struct TransferRowCardView: View {
 
     package var body: some View {
         let pct = CloudTuneFormatters.formatPercent(transferred: item.transferredBytes, total: item.totalBytes)
-        let stateSummary: String = {
-            if let path = item.path, !path.isEmpty {
-                return "\(item.localizedStateLabel) · \(path)"
-            }
-            return item.localizedStateLabel
-        }()
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(item.label)
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(palette.inkPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text(stateSummary)
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.inkTertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if let pct {
-                        progressBar(pct: pct)
-                    }
-                }
-                .frame(minWidth: 200, maxWidth: .infinity, alignment: .leading)
-
-                HStack(spacing: 6) {
-                    Text("\(CloudTuneFormatters.formatBytes(item.bytesPerSecond))/s")
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundStyle(palette.inkTertiary)
-                        .lineLimit(1)
-                    if let pct {
-                        Text(String(format: "%.1f%%", pct))
-                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(palette.inkSecondary)
-                            .lineLimit(1)
-                    }
-                    actionButtons
-                }
-                .fixedSize(horizontal: true, vertical: false)
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Text(item.label)
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(palette.inkPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text("\(CloudTuneFormatters.formatBytes(item.bytesPerSecond))/s")
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundStyle(palette.inkTertiary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                if let pct {
-                    progressBar(pct: pct)
-                }
-                HStack(spacing: 8) {
-                    Text(pct != nil ? "\(stateSummary) · \(String(format: "%.1f%%", pct!))" : stateSummary)
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundStyle(palette.inkSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 4)
-                    HStack(spacing: 6) {
-                        actionButtons
-                    }
+        let summary = [
+            item.localizedStateLabel,
+            pct.map { String(format: "%.1f%%", $0) },
+            item.path?.trimmedNilIfEmpty
+        ].compactMap { $0 }.joined(separator: " · ")
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(item.label)
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundStyle(palette.inkPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("\(CloudTuneFormatters.formatBytes(item.bytesPerSecond))/s")
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(palette.inkTertiary)
                     .fixedSize(horizontal: true, vertical: false)
-                }
+            }
+            if let pct {
+                progressBar(pct: pct)
+            }
+            HStack(spacing: 6) {
+                Text(summary)
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(palette.inkSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                actionButtons
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
         .padding(.horizontal, 13)
@@ -2226,7 +2139,7 @@ package struct QrCodeArtworkView: View {
     }
 
     package var body: some View {
-        if let pngData, let image = decodePlatformImage(pngData, maxPixelSize: nil) {
+        if let pngData, let image = DecodedImageCache.shared.image(for: pngData, maxPixelSize: nil) {
             VStack(spacing: 10) {
                 image
                     .interpolation(.none)

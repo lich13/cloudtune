@@ -421,7 +421,7 @@ package struct MacMiniPlayerView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: tab == .lyrics ? "quote.bubble" : "list.bullet")
                                     .font(.system(size: 11, weight: .semibold))
-                                Text(tab == .lyrics ? "同步歌词" : "待播 (\(viewModel.upcomingTracks.count))")
+                                Text(tab == .lyrics ? "同步歌词" : "待播 (\(viewModel.upcomingCount))")
                                     .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                             }
                             .foregroundStyle(selected ? palette.accent : palette.inkSecondary)

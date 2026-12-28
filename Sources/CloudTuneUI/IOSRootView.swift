@@ -15,7 +15,6 @@ public struct IOSRootView: View {
     @State private var exportRequest: IOSExportRequest?
     @State private var isShowingShareSheet = false
     @State private var splitVisibility: NavigationSplitViewVisibility = .all
-    @State private var hapticCounter: Int = 0
     @State private var pendingIPadSearchFocus: Bool = false
     @State private var presentedAlbumGroup: AlbumGroup?
     @FocusState private var isIPadSearchFocused: Bool
@@ -66,8 +65,7 @@ public struct IOSRootView: View {
                     .fullScreenCover(isPresented: $viewModel.isShowingNowPlaying) {
                         IOSFullPlayerView(
                             viewModel: viewModel,
-                            palette: palette,
-                            onHaptic: { hapticCounter += 1 }
+                            palette: palette
                         )
                         .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
                     }
@@ -76,8 +74,7 @@ public struct IOSRootView: View {
                     .sheet(isPresented: $viewModel.isShowingNowPlaying) {
                         IOSFullPlayerView(
                             viewModel: viewModel,
-                            palette: palette,
-                            onHaptic: { hapticCounter += 1 }
+                            palette: palette
                         )
                         .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
                         .presentationDetents([.large])
@@ -87,7 +84,6 @@ public struct IOSRootView: View {
         }
         .tint(palette.accent)
         .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
-        .sensoryFeedback(.selection, trigger: hapticCounter)
         .sheet(isPresented: $viewModel.isShowingWebLoginSheet) {
             TianyiWebLoginSheet(viewModel: viewModel)
                 .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
@@ -357,8 +353,7 @@ public struct IOSRootView: View {
                                     Divider().overlay(palette.separator)
                                     IOSMiniPlayerBarView(
                                         viewModel: viewModel,
-                                        palette: palette,
-                                        onHaptic: { hapticCounter += 1 }
+                                        palette: palette
                                     )
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 6)
@@ -462,8 +457,7 @@ public struct IOSRootView: View {
                 Divider().overlay(palette.separator)
                 IPadNowPlayingInspectorView(
                     viewModel: viewModel,
-                    palette: palette,
-                    onHaptic: { hapticCounter += 1 }
+                    palette: palette
                 )
                 .frame(width: 320)
             }
@@ -609,7 +603,7 @@ public struct IOSRootView: View {
                 let iconName = mode == .list ? "list.bullet" : "square.grid.2x2"
                 Button {
                     guard viewModel.libraryViewMode != mode else { return }
-                    hapticCounter += 1
+                    Haptics.selection()
                     viewModel.libraryViewMode = mode
                 } label: {
                     HStack(spacing: 4) {
@@ -721,7 +715,7 @@ public struct IOSRootView: View {
                         isActive: viewModel.shuffle,
                         palette: palette
                     ) {
-                        hapticCounter += 1
+                        Haptics.selection()
                         viewModel.toggleShuffle()
                     }
                     .fixedSize(horizontal: true, vertical: false)
@@ -731,7 +725,7 @@ public struct IOSRootView: View {
                         isActive: viewModel.loopMode != .off,
                         palette: palette
                     ) {
-                        hapticCounter += 1
+                        Haptics.selection()
                         viewModel.cycleLoopMode()
                     }
                     .fixedSize(horizontal: true, vertical: false)
@@ -758,7 +752,7 @@ public struct IOSRootView: View {
                             isActive: viewModel.shuffle,
                             palette: palette
                         ) {
-                            hapticCounter += 1
+                            Haptics.selection()
                             viewModel.toggleShuffle()
                         }
                         .fixedSize(horizontal: true, vertical: false)
@@ -768,7 +762,7 @@ public struct IOSRootView: View {
                             isActive: viewModel.loopMode != .off,
                             palette: palette
                         ) {
-                            hapticCounter += 1
+                            Haptics.selection()
                             viewModel.cycleLoopMode()
                         }
                         .fixedSize(horizontal: true, vertical: false)
@@ -784,7 +778,7 @@ public struct IOSRootView: View {
                     isActive: viewModel.shuffle,
                     palette: palette
                 ) {
-                    hapticCounter += 1
+                    Haptics.selection()
                     viewModel.toggleShuffle()
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -794,7 +788,7 @@ public struct IOSRootView: View {
                     isActive: viewModel.loopMode != .off,
                     palette: palette
                 ) {
-                    hapticCounter += 1
+                    Haptics.selection()
                     viewModel.cycleLoopMode()
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -885,7 +879,6 @@ public struct IOSRootView: View {
                     ) {
                         ForEach(albums) { album in
                             AlbumGridCard(viewModel: viewModel, album: album, palette: palette) {
-                                hapticCounter += 1
                                 presentedAlbumGroup = album
                             }
                         }
@@ -919,7 +912,7 @@ public struct IOSRootView: View {
         }
 
         Button {
-            hapticCounter += 1
+            Haptics.selection()
             triggerPlay()
         } label: {
             HStack(spacing: 12) {
@@ -968,7 +961,7 @@ public struct IOSRootView: View {
         .listRowBackground(isCurrent ? palette.rowActiveSurface : palette.surfacePrimary)
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
-                hapticCounter += 1
+                Haptics.selection()
                 viewModel.playNext(track)
             } label: {
                 Label("下一首", systemImage: "text.line.first.and.arrowtriangle.forward")
@@ -1715,7 +1708,6 @@ private struct IOSMiniPlayerSubtitleView: View {
 package struct IOSMiniPlayerBarView: View {
     @Bindable package var viewModel: CloudTuneViewModel
     package let palette: CloudTunePalette
-    package let onHaptic: () -> Void
 
     package var body: some View {
         let track = viewModel.currentTrack
@@ -1723,7 +1715,7 @@ package struct IOSMiniPlayerBarView: View {
 
         HStack(spacing: 10) {
             Button {
-                onHaptic()
+                Haptics.selection()
                 viewModel.isShowingNowPlaying = true
             } label: {
                 HStack(spacing: 10) {
@@ -1765,7 +1757,7 @@ package struct IOSMiniPlayerBarView: View {
             .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 10, pressScale: 0.992))
 
             Button {
-                onHaptic()
+                Haptics.selection()
                 Task { await viewModel.togglePlayback() }
             } label: {
                 Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
@@ -1778,7 +1770,7 @@ package struct IOSMiniPlayerBarView: View {
             .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 18))
 
             Button {
-                onHaptic()
+                Haptics.selection()
                 Task { await viewModel.playAdjacent(direction: 1) }
             } label: {
                 Image(systemName: "forward.fill")
@@ -1806,7 +1798,7 @@ package struct IOSMiniPlayerBarView: View {
                 .onEnded { gesture in
                     let dx = gesture.translation.width
                     guard abs(dx) > abs(gesture.translation.height), abs(dx) >= 36 else { return }
-                    onHaptic()
+                    Haptics.selection()
                     Task {
                         await viewModel.playAdjacent(direction: dx < 0 ? 1 : -1)
                     }
@@ -1995,7 +1987,6 @@ package struct IOSSettingsFormView: View {
 package struct IPadNowPlayingInspectorView: View {
     @Bindable package var viewModel: CloudTuneViewModel
     package let palette: CloudTunePalette
-    package let onHaptic: () -> Void
 
     package var body: some View {
         let track = viewModel.currentTrack
@@ -2009,7 +2000,7 @@ package struct IPadNowPlayingInspectorView: View {
                     .foregroundStyle(palette.inkPrimary)
                 Spacer()
                 Button {
-                    onHaptic()
+                    Haptics.selection()
                     viewModel.isShowingNowPlaying = true
                 } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -2026,7 +2017,7 @@ package struct IPadNowPlayingInspectorView: View {
             }
 
             Button {
-                onHaptic()
+                Haptics.selection()
                 viewModel.isShowingNowPlaying = true
             } label: {
                 VStack(spacing: 12) {
@@ -2074,7 +2065,7 @@ package struct IPadNowPlayingInspectorView: View {
 
             HStack(spacing: 16) {
                 Button {
-                    onHaptic()
+                    Haptics.selection()
                     viewModel.toggleShuffle()
                 } label: {
                     Image(systemName: "shuffle")
@@ -2086,7 +2077,7 @@ package struct IPadNowPlayingInspectorView: View {
                 .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 18))
 
                 Button {
-                    onHaptic()
+                    Haptics.selection()
                     Task { await viewModel.playAdjacent(direction: -1) }
                 } label: {
                     Image(systemName: "backward.fill")
@@ -2099,7 +2090,7 @@ package struct IPadNowPlayingInspectorView: View {
                 .disabled(!viewModel.canSkipPrevious)
 
                 Button {
-                    onHaptic()
+                    Haptics.selection()
                     Task { await viewModel.togglePlayback() }
                 } label: {
                     Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
@@ -2112,7 +2103,7 @@ package struct IPadNowPlayingInspectorView: View {
                 .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 23))
 
                 Button {
-                    onHaptic()
+                    Haptics.selection()
                     Task { await viewModel.playAdjacent(direction: 1) }
                 } label: {
                     Image(systemName: "forward.fill")
@@ -2125,7 +2116,7 @@ package struct IPadNowPlayingInspectorView: View {
                 .disabled(!viewModel.canSkipNext)
 
                 Button {
-                    onHaptic()
+                    Haptics.selection()
                     viewModel.cycleLoopMode()
                 } label: {
                     Image(systemName: viewModel.loopMode == .one ? "repeat.1" : "repeat")
@@ -2146,7 +2137,7 @@ package struct IPadNowPlayingInspectorView: View {
                         let icon = tab == .lyrics ? "quote.bubble" : "list.bullet"
                         Button {
                             guard viewModel.inspectorTab != tab else { return }
-                            onHaptic()
+                            Haptics.selection()
                             viewModel.inspectorTab = tab
                         } label: {
                             HStack(spacing: 4) {
@@ -2191,7 +2182,7 @@ package struct IPadNowPlayingInspectorView: View {
                         }
                         .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 6))
                     } else {
-                        Text("\(viewModel.upcomingTracks.count) 首")
+                        Text("\(viewModel.upcomingCount) 首")
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(palette.inkTertiary)
                             .lineLimit(1)
@@ -2233,7 +2224,6 @@ package struct IPadNowPlayingInspectorView: View {
 package struct IOSFullPlayerView: View {
     @Bindable package var viewModel: CloudTuneViewModel
     package let palette: CloudTunePalette
-    package let onHaptic: () -> Void
 
     package var body: some View {
         let track = viewModel.currentTrack
@@ -2348,7 +2338,7 @@ package struct IOSFullPlayerView: View {
                                 }
                                 .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 8))
                             } else {
-                                Text("\(viewModel.upcomingTracks.count) 首")
+                                Text("\(viewModel.upcomingCount) 首")
                                     .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
                                     .foregroundStyle(palette.inkSecondary)
                                     .lineLimit(1)
@@ -2419,7 +2409,7 @@ package struct IOSFullPlayerView: View {
             if viewModel.inspectorTab == .lyrics {
                 VStack(spacing: isShortHeight ? 6 : 12) {
                     Button {
-                        onHaptic()
+                        Haptics.selection()
                         viewModel.inspectorTab = .queue
                     } label: {
                         HStack(spacing: isShortHeight ? 8 : 12) {
@@ -2552,7 +2542,7 @@ package struct IOSFullPlayerView: View {
 
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Text("待播队列 (\(viewModel.upcomingTracks.count))")
+                                Text("待播队列 (\(viewModel.upcomingCount))")
                                     .font(.system(size: 14, weight: .bold).monospacedDigit())
                                     .foregroundStyle(palette.inkPrimary)
                                 Spacer()
@@ -2657,7 +2647,7 @@ package struct IOSFullPlayerView: View {
                 let icon = tab == .lyrics ? "quote.bubble" : "music.note.list"
                 Button {
                     guard viewModel.inspectorTab != tab else { return }
-                    onHaptic()
+                    Haptics.selection()
                     viewModel.inspectorTab = tab
                 } label: {
                     HStack(spacing: 5) {
@@ -2702,7 +2692,7 @@ package struct IOSFullPlayerView: View {
     ) -> some View {
         HStack(spacing: spacing) {
             Button {
-                onHaptic()
+                Haptics.selection()
                 viewModel.toggleShuffle()
             } label: {
                 Image(systemName: "shuffle")
@@ -2714,7 +2704,7 @@ package struct IOSFullPlayerView: View {
             .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 21))
 
             Button {
-                onHaptic()
+                Haptics.selection()
                 Task { await viewModel.playAdjacent(direction: -1) }
             } label: {
                 Image(systemName: "backward.fill")
@@ -2727,7 +2717,7 @@ package struct IOSFullPlayerView: View {
             .disabled(!viewModel.canSkipPrevious)
 
             Button {
-                onHaptic()
+                Haptics.selection()
                 Task { await viewModel.togglePlayback() }
             } label: {
                 Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
@@ -2741,7 +2731,7 @@ package struct IOSFullPlayerView: View {
             .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: playButtonSize * 0.5))
 
             Button {
-                onHaptic()
+                Haptics.selection()
                 Task { await viewModel.playAdjacent(direction: 1) }
             } label: {
                 Image(systemName: "forward.fill")
@@ -2754,7 +2744,7 @@ package struct IOSFullPlayerView: View {
             .disabled(!viewModel.canSkipNext)
 
             Button {
-                onHaptic()
+                Haptics.selection()
                 viewModel.cycleLoopMode()
             } label: {
                 Image(systemName: viewModel.loopMode == .one ? "repeat.1" : "repeat")

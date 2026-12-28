@@ -1935,11 +1935,9 @@ struct CloudTuneUITests {
         #expect(DecodedImageCache.pixelBucket(forPointSize: 300, displayScale: 2.0) == 768)
 
         for bucket in [64, DecodedImageCache.backdropPixelBucket, 256, 768] {
-            let rendered = DecodedImageCache.shared.image(for: largePNG, maxPixelSize: bucket)
-            #expect(rendered != nil)
-            let dims = try #require(DecodedImageCache.shared.cachedPixelDimensions(for: largePNG, maxPixelSize: bucket))
-            #expect(dims.width == bucket)
-            #expect(dims.height == bucket)
+            let decoded = try #require(DecodedImageCache.shared.cgImage(for: largePNG, maxPixelSize: bucket))
+            #expect(decoded.width == bucket)
+            #expect(decoded.height == bucket)
         }
 
         // PlaybackTimeline.activeLyricLineIndex only mutates when crossing lyric timestamps

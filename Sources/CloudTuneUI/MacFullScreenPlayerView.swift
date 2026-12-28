@@ -579,7 +579,7 @@ package struct MacFullScreenPlayerView: View {
     private func theaterQueueStage(palette: CloudTunePalette) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("接下来播放 (\(viewModel.upcomingTracks.count))")
+                Text("接下来播放 (\(viewModel.upcomingCount))")
                     .font(.system(size: 16, weight: .bold).monospacedDigit())
                     .foregroundStyle(palette.inkPrimary)
                 Spacer()

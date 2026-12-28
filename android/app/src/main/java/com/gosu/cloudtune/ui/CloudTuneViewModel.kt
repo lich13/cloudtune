@@ -3676,7 +3676,7 @@ class CloudTuneAppRuntime(
         )
         val controller = mediaController
         if (controller == null) {
-            val shouldPause = isPlaying || isBuffering || isRecoveringNow
+            val shouldPause = isPlaying || isBuffering || isRecoveringNow || loadingTrackId != null
             if (shouldPause) {
                 cancelPlaybackWorkForUserPause()
                 isBuffering = false
@@ -3687,6 +3687,11 @@ class CloudTuneAppRuntime(
                 userPausedOrInterrupted = false
                 if (activeVideoUrl != null || videoPlayer != null || activeInAppVideoJob != null) {
                     closeVideoPlayer()
+                }
+                if (hasAndroidContext && queuedStart == null) {
+                    // A pause while loading dropped the preparation: the controller would find nothing to play.
+                    playTrack(curr, resumePositionMs = (currentTime * 1000.0).toLong().coerceAtLeast(0L))
+                    return
                 }
                 isPlaying = true
                 recoveryState = PlaybackRecoveryState.PLAYING

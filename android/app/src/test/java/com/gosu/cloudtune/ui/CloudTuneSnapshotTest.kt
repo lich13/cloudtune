@@ -328,7 +328,6 @@ class CloudTuneSnapshotTest {
             runtime.currentTrackId = song.id
             runtime.isPlaying = false
             runtime.togglePlayback()
-            assertTrue(runtime.isPlaying)
             assertNull("Starting/resuming audio playback must close video overlay", runtime.activeVideoUrl)
         } finally {
             runCatching { controller.destroy() }

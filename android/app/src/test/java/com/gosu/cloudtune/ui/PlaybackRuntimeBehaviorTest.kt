@@ -180,6 +180,7 @@ class PlaybackRuntimeBehaviorTest {
     }
 
     private lateinit var root: File
+    private lateinit var client: Cloud189Client
     private lateinit var exo: ExoPlayer
     private lateinit var controller: ScriptedController
     private lateinit var rt: CloudTuneAppRuntime
@@ -217,31 +218,44 @@ class PlaybackRuntimeBehaviorTest {
                 else -> CloudHttpResponse(200, emptyMap(), "{}".toByteArray())
             }
         }
-        val client = Cloud189Client(transport)
+        client = Cloud189Client(transport)
         client.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=beh")
-        rt = CloudTuneAppRuntime(
-            appContext = null,
-            cloudClient = client,
-            accountStore = AccountStore(root),
-            credentialStore = null,
-            enableLiveLoops = true,
-            dispatcher = Dispatchers.Unconfined,
-            ioDispatcher = Dispatchers.Unconfined
-        )
-        rt.networkMonitor.simulateNetworkTransitionForTest(online = true, transportKey = "wifi", networkHandle = 1L)
-        rt.retryBaseDelayMs = 20L
-        rt.shuffle = false
-        rt.activateAccount("beh@example.invalid", "Behaviour")
+        rt = newRuntime(appContext = null)
         exo = ExoPlayer.Builder(RuntimeEnvironment.getApplication()).build()
         controller = ScriptedController(exo)
         rt.attachAudioPlayer(controller)
     }
 
-    @After
-    fun tearDown() {
+    private suspend fun newRuntime(appContext: Context?) = CloudTuneAppRuntime(
+        appContext = appContext,
+        cloudClient = client,
+        accountStore = AccountStore(root),
+        credentialStore = null,
+        enableLiveLoops = true,
+        dispatcher = Dispatchers.Unconfined,
+        ioDispatcher = Dispatchers.Unconfined
+    ).apply {
+        networkMonitor.simulateNetworkTransitionForTest(online = true, transportKey = "wifi", networkHandle = 1L)
+        retryBaseDelayMs = 20L
+        shuffle = false
+        activateAccount("beh@example.invalid", "Behaviour")
+    }
+
+    /** Starts over as the app does: with an Android context, and with no controller until a test attaches it. */
+    private suspend fun restartWithAndroidContext() {
+        closeRuntime()
+        rt = newRuntime(RuntimeEnvironment.getApplication())
+    }
+
+    private fun closeRuntime() {
         rt.streamServer?.close()
         rt.networkMonitor.stop()
         rt.scope.cancel()
+    }
+
+    @After
+    fun tearDown() {
+        closeRuntime()
         upstream?.close()
         exo.release()
         root.deleteRecursively()
@@ -305,6 +319,36 @@ class PlaybackRuntimeBehaviorTest {
         assertFalse(rt.isBuffering)
         rt.togglePlayback()
         assertTrue(rt.isPlaying)
+    }
+
+    @Test
+    fun pauseWhileLoadingHoldsUntilTheControllerConnects() = runBlocking {
+        restartWithAndroidContext()
+        val held = trackB.copy(id = "trk-held")
+        rt.playTrack(held, modeOverride = PlaybackMode.STREAM_CACHE)
+        rt.togglePlayback()
+        holdUrl.complete(Unit)
+        assertNull(rt.loadingTrackId)
+        assertFalse(rt.isPlaying)
+
+        rt.attachAudioPlayer(controller)
+        assertEquals(0, controller.playCalls)
+        assertNull(controller.item)
+    }
+
+    @Test
+    fun playPressedBeforeTheControllerConnectsStartsOnceItDoes() = runBlocking {
+        restartWithAndroidContext()
+        val held = trackB.copy(id = "trk-held")
+        rt.playTrack(held, modeOverride = PlaybackMode.STREAM_CACHE)
+        rt.togglePlayback()
+        rt.togglePlayback()
+        holdUrl.complete(Unit)
+        rt.lastPlaybackJob?.join()
+
+        rt.attachAudioPlayer(controller)
+        assertEquals(held.id, controller.item?.mediaId)
+        assertTrue(controller.wantsPlay)
     }
 
     private val coverJpeg by lazy {

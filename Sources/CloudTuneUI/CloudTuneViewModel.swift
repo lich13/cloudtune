@@ -507,7 +507,6 @@ public final class CloudTuneViewModel {
     package var recoveryState: PlaybackRecoveryState = .idle
     package var onlineBackoffEnabled: Bool = false
     package let networkMonitor = NetworkPathMonitor()
-    private var networkMonitorListenerID: UUID?
     private var networkWakeWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     package var retryBaseDelayMs: Int = 1500
     @ObservationIgnored private var lastPrefetchEvaluatedTrackId: String?
@@ -690,7 +689,8 @@ public final class CloudTuneViewModel {
             }
         }
         let effectiveUpstreamPool: UpstreamSessionPool? = upstreamSessionPool ?? (enableLiveObservers ? .shared : nil)
-        self.networkMonitorListenerID = networkMonitor.addListener { [weak self, cloudClient, streamServer = self.streamServer, effectiveUpstreamPool] snap, epochAdvanced in
+        // The proxy reaches this monitor through the transfer engine, so a strong reference would keep all three alive.
+        networkMonitor.addListener { [weak self, cloudClient, weak streamServer = self.streamServer, effectiveUpstreamPool] snap, epochAdvanced in
             if epochAdvanced {
                 if let effectiveUpstreamPool {
                     _ = effectiveUpstreamPool.onNetworkEpochAdvanced(snap.networkEpoch)

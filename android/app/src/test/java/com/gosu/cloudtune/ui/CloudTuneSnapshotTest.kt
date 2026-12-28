@@ -1427,6 +1427,48 @@ class CloudTuneSnapshotTest {
         }
     }
 
+    /**
+     * Drives recomposition, animations and `delay`s of one window. The default window recomposer never
+     * ticks here: Compose caches a Choreographer that Robolectric replaces between tests.
+     */
+    private class CompositionDriver(private val root: View, private val widthPx: Int, private val heightPx: Int) {
+        private val clock = BroadcastFrameClock()
+        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + clock)
+        private val recomposer = Recomposer(scope.coroutineContext)
+        private var frameNanos = 1_000_000_000L
+
+        init {
+            scope.launch { recomposer.runRecomposeAndApplyChanges() }
+            root.compositionContext = recomposer
+        }
+
+        fun advance(millis: Long) {
+            repeat((millis / 20).toInt()) {
+                Snapshot.sendApplyNotifications()
+                clock.sendFrame(frameNanos)
+                frameNanos += 20_000_000L
+                Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20))
+                root.measure(
+                    View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                )
+                root.layout(0, 0, widthPx, heightPx)
+                layoutComposition(root)
+            }
+        }
+
+        // Compose defers relayout of an already laid-out view to its next draw pass, which never comes here.
+        private fun layoutComposition(view: View) {
+            if (view is RootForTest) view.measureAndLayoutForTest()
+            if (view is ViewGroup) for (i in 0 until view.childCount) layoutComposition(view.getChildAt(i))
+        }
+
+        fun close() {
+            recomposer.cancel()
+            scope.cancel()
+        }
+    }
+
     private fun clickSemanticsNode(node: SemanticsNode): Boolean {
         var cur: SemanticsNode? = node
         while (cur != null) {
@@ -1449,6 +1491,39 @@ class CloudTuneSnapshotTest {
             decor.layout(0, 0, widthPx, heightPx)
         }
         Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-xhdpi")
+    fun verifyNoticesRaisedAfterFirstFrameStayVisibleAndInfoNoticesExpire() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val rt = CloudTuneAppRuntime.fixture(SnapshotScene.MUSIC, locateFixture(), appearanceMode = AppearanceMode.LIGHT)
+            rt.setStatus(null)
+            val decor = activity.window.decorView
+            val driver = CompositionDriver(decor, 824, 1830)
+            activity.setContent { CloudTuneRootApp(viewModel = CloudTuneViewModel(runtime = rt)) }
+            driver.advance(100)
+
+            rt.setStatus("网络不可用", StatusKind.ERROR)
+            driver.advance(1_000)
+            val nodes = findSemanticsNodes(decor)
+            val banner = requireNotNull(findNodeByExactText(nodes, "网络不可用")).boundsInRoot
+            val header = requireNotNull(findNodeByExactText(nodes, "曲库")).boundsInRoot
+            assertTrue("Notice must sit fully below the header, bounds=$banner header=$header", banner.top >= header.bottom && banner.height > 0f)
+            driver.advance(6_000)
+            assertNotNull("Error notices stay until dismissed", findNodeByExactText(findSemanticsNodes(decor), "网络不可用"))
+
+            rt.setStatus("已加入待播队列", StatusKind.INFO)
+            driver.advance(1_000)
+            assertNotNull(findNodeByExactText(findSemanticsNodes(decor), "已加入待播队列"))
+            driver.advance(4_000)
+            assertNull("Info notices must clear themselves", rt.statusMessage)
+            driver.close()
+        } finally {
+            controller.pause().stop().destroy()
+        }
     }
 
     @Test
@@ -1544,7 +1619,7 @@ class CloudTuneSnapshotTest {
                     it.config.getOrNull(SemanticsActions.ScrollToIndex) != null
                 }
                 assertNotNull("Settings LazyColumn must expose ScrollToIndex", scrollNode)
-                scrollNode!!.config.getOrNull(SemanticsActions.ScrollToIndex)!!.action!!.invoke(4)
+                scrollNode!!.config.getOrNull(SemanticsActions.ScrollToIndex)!!.action!!.invoke(3)
                 pumpSettings(decor, 6)
 
                 val nodes = findSemanticsNodes(decor)
@@ -1812,9 +1887,10 @@ class CloudTuneSnapshotTest {
                 }
 
                 val tabNodes = findSemanticsNodes(decor)
-                assertTrue(
-                    "TabletNowPlayingQueuePane must render StatusNoticeBanner in BUFFERING_RETRY",
-                    tabNodes.count { n -> n.allTexts().any { it == retryBannerText } } >= 1
+                assertEquals(
+                    "Tablet workspace must render exactly one StatusNoticeBanner in BUFFERING_RETRY",
+                    1,
+                    tabNodes.count { n -> n.allTexts().any { it == retryBannerText } }
                 )
                 val tabBmp = Bitmap.createBitmap(tabletWidth, tabletHeight, Bitmap.Config.ARGB_8888)
                 decor.draw(Canvas(tabBmp))

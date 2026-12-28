@@ -30,7 +30,8 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -71,132 +72,122 @@ internal fun LoginStageScreen(runtime: CloudTuneAppRuntime) {
             .imePadding(),
         contentAlignment = Alignment.Center
     ) {
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .widthIn(max = 520.dp)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(20.dp),
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            item(key = "login-header", contentType = "header") {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    CloudTuneBrandMark(size = 60.dp)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "CloudTune",
-                        color = colors.inkPrimary,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        "连接天翼云盘，串流与缓存无损音乐与现场视频",
-                        color = colors.inkSecondary,
-                        fontSize = 13.5.sp,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            }
-
-            if (!(runtime.statusMessage ?: runtime.busyLabel).isNullOrBlank()) {
-                item(key = "login-banner", contentType = "banner") { StatusNoticeBanner(runtime) }
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                CloudTuneBrandMark(size = 60.dp)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "CloudTune",
+                    color = colors.inkPrimary,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "连接天翼云盘，串流与缓存无损音乐与现场视频",
+                    color = colors.inkSecondary,
+                    fontSize = 13.5.sp,
+                    textAlign = TextAlign.Center
+                )
+                StatusNoticeSlot(runtime, PaddingValues(top = 8.dp))
             }
 
             if (runtime.canRetryStoredSessionRestore) {
-                item(key = "login-retry-restore", contentType = "retry_restore") {
-                    NeutralOutlineButton(
-                        text = "重试恢复登录",
-                        isActive = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = { runtime.retrySessionRestore() }
-                    )
-                }
+                NeutralOutlineButton(
+                    text = "重试恢复登录",
+                    isActive = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { runtime.retrySessionRestore() }
+                )
             }
 
-            item(key = "login-qr-card", contentType = "qr_card") {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = ShapeRounded18,
-                    color = colors.surface,
-                    border = BorderStroke(0.5.dp, colors.separator)
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = ShapeRounded18,
+                color = colors.surface,
+                border = BorderStroke(0.5.dp, colors.separator)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Column(
+                    // Fixed #F6F1E8 substrate + #13271F foreground across light & dark themes
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(20.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                            .size(212.dp)
+                            .clip(ShapeRounded16)
+                            .background(colors.qrSubstrate)
+                            .border(0.5.dp, colors.separator, ShapeRounded16)
+                            .padding(12.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        // Fixed #F6F1E8 substrate + #13271F foreground across light & dark themes
-                        Box(
-                            modifier = Modifier
-                                .size(212.dp)
-                                .clip(ShapeRounded16)
-                                .background(colors.qrSubstrate)
-                                .border(0.5.dp, colors.separator, ShapeRounded16)
-                                .padding(12.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            val bmp = runtime.qrBitmap
-                            if (bmp != null) {
-                                val qrImageBitmap = remember(bmp) { bmp.asImageBitmap() }
-                                Image(
-                                    bitmap = qrImageBitmap,
-                                    contentDescription = "天翼云盘二维码",
-                                    filterQuality = FilterQuality.None,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            } else {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Icon(
-                                        AppIcons.QrCode,
-                                        contentDescription = null,
-                                        tint = colors.qrForeground,
-                                        modifier = Modifier.size(48.dp)
-                                    )
-                                    Spacer(Modifier.height(6.dp))
-                                    Text("扫码二维码将在此显示", color = colors.qrForeground, fontSize = 12.sp)
-                                }
-                            }
-                        }
-
-                        runtime.qrHint?.takeIf { it.isNotBlank() }?.let { hint ->
-                            Text(hint, color = colors.inkSecondary, fontSize = 12.5.sp, textAlign = TextAlign.Center)
-                        }
-
-                        PineActionButton(
-                            text = "天翼官方网页一键登录",
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = { runtime.isShowingWebLoginDialog = true }
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            NeutralOutlineButton(
-                                text = if (runtime.qrBitmap != null) "刷新二维码" else "生成扫码二维码",
-                                modifier = Modifier.weight(1f),
-                                onClick = { runtime.beginQrLogin() }
+                        val bmp = runtime.qrBitmap
+                        if (bmp != null) {
+                            val qrImageBitmap = remember(bmp) { bmp.asImageBitmap() }
+                            Image(
+                                bitmap = qrImageBitmap,
+                                contentDescription = "天翼云盘二维码",
+                                filterQuality = FilterQuality.None,
+                                modifier = Modifier.fillMaxSize()
                             )
-                            if (runtime.qrBitmap != null) {
-                                NeutralOutlineButton(
-                                    text = "保存到相册",
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { runtime.saveQrToGallery(context) }
+                        } else {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(
+                                    AppIcons.QrCode,
+                                    contentDescription = null,
+                                    tint = colors.qrForeground,
+                                    modifier = Modifier.size(48.dp)
                                 )
+                                Spacer(Modifier.height(6.dp))
+                                Text("扫码二维码将在此显示", color = colors.qrForeground, fontSize = 12.sp)
                             }
+                        }
+                    }
+
+                    runtime.qrHint?.takeIf { it.isNotBlank() }?.let { hint ->
+                        Text(hint, color = colors.inkSecondary, fontSize = 12.5.sp, textAlign = TextAlign.Center)
+                    }
+
+                    PineActionButton(
+                        text = "天翼官方网页一键登录",
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { runtime.isShowingWebLoginDialog = true }
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        NeutralOutlineButton(
+                            text = if (runtime.qrBitmap != null) "刷新二维码" else "生成扫码二维码",
+                            modifier = Modifier.weight(1f),
+                            onClick = { runtime.beginQrLogin() }
+                        )
+                        if (runtime.qrBitmap != null) {
+                            NeutralOutlineButton(
+                                text = "保存到相册",
+                                modifier = Modifier.weight(1f),
+                                onClick = { runtime.saveQrToGallery(context) }
+                            )
                         }
                     }
                 }
             }
 
-            item(key = "login-about-footer", contentType = "about_footer") {
-                LoginAboutFooter(runtime)
-            }
+            LoginAboutFooter(runtime)
         }
     }
 }

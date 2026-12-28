@@ -4,8 +4,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -18,6 +22,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -72,6 +77,7 @@ import com.gosu.cloudtune.core.CloudTuneFormatters
 import com.gosu.cloudtune.core.LoopMode
 import com.gosu.cloudtune.core.PlaybackRecoveryState
 import com.gosu.cloudtune.core.TrackSummary
+import kotlinx.coroutines.delay
 
 internal val ShapeRounded6 = RoundedCornerShape(6.dp)
 internal val ShapeRounded8 = RoundedCornerShape(8.dp)
@@ -652,15 +658,55 @@ internal fun InteractivePlayerSlider(
     }
 }
 
+internal data class StatusNotice(val message: String, val isError: Boolean, val canDismiss: Boolean)
+
+internal val CloudTuneAppRuntime.statusNotice: StatusNotice?
+    get() {
+        settingsValidationError?.takeIf { it.isNotBlank() }?.let { return StatusNotice(it, isError = true, canDismiss = false) }
+        busyLabel?.takeIf { it.isNotBlank() }?.let { return StatusNotice(it, isError = false, canDismiss = false) }
+        return statusMessage?.takeIf { it.isNotBlank() }?.let {
+            StatusNotice(it, isError = statusKind == StatusKind.ERROR, canDismiss = true)
+        }
+    }
+
+/** True while playback recovery is running or has given up, i.e. while its notice still applies. */
+internal val CloudTuneAppRuntime.isRecoveringPlayback: Boolean
+    get() = recoveryState != PlaybackRecoveryState.IDLE && recoveryState != PlaybackRecoveryState.PLAYING
+
+/**
+ * Notice slot outside the scrolling page: an item inserted at the top of a keyed `LazyColumn` lands
+ * above the viewport and is never seen. Plain info notices clear themselves; errors and ongoing
+ * playback recovery stay until resolved or dismissed.
+ */
 @Composable
-internal fun StatusNoticeBanner(runtime: CloudTuneAppRuntime) {
+internal fun StatusNoticeSlot(runtime: CloudTuneAppRuntime, contentPadding: PaddingValues) {
+    val message = runtime.statusMessage
+    val isTransient = !message.isNullOrBlank() &&
+        runtime.statusKind == StatusKind.INFO &&
+        runtime.busyLabel == null &&
+        !runtime.isRecoveringPlayback
+    LaunchedEffect(message, isTransient) {
+        if (isTransient) {
+            delay(4_000L)
+            runtime.setStatus(null)
+        }
+    }
+    AnimatedContent(
+        targetState = runtime.statusNotice,
+        transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+        modifier = Modifier.fillMaxWidth(),
+        label = "statusNotice"
+    ) { notice ->
+        if (notice != null) {
+            Box(Modifier.padding(contentPadding)) { StatusNoticeBanner(notice, onDismiss = { runtime.setStatus(null) }) }
+        }
+    }
+}
+
+@Composable
+internal fun StatusNoticeBanner(notice: StatusNotice, onDismiss: () -> Unit) {
     val colors = LocalCloudTuneColors.current
-    val validationErr = runtime.settingsValidationError?.takeIf { it.isNotBlank() }
-    val busy = runtime.busyLabel?.takeIf { it.isNotBlank() }
-    val status = runtime.statusMessage?.takeIf { it.isNotBlank() }
-    val rawMsg = validationErr ?: busy ?: status ?: return
-    val isError = validationErr != null || (busy == null && runtime.statusKind == StatusKind.ERROR)
-    val canDismiss = validationErr == null && busy == null && status != null
+    val (message, isError, canDismiss) = notice
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -676,7 +722,7 @@ internal fun StatusNoticeBanner(runtime: CloudTuneAppRuntime) {
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
-                text = rawMsg,
+                text = message,
                 color = colors.inkPrimary,
                 fontSize = 12.5.sp,
                 modifier = Modifier
@@ -685,7 +731,7 @@ internal fun StatusNoticeBanner(runtime: CloudTuneAppRuntime) {
             )
             if (canDismiss) {
                 IconButton(
-                    onClick = { runtime.setStatus(null) },
+                    onClick = onDismiss,
                     modifier = Modifier.size(32.dp)
                 ) {
                     Icon(

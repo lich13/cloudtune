@@ -91,10 +91,6 @@ internal fun SettingsWorkspaceContent(runtime: CloudTuneAppRuntime) {
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (!(runtime.settingsValidationError ?: runtime.busyLabel ?: runtime.statusMessage).isNullOrBlank()) {
-            item(key = "settings-banner", contentType = "banner") { StatusNoticeBanner(runtime) }
-        }
-
         item(key = "settings-appearance", contentType = "settings_card") {
             Surface(
                 modifier = Modifier.fillMaxWidth(),

@@ -140,10 +140,6 @@ internal fun CloudBrowserContent(runtime: CloudTuneAppRuntime) {
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        if (!(runtime.settingsValidationError ?: runtime.busyLabel ?: runtime.statusMessage).isNullOrBlank()) {
-            item(key = "cloud-banner", contentType = "banner") { StatusNoticeBanner(runtime) }
-        }
-
         item(key = "cloud-breadcrumbs", contentType = "breadcrumbs") {
             BreadcrumbAndFolderActionsBar(
                 breadcrumbs = pane.breadcrumbs,
@@ -299,10 +295,6 @@ internal fun VideoWorkspaceContent(runtime: CloudTuneAppRuntime) {
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        if (!(runtime.settingsValidationError ?: runtime.busyLabel ?: runtime.statusMessage).isNullOrBlank()) {
-            item(key = "video-banner", contentType = "banner") { StatusNoticeBanner(runtime) }
-        }
-
         item(key = "video-breadcrumbs", contentType = "breadcrumbs") {
             BreadcrumbAndFolderActionsBar(
                 breadcrumbs = pane.breadcrumbs,
@@ -427,10 +419,6 @@ internal fun TransfersWorkspaceContent(runtime: CloudTuneAppRuntime) {
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        if (!(runtime.settingsValidationError ?: runtime.busyLabel ?: runtime.statusMessage).isNullOrBlank()) {
-            item(key = "transfers-banner", contentType = "banner") { StatusNoticeBanner(runtime) }
-        }
-
         item(key = "transfers-summary", contentType = "summary_card") {
             Surface(
                 modifier = Modifier.fillMaxWidth(),

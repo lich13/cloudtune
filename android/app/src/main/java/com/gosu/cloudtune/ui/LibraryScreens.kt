@@ -342,10 +342,6 @@ internal fun MusicLibraryContent(runtime: CloudTuneAppRuntime) {
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        if (!(runtime.settingsValidationError ?: runtime.busyLabel ?: runtime.statusMessage).isNullOrBlank()) {
-            item(key = "music-banner", contentType = "banner") { StatusNoticeBanner(runtime) }
-        }
-
         item(key = "music-search", contentType = "search_bar") {
             Row(
                 modifier = Modifier.fillMaxWidth(),

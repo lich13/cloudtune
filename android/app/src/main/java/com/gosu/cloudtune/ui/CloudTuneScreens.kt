@@ -12,6 +12,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -81,6 +82,8 @@ internal var nowPlayingSheetRecomposeCountForTesting: Int = 0
 
 internal fun shouldUseTabletThreePaneLayout(screenWidthDp: Int, screenHeightDp: Int): Boolean =
     screenWidthDp >= 840 && screenHeightDp >= 500
+
+private val PageNoticePadding = PaddingValues(start = 14.dp, end = 14.dp, top = 10.dp)
 
 private val PhonePrimaryTabs = listOf(ModuleTab.MUSIC, ModuleTab.VIDEO, ModuleTab.CLOUD, ModuleTab.TRANSFERS)
 
@@ -407,20 +410,26 @@ private fun PhoneWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
             }
         }
     ) { innerPadding ->
-        Box(
+        Column(
             modifier = Modifier
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding)
                 .fillMaxSize()
                 .imePadding()
-                .graphicsLayer {
-                    if (runtime.activeModule == ModuleTab.SETTINGS) {
-                        translationX = settingsBackProgress * 28.dp.toPx()
-                        alpha = 1f - settingsBackProgress * 0.08f
-                    }
-                }
         ) {
-            ActiveModuleContent(runtime)
+            StatusNoticeSlot(runtime, PageNoticePadding)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .graphicsLayer {
+                        if (runtime.activeModule == ModuleTab.SETTINGS) {
+                            translationX = settingsBackProgress * 28.dp.toPx()
+                            alpha = 1f - settingsBackProgress * 0.08f
+                        }
+                    }
+            ) {
+                ActiveModuleContent(runtime)
+            }
         }
     }
 }
@@ -525,6 +534,7 @@ private fun TabletWorkspaceScaffold(runtime: CloudTuneAppRuntime) {
                     }
                     HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
                 }
+                StatusNoticeSlot(runtime, PageNoticePadding)
                 Box(
                     modifier = Modifier
                         .weight(1f)

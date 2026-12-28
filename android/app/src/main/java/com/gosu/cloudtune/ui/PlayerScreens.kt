@@ -83,7 +83,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gosu.cloudtune.core.CloudTuneFormatters
-import com.gosu.cloudtune.core.PlaybackRecoveryState
 import com.gosu.cloudtune.media.ArtworkPalette
 import com.gosu.cloudtune.media.ArtworkRGBColor
 import com.gosu.cloudtune.media.LyricsDocument
@@ -701,17 +700,6 @@ internal fun UpcomingQueuePaneContent(
     }
 }
 
-private fun shouldShowNowPlayingNoticeBanner(runtime: CloudTuneAppRuntime): Boolean {
-    val hasMessage = !(runtime.busyLabel ?: runtime.statusMessage).isNullOrBlank()
-    if (!hasMessage) return false
-    if (runtime.statusKind == StatusKind.ERROR) return true
-    return runtime.recoveryState == PlaybackRecoveryState.BUFFERING_RETRY ||
-        runtime.recoveryState == PlaybackRecoveryState.WAITING_FOR_NETWORK ||
-        runtime.recoveryState == PlaybackRecoveryState.ONLINE_BACKOFF_RETRY ||
-        runtime.recoveryState == PlaybackRecoveryState.RECOVERING_POSITION ||
-        runtime.recoveryState == PlaybackRecoveryState.FAILED_PERMANENT
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun NowPlayingFullSheetContent(
@@ -786,8 +774,9 @@ internal fun NowPlayingFullSheetContent(
             }
         }
 
-        if (shouldShowNowPlayingNoticeBanner(runtime)) {
-            StatusNoticeBanner(runtime)
+        val notice = runtime.statusNotice
+        if (notice != null && (runtime.statusKind == StatusKind.ERROR || runtime.isRecoveringPlayback)) {
+            StatusNoticeBanner(notice, onDismiss = { runtime.setStatus(null) })
         }
 
         if (isTwoColumnLandscape) {
@@ -1124,10 +1113,6 @@ internal fun TabletNowPlayingQueuePane(
             ) {
                 Icon(AppIcons.SpeakerWave, contentDescription = "音频输出", tint = colors.inkSecondary)
             }
-        }
-
-        if (shouldShowNowPlayingNoticeBanner(runtime)) {
-            StatusNoticeBanner(runtime)
         }
 
         InteractivePlayerSlider(

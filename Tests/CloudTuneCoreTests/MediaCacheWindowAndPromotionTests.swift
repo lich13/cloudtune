@@ -10,6 +10,16 @@ private extension CacheStore {
     }
 }
 
+@available(macOS 15, *)
+private final class DedicatedThreadExecutor: TaskExecutor {
+    private let queue = DispatchQueue(label: "cloudtune.tests.dedicated-thread")
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        queue.async { [self] in job.runSynchronously(on: asUnownedTaskExecutor()) }
+    }
+}
+
 @Suite("MediaCacheSession sliding window, seek backfill & promotion lifecycle", .timeLimit(.minutes(1)))
 struct MediaCacheWindowAndPromotionTests {
 
@@ -73,7 +83,11 @@ struct MediaCacheWindowAndPromotionTests {
         func occupyStore() async throws -> DispatchSemaphore {
             let release = DispatchSemaphore(value: 0)
             let isOccupied = LockedBox(false)
-            Task { [store] in await store.occupy(isOccupied: isOccupied, until: release) }
+            guard #available(macOS 15, *) else { throw CloudTuneError.storageError("needs a task executor") }
+            // Blocking a thread of the shared pool would starve the other tests on a machine with few cores.
+            Task(executorPreference: DedicatedThreadExecutor()) { [store] in
+                await store.occupy(isOccupied: isOccupied, until: release)
+            }
             while !isOccupied.withValue({ $0 }) {
                 try await Task.sleep(for: .milliseconds(1))
             }

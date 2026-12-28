@@ -36,6 +36,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
@@ -75,6 +76,7 @@ import com.gosu.cloudtune.core.PlaybackMode
 import com.gosu.cloudtune.core.PlaybackQueueResolver
 import com.gosu.cloudtune.core.PlaybackRecoveryState
 import com.gosu.cloudtune.core.QrLoginState
+import com.gosu.cloudtune.core.QrPollResponse
 import com.gosu.cloudtune.core.RecoveryRetryPolicy
 import com.gosu.cloudtune.core.UpdateCheckState
 import com.gosu.cloudtune.media.CloudTuneLoadErrorHandlingPolicy
@@ -106,6 +108,7 @@ import com.gosu.cloudtune.media.QrCodeHelper
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.net.UnknownServiceException
 import java.util.Locale
 import java.util.UUID
@@ -122,6 +125,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -545,6 +549,7 @@ class CloudTuneAppRuntime(
     private var activeInAppVideoJob: Job? = null
     @Volatile internal var lastInAppVideoJob: Job? = null
         private set
+    private var libraryScanJob: Job? = null
     private var scheduledPrefetchJob: Job? = null
     private var activePrefetchJob: Job? = null
     private var sidecarJob: Job? = null
@@ -632,6 +637,10 @@ class CloudTuneAppRuntime(
             updateUiProgressClock()
             if (isAuthenticated) {
                 transferSnapshot = transferEngine.snapshot()
+            } else if (qrBitmap != null && qrPollJob == null) {
+                // The code outlives the Activity that showed it; onUiDetached only stopped the polling.
+                val epoch = authEpoch
+                qrPollJob = scope.launch { pollQrLogin(epoch) }
             }
         }
     }
@@ -1462,20 +1471,15 @@ class CloudTuneAppRuntime(
         val pendingCleanup = cookieCleanupDeferred
         operationBusyToken += 1
         val myBusyToken = operationBusyToken
+        // Set before the first frame so a signed-in user never sees the login page flash by.
+        isBootstrapping = true
         val assignedBusy = "恢复天翼登录会话..."
         var selfDeferred: Deferred<Unit>? = null
         val created = scope.async {
             var hadStoredCredential = false
             var credentialReadFailed = false
             try {
-                if (pendingCleanup != null) {
-                    try {
-                        pendingCleanup.await()
-                    } catch (ce: CancellationException) {
-                        if (!isActive) throw ce
-                    } catch (_: Throwable) {
-                    }
-                }
+                awaitCookieCleanup(pendingCleanup)
                 if (!isActive || authEpoch != expectedAuthEpoch || isAuthenticated) return@async
                 val stored = try {
                     withContext(ioDispatcher) {
@@ -1494,7 +1498,6 @@ class CloudTuneAppRuntime(
                 }
                 if (!isActive || authEpoch != expectedAuthEpoch || isAuthenticated) return@async
                 hadStoredCredential = true
-                isBootstrapping = true
                 busyLabel = assignedBusy
                 val res = cloudClient.restoreSessionProgressive(
                     credential = stored,
@@ -1611,7 +1614,9 @@ class CloudTuneAppRuntime(
             operationBusyToken += 1
             myBusyToken = operationBusyToken
         }
-        scope.launch {
+        setStatus(null)
+        // One job covers creating the code and polling it, so a repeated tap can never leave a slower, older request behind.
+        qrPollJob = scope.launch {
             val assignedBusy = "生成二维码..."
             busyLabel = assignedBusy
             try {
@@ -1619,180 +1624,173 @@ class CloudTuneAppRuntime(
                 if (authEpoch != startEpoch || isAuthenticated) return@launch
                 qrContent = start.qrContent
                 qrHint = start.message
-                setStatus(start.message, StatusKind.INFO)
                 val bmp = withContext(ioDispatcher) {
                     QrCodeHelper.generateQrBitmap(start.qrContent, 480)
                 }
                 if (authEpoch != startEpoch || isAuthenticated) return@launch
                 qrBitmap = bmp
-                startQrPolling(startEpoch)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
                 if (authEpoch == startEpoch) {
-                    CloudTuneDiagLog.record(
-                        level = CloudTuneDiagLog.Level.ERROR,
-                        stage = "auth",
-                        httpStatus = CloudTuneDiagLog.extractHttpStatus(e),
-                        reasonCode = CloudTuneDiagLog.classifyThrowableReason(e).takeIf { it != "UNKNOWN_ERROR" }
-                            ?: "QR_START_FAILED",
-                        networkEpoch = networkMonitor.networkEpoch,
-                        transport = networkMonitor.snapshot.transportKey
-                    )
+                    recordAuthFailure(e, "QR_START_FAILED")
                     setStatus(e.message, StatusKind.ERROR)
                 }
+                return@launch
             } finally {
                 if (operationBusyToken == myBusyToken && busyLabel == assignedBusy) {
                     busyLabel = null
                 }
             }
+            pollQrLogin(startEpoch)
         }
     }
 
-    private fun startQrPolling(startEpoch: Int = authEpoch) {
-        qrPollJob?.cancel()
-        qrPollJob = scope.launch {
-            while (isActive && authEpoch == startEpoch) {
-                delay(2500L)
-                if (!isActive || authEpoch != startEpoch) return@launch
-                try {
-                    val (poll, clientEpoch) = cloudClient.pollQrLoginWithEpoch()
-                    if (!isActive || authEpoch != startEpoch) {
-                        if (clientEpoch != null) {
-                            cloudClient.clearSessionImmediate(clientEpoch)
-                        }
-                        return@launch
+    private suspend fun pollQrLogin(startEpoch: Int) {
+        var networkFailing = false
+        while (authEpoch == startEpoch) {
+            delay(2500L)
+            if (authEpoch != startEpoch) return
+            try {
+                val (poll, clientEpoch) = cloudClient.pollQrLoginWithEpoch()
+                if (!currentCoroutineContext().isActive || authEpoch != startEpoch) {
+                    clientEpoch?.let { cloudClient.clearSessionImmediate(it) }
+                    return
+                }
+                qrHint = poll.message
+                if (networkFailing) setStatus(null)
+                networkFailing = false
+                when (poll.state) {
+                    QrLoginState.AUTHENTICATED -> {
+                        completeQrLogin(poll, clientEpoch, startEpoch)
+                        return
                     }
-                    qrHint = poll.message
-                    setStatus(
-                        poll.message,
-                        if (poll.state == QrLoginState.EXPIRED) StatusKind.ERROR else StatusKind.INFO
-                    )
-                    when (poll.state) {
-                        QrLoginState.AUTHENTICATED -> {
-                            val qrAuthEpoch: Int
-                            val pendingCleanup: Deferred<Unit>?
-                            synchronized(bootstrapLock) {
-                                if (authEpoch != startEpoch) {
-                                    if (clientEpoch != null) {
-                                        cloudClient.clearSessionImmediate(clientEpoch)
-                                    }
-                                    return@launch
-                                }
-                                authEpoch += 1
-                                qrAuthEpoch = authEpoch
-                                pendingCleanup = cookieCleanupDeferred
-                                isBootstrapping = false
-                                bootstrapDeferred?.cancel()
-                                bootstrapDeferred = null
-                            }
-                            if (pendingCleanup != null) {
-                                try {
-                                    pendingCleanup.await()
-                                } catch (ce: CancellationException) {
-                                    if (!isActive) throw ce
-                                } catch (_: Throwable) {
-                                }
-                            }
-                            if (!isActive || authEpoch != qrAuthEpoch) {
-                                if (clientEpoch != null) {
-                                    cloudClient.clearSessionImmediate(clientEpoch)
-                                }
-                                return@launch
-                            }
-                            val active = cloudClient.activeSession
-                            val persisted = cloudClient.persistedCredential
-                            val identity = if (active != null) {
-                                Cloud189Protocol.resolveAccountIdentity(active, persisted)
-                            } else {
-                                val fallbackDisplay = poll.accountName ?: Cloud189Constants.DEFAULT_ACCOUNT_DISPLAY_NAME
-                                val fallbackKey = if (fallbackDisplay != Cloud189Constants.DEFAULT_ACCOUNT_DISPLAY_NAME) {
-                                    fallbackDisplay
-                                } else {
-                                    Cloud189Protocol.deriveFallbackAccountKey(
-                                        refreshToken = persisted?.refreshToken,
-                                        accessToken = null,
-                                        sessionKey = UUID.randomUUID().toString()
-                                    )
-                                }
-                                Cloud189Protocol.AccountIdentity(fallbackKey, fallbackDisplay)
-                            }
-                            persisted?.let { cred ->
-                                runCatching {
-                                    credentialSaveMutex.withLock {
-                                        withContext(ioDispatcher) {
-                                            if (authEpoch == qrAuthEpoch) {
-                                                credentialStore?.saveCredential(cred.withAccountKey(identity.storageKey))
-                                            }
-                                        }
-                                    }
-                                }.onFailure { err ->
-                                    if (authEpoch == qrAuthEpoch) {
-                                        CloudTuneDiagLog.record(
-                                            level = CloudTuneDiagLog.Level.WARN,
-                                            stage = "auth",
-                                            reasonCode = "CREDENTIAL_SAVE_FAILED",
-                                            networkEpoch = networkMonitor.networkEpoch,
-                                            transport = networkMonitor.snapshot.transportKey
-                                        )
-                                        setStatus("登录凭据保存异常：${err.message}", StatusKind.ERROR)
-                                    }
-                                }
-                            }
-                            if (authEpoch != qrAuthEpoch) {
-                                if (clientEpoch != null) {
-                                    cloudClient.clearSessionImmediate(clientEpoch)
-                                }
-                                return@launch
-                            }
-                            qrContent = null
-                            qrBitmap = null
-                            activateAccount(
-                                storageKey = identity.storageKey,
-                                displayName = identity.displayName,
-                                expectedAuthEpoch = qrAuthEpoch
-                            )
-                            if (authEpoch != qrAuthEpoch || !isAuthenticated) {
-                                if (authEpoch != qrAuthEpoch && clientEpoch != null) {
-                                    cloudClient.clearSessionImmediate(clientEpoch)
-                                }
-                                return@launch
-                            }
-                            browseToSuspend(BrowserScope.CLOUD, null, listOf(BreadcrumbItem.ROOT), showBusy = false)
-                            return@launch
-                        }
-                        QrLoginState.EXPIRED -> {
-                            CloudTuneDiagLog.record(
-                                level = CloudTuneDiagLog.Level.WARN,
-                                stage = "auth",
-                                reasonCode = "QR_EXPIRED",
-                                networkEpoch = networkMonitor.networkEpoch,
-                                transport = networkMonitor.snapshot.transportKey
-                            )
-                            qrContent = null
-                            qrBitmap = null
-                            return@launch
-                        }
-                        else -> Unit
-                    }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (e: Exception) {
-                    if (authEpoch == startEpoch) {
+                    QrLoginState.EXPIRED -> {
+                        setStatus(poll.message, StatusKind.ERROR)
                         CloudTuneDiagLog.record(
-                            level = CloudTuneDiagLog.Level.ERROR,
+                            level = CloudTuneDiagLog.Level.WARN,
                             stage = "auth",
-                            httpStatus = CloudTuneDiagLog.extractHttpStatus(e),
-                            reasonCode = CloudTuneDiagLog.classifyThrowableReason(e).takeIf { it != "UNKNOWN_ERROR" }
-                                ?: "QR_POLL_FAILED",
+                            reasonCode = "QR_EXPIRED",
                             networkEpoch = networkMonitor.networkEpoch,
                             transport = networkMonitor.snapshot.transportKey
                         )
-                        setStatus(e.message, StatusKind.ERROR)
+                        qrContent = null
+                        qrBitmap = null
+                        return
                     }
-                    return@launch
+                    else -> Unit
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (authEpoch != startEpoch) return
+                if (!networkFailing) {
+                    recordAuthFailure(e, "QR_POLL_FAILED")
+                    setStatus(e.message, StatusKind.ERROR)
+                }
+                // The code on screen stays valid through a network hiccup; the server reports when it expires.
+                if (e !is IOException) return
+                networkFailing = true
+            }
+        }
+    }
+
+    private suspend fun completeQrLogin(poll: QrPollResponse, clientEpoch: Int?, startEpoch: Int) {
+        fun dropClientSession() {
+            clientEpoch?.let { cloudClient.clearSessionImmediate(it) }
+        }
+        val qrAuthEpoch: Int
+        val pendingCleanup: Deferred<Unit>?
+        synchronized(bootstrapLock) {
+            if (authEpoch != startEpoch) {
+                dropClientSession()
+                return
+            }
+            authEpoch += 1
+            qrAuthEpoch = authEpoch
+            pendingCleanup = cookieCleanupDeferred
+            isBootstrapping = false
+            bootstrapDeferred?.cancel()
+            bootstrapDeferred = null
+        }
+        awaitCookieCleanup(pendingCleanup)
+        if (!currentCoroutineContext().isActive || authEpoch != qrAuthEpoch) {
+            dropClientSession()
+            return
+        }
+        val active = cloudClient.activeSession
+        val persisted = cloudClient.persistedCredential
+        val identity = if (active != null) {
+            Cloud189Protocol.resolveAccountIdentity(active, persisted)
+        } else {
+            val fallbackDisplay = poll.accountName ?: Cloud189Constants.DEFAULT_ACCOUNT_DISPLAY_NAME
+            val fallbackKey = if (fallbackDisplay != Cloud189Constants.DEFAULT_ACCOUNT_DISPLAY_NAME) {
+                fallbackDisplay
+            } else {
+                Cloud189Protocol.deriveFallbackAccountKey(
+                    refreshToken = persisted?.refreshToken,
+                    accessToken = null,
+                    sessionKey = UUID.randomUUID().toString()
+                )
+            }
+            Cloud189Protocol.AccountIdentity(fallbackKey, fallbackDisplay)
+        }
+        persisted?.let { cred ->
+            runCatching {
+                credentialSaveMutex.withLock {
+                    withContext(ioDispatcher) {
+                        if (authEpoch == qrAuthEpoch) {
+                            credentialStore?.saveCredential(cred.withAccountKey(identity.storageKey))
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                if (authEpoch == qrAuthEpoch) {
+                    CloudTuneDiagLog.record(
+                        level = CloudTuneDiagLog.Level.WARN,
+                        stage = "auth",
+                        reasonCode = "CREDENTIAL_SAVE_FAILED",
+                        networkEpoch = networkMonitor.networkEpoch,
+                        transport = networkMonitor.snapshot.transportKey
+                    )
+                    setStatus("登录凭据保存异常：${err.message}", StatusKind.ERROR)
                 }
             }
+        }
+        if (authEpoch != qrAuthEpoch) {
+            dropClientSession()
+            return
+        }
+        qrContent = null
+        qrBitmap = null
+        activateAccount(
+            storageKey = identity.storageKey,
+            displayName = identity.displayName,
+            expectedAuthEpoch = qrAuthEpoch
+        )
+        if (authEpoch != qrAuthEpoch) dropClientSession()
+        if (authEpoch != qrAuthEpoch || !isAuthenticated) return
+        browseToSuspend(BrowserScope.CLOUD, null, listOf(BreadcrumbItem.ROOT), showBusy = false)
+    }
+
+    private fun recordAuthFailure(e: Exception, fallbackReason: String) {
+        CloudTuneDiagLog.record(
+            level = CloudTuneDiagLog.Level.ERROR,
+            stage = "auth",
+            httpStatus = CloudTuneDiagLog.extractHttpStatus(e),
+            reasonCode = CloudTuneDiagLog.classifyThrowableReason(e).takeIf { it != "UNKNOWN_ERROR" } ?: fallbackReason,
+            networkEpoch = networkMonitor.networkEpoch,
+            transport = networkMonitor.snapshot.transportKey
+        )
+    }
+
+    /** A login must not start while the previous logout is still wiping cookies; its outcome does not matter. */
+    private suspend fun awaitCookieCleanup(pending: Deferred<Unit>?) {
+        try {
+            pending?.await()
+        } catch (ce: CancellationException) {
+            if (!currentCoroutineContext().isActive) throw ce
+        } catch (_: Throwable) {
         }
     }
 
@@ -1819,14 +1817,7 @@ class CloudTuneAppRuntime(
             busyLabel = assignedBusy
             var didAuthenticateThisRun = false
             try {
-                if (pendingCleanup != null) {
-                    try {
-                        pendingCleanup.await()
-                    } catch (ce: CancellationException) {
-                        if (!isActive) throw ce
-                    } catch (_: Throwable) {
-                    }
-                }
+                awaitCookieCleanup(pendingCleanup)
                 if (!isActive || authEpoch != loginEpoch) return@launch
                 for ((origin, header) in cookiesByOrigin) {
                     cloudClient.importWebCookies(origin, header)
@@ -1890,21 +1881,13 @@ class CloudTuneAppRuntime(
                 throw ce
             } catch (e: Exception) {
                 if (authEpoch == loginEpoch) {
-                    CloudTuneDiagLog.record(
-                        level = CloudTuneDiagLog.Level.ERROR,
-                        stage = "auth",
-                        httpStatus = CloudTuneDiagLog.extractHttpStatus(e),
-                        reasonCode = CloudTuneDiagLog.classifyThrowableReason(e).takeIf { it != "UNKNOWN_ERROR" }
-                            ?: "WEB_LOGIN_FAILED",
-                        networkEpoch = networkMonitor.networkEpoch,
-                        transport = networkMonitor.snapshot.transportKey
-                    )
+                    recordAuthFailure(e, "WEB_LOGIN_FAILED")
                     isShowingWebLoginDialog = false
+                    beginQrLogin()
                     setStatus(
                         "网页回调兑换失败（${e.message}），已自动切换二维码登录，可保存二维码到相册识别。",
                         StatusKind.ERROR
                     )
-                    beginQrLogin()
                 }
             } finally {
                 if (operationBusyToken == myBusyToken && busyLabel == assignedBusy) {
@@ -2059,14 +2042,7 @@ class CloudTuneAppRuntime(
             bootstrapDeferred = null
             val previousCleanup = cookieCleanupDeferred
             cookieCleanupDeferred = scope.async {
-                if (previousCleanup != null) {
-                    try {
-                        previousCleanup.await()
-                    } catch (ce: CancellationException) {
-                        if (!isActive) throw ce
-                    } catch (_: Throwable) {
-                    }
-                }
+                awaitCookieCleanup(previousCleanup)
                 if (authEpoch != cleanupEpoch || isAuthenticated) return@async
                 runCatching {
                     credentialSaveMutex.withLock {
@@ -2107,10 +2083,11 @@ class CloudTuneAppRuntime(
         activeInAppVideoJob?.cancel()
         activeInAppVideoJob = null
         lastInAppVideoJob = null
+        libraryScanJob?.cancel()
+        libraryScanJob = null
         scheduledPrefetchJob?.cancel()
         scheduledPrefetchJob = null
-        activePrefetchJob?.cancel()
-        activePrefetchJob = null
+        cancelPrefetch()
         sidecarJob?.cancel()
         sidecarJob = null
         lastExternalVideoJob?.cancel()
@@ -2145,7 +2122,6 @@ class CloudTuneAppRuntime(
             ?.remove(KEY_LEGACY_RESUME_TRACK_NAME)
             ?.apply()
         prefetchedTrackId = null
-        prefetchingTrackId = null
         hasSidecarLyricsForCurrentTrack = false
         hasEmbeddedArtworkForCurrentTrack = false
         activeAudioSourceToken?.let { token ->
@@ -2387,12 +2363,14 @@ class CloudTuneAppRuntime(
             operationBusyToken += 1
             myBusyToken = operationBusyToken
         }
-        scope.launch {
+        libraryScanJob?.cancel()
+        libraryScanJob = scope.launch {
             val assignedBusy = "扫描 ${folder.name} 中的音乐..."
             busyLabel = assignedBusy
             try {
                 val scanned = cloudClient.scanMusicLibrary(folder.id, folder.name)
                 if (!isAuthenticated || authEpoch != expectedEpoch || activeAccountKey != acct) return@launch
+                if (committedSettings.musicFolder?.id != folder.id) return@launch
                 val mergedTracks = TrackSummary.mergeCachedMetadata(scanned, tracks)
                 tracks = mergedTracks
                 libraryMutationSeq += 1L
@@ -2400,7 +2378,7 @@ class CloudTuneAppRuntime(
                 if (shuffle) {
                     shuffleOrderIds = PlaybackQueueResolver.buildShuffleOrder(mergedTracks, currentTrackId)
                 }
-                syncQueueAvailabilityToBridge()
+                onQueueChanged()
                 val libMutex = libraryMutexFor(acct)
                 val persistedOk = runCatching {
                     libMutex.withLock {
@@ -2412,7 +2390,7 @@ class CloudTuneAppRuntime(
                         }
                     }
                 }.isSuccess
-                if (isAuthenticated && authEpoch == expectedEpoch && activeAccountKey == acct) {
+                if (isActive && isAuthenticated && authEpoch == expectedEpoch && activeAccountKey == acct) {
                     if (persistedOk) {
                         setStatus("已载入 ${mergedTracks.size} 首音乐", StatusKind.INFO)
                     } else {
@@ -2433,27 +2411,29 @@ class CloudTuneAppRuntime(
         }
     }
 
+    /** Every queue, shuffle, loop or library change ends here so that what is prefetched is what plays next. */
+    private fun onQueueChanged() {
+        syncQueueAvailabilityToBridge()
+        if (prefetchingTrackId != null && prefetchingTrackId != nextPrefetchCandidate()?.id) cancelPrefetch()
+        scheduleUpcomingPrefetch()
+    }
+
     fun playNext(track: TrackSummary) {
         upNextQueue = PlaybackQueueResolver.insertPlayNext(upNextQueue, track)
-        activePrefetchJob?.cancel()
-        activePrefetchJob = null
-        prefetchingTrackId = null
-        prefetchedTrackId = null
-        syncQueueAvailabilityToBridge()
+        onQueueChanged()
         setStatus("已设为下一首播放：《${track.name}》", StatusKind.INFO)
-        scheduleUpcomingPrefetch()
     }
 
     fun appendToQueue(track: TrackSummary) {
         upNextQueue = PlaybackQueueResolver.appendToQueue(upNextQueue, track)
-        syncQueueAvailabilityToBridge()
+        onQueueChanged()
         setStatus("已加入待播队列：《${track.name}》", StatusKind.INFO)
     }
 
     fun appendAllToQueue(items: List<TrackSummary>) {
         val before = upNextQueue.size
         upNextQueue = items.fold(upNextQueue) { queue, track -> PlaybackQueueResolver.appendToQueue(queue, track) }
-        syncQueueAvailabilityToBridge()
+        onQueueChanged()
         setStatus("已加入 ${upNextQueue.size - before} 首到待播队列", StatusKind.INFO)
     }
 
@@ -2464,20 +2444,16 @@ class CloudTuneAppRuntime(
 
     fun removeFromQueue(trackId: String) {
         upNextQueue = PlaybackQueueResolver.removeFromQueue(upNextQueue, trackId)
-        syncQueueAvailabilityToBridge()
+        onQueueChanged()
     }
 
     fun clearUpNextQueue() {
         upNextQueue = emptyList()
-        syncQueueAvailabilityToBridge()
+        onQueueChanged()
     }
 
     fun playFromUpcomingQueue(track: TrackSummary) {
-        if (upNextQueue.any { it.id == track.id }) {
-            upNextQueue = PlaybackQueueResolver.removeFromQueue(upNextQueue, track.id)
-            prefetchedTrackId = null
-            syncQueueAvailabilityToBridge()
-        }
+        upNextQueue = PlaybackQueueResolver.removeFromQueue(upNextQueue, track.id)
         playTrack(track)
     }
 
@@ -2486,12 +2462,7 @@ class CloudTuneAppRuntime(
         if (shuffle) {
             shuffleOrderIds = PlaybackQueueResolver.buildShuffleOrder(tracks, currentTrackId)
         }
-        activePrefetchJob?.cancel()
-        activePrefetchJob = null
-        prefetchingTrackId = null
-        prefetchedTrackId = null
-        syncQueueAvailabilityToBridge()
-        scheduleUpcomingPrefetch()
+        onQueueChanged()
     }
 
     fun cycleLoopMode() {
@@ -2500,20 +2471,12 @@ class CloudTuneAppRuntime(
             LoopMode.ALL -> LoopMode.ONE
             LoopMode.ONE -> LoopMode.OFF
         }
-        if (loopMode == LoopMode.ONE) {
-            activePrefetchJob?.cancel()
-            activePrefetchJob = null
-            prefetchingTrackId = null
-        }
-        syncQueueAvailabilityToBridge()
-        scheduleUpcomingPrefetch()
+        onQueueChanged()
     }
 
     fun playAlbum(album: AlbumGroup) {
         val first = album.tracks.firstOrNull() ?: return
         upNextQueue = album.tracks.drop(1).filter { it.id != first.id }
-        prefetchedTrackId = null
-        syncQueueAvailabilityToBridge()
         playTrack(first)
     }
 
@@ -2525,8 +2488,6 @@ class CloudTuneAppRuntime(
             emptyList()
         }
         upNextQueue = trailing
-        prefetchedTrackId = null
-        syncQueueAvailabilityToBridge()
         playTrack(track)
     }
 
@@ -2630,19 +2591,25 @@ class CloudTuneAppRuntime(
         val candidateCacheDest = cm.cacheFile(track.id, track.name)
         val expectedTrackSize = track.sizeBytes.takeIf { it > 0L }
         val effectiveMode = modeOverride ?: committedSettings.playbackMode
-        val hasTransferEnginePrefetch = !forceStreamProxy &&
-            effectiveMode == PlaybackMode.DOWNLOAD_FIRST &&
+        val accountHash = Cloud189Protocol.accountBucketHash(acctKey)
+        val downloadsBeforePlayback = PlaybackDecisionPolicy.shouldDownloadBeforePlayback(
+            mode = effectiveMode,
+            sizeBytes = track.sizeBytes,
+            forceStreamProxy = forceStreamProxy
+        )
+        // Playing the track that is being prefetched takes over its transfer; cancelling here would throw away
+        // the slices in flight. The prefetch ends by itself once playback has attached.
+        val adoptsPrefetch = if (downloadsBeforePlayback) {
             transferEngine.hasInFlightCacheDownload(candidateCacheDest, expectedSizeBytes = expectedTrackSize)
-        if (!hasTransferEnginePrefetch) {
-            activePrefetchJob?.cancel()
-            activePrefetchJob = null
-            prefetchingTrackId = null
+        } else {
+            prefetchingTrackId == track.id && streamServer?.hasActiveOrWarmSession(accountHash, track.id) == true
         }
+        val supersededPrefetchJob = activePrefetchJob?.takeIf { !adoptsPrefetch && prefetchingTrackId == track.id }
+        if (!adoptsPrefetch) cancelPrefetch()
         if (shuffle && track.id !in shuffleOrderIds && tracksById.containsKey(track.id)) {
             shuffleOrderIds = PlaybackQueueResolver.buildShuffleOrder(tracks, track.id)
         }
         syncQueueAvailabilityToBridge()
-        val accountHash = Cloud189Protocol.accountBucketHash(acctKey)
         sidecarJob = launchSidecarFetchIfNeeded(track = track, expectedAccount = acctKey, cm = cm, expectedGen = gen)
 
         loadingTrackId = track.id
@@ -2686,11 +2653,8 @@ class CloudTuneAppRuntime(
                         expectedSizeBytes = expectedTrackSize
                     )
                     val destFile = cm.cacheFile(track.id, track.name)
-                    val inFlight = if (existing == null && !forceStreamProxy && effectiveMode == PlaybackMode.DOWNLOAD_FIRST) {
+                    val inFlight = existing == null && downloadsBeforePlayback &&
                         transferEngine.hasInFlightCacheDownload(destFile, expectedSizeBytes = expectedTrackSize)
-                    } else {
-                        false
-                    }
                     if (inFlight) {
                         transferEngine.promoteInFlightCacheDownload(destFile)
                     }
@@ -2734,13 +2698,7 @@ class CloudTuneAppRuntime(
                     )
                     return@launch
                 }
-                val downloadFirst = (!forceStreamProxy && inFlightNow) ||
-                    PlaybackDecisionPolicy.shouldDownloadBeforePlayback(
-                        mode = effectiveMode,
-                        sizeBytes = track.sizeBytes,
-                        forceStreamProxy = forceStreamProxy
-                    )
-                if (downloadFirst) {
+                if (downloadsBeforePlayback) {
                     prepMode = if (isRecoveryRetry && modeOverride == PlaybackMode.DOWNLOAD_FIRST) "download_fallback" else "download_first"
                     val server = streamServer
                     val file: File = if (server != null && !inFlightNow) {
@@ -2766,6 +2724,8 @@ class CloudTuneAppRuntime(
                             cacheThreads = committedSettings.downloadThreads
                         )
                         prepOp = "session_acquire"
+                        // The prefetch releases its session on the way out, which must not hit the one taken here.
+                        supersededPrefetchJob?.join()
                         val sharedSession = withContext(ioDispatcher) { server.obtainOrCreateSession(reg, cm) }
                         acquiredSharedSession = server to sharedSession
                         prepOp = "cache_download"
@@ -3334,12 +3294,7 @@ class CloudTuneAppRuntime(
         runPostStartBookkeeping { updateResumePersistenceTicker() }
         runPostStartBookkeeping { syncQueueAvailabilityToBridge() }
         runPostStartBookkeeping { scheduleUpcomingPrefetch() }
-        runPostStartBookkeeping {
-            setStatus(
-                if (isLoopback) "边播边缓存《${track.name}》" else "正在播放《${track.name}》",
-                StatusKind.INFO
-            )
-        }
+        setStatus(null)
     }
 
     internal suspend fun handleEarlyMetadata(
@@ -4334,8 +4289,6 @@ class CloudTuneAppRuntime(
             if (upNextQueue.isNotEmpty()) {
                 val firstUpNext = upNextQueue.first()
                 upNextQueue = upNextQueue.drop(1)
-                prefetchedTrackId = null
-                syncQueueAvailabilityToBridge()
                 playTrack(firstUpNext)
                 return
             }
@@ -4500,9 +4453,7 @@ class CloudTuneAppRuntime(
         recoveryAttempts = 0
         scheduledPrefetchJob?.cancel()
         scheduledPrefetchJob = null
-        activePrefetchJob?.cancel()
-        activePrefetchJob = null
-        prefetchingTrackId = null
+        cancelPrefetch()
         mediaController?.pause()
         isPlaying = false
         activeVideoSourceToken?.let { token ->
@@ -4671,6 +4622,8 @@ class CloudTuneAppRuntime(
                 .build()
             ExoPlayer.Builder(ctx, CloudTuneRenderersFactory(ctx))
                 .setMediaSourceFactory(createMediaSourceFactory(ctx))
+                // The stream is already cached on disk; the default target would hold up to ~144 MB on the heap.
+                .setLoadControl(DefaultLoadControl.Builder().setTargetBufferBytes(MAX_VIDEO_BUFFER_BYTES).build())
                 .setAudioAttributes(videoAttrs, true)
                 .setHandleAudioBecomingNoisy(true)
                 .build()
@@ -5062,12 +5015,12 @@ class CloudTuneAppRuntime(
         val inMemoryTreeUri = committedSettings.exportTreeUri
         scope.launch {
             if (authEpoch != expectedEpoch || !isAuthenticated || activeAccountKey != acct) return@launch
-            val (taskId, snap) = withContext(ioDispatcher) {
+            val snap = withContext(ioDispatcher) {
                 val paths = accountStore.paths(acct)
                 val resolvedTreeUri = exportTreeUri?.takeIf { it.isNotBlank() }
                     ?: accountStore.loadSettingsOrNull(acct)?.exportTreeUri?.takeIf { it.isNotBlank() }
                     ?: inMemoryTreeUri?.takeIf { it.isNotBlank() }
-                val id = transferEngine.enqueueExportDownload(
+                transferEngine.enqueueExportDownload(
                     accountId = acct,
                     track = track,
                     relativeSubpath = track.name,
@@ -5077,11 +5030,11 @@ class CloudTuneAppRuntime(
                     exportTreeUri = resolvedTreeUri,
                     exporter = exporter
                 )
-                id to transferEngine.snapshot()
+                transferEngine.snapshot()
             }
             if (authEpoch == expectedEpoch && isAuthenticated && activeAccountKey == acct) {
                 transferSnapshot = snap
-                setStatus("已添加下载任务 $taskId", StatusKind.INFO)
+                setStatus("已添加下载任务《${track.name}》", StatusKind.INFO)
             }
         }
     }
@@ -5411,24 +5364,31 @@ class CloudTuneAppRuntime(
         }
     }
 
+    private fun cancelPrefetch() {
+        activePrefetchJob?.cancel()
+        activePrefetchJob = null
+        prefetchingTrackId = null
+    }
+
+    private fun nextPrefetchCandidate(): TrackSummary? = PlaybackQueueResolver.peekPrefetchCandidate(
+        currentTrack = currentTrack,
+        libraryTracks = tracks,
+        upNextQueue = upNextQueue,
+        shuffle = shuffle,
+        shuffleOrderIds = shuffleOrderIds,
+        loopMode = loopMode,
+        precomputedOrdered = orderedBaseTracks,
+        orderedIndexById = trackIndexById
+    )
+
     private fun triggerUpcomingPrefetchNow() {
         val cm = cacheManager ?: return
         val expectedAcct = activeAccountKey ?: return
-        if (!isAuthenticated || loopMode == LoopMode.ONE || currentTrack == null) return
+        if (!isAuthenticated || currentTrack == null) return
         if (activePlaybackJob != null || retryRecoveryJob != null || loadingTrackId != null) return
-        val next = PlaybackQueueResolver.peekPrefetchCandidate(
-            currentTrack = currentTrack,
-            libraryTracks = tracks,
-            upNextQueue = upNextQueue,
-            shuffle = shuffle,
-            shuffleOrderIds = shuffleOrderIds,
-            loopMode = loopMode,
-            precomputedOrdered = orderedBaseTracks,
-            orderedIndexById = trackIndexById
-        ) ?: return
+        val next = nextPrefetchCandidate() ?: return
         if (next.id == prefetchedTrackId || next.id == prefetchingTrackId) return
-        activePrefetchJob?.cancel()
-        activePrefetchJob = null
+        cancelPrefetch()
 
         val expectedEpoch = authEpoch
         val expectedPlayGen = playbackGeneration
@@ -5485,6 +5445,7 @@ class CloudTuneAppRuntime(
                         prefetchSession?.let { sess ->
                             withContext(kotlinx.coroutines.NonCancellable + ioDispatcher) {
                                 sess.deactivateIfIdle()
+                                server.releaseSharedSessionIfUnreferenced(accountHash, next.id, sess)
                             }
                         }
                     }
@@ -5900,9 +5861,7 @@ class CloudTuneAppRuntime(
                     Player.STATE_BUFFERING -> {
                         scheduledPrefetchJob?.cancel()
                         scheduledPrefetchJob = null
-                        activePrefetchJob?.cancel()
-                        activePrefetchJob = null
-                        prefetchingTrackId = null
+                        if (prefetchingTrackId != currentTrackId) cancelPrefetch()
                     }
                     Player.STATE_READY -> {
                         if (controller.isPlaying) {
@@ -6266,6 +6225,7 @@ class CloudTuneAppRuntime(
         private const val MAX_UI_ARTWORK_DIMENSION_PX = 1024
         private const val MAX_LYRICS_SIDECAR_BYTES = 1_048_576
         private const val MAX_COVER_SIDECAR_BYTES = 8_388_608
+        private const val MAX_VIDEO_BUFFER_BYTES = 32 * 1024 * 1024
         private const val MAX_EPOCH_RECOVERY_RESETS_PER_SESSION = 2
         private val PERMANENT_EXO_IO_ERROR_CODES: Set<Int> = setOf(
             PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED,

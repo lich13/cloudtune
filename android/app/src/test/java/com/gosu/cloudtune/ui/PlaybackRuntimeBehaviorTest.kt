@@ -6,8 +6,10 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.gosu.cloudtune.core.Cloud189Client
+import com.gosu.cloudtune.core.Cloud189Protocol
 import com.gosu.cloudtune.core.CloudHttpResponse
 import com.gosu.cloudtune.core.CloudTuneException
+import com.gosu.cloudtune.core.FolderSelection
 import com.gosu.cloudtune.core.LoopMode
 import com.gosu.cloudtune.core.PlaybackMode
 import com.gosu.cloudtune.core.PlaybackRecoveryState
@@ -16,8 +18,14 @@ import com.gosu.cloudtune.core.TrackSummary
 import com.gosu.cloudtune.core.awaitUntil
 import com.gosu.cloudtune.data.AccountStore
 import java.io.File
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import kotlin.concurrent.thread
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
@@ -117,14 +125,59 @@ class PlaybackRuntimeBehaviorTest {
         }
     }
 
+    /** Serves every path with [body]; requests are held until [release] so a transfer can be caught mid-flight. */
+    private class HeldUpstream(private val body: ByteArray) : AutoCloseable {
+        private val socket = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+        val release = CountDownLatch(1)
+        val requests = CopyOnWriteArrayList<String>()
+        val baseUrl = "http://127.0.0.1:${socket.localPort}"
+
+        init {
+            thread(isDaemon = true) {
+                while (!socket.isClosed) {
+                    val client = runCatching { socket.accept() }.getOrNull() ?: break
+                    thread(isDaemon = true) { runCatching { client.use { serve(it) } } }
+                }
+            }
+        }
+
+        private fun serve(client: Socket) {
+            val reader = client.getInputStream().bufferedReader(Charsets.US_ASCII)
+            val lines = generateSequence { reader.readLine()?.takeIf { it.isNotEmpty() } }.toList()
+            val range = lines.firstOrNull { it.startsWith("Range:", ignoreCase = true) }?.substringAfter('=')?.trim() ?: "0-"
+            requests += "${lines.first().split(' ')[1]} $range"
+            release.await()
+            val start = range.substringBefore('-').toInt()
+            val end = range.substringAfter('-').toIntOrNull()?.coerceAtMost(body.size - 1) ?: (body.size - 1)
+            client.getOutputStream().apply {
+                write(
+                    ("HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"held\"\r\n" +
+                        "Content-Range: bytes $start-$end/${body.size}\r\n" +
+                        "Content-Length: ${end - start + 1}\r\nConnection: close\r\n\r\n").toByteArray()
+                )
+                write(body, start, end - start + 1)
+                flush()
+            }
+        }
+
+        override fun close() {
+            release.countDown()
+            socket.close()
+        }
+    }
+
     private lateinit var root: File
     private lateinit var exo: ExoPlayer
     private lateinit var controller: ScriptedController
     private lateinit var rt: CloudTuneAppRuntime
     private val holdUrl = CompletableDeferred<Unit>()
+    private var upstream: HeldUpstream? = null
+    private var qrPollReply: () -> CloudHttpResponse = { json("""{"status":-11002}""") }
 
     private val trackA = TrackSummary("trk-a", "Alpha.flac", "Music", 4_000_000L)
     private val trackB = TrackSummary("trk-b", "Beta.flac", "Music", 4_000_000L)
+
+    private fun json(body: String) = CloudHttpResponse(200, emptyMap(), body.toByteArray())
 
     /** Link requests: `trk-held` waits for [holdUrl], `trk-denied` is refused for good. */
     @Before
@@ -132,20 +185,22 @@ class PlaybackRuntimeBehaviorTest {
         root = Files.createTempDirectory("cloudtune-playback-behavior").toFile()
         val transport = ScriptedHttpTransport { url, _, _, _, _ ->
             when {
-                url.contains("getSessionForPC.action") -> CloudHttpResponse(
-                    200,
-                    emptyMap(),
-                    """{"res_code":0,"loginName":"beh@example.invalid","sessionKey":"sk","sessionSecret":"ss"}""".toByteArray()
-                )
+                url.contains("getSessionForPC.action") ->
+                    json("""{"res_code":0,"loginName":"beh@example.invalid","sessionKey":"sk","sessionSecret":"ss"}""")
                 url.contains("getFileDownloadUrl.action") -> {
                     if (url.contains("trk-held")) holdUrl.await()
                     if (url.contains("trk-denied")) throw CloudTuneException("no access", httpStatusCode = 403)
-                    CloudHttpResponse(
-                        200,
-                        emptyMap(),
-                        """{"res_code":0,"fileDownloadUrl":"http://127.0.0.1:9/song.flac"}""".toByteArray()
-                    )
+                    val id = Regex("fileId=([^&]+)").find(url)?.groupValues?.get(1)
+                    json("""{"res_code":0,"fileDownloadUrl":"${upstream?.baseUrl ?: "http://127.0.0.1:9"}/$id"}""")
                 }
+                url.contains("listFiles.action") -> {
+                    if (url.contains("folderId=dir-held")) holdUrl.await()
+                    val id = Regex("folderId=([^&]+)").find(url)?.groupValues?.get(1)
+                    json("""{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"in-$id","name":"One.flac","size":4096}]}}""")
+                }
+                url.contains("unifyLoginForPC") -> CloudHttpResponse(200, emptyMap(), LOGIN_PAGE.toByteArray())
+                url.contains("getUUID.do") -> json("""{"uuid":"https://open.example.invalid/qr","encryuuid":"enc"}""")
+                url.contains("qrcodeLoginState.do") -> qrPollReply()
                 else -> CloudHttpResponse(200, emptyMap(), "{}".toByteArray())
             }
         }
@@ -174,6 +229,7 @@ class PlaybackRuntimeBehaviorTest {
         rt.streamServer?.close()
         rt.networkMonitor.stop()
         rt.scope.cancel()
+        upstream?.close()
         exo.release()
         root.deleteRecursively()
     }
@@ -283,5 +339,81 @@ class PlaybackRuntimeBehaviorTest {
         awaitUntil { rt.loadingTrackId == null && controller.state == Player.STATE_BUFFERING }
         assertTrue(controller.wantsPlay)
         assertEquals(null, controller.error)
+    }
+
+    private val accountHash = Cloud189Protocol.accountBucketHash("beh@example.invalid")
+
+    /** Plays A close to its end so that the next track is prefetched, and waits until that transfer is in flight. */
+    private suspend fun startPrefetching(next: TrackSummary): HeldUpstream {
+        val held = HeldUpstream(ByteArray(next.sizeBytes.toInt()) { it.toByte() }).also { upstream = it }
+        rt.committedSettings = rt.committedSettings.copy(playbackMode = PlaybackMode.STREAM_CACHE)
+        rt.tracks = listOf(trackA, next)
+        controller.durationMs = 20_000L
+        startPlaying(trackA)
+        awaitUntil { held.requests.any { it.startsWith("/${next.id} ") } }
+        return held
+    }
+
+    @Test
+    fun skippingThePrefetchedTrackClosesItsSession() = runBlocking {
+        val held = startPrefetching(trackB.copy(sizeBytes = 1_500_000L))
+        assertTrue(rt.streamServer!!.hasActiveOrWarmSession(accountHash, trackB.id))
+        rt.playTrack(TrackSummary("trk-c", "Gamma.flac", "Music", 4_000_000L), modeOverride = PlaybackMode.STREAM_CACHE)
+        held.release.countDown()
+        awaitUntil { !rt.streamServer!!.hasActiveOrWarmSession(accountHash, trackB.id) }
+    }
+
+    @Test
+    fun playingThePrefetchedTrackKeepsItsTransfer() = runBlocking {
+        val next = trackB.copy(sizeBytes = 1_500_000L)
+        val held = startPrefetching(next)
+        val before = held.requests.toList()
+        rt.playTrack(next, modeOverride = PlaybackMode.STREAM_CACHE)
+        awaitUntil { controller.item?.mediaId == next.id }
+        held.release.countDown()
+        awaitUntil { root.walkTopDown().any { it.isFile && it.name == "${next.id}-Beta.flac" && it.length() == next.sizeBytes } }
+        assertEquals("The slice in flight must not be requested again", 1, held.requests.count { it == before.first() })
+    }
+
+    @Test
+    fun queueingATrackRetargetsThePrefetch() = runBlocking {
+        val held = startPrefetching(trackB.copy(sizeBytes = 1_500_000L))
+        rt.appendToQueue(TrackSummary("trk-c", "Gamma.flac", "Music", 1_500_000L))
+        awaitUntil { held.requests.any { it.startsWith("/trk-c ") } }
+    }
+
+    @Test
+    fun newerLibraryScanWinsOverASlowerOlderOne() = runBlocking {
+        rt.committedSettings = rt.committedSettings.copy(musicFolder = FolderSelection("dir-held", "Big"))
+        rt.scanMusicLibrary()
+        rt.committedSettings = rt.committedSettings.copy(musicFolder = FolderSelection("dir-small", "Small"))
+        rt.scanMusicLibrary()
+        awaitUntil { rt.tracks.isNotEmpty() && rt.busyLabel == null }
+        holdUrl.complete(Unit)
+        delay(60L)
+        assertEquals(listOf("in-dir-small"), rt.tracks.map { it.id })
+        assertEquals("已载入 1 首音乐", rt.statusMessage)
+    }
+
+    @Test
+    fun qrPollingSurvivesANetworkHiccup() = runBlocking {
+        rt.logout()
+        rt.cookieCleanupDeferred?.await()
+        var polls = 0
+        qrPollReply = {
+            polls += 1
+            if (polls == 1) throw IOException("timeout")
+            json("""{"status":-11001}""")
+        }
+        rt.beginQrLogin()
+        awaitUntil { polls == 1 }
+        assertEquals(StatusKind.ERROR, rt.statusKind)
+        assertTrue(rt.qrBitmap != null)
+        awaitUntil { rt.qrBitmap == null }
+        assertEquals(2, polls)
+    }
+
+    private companion object {
+        const val LOGIN_PAGE = """<script>var lt = "lt-1"; var paramId = "p-1"; var reqId = "r-1";</script><input name='captchaToken' value='cap'>"""
     }
 }

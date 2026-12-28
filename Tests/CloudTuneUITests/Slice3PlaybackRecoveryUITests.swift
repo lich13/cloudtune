@@ -3,6 +3,92 @@ import Testing
 @testable import CloudTuneCore
 @testable import CloudTuneUI
 
+/// Valid 44.1kHz 16-bit mono WAV of silence.
+private func makeSilentWAV(pcmBytes: Int) -> Data {
+    var wav = Data()
+    func append<T: FixedWidthInteger>(_ value: T) {
+        withUnsafeBytes(of: value.littleEndian) { wav.append(contentsOf: $0) }
+    }
+    wav.append(contentsOf: Array("RIFF".utf8))
+    append(UInt32(36 + pcmBytes))
+    wav.append(contentsOf: Array("WAVEfmt ".utf8))
+    append(UInt32(16))
+    append(UInt16(1))
+    append(UInt16(1))
+    append(UInt32(44100))
+    append(UInt32(88200))
+    append(UInt16(2))
+    append(UInt16(16))
+    wav.append(contentsOf: Array("data".utf8))
+    append(UInt32(pcmBytes))
+    wav.append(Data(repeating: 0, count: pcmBytes))
+    return wav
+}
+
+private struct LocalTransport: CloudHTTPTransport {
+    func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
+        let url = request.url!
+        if url.path.contains("getSessionForPC.action") {
+            let b = #"{"res_code":0,"loginName":"dlfirst@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk","sessionSecret":"ss"}"#
+            return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+        }
+        if url.path.contains("getFileDownloadUrl.action") {
+            let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/dlfirst.wav"}"#
+            return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+        }
+        return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
+    }
+    func importCookies(_ cookies: [HTTPCookie]) async {}
+    func clearCookies() async {}
+}
+
+private struct LocalFetcher: UpstreamStreamFetcher {
+    let payload: Data
+    var onOpen: (@Sendable (String) async -> Void)?
+    func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
+        await onOpen?(rangeHeader ?? "")
+        let total = UInt64(payload.count)
+        let parsed = rangeHeader.flatMap { RangeHeaderValidator.parseRequestRange($0) }
+        let resolved = parsed?.resolve(totalLength: total) ?? (start: 0, end: total - 1)
+        let slice = payload.subdata(in: Int(resolved.start)..<Int(resolved.end + 1))
+        return OpenedUpstreamStream(
+            statusCode: 206,
+            headers: [
+                "content-range": "bytes \(resolved.start)-\(resolved.end)/\(total)",
+                "content-length": "\(slice.count)"
+            ],
+            finalURL: url,
+            requestHadRange: true,
+            chunks: AsyncThrowingStream { $0.yield(slice); $0.finish() }
+        )
+    }
+}
+
+@MainActor
+private func makeLoggedInLiveViewModel(
+    root: URL,
+    defaults: UserDefaults,
+    transport: any CloudHTTPTransport = LocalTransport(),
+    payload: Data,
+    onUpstreamOpen: (@Sendable (String) async -> Void)? = nil
+) async throws -> CloudTuneViewModel {
+    let vm = CloudTuneViewModel(
+        cloudClient: Cloud189Client(transport: transport),
+        accountStore: try AccountScopedStore(rootDirectory: root),
+        keychainBackend: InMemoryKeychainBackend(),
+        upstreamFetcher: LocalFetcher(payload: payload, onOpen: onUpstreamOpen),
+        upstreamSessionPool: UpstreamSessionPool(shardCount: 1),
+        userDefaults: defaults,
+        enableLiveObservers: true
+    )
+    vm.setVolume(0)
+    await vm.completeEmbeddedWebLogin(
+        callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=s3")!,
+        cookies: []
+    )
+    return vm
+}
+
 @Suite("Slice 3: Apple Recovery State Machine, Network Wakeup & Interruption Obedience")
 struct Slice3PlaybackRecoveryUITests {
 
@@ -43,6 +129,11 @@ struct Slice3PlaybackRecoveryUITests {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(vm.recoveryState == .waitingForNetwork)
+        #expect(vm.isPlaybackPending)
+        #expect(vm.timeline.currentTime == 42.5)
+        // A remote Play while recovering must not cancel the recovery it asks for
+        await vm.playIfPaused()
+        #expect(vm.recoveryState == .waitingForNetwork)
 
         // 2) Headphone unplug while waiting for network MUST immediately cancel recovery and NEVER auto-resume on network regain!
         vm.handleOldAudioDeviceUnavailable()
@@ -72,7 +163,7 @@ struct Slice3PlaybackRecoveryUITests {
 
         // 4) Bounded ONLINE_BACKOFF_RETRY transitions to .failedPermanent once maxOnlineBackoffAttempts is exceeded!
         vm.networkMonitor.simulatePathChangeForTest(isOnline: true, interfaceKey: "wifi")
-        vm.allowIndefiniteOnlineBackoff = true
+        vm.onlineBackoffEnabled = true
         vm.retryBaseDelayMs = 0
         await vm.playTrack(track)
         let totalAttemptsToExceedBound = PlaybackDecisionPolicy.maxRecoveryAttempts + RecoveryRetryPolicy.maxOnlineBackoffAttempts + 2
@@ -99,95 +190,223 @@ struct Slice3PlaybackRecoveryUITests {
             try? FileManager.default.removeItem(at: root)
         }
 
-        // Valid 44.1kHz 16-bit mono WAV header + 8 KiB PCM silence
-        var wav = Data()
-        let pcmCount: UInt32 = 8192
-        let riffSize: UInt32 = 36 + pcmCount
-        wav.append(contentsOf: Array("RIFF".utf8))
-        var rs = riffSize.littleEndian
-        withUnsafeBytes(of: &rs) { wav.append(contentsOf: $0) }
-        wav.append(contentsOf: Array("WAVEfmt ".utf8))
-        var fmtLen: UInt32 = 16
-        withUnsafeBytes(of: &fmtLen) { wav.append(contentsOf: $0) }
-        var audioFmt: UInt16 = 1
-        withUnsafeBytes(of: &audioFmt) { wav.append(contentsOf: $0) }
-        var ch: UInt16 = 1
-        withUnsafeBytes(of: &ch) { wav.append(contentsOf: $0) }
-        var sr: UInt32 = 44100
-        withUnsafeBytes(of: &sr) { wav.append(contentsOf: $0) }
-        var br: UInt32 = 88200
-        withUnsafeBytes(of: &br) { wav.append(contentsOf: $0) }
-        var ba: UInt16 = 2
-        withUnsafeBytes(of: &ba) { wav.append(contentsOf: $0) }
-        var bps: UInt16 = 16
-        withUnsafeBytes(of: &bps) { wav.append(contentsOf: $0) }
-        wav.append(contentsOf: Array("data".utf8))
-        var ds = pcmCount.littleEndian
-        withUnsafeBytes(of: &ds) { wav.append(contentsOf: $0) }
-        wav.append(Data(repeating: 0, count: Int(pcmCount)))
-
-        struct LocalTransport: CloudHTTPTransport {
-            func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
-                let url = request.url!
-                if url.path.contains("getSessionForPC.action") {
-                    let b = #"{"res_code":0,"loginName":"dlfirst@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk","sessionSecret":"ss"}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
-                }
-                if url.path.contains("getFileDownloadUrl.action") {
-                    let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/dlfirst.wav"}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
-                }
-                return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
-            }
-            func importCookies(_ cookies: [HTTPCookie]) async {}
-            func clearCookies() async {}
-        }
-        struct LocalFetcher: UpstreamStreamFetcher {
-            let payload: Data
-            func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
-                let total = UInt64(payload.count)
-                let parsed = rangeHeader.flatMap { RangeHeaderValidator.parseRequestRange($0) }
-                let resolved = parsed?.resolve(totalLength: total) ?? (start: 0, end: total - 1)
-                let slice = payload.subdata(in: Int(resolved.start)..<Int(resolved.end + 1))
-                return OpenedUpstreamStream(
-                    statusCode: 206,
-                    headers: [
-                        "content-range": "bytes \(resolved.start)-\(resolved.end)/\(total)",
-                        "content-length": "\(slice.count)"
-                    ],
-                    finalURL: url,
-                    requestHadRange: true,
-                    chunks: AsyncThrowingStream { $0.yield(slice); $0.finish() }
-                )
-            }
-        }
-
-        let store = try AccountScopedStore(rootDirectory: root)
-        let vm = CloudTuneViewModel(
-            cloudClient: Cloud189Client(transport: LocalTransport()),
-            accountStore: store,
-            keychainBackend: InMemoryKeychainBackend(),
-            upstreamFetcher: LocalFetcher(payload: wav),
-            upstreamSessionPool: UpstreamSessionPool(shardCount: 1),
-            userDefaults: defaults,
-            enableLiveObservers: true
-        )
+        let wav = makeSilentWAV(pcmBytes: 8192)
+        let vm = try await makeLoggedInLiveViewModel(root: root, defaults: defaults, payload: wav)
         defer { vm.shutdownForTermination() }
-        vm.setVolume(0)
-
-        await vm.completeEmbeddedWebLogin(
-            callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=dlfirst")!,
-            cookies: []
-        )
         let track = TrackSummary(id: "t-dlfirst-1", name: "dlfirst.wav", folderPath: "Music", sizeBytes: UInt64(wav.count))
         await vm.playTrack(track, modeOverride: .downloadFirst)
 
         let acctHash = Cloud189Protocol.accountBucketHash(for: "dlfirst@example.invalid")
         let stillHeld = await vm.streamServer?.hasActiveOrWarmSession(accountHash: acctHash, trackId: track.id) ?? false
         #expect(stillHeld == false, "DOWNLOAD_FIRST must release its shared MediaCacheSession after promotion")
-        let verifyPaths = try await store.paths(for: "dlfirst@example.invalid")
+        let verifyPaths = try await vm.accountStore.paths(for: "dlfirst@example.invalid")
         let verifyStore = try CacheStore(cacheDirectory: verifyPaths.cacheDir)
         let cachedURL = await verifyStore.existingCachedFile(trackId: track.id)
         #expect(cachedURL != nil)
+    }
+
+    @MainActor
+    @Test("Playing the track being prefetched reuses its requests, and its MediaCacheSession closes once fully cached")
+    func verifyPrefetchHandoverAndRelease() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-prefetch-\(UUID().uuidString)")
+        let suiteName = "com.gosu.cloudtune.s3.prefetch.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let wav = makeSilentWAV(pcmBytes: 1_500_000)
+        let bodyGate = AsyncTestGate(initiallyOpen: true)
+        let openedRanges = MutableTestState<[String]>([])
+        let vm = try await makeLoggedInLiveViewModel(root: root, defaults: defaults, payload: wav) { range in
+            guard range != "bytes=0-0" else { return }
+            openedRanges.withValue { $0.append(range) }
+            await bodyGate.enterAndWaitIfClosed()
+        }
+        defer { vm.shutdownForTermination() }
+        await vm.updatePlaybackMode(.streamCache)
+        // Only the queue state matters here; without observers the trigger does not wait for a live player.
+        vm.teardownPlayerAndRemoteCommands()
+        let tracks = (1...3).map {
+            TrackSummary(id: "t-prefetch-\($0)", name: "prefetch\($0).wav", folderPath: "Music", sizeBytes: UInt64(wav.count))
+        }
+        vm.shuffle = false
+        vm.tracks = tracks
+        @MainActor func startPrefetch(after track: TrackSummary) {
+            vm.activeTrack = track
+            vm.currentTrackId = track.id
+            vm.duration = 100
+            vm.currentTime = 90
+            vm.triggerPrefetchIfNeeded()
+        }
+
+        startPrefetch(after: tracks[0])
+        let server = try #require(vm.streamServer)
+        let acctHash = Cloud189Protocol.accountBucketHash(for: "dlfirst@example.invalid")
+        let deadline = ContinuousClock.now + .seconds(10)
+        var completed = false
+        while ContinuousClock.now < deadline {
+            completed = vm.cacheUsageBytes >= UInt64(wav.count)
+            if completed, await !server.hasActiveOrWarmSession(accountHash: acctHash, trackId: tracks[1].id) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(completed)
+        #expect(await server.hasActiveOrWarmSession(accountHash: acctHash, trackId: tracks[1].id) == false)
+
+        await bodyGate.reset(open: false)
+        openedRanges.withValue { $0.removeAll() }
+        startPrefetch(after: tracks[1])
+        await bodyGate.waitUntilEntered()
+        let playing = Task { @MainActor in await vm.playTrack(tracks[2]) }
+        while await server.registeredSourceCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        await bodyGate.open()
+        await playing.value
+        while vm.cacheUsageBytes < UInt64(wav.count) * 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let ranges = openedRanges.withValue { $0 }
+        #expect(Set(ranges).count == ranges.count, "a range was fetched twice: \(ranges)")
+    }
+
+    @MainActor
+    @Test("A pause during loading keeps the track silent, and Previous during loading leaves the loading track", .timeLimit(.minutes(1)))
+    func verifyPauseAndPreviousWhileLoading() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-loading-\(UUID().uuidString)")
+        let suiteName = "com.gosu.cloudtune.s3.loading.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let gate = AsyncTestGate()
+        let transport = ConfigurableMockCloudTransport { request in
+            if request.url?.query?.contains("fileId=t-gated") == true {
+                await gate.enterAndWaitIfClosed()
+            }
+            return try await LocalTransport().send(request)
+        }
+        let wav = makeSilentWAV(pcmBytes: 882_000)
+        let vm = try await makeLoggedInLiveViewModel(root: root, defaults: defaults, transport: transport, payload: wav)
+        defer { vm.shutdownForTermination() }
+        await vm.updatePlaybackMode(.streamCache)
+        let first = TrackSummary(id: "t-first", name: "first.wav", folderPath: "Music", sizeBytes: UInt64(wav.count))
+        let gated = TrackSummary(id: "t-gated", name: "gated.wav", folderPath: "Music", sizeBytes: UInt64(wav.count), durationSeconds: 10)
+        vm.shuffle = false
+        vm.tracks = [first, gated]
+
+        await vm.playTrack(first)
+        await vm.seekPlayback(to: 6)
+        let loading = Task { @MainActor in await vm.playTrack(gated) }
+        await gate.waitUntilEntered()
+        #expect(vm.timeline.currentTime == 0)
+        #expect(vm.timeline.duration == 10)
+        #expect(vm.isPlaybackPending)
+        vm.pauseIfPlaying()
+        #expect(vm.isPlaybackPending == false)
+        await gate.open()
+        await loading.value
+        #expect(vm.player.currentItem != nil)
+        #expect(vm.player.rate == 0)
+        #expect(vm.isPlaying == false)
+        await vm.togglePlayback()
+        #expect(vm.isPlaying == true)
+        // The system pauses the player before the interruption notification arrives; the call must still resume
+        vm.player.pause()
+        #expect(vm.isPlaying == false)
+        vm.handleAudioInterruptionBegan()
+        await vm.handleAudioInterruptionEnded(shouldResume: true)
+        #expect(vm.isPlaying == true)
+
+        await vm.playTrack(first)
+        await vm.seekPlayback(to: 6)
+        let reloading = Task { @MainActor in await vm.playTrack(gated) }
+        while vm.currentTrackId != gated.id { await Task.yield() }
+        await vm.playAdjacent(direction: -1)
+        await reloading.value
+        #expect(vm.currentTrackId == first.id)
+
+        // Repeat-one replays the loaded item instead of preparing the track again
+        vm.loopMode = .one
+        while vm.player.currentItem?.status != .readyToPlay { try await Task.sleep(for: .milliseconds(5)) }
+        let loadedItem = vm.player.currentItem
+        await vm.seekPlayback(to: 6)
+        #expect(vm.timeline.displaySecond == 6)
+        await vm.playAdjacent(direction: 1, autoAdvanceAtEnd: true)
+        #expect(vm.player.currentItem === loadedItem)
+        #expect(vm.timeline.displaySecond == 0)
+        #expect(vm.isPlaying)
+    }
+
+    @MainActor
+    @Test("A reconnect restores the stored session, the newest folder scan wins, and logout aborts an external video download", .timeLimit(.minutes(1)))
+    func verifyReconnectRestoreScanOrderAndVideoCancellation() async throws {
+        struct PendingFetcher: UpstreamStreamFetcher {
+            func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
+                try await Task.sleep(for: .seconds(3600))
+                throw CancellationError()
+            }
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-reconnect-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let isOffline = MutableTestState(true)
+        let slowScan = AsyncTestGate()
+        let transport = ConfigurableMockCloudTransport { request in
+            if isOffline.withValue({ $0 }) { throw URLError(.notConnectedToInternet) }
+            let url = request.url!
+            if url.path.contains("refreshToken.do") {
+                return CloudHTTPResponse(statusCode: 200, body: Data(#"{"accessToken":"at","refreshToken":"rt"}"#.utf8), finalURL: url)
+            }
+            if url.path.contains("listFiles.action") {
+                let folder = url.query?.contains("folderId=slow") == true ? "slow" : "fast"
+                if folder == "slow" { await slowScan.enterAndWaitIfClosed() }
+                let b = #"{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"\#(folder)-1","name":"\#(folder).flac","size":1024}]}}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+            }
+            return try await LocalTransport().send(request)
+        }
+        let vm = CloudTuneViewModel(
+            cloudClient: Cloud189Client(transport: transport),
+            accountStore: try AccountScopedStore(rootDirectory: root),
+            keychainBackend: InMemoryKeychainBackend(
+                PersistedRefreshCredential(refreshToken: "rt", accountName: "dlfirst@example.invalid")
+            ),
+            upstreamFetcher: PendingFetcher(),
+            enableLiveObservers: false
+        )
+        defer { vm.shutdownForTermination() }
+
+        vm.networkMonitor.simulatePathChangeForTest(isOnline: false, interfaceKey: "offline")
+        await vm.bootstrap()
+        #expect(vm.isAuthenticated == false)
+        #expect(vm.canRetryStoredSessionRestore)
+        isOffline.withValue { $0 = false }
+        vm.networkMonitor.simulatePathChangeForTest(isOnline: true, interfaceKey: "wifi")
+        while !vm.isAuthenticated || vm.cloudBrowser.payload == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        func pane(_ id: String) -> BrowserPaneState {
+            BrowserPaneState(
+                breadcrumbs: [.root, BreadcrumbItem(id: id, name: id)],
+                payload: FolderBrowsePayload(
+                    currentFolderId: id, currentFolderName: id, isRoot: false,
+                    folders: [], audioFiles: [], videoFiles: [], otherFiles: []
+                )
+            )
+        }
+        let slowTask = Task { @MainActor in await vm.setFolderAsMusicLibrary(from: pane("slow")) }
+        await slowScan.waitUntilEntered()
+        await vm.setFolderAsMusicLibrary(from: pane("fast"))
+        await slowScan.open()
+        await slowTask.value
+        #expect(vm.tracks.map(\.id) == ["fast-1"])
+
+        let video = TrackSummary(id: "vid-big", name: "Big.mp4", folderPath: "Videos", sizeBytes: 600_000_000)
+        let download = Task { @MainActor in await vm.downloadVideoAndPrepareLocalFile(video) }
+        while await vm.transferEngine.snapshot().items.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await vm.logout()
+        #expect(await download.value == nil)
     }
 }

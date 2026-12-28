@@ -3,6 +3,9 @@ import CloudTuneCore
 import CryptoKit
 import Foundation
 import Observation
+#if os(iOS)
+import UIKit
+#endif
 
 private final class CachedArtworkPayload: NSObject, @unchecked Sendable {
     let data: Data
@@ -95,6 +98,10 @@ package final class PlaybackTimeline {
                 isPastRestartThreshold = crossed
                 onRestartThresholdCrossed?()
             }
+            let second = Int(currentTime)
+            if displaySecond != second {
+                displaySecond = second
+            }
             if hasBoundLyricsDocument {
                 let nextIdx = boundLyrics.activeLineIndex(at: currentTime)
                 if nextIdx != activeLyricLineIndex {
@@ -104,6 +111,8 @@ package final class PlaybackTimeline {
         }
     }
     package var duration: Double = 0
+    /// `currentTime` in whole seconds, for clock labels that need no redraw between two seconds.
+    package private(set) var displaySecond: Int = 0
     package private(set) var isPastRestartThreshold: Bool = false
     package private(set) var activeLyricLineIndex: Int?
     @ObservationIgnored private var boundLyrics: LyricsDocument = .empty
@@ -113,6 +122,7 @@ package final class PlaybackTimeline {
     package init(currentTime: Double = 0, duration: Double = 0) {
         self.currentTime = currentTime
         self.duration = duration
+        self.displaySecond = Int(currentTime)
         self.isPastRestartThreshold = currentTime >= PlaybackQueueResolver.restartThresholdSeconds
     }
 
@@ -135,54 +145,17 @@ package final class PlaybackTimeline {
     }
 }
 
-private final class WriteThroughEventRelay: @unchecked Sendable {
-    private let lock = NSLock()
-    private var handler: (@Sendable (String, String, URL) async -> Void)?
-
-    func bind(_ next: @escaping @Sendable (String, String, URL) async -> Void) {
-        lock.withLock { handler = next }
-    }
-
-    func forward(accountHash: String, trackId: String, localURL: URL) async {
-        let target = lock.withLock { handler }
-        await target?(accountHash, trackId, localURL)
-    }
+/// Lets collaborators built during `init` call back into the view model that owns them.
+@MainActor
+private final class ViewModelRelay {
+    weak var owner: CloudTuneViewModel?
 }
 
-private final class EarlyMetadataEventRelay: @unchecked Sendable {
-    private let lock = NSLock()
-    private var handler: (@Sendable (String, String, ParsedAudioMetadata) async -> Void)?
-
-    func bind(_ next: @escaping @Sendable (String, String, ParsedAudioMetadata) async -> Void) {
-        lock.withLock { handler = next }
-    }
-
-    func forward(accountHash: String, trackId: String, parsed: ParsedAudioMetadata) async {
-        let target = lock.withLock { handler }
-        await target?(accountHash, trackId, parsed)
-    }
-}
-
-private final class WeakViewModelCacheLookupBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private weak var owner: CloudTuneViewModel?
-
-    func bind(_ vm: CloudTuneViewModel) {
-        lock.withLock { owner = vm }
-    }
-
-    func lookupCachedFile(accountKey: String, trackId: String) async -> URL? {
-        let vm = lock.withLock { owner }
-        guard let vm else { return nil }
-        return await vm.existingCachedFileForExport(accountKey: accountKey, trackId: trackId)
-    }
-}
-
-private enum DraftSyncScope {
-    case none
-    case cacheLimitOnly
-    case threadsOnly
-    case all
+private struct DraftSyncScope: OptionSet {
+    let rawValue: Int
+    static let cacheLimit = DraftSyncScope(rawValue: 1)
+    static let threads = DraftSyncScope(rawValue: 2)
+    static let all: DraftSyncScope = [.cacheLimit, .threads]
 }
 
 @MainActor
@@ -227,13 +200,30 @@ public final class CloudTuneViewModel {
     package var credentialIssue: CredentialIssue?
     package private(set) var canRetryStoredSessionRestore: Bool = false
 
+    /// Info messages dismiss themselves once signed in; the login page keeps them because they carry the QR state.
     package func setStatus(_ message: String?, kind: StatusKind = .info) {
-        if let message {
-            statusKind = kind
-            statusMessage = message
-        } else {
-            statusMessage = nil
-            statusKind = .info
+        statusClearTask?.cancel()
+        statusClearTask = nil
+        statusMessage = message
+        statusKind = message == nil ? .info : kind
+        guard message != nil, kind == .info, isAuthenticated else { return }
+        statusClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            self?.statusMessage = nil
+        }
+    }
+
+    private func beginBusy(_ label: String) -> Int {
+        busyToken += 1
+        busyLabel = label
+        return busyToken
+    }
+
+    /// Only the newest operation owns the label, so an older one finishing late leaves it alone.
+    private func endBusy(_ token: Int) {
+        if token == busyToken {
+            busyLabel = nil
         }
     }
 
@@ -423,8 +413,6 @@ public final class CloudTuneViewModel {
             if activeVideoURL == nil {
                 inAppVideoGeneration += 1
                 activeInAppVideoTask?.cancel()
-                activeInAppVideoTask = nil
-                activeInAppVideoTaskId = nil
                 activeVideoTrack = nil
                 if let token = activeVideoSourceToken {
                     activeVideoSourceToken = nil
@@ -475,6 +463,7 @@ public final class CloudTuneViewModel {
     }
     @ObservationIgnored private weak var currentPlayerItem: AVPlayerItem?
     @ObservationIgnored private var timeObserverToken: Any?
+    @ObservationIgnored private var appStateObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var endObserver: NSObjectProtocol?
     @ObservationIgnored private var failObserver: NSObjectProtocol?
     @ObservationIgnored private var itemStatusObservation: NSKeyValueObservation?
@@ -482,20 +471,19 @@ public final class CloudTuneViewModel {
     @ObservationIgnored private var activeSeekToken: UInt64 = 0
     @ObservationIgnored private var isSeekingPlayback: Bool = false
     private var activeBootstrapTask: Task<Void, Never>?
-    private var activeBootstrapGen: Int = -1
-    private var bootstrapTaskToken: UInt64 = 0
     private var bootstrappingAccountKeyHint: String?
     private var hasRegisteredCredentialCallback: Bool = false
     private var qrPollTask: Task<Void, Never>?
     private var activePlaybackTask: Task<Void, Never>?
-    private var activePlaybackTaskId: UUID?
     private var activeInAppVideoTask: Task<Void, Never>?
-    private var activeInAppVideoTaskId: UUID?
-    private var retrySleepTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
     private var sidecarLoadTask: Task<Void, Never>?
+    private var statusClearTask: Task<Void, Never>?
     private var libraryPersistTask: Task<Void, Never>?
+    private var libraryScanTask: Task<[TrackSummary], Error>?
+    private var externalVideoTask: Task<URL, Error>?
     private var hasLoadedExternalLyricsForCurrentTrack: Bool = false
+    private var fullyTaggedStreamTrackId: String?
     private var activeAudioSourceToken: String?
     private var activeVideoSourceToken: String?
     private var activeExternalVideoSourceToken: String?
@@ -510,15 +498,15 @@ public final class CloudTuneViewModel {
     private var videoBrowserGeneration: Int = 0
     private var cloudBrowserIdleGeneration: Int = 0
     private var videoBrowserIdleGeneration: Int = 0
-    private var browserBusyToken: Int = 0
-    private var operationBusyToken: Int = 0
+    private var busyToken: Int = 0
     private var lastAppliedSettingsSeq: UInt64 = 0
     private var recoveryAttempts: Int = 0
+    private var lastFailurePosition: Double = 0
     private var currentPlaybackIsLoopback: Bool = false
     private var wasPlayingBeforeInterruption: Bool = false
     private var userPausedOrInterrupted: Bool = false
     package var recoveryState: PlaybackRecoveryState = .idle
-    package var allowIndefiniteOnlineBackoff: Bool = false
+    package var onlineBackoffEnabled: Bool = false
     package let networkMonitor = NetworkPathMonitor()
     private var networkMonitorListenerID: UUID?
     private var networkWakeWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
@@ -547,11 +535,11 @@ public final class CloudTuneViewModel {
         }
         let expectedAuthGen = authGeneration
         let sidecarURL: URL? = if let cid = coverFileId?.trimmedNilIfEmpty {
-            await store.existingCachedFile(trackId: "cov-\(cid)")
+            await store.peekCachedFile(trackId: "cov-\(cid)")
         } else {
             nil
         }
-        let audioURL: URL? = sidecarURL == nil ? await store.existingCachedFile(trackId: trackId) : nil
+        let audioURL: URL? = sidecarURL == nil ? await store.peekCachedFile(trackId: trackId) : nil
         guard sidecarURL != nil || audioURL != nil else {
             return nil
         }
@@ -617,7 +605,7 @@ public final class CloudTuneViewModel {
         self.userDefaults = userDefaults
         self.enableLiveObservers = enableLiveObservers
         self.persistPreferencesToDefaults = enableLiveObservers
-        self.allowIndefiniteOnlineBackoff = enableLiveObservers
+        self.onlineBackoffEnabled = enableLiveObservers
 
         if enableLiveObservers {
             if let savedModeRaw = userDefaults.string(forKey: Self.appearanceDefaultsKey),
@@ -630,7 +618,7 @@ public final class CloudTuneViewModel {
             }
         }
 
-        let cacheLookupBox = WeakViewModelCacheLookupBox()
+        let relay = ViewModelRelay()
         let engine = TransferEngine(
             semaphore: semaphore,
             fetcher: upstreamFetcher,
@@ -640,16 +628,14 @@ public final class CloudTuneViewModel {
             edgeURLRecorder: { [cloudClient] trackId, finalURL in
                 await cloudClient.recordResolvedEdgeURL(fileId: trackId, finalURL: finalURL)
             },
-            cachedFileResolver: { [cacheLookupBox] accountKey, trackId in
-                await cacheLookupBox.lookupCachedFile(accountKey: accountKey, trackId: trackId)
+            cachedFileResolver: { [relay] accountKey, trackId in
+                await relay.owner?.existingCachedFileForExport(accountKey: accountKey, trackId: trackId)
             }
         ) { [cloudClient] trackId in
             try await cloudClient.resolveDownloadURL(fileId: trackId)
         }
         self.transferEngine = engine
 
-        let writeThroughRelay = WriteThroughEventRelay()
-        let earlyMetadataRelay = EarlyMetadataEventRelay()
         var startupWarning = resolvedStore.warning
         if enableLiveObservers {
             do {
@@ -660,7 +646,7 @@ public final class CloudTuneViewModel {
                         await engine.updateExternalTransferStatus(id: id, accountHash: accountHash, status: status)
                     },
                     onWriteThroughCompleted: { accountHash, trackId, localURL in
-                        await writeThroughRelay.forward(accountHash: accountHash, trackId: trackId, localURL: localURL)
+                        await relay.owner?.handleWriteThroughCompleted(accountHash: accountHash, trackId: trackId, localFileURL: localURL)
                     },
                     urlRefresher: { [cloudClient] trackId, failedURL in
                         try await cloudClient.refreshDownloadURL(fileId: trackId, failedURL: failedURL)
@@ -669,7 +655,7 @@ public final class CloudTuneViewModel {
                         await cloudClient.recordResolvedEdgeURL(fileId: trackId, finalURL: finalURL)
                     },
                     onEarlyMetadata: { accountHash, trackId, parsed in
-                        await earlyMetadataRelay.forward(accountHash: accountHash, trackId: trackId, parsed: parsed)
+                        await relay.owner?.handleEarlyStreamMetadata(accountHash: accountHash, trackId: trackId, parsed: parsed)
                     }
                 )
             } catch {
@@ -680,7 +666,7 @@ public final class CloudTuneViewModel {
             self.streamServer = nil
         }
 
-        cacheLookupBox.bind(self)
+        relay.owner = self
         if let startupWarning {
             self.setStatus(startupWarning, kind: .error)
         }
@@ -689,12 +675,6 @@ public final class CloudTuneViewModel {
 
         timeline.onRestartThresholdCrossed = { [weak self] in
             self?.syncRemoteCommandAvailability()
-        }
-        writeThroughRelay.bind { [weak self] accountHash, trackId, localURL in
-            await self?.handleWriteThroughCompleted(accountHash: accountHash, trackId: trackId, localFileURL: localURL)
-        }
-        earlyMetadataRelay.bind { [weak self] accountHash, trackId, parsed in
-            await self?.handleEarlyStreamMetadata(accountHash: accountHash, trackId: trackId, parsed: parsed)
         }
         Task { [weak self] in
             await self?.ensureCredentialRefreshCallbackRegistered()
@@ -716,6 +696,7 @@ public final class CloudTuneViewModel {
             if snap.isOnline || epochAdvanced {
                 Task { @MainActor [weak self] in
                     self?.wakeNetworkRecoveryWaiters()
+                    await self?.retrySessionRestoreAfterReconnect()
                 }
             }
         }
@@ -723,6 +704,14 @@ public final class CloudTuneViewModel {
             networkMonitor.start()
             setupPlayerAndRemoteCommands()
         }
+    }
+
+    /// Launching offline leaves the stored session unrestored; pick it up once the network is back unless the user
+    /// is already signing in another way.
+    private func retrySessionRestoreAfterReconnect() async {
+        guard canRetryStoredSessionRestore, credentialIssue == nil, networkMonitor.isOnline,
+              !isAuthenticated, !isBootstrapping, qrContent == nil, !isShowingWebLoginSheet else { return }
+        await bootstrap()
     }
 
     private func wakeNetworkRecoveryWaiters() {
@@ -733,64 +722,31 @@ public final class CloudTuneViewModel {
         }
     }
 
-    private func awaitNetworkOnlineOrEpochAdvance() async {
-        while !networkMonitor.isOnline && !Task.isCancelled && !userPausedOrInterrupted && isAuthenticated {
-            let waiterID = UUID()
-            await withTaskCancellationHandler {
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    if networkMonitor.isOnline || Task.isCancelled || userPausedOrInterrupted || !isAuthenticated {
-                        cont.resume()
-                        return
-                    }
+    /// Suspends until the network listener, a pause, the retry timer or task cancellation resumes it.
+    private func awaitNetworkWake() async {
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled || userPausedOrInterrupted {
+                    cont.resume()
+                } else {
                     networkWakeWaiters[waiterID] = cont
                 }
-            } onCancel: {
-                Task { @MainActor [weak self] in
-                    if let removed = self?.networkWakeWaiters.removeValue(forKey: waiterID) {
-                        removed.resume()
-                    }
-                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.networkWakeWaiters.removeValue(forKey: waiterID)?.resume()
             }
         }
     }
 
     private func sleepInterruptibleByNetworkWake(milliseconds: Int) async {
-        guard milliseconds > 0, !Task.isCancelled else { return }
-        let waiterID = UUID()
-        let timerTask = Task<Void, Never> { @MainActor [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(milliseconds))
-            } catch {
-                return
-            }
-            if let cont = self?.networkWakeWaiters.removeValue(forKey: waiterID) {
-                cont.resume()
-            }
+        let timer = Task { @MainActor [weak self] in
+            try await Task.sleep(for: .milliseconds(milliseconds))
+            self?.wakeNetworkRecoveryWaiters()
         }
-        retrySleepTask?.cancel()
-        retrySleepTask = timerTask
-        defer {
-            timerTask.cancel()
-            if retrySleepTask == timerTask {
-                retrySleepTask = nil
-            }
-        }
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                if Task.isCancelled || userPausedOrInterrupted || !isAuthenticated {
-                    cont.resume()
-                    return
-                }
-                networkWakeWaiters[waiterID] = cont
-            }
-        } onCancel: {
-            timerTask.cancel()
-            Task { @MainActor [weak self] in
-                if let removed = self?.networkWakeWaiters.removeValue(forKey: waiterID) {
-                    removed.resume()
-                }
-            }
-        }
+        await awaitNetworkWake()
+        timer.cancel()
     }
 
     private func ensureCredentialRefreshCallbackRegistered() async {
@@ -805,7 +761,7 @@ public final class CloudTuneViewModel {
                     if self.credentialMachine.cachedCredential != updated {
                         _ = self.saveCredentialReportingIssue(updated)
                     }
-                } else if self.activeBootstrapTask != nil, self.activeBootstrapGen == self.authGeneration {
+                } else if self.activeBootstrapTask != nil {
                     let updated = if let hint = self.bootstrappingAccountKeyHint {
                         refreshedCred.withAccountKey(hint)
                     } else {
@@ -908,7 +864,7 @@ public final class CloudTuneViewModel {
             if scene == .errorBanner {
                 vm.setStatus(fixture.errorBanner.statusMessage, kind: .error)
             } else {
-                vm.setStatus(fixture.nowPlaying.statusMessage, kind: .info)
+                vm.statusMessage = fixture.nowPlaying.statusMessage
             }
 
             switch scene {
@@ -1092,14 +1048,6 @@ public final class CloudTuneViewModel {
         )
     }
 
-    package var downloadTransfers: [TransferStatus] {
-        transferSnapshot.items.filter { $0.kind == "download" }
-    }
-
-    package var activeStreamAndCacheTransfers: [TransferStatus] {
-        transferSnapshot.items.filter { $0.kind != "download" }
-    }
-
     package var downloadableBrowserFiles: [TrackSummary] {
         guard let payload = cloudBrowser.payload else { return [] }
         return payload.audioFiles + payload.videoFiles + payload.otherFiles
@@ -1117,29 +1065,34 @@ public final class CloudTuneViewModel {
     }
 
     private func applyDraftSync(_ scope: DraftSyncScope) {
-        switch scope {
-        case .none:
-            return
-        case .cacheLimitOnly:
+        guard !scope.isEmpty else { return }
+        if scope.contains(.cacheLimit) {
             cacheLimitDraft = String(committedSettings.cacheLimitMb)
-        case .threadsOnly:
-            downloadThreadsDraft = String(committedSettings.downloadThreads)
-            cacheThreadsDraft = String(committedSettings.cacheThreads)
-        case .all:
-            cacheLimitDraft = String(committedSettings.cacheLimitMb)
+        }
+        if scope.contains(.threads) {
             downloadThreadsDraft = String(committedSettings.downloadThreads)
             cacheThreadsDraft = String(committedSettings.cacheThreads)
         }
-        if let previousError = settingsValidationError, statusMessage == previousError {
-            statusMessage = nil
+        noteDraftEdited()
+    }
+
+    private var dirtyDrafts: DraftSyncScope {
+        func isDirty(_ draft: String, _ committed: some CustomStringConvertible) -> Bool {
+            draft.trimmingCharacters(in: .whitespacesAndNewlines) != committed.description
         }
-        settingsValidationError = nil
+        var dirty: DraftSyncScope = []
+        if isDirty(cacheLimitDraft, committedSettings.cacheLimitMb) {
+            dirty.insert(.cacheLimit)
+        }
+        if isDirty(downloadThreadsDraft, committedSettings.downloadThreads)
+            || isDirty(cacheThreadsDraft, committedSettings.cacheThreads) {
+            dirty.insert(.threads)
+        }
+        return dirty
     }
 
     package var hasUnsavedSettingsDrafts: Bool {
-        cacheLimitDraft.trimmingCharacters(in: .whitespacesAndNewlines) != String(committedSettings.cacheLimitMb)
-            || downloadThreadsDraft.trimmingCharacters(in: .whitespacesAndNewlines) != String(committedSettings.downloadThreads)
-            || cacheThreadsDraft.trimmingCharacters(in: .whitespacesAndNewlines) != String(committedSettings.cacheThreads)
+        !dirtyDrafts.isEmpty
     }
 
     package func noteDraftEdited() {
@@ -1261,124 +1214,70 @@ public final class CloudTuneViewModel {
 
     @discardableResult
     package func commitPendingSettingsDraftsIfNeeded() async -> Bool {
-        let cacheDirty = cacheLimitDraft.trimmingCharacters(in: .whitespacesAndNewlines) != String(committedSettings.cacheLimitMb)
-        let threadsDirty = downloadThreadsDraft.trimmingCharacters(in: .whitespacesAndNewlines) != String(committedSettings.downloadThreads)
-            || cacheThreadsDraft.trimmingCharacters(in: .whitespacesAndNewlines) != String(committedSettings.cacheThreads)
-        guard cacheDirty || threadsDirty else {
-            return true
-        }
-
-        let parsedCacheLimit: UInt64?
-        if cacheDirty {
-            guard let validLimit = parseValidatedCacheLimitDraft() else { return false }
-            parsedCacheLimit = validLimit
-        } else {
-            parsedCacheLimit = nil
-        }
-
-        let parsedThreads: (downloadThreads: Int, cacheThreads: Int)?
-        if threadsDirty {
-            guard let validThreads = parseValidatedTransferThreadsDraft() else { return false }
-            parsedThreads = validThreads
-        } else {
-            parsedThreads = nil
-        }
-
-        let successMessage: String = switch (cacheDirty, threadsDirty) {
-        case (true, true): "设置已更新"
-        case (true, false): "缓存限制已更新"
-        case (false, true): "传输参数已更新"
-        case (false, false): "设置已更新"
-        }
-        let syncScope: DraftSyncScope = switch (cacheDirty, threadsDirty) {
-        case (true, true): .all
-        case (true, false): .cacheLimitOnly
-        case (false, true): .threadsOnly
-        case (false, false): .none
-        }
-
-        guard await mutateCommittedSettings(
-            successMessage: successMessage,
-            draftSync: syncScope,
-            { settings in
-                if let parsedCacheLimit {
-                    settings.cacheLimitMb = parsedCacheLimit
-                }
-                if let parsedThreads {
-                    settings.downloadThreads = parsedThreads.downloadThreads
-                    settings.cacheThreads = parsedThreads.cacheThreads
-                }
-            }
-        ) else {
-            return false
-        }
-
-        if parsedCacheLimit != nil, let capturedStore = cacheStore {
-            let expectedAccount = activeAccountKey
-            do {
-                let pruned = try await capturedStore.pruneToLimit(limitBytes: committedSettings.cacheLimitBytes)
-                if isAuthenticated, activeAccountKey == expectedAccount, cacheStore === capturedStore {
-                    cacheUsageBytes = pruned
-                    cachedTrackArtworkLRU.removeAllObjects()
-                    cachedArtworkNegativeKeys.removeAll()
-                }
-            } catch {
-                if isAuthenticated, activeAccountKey == expectedAccount {
-                    setStatus("缓存清理遇到异常：\(error.localizedDescription)", kind: .error)
-                }
-            }
-        }
-        return true
+        await commitDrafts(dirtyDrafts)
     }
 
     @discardableResult
     package func commitCacheLimitDraft() async -> Bool {
-        guard let parsed = parseValidatedCacheLimitDraft() else {
-            return false
-        }
-        guard await mutateCommittedSettings(
-            successMessage: "缓存限制已更新",
-            draftSync: .cacheLimitOnly,
-            { $0.cacheLimitMb = parsed }
-        ) else {
-            return false
-        }
-        if let capturedStore = cacheStore {
-            let expectedAccount = activeAccountKey
-            do {
-                let pruned = try await capturedStore.pruneToLimit(limitBytes: committedSettings.cacheLimitBytes)
-                if isAuthenticated, activeAccountKey == expectedAccount, cacheStore === capturedStore {
-                    cacheUsageBytes = pruned
-                    cachedTrackArtworkLRU.removeAllObjects()
-                    cachedArtworkNegativeKeys.removeAll()
-                }
-            } catch {
-                if isAuthenticated, activeAccountKey == expectedAccount {
-                    setStatus("缓存清理遇到异常：\(error.localizedDescription)", kind: .error)
-                }
-            }
-        }
-        return true
+        await commitDrafts(.cacheLimit)
     }
 
     @discardableResult
     package func commitTransferThreadsDraft() async -> Bool {
-        guard let parsed = parseValidatedTransferThreadsDraft() else {
+        await commitDrafts(.threads)
+    }
+
+    private func commitDrafts(_ scope: DraftSyncScope) async -> Bool {
+        guard !scope.isEmpty else { return true }
+        var cacheLimitMb: UInt64?
+        var threads: (downloadThreads: Int, cacheThreads: Int)?
+        if scope.contains(.cacheLimit) {
+            guard let parsed = parseValidatedCacheLimitDraft() else { return false }
+            cacheLimitMb = parsed
+        }
+        if scope.contains(.threads) {
+            guard let parsed = parseValidatedTransferThreadsDraft() else { return false }
+            threads = parsed
+        }
+        let successMessage = switch scope {
+        case .cacheLimit: "缓存限制已更新"
+        case .threads: "传输参数已更新"
+        default: "设置已更新"
+        }
+        guard await mutateCommittedSettings(successMessage: successMessage, draftSync: scope, { [cacheLimitMb, threads] settings in
+            if let cacheLimitMb {
+                settings.cacheLimitMb = cacheLimitMb
+            }
+            if let threads {
+                settings.downloadThreads = threads.downloadThreads
+                settings.cacheThreads = threads.cacheThreads
+            }
+        }) else {
             return false
         }
-        return await mutateCommittedSettings(
-            successMessage: "传输参数已更新",
-            draftSync: .threadsOnly,
-            { settings in
-                settings.downloadThreads = parsed.downloadThreads
-                settings.cacheThreads = parsed.cacheThreads
-            }
-        )
+        if cacheLimitMb != nil {
+            await pruneCacheToCommittedLimit()
+        }
+        return true
+    }
+
+    private func pruneCacheToCommittedLimit() async {
+        guard let store = cacheStore else { return }
+        do {
+            let pruned = try await store.pruneToLimit(limitBytes: committedSettings.cacheLimitBytes)
+            guard cacheStore === store else { return }
+            cacheUsageBytes = pruned
+            cachedTrackArtworkLRU.removeAllObjects()
+            cachedArtworkNegativeKeys.removeAll()
+        } catch {
+            guard cacheStore === store else { return }
+            setStatus("缓存清理遇到异常：\(error.localizedDescription)", kind: .error)
+        }
     }
 
     package func updatePlaybackMode(_ mode: PlaybackMode) async {
         let msg = mode == .downloadFirst ? "已切到优先缓存播放" : "已切到边播边缓存"
-        _ = await mutateCommittedSettings(successMessage: msg, draftSync: .none) {
+        _ = await mutateCommittedSettings(successMessage: msg, draftSync: []) {
             $0.playbackMode = mode
         }
     }
@@ -1388,7 +1287,7 @@ public final class CloudTuneViewModel {
         _ = await mutateCommittedSettings(
             successMessage: nil,
             failurePrefix: "保存外观设置失败",
-            draftSync: .none
+            draftSync: []
         ) {
             $0.appearanceMode = mode
         }
@@ -1469,53 +1368,32 @@ public final class CloudTuneViewModel {
         await ensureCredentialRefreshCallbackRegistered()
         guard !isAuthenticated else { return }
 
-        if let existing = activeBootstrapTask, activeBootstrapGen == authGeneration {
+        if let existing = activeBootstrapTask {
             await existing.value
-            if !userInitiatedKeychainRetry || isAuthenticated {
-                return
-            }
+            guard userInitiatedKeychainRetry, !isAuthenticated else { return }
         }
-        guard !isAuthenticated else { return }
-
-        let expectedAuthGen = authGeneration
-        bootstrapTaskToken &+= 1
-        let myToken = bootstrapTaskToken
-        activeBootstrapGen = expectedAuthGen
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.performBootstrap(
-                expectedAuthGen: expectedAuthGen,
-                token: myToken,
-                userInitiatedKeychainRetry: userInitiatedKeychainRetry
-            )
+            await self.performBootstrap(userInitiatedKeychainRetry: userInitiatedKeychainRetry)
         }
         activeBootstrapTask = task
         await task.value
+        if activeBootstrapTask == task {
+            activeBootstrapTask = nil
+            bootstrappingAccountKeyHint = nil
+        }
     }
 
-    private func performBootstrap(
-        expectedAuthGen: Int,
-        token: UInt64,
-        userInitiatedKeychainRetry: Bool
-    ) async {
-        guard authGeneration == expectedAuthGen, !isAuthenticated else { return }
+    private func performBootstrap(userInitiatedKeychainRetry: Bool) async {
+        guard !Task.isCancelled, !isAuthenticated else { return }
+        let expectedAuthGen = authGeneration
         isBootstrapping = true
-        let assignedBusy = "同步本地配置..."
-        busyLabel = assignedBusy
-        operationBusyToken += 1
-        let myBusyToken = operationBusyToken
+        let busy = beginBusy("同步本地配置...")
         defer {
-            if operationBusyToken == myBusyToken, busyLabel == assignedBusy {
-                busyLabel = nil
-            }
+            endBusy(busy)
             if authGeneration == expectedAuthGen {
                 isBootstrapping = false
-            }
-            if bootstrapTaskToken == token {
-                activeBootstrapTask = nil
-                activeBootstrapGen = -1
-                bootstrappingAccountKeyHint = nil
             }
         }
 
@@ -1595,15 +1473,8 @@ public final class CloudTuneViewModel {
     package func beginQrLogin() async {
         qrPollTask?.cancel()
         let expectedAuthGen = authGeneration
-        let assignedBusy = "生成二维码..."
-        busyLabel = assignedBusy
-        operationBusyToken += 1
-        let myBusyToken = operationBusyToken
-        defer {
-            if operationBusyToken == myBusyToken, busyLabel == assignedBusy {
-                busyLabel = nil
-            }
-        }
+        let busy = beginBusy("生成二维码...")
+        defer { endBusy(busy) }
         do {
             let start = try await cloudClient.startQrLogin()
             guard authGeneration == expectedAuthGen, !isAuthenticated else { return }
@@ -1624,6 +1495,7 @@ public final class CloudTuneViewModel {
         qrPollTask?.cancel()
         let expectedAuthGen = authGeneration
         qrPollTask = Task { [weak self] in
+            var consecutiveFailures = 0
             while !Task.isCancelled {
                 do {
                     try await Task.sleep(for: .milliseconds(2500))
@@ -1634,6 +1506,7 @@ public final class CloudTuneViewModel {
                 do {
                     let poll = try await self.cloudClient.pollQrLogin()
                     guard !Task.isCancelled, self.authGeneration == expectedAuthGen else { return }
+                    consecutiveFailures = 0
                     self.qrHint = poll.message
                     self.setStatus(poll.message, kind: .info)
                     switch poll.state {
@@ -1695,9 +1568,19 @@ public final class CloudTuneViewModel {
                 } catch is CancellationError {
                     return
                 } catch {
-                    if self.authGeneration == expectedAuthGen {
-                        self.setStatus(error.localizedDescription, kind: .error)
+                    guard self.authGeneration == expectedAuthGen else { return }
+                    // Switching to the Tianyi app to confirm suspends us, so the first poll afterwards often finds
+                    // a dead connection; only a persistent outage or a protocol error ends the QR session.
+                    consecutiveFailures += 1
+                    let isTransient = switch error {
+                    case is URLError: true
+                    case let CloudTuneError.httpStatus(code, _): code >= 500
+                    default: false
                     }
+                    if isTransient, consecutiveFailures < 5 { continue }
+                    self.setStatus(error.localizedDescription, kind: .error)
+                    self.qrContent = nil
+                    self.qrPNGData = nil
                     return
                 }
             }
@@ -1709,18 +1592,10 @@ public final class CloudTuneViewModel {
         let loginAuthGen = authGeneration
         activeBootstrapTask?.cancel()
         activeBootstrapTask = nil
-        activeBootstrapGen = -1
         bootstrappingAccountKeyHint = nil
         isBootstrapping = false
-        let assignedBusy = "正在验证天翼登录会话..."
-        busyLabel = assignedBusy
-        operationBusyToken += 1
-        let myBusyToken = operationBusyToken
-        defer {
-            if operationBusyToken == myBusyToken, busyLabel == assignedBusy {
-                busyLabel = nil
-            }
-        }
+        let busy = beginBusy("正在验证天翼登录会话...")
+        defer { endBusy(busy) }
         qrPollTask?.cancel()
         qrPollTask = nil
         do {
@@ -1785,77 +1660,56 @@ public final class CloudTuneViewModel {
         self.accountName = displayName
         self.credentialIssue = nil
         self.canRetryStoredSessionRestore = false
-        self.lastAppliedSettingsSeq = 0
-        self.activePlaybackTask?.cancel()
-        self.activePlaybackTask = nil
-        self.activePlaybackTaskId = nil
-        self.activeInAppVideoTask?.cancel()
-        self.activeInAppVideoTask = nil
-        self.activeInAppVideoTaskId = nil
-        self.retrySleepTask?.cancel()
-        self.retrySleepTask = nil
-        self.sidecarLoadTask?.cancel()
-        self.sidecarLoadTask = nil
-        self.libraryPersistTask?.cancel()
-        self.libraryPersistTask = nil
-        self.playbackGeneration += 1
-        self.inAppVideoGeneration += 1
-        self.sidecarGeneration += 1
-        self.externalVideoGeneration += 1
-        self.cloudBrowserGeneration += 1
-        self.videoBrowserGeneration += 1
-        self.cloudBrowserIdleGeneration = self.cloudBrowserGeneration
-        self.videoBrowserIdleGeneration = self.videoBrowserGeneration
+        self.invalidateAccountWork()
 
         do {
             let paths = try await accountStore.paths(for: storageKey)
-            guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == storageKey else { return }
-            let store = try CacheStore(cacheDirectory: paths.cacheDir, indexURL: paths.cacheIndexURL)
+            guard authGeneration == expectedAuthGen else { return }
+            // Opening the store reads the index and stats every cached file, so keep it off the main thread.
+            let store = try await Task.detached(priority: .userInitiated) {
+                // Oversized copies made for an external player live outside the quota, so drop them on every launch.
+                try? FileManager.default.removeItem(at: Self.externalVideoDirectory(in: paths.cacheDir))
+                return try CacheStore(cacheDirectory: paths.cacheDir, indexURL: paths.cacheIndexURL)
+            }.value
+            guard authGeneration == expectedAuthGen else { return }
             self.cacheStore = store
             let bytes = await store.usageBytes()
-            guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == storageKey, cacheStore === store else { return }
+            guard authGeneration == expectedAuthGen else { return }
             self.cacheUsageBytes = bytes
         } catch {
-            guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == storageKey else { return }
+            guard authGeneration == expectedAuthGen else { return }
             self.cacheStore = nil
             self.cacheUsageBytes = 0
             self.setStatus("初始化本地缓存目录失败：\(error.localizedDescription)", kind: .error)
         }
 
         do {
-            if let savedSettings = try await accountStore.loadSettingsIfPresent(for: storageKey) {
-                guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == storageKey else { return }
-                if lastAppliedSettingsSeq == 0 {
-                    self.committedSettings = savedSettings
-                    self.appearancePreference = savedSettings.appearanceMode
-                    syncDraftsFromCommitted()
-                }
-            } else {
-                guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == storageKey else { return }
-                if lastAppliedSettingsSeq == 0 {
-                    self.committedSettings = AccountSettings(appearanceMode: appearancePreference)
-                    syncDraftsFromCommitted()
-                }
+            let savedSettings = try await accountStore.loadSettingsIfPresent(for: storageKey)
+            guard authGeneration == expectedAuthGen else { return }
+            if lastAppliedSettingsSeq == 0 {
+                self.committedSettings = savedSettings ?? AccountSettings(appearanceMode: appearancePreference)
+                self.appearancePreference = committedSettings.appearanceMode
+                syncDraftsFromCommitted()
             }
         } catch {
-            guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == storageKey else { return }
+            guard authGeneration == expectedAuthGen else { return }
             self.setStatus("读取账户设置失败：\(error.localizedDescription)", kind: .error)
         }
 
         do {
             let savedTracks = try await accountStore.loadLibrary(for: storageKey)
-            guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == storageKey else { return }
+            guard authGeneration == expectedAuthGen else { return }
             self.tracks = savedTracks
         } catch {
-            guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == storageKey else { return }
+            guard authGeneration == expectedAuthGen else { return }
             self.tracks = []
             self.setStatus("读取本地曲库索引失败：\(error.localizedDescription)", kind: .error)
         }
 
         await transferEngine.restorePersistedDownloads(for: storageKey, accountStore: accountStore)
-        guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == storageKey else { return }
+        guard authGeneration == expectedAuthGen else { return }
         let snap = await transferEngine.snapshot()
-        guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == storageKey else { return }
+        guard authGeneration == expectedAuthGen else { return }
         await handleTransferActivityChange(snapshot: snap, hasActive: snap.hasActiveItems)
     }
 
@@ -1863,45 +1717,17 @@ public final class CloudTuneViewModel {
         authGeneration += 1
         activeBootstrapTask?.cancel()
         activeBootstrapTask = nil
-        activeBootstrapGen = -1
         bootstrappingAccountKeyHint = nil
         isBootstrapping = false
         qrPollTask?.cancel()
         qrPollTask = nil
-        activePlaybackTask?.cancel()
-        activePlaybackTask = nil
-        activePlaybackTaskId = nil
-        activeInAppVideoTask?.cancel()
-        activeInAppVideoTask = nil
-        activeInAppVideoTaskId = nil
-        retrySleepTask?.cancel()
-        retrySleepTask = nil
-        sidecarLoadTask?.cancel()
-        sidecarLoadTask = nil
-        libraryPersistTask?.cancel()
-        libraryPersistTask = nil
+        invalidateAccountWork()
         hasLoadedExternalLyricsForCurrentTrack = false
-        playbackGeneration += 1
-        inAppVideoGeneration += 1
-        sidecarGeneration += 1
-        externalVideoGeneration += 1
-        cloudBrowserGeneration += 1
-        videoBrowserGeneration += 1
-        cloudBrowserIdleGeneration = cloudBrowserGeneration
-        videoBrowserIdleGeneration = videoBrowserGeneration
-        lastAppliedSettingsSeq = 0
-        recoveryAttempts = 0
-        cancelPrefetchTask()
         activeAudioSourceToken = nil
         activeVideoSourceToken = nil
         activeExternalVideoSourceToken = nil
-        prefetchedTrackId = nil
         wasPlayingBeforeInterruption = false
-        currentPlayerItem = nil
-        teardownPlayerAndRemoteCommands()
-        _player?.pause()
-        _player?.replaceCurrentItem(with: nil)
-        nowPlayingCoordinator.updateNowPlaying(metadata: nil, isPlaying: false, elapsedSeconds: 0, durationSeconds: 0)
+        stopPlayer()
 
         let previousAccountId = activeAccountKey
         isAuthenticated = false
@@ -1916,7 +1742,6 @@ public final class CloudTuneViewModel {
         }
         await cloudClient.clearSession()
 
-        cacheStore = nil
         cacheUsageBytes = 0
         cachedTrackArtworkLRU.removeAllObjects()
         cachedArtworkNegativeKeys.removeAll()
@@ -1935,14 +1760,12 @@ public final class CloudTuneViewModel {
         isLoadingLyrics = false
         artworkPalette = .emeraldStudioDefault
         isPlaying = false
-        loadingTrackId = nil
         activeSeekToken &+= 1
         isSeekingPlayback = false
         timeline.reset()
         activeVideoURL = nil
         activeVideoTrack = nil
         shareFileURL = nil
-        pendingExternalVideoChoice = nil
         isShowingNowPlaying = false
         isShowingSettingsSheet = false
         isShowingWebLoginSheet = false
@@ -1970,26 +1793,52 @@ public final class CloudTuneViewModel {
         activeBootstrapTask = nil
         qrPollTask?.cancel()
         qrPollTask = nil
+        invalidateAccountWork()
+        stopPlayer()
+        streamServer?.shutdownImmediate()
+        transferEngine.cancelAllImmediate()
+    }
+
+    /// Cancels every task bound to the current account and outdates all results still in flight. It must stay
+    /// synchronous with the identity change: later checks compare generations only and rely on that.
+    private func invalidateAccountWork() {
+        cacheStore = nil
         activePlaybackTask?.cancel()
         activePlaybackTask = nil
-        activePlaybackTaskId = nil
+        loadingTrackId = nil
+        recoveryState = .idle
+        recoveryAttempts = 0
         activeInAppVideoTask?.cancel()
-        activeInAppVideoTask = nil
-        activeInAppVideoTaskId = nil
-        retrySleepTask?.cancel()
-        retrySleepTask = nil
         sidecarLoadTask?.cancel()
         sidecarLoadTask = nil
         libraryPersistTask?.cancel()
-        libraryPersistTask = nil
+        libraryScanTask?.cancel()
         cancelPrefetchTask()
-        currentPlayerItem = nil
+        prefetchedTrackId = nil
+        playbackGeneration += 1
+        inAppVideoGeneration += 1
+        sidecarGeneration += 1
+        supersedeExternalVideoRequest()
+        cloudBrowserGeneration += 1
+        videoBrowserGeneration += 1
+        cloudBrowserIdleGeneration = cloudBrowserGeneration
+        videoBrowserIdleGeneration = videoBrowserGeneration
+        lastAppliedSettingsSeq = 0
+    }
+
+    private func stopPlayer() {
         teardownPlayerAndRemoteCommands()
         _player?.pause()
         _player?.replaceCurrentItem(with: nil)
         nowPlayingCoordinator.updateNowPlaying(metadata: nil, isPlaying: false, elapsedSeconds: 0, durationSeconds: 0)
-        streamServer?.shutdownImmediate()
-        transferEngine.cancelAllImmediate()
+    }
+
+    @discardableResult
+    private func supersedeExternalVideoRequest() -> Int {
+        externalVideoTask?.cancel()
+        pendingExternalVideoChoice = nil
+        externalVideoGeneration += 1
+        return externalVideoGeneration
     }
 
     private func cancelPrefetchTask() {
@@ -2025,24 +1874,10 @@ public final class CloudTuneViewModel {
         showBusy: Bool = true
     ) async {
         guard isAuthenticated else { return }
-        let expectedAccount = activeAccountKey
         let gen = nextBrowserGeneration(for: scope)
-        let assignedBusy: String?
-        let myBusyToken: Int
-        if showBusy {
-            let label = "读取云盘目录..."
-            busyLabel = label
-            browserBusyToken += 1
-            assignedBusy = label
-            myBusyToken = browserBusyToken
-        } else {
-            assignedBusy = nil
-            myBusyToken = 0
-        }
+        let busy = showBusy ? beginBusy("读取云盘目录...") : nil
         defer {
-            if let assignedBusy, browserBusyToken == myBusyToken, busyLabel == assignedBusy {
-                busyLabel = nil
-            }
+            if let busy { endBusy(busy) }
         }
         let isRoot = (folderId == nil || folderId == Cloud189Constants.rootFolderId)
         let nonRootCrumbs = nextBreadcrumbs.filter { $0.id != nil && $0.id != Cloud189Constants.rootFolderId }
@@ -2058,11 +1893,7 @@ public final class CloudTuneViewModel {
                 folderName: resolvedName,
                 folderPath: resolvedPath.isEmpty ? nil : resolvedPath
             )
-            guard gen == currentBrowserGeneration(for: scope),
-                  isAuthenticated,
-                  activeAccountKey == expectedAccount else {
-                return
-            }
+            guard gen == currentBrowserGeneration(for: scope) else { return }
             let updatedPane = BrowserPaneState(breadcrumbs: nextBreadcrumbs, payload: listing)
             switch scope {
             case .cloud:
@@ -2079,11 +1910,7 @@ public final class CloudTuneViewModel {
         } catch is CancellationError {
             return
         } catch {
-            guard gen == currentBrowserGeneration(for: scope),
-                  isAuthenticated,
-                  activeAccountKey == expectedAccount else {
-                return
-            }
+            guard gen == currentBrowserGeneration(for: scope) else { return }
             setStatus(error.localizedDescription, kind: .error)
         }
     }
@@ -2101,19 +1928,14 @@ public final class CloudTuneViewModel {
         let displayName = (lastCrumb.id == payload.currentFolderId || (payload.isRoot && lastCrumb.id == nil))
             ? lastCrumb.name
             : payload.currentFolderName
-        let assignedBusy = "保存 \(displayName) 为音乐目录..."
-        busyLabel = assignedBusy
-        defer {
-            if busyLabel == assignedBusy {
-                busyLabel = nil
-            }
-        }
+        let busy = beginBusy("保存 \(displayName) 为音乐目录...")
+        defer { endBusy(busy) }
         let selection = FolderSelection(id: payload.currentFolderId, name: displayName)
         guard await mutateCommittedSettings(
             expectedAccount: accountId,
             successMessage: "音乐目录已设置为 \(displayName)",
             failurePrefix: "保存音乐目录失败",
-            draftSync: .none,
+            draftSync: [],
             { $0.musicFolder = selection }
         ) else {
             return
@@ -2127,42 +1949,41 @@ public final class CloudTuneViewModel {
             return
         }
         let expectedAuthGen = authGeneration
-        let assignedBusy: String?
-        let myBusyToken: Int
-        if showBusy {
-            let label = "扫描 \(folder.name) 中的音乐..."
-            busyLabel = label
-            operationBusyToken += 1
-            assignedBusy = label
-            myBusyToken = operationBusyToken
-        } else {
-            assignedBusy = nil
-            myBusyToken = 0
-        }
+        let busy = showBusy ? beginBusy("扫描 \(folder.name) 中的音乐...") : nil
         defer {
-            if let assignedBusy, operationBusyToken == myBusyToken, busyLabel == assignedBusy {
-                busyLabel = nil
+            if let busy { endBusy(busy) }
+        }
+        libraryScanTask?.cancel()
+        let scanTask = Task { [cloudClient] in
+            try await cloudClient.scanMusicLibrary(folderId: folder.id, folderName: folder.name)
+        }
+        libraryScanTask = scanTask
+        defer {
+            if libraryScanTask == scanTask {
+                libraryScanTask = nil
             }
         }
         do {
-            let scanned = try await cloudClient.scanMusicLibrary(folderId: folder.id, folderName: folder.name)
-            guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == accountId else { return }
+            let scanned = try await scanTask.value
+            // A slower scan of a previously chosen folder must not replace the current library.
+            guard libraryScanTask == scanTask,
+                  committedSettings.musicFolder?.id == folder.id,
+                  authGeneration == expectedAuthGen else { return }
             libraryPersistTask?.cancel()
             libraryPersistTask = nil
             let merged = TrackSummary.mergingCachedMetadata(fresh: scanned, cached: tracks)
             tracks = merged
             do {
                 try await accountStore.saveLibrary(merged, for: accountId)
-                guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == accountId else { return }
+                guard authGeneration == expectedAuthGen else { return }
                 setStatus("已载入 \(merged.count) 首音乐", kind: .info)
             } catch {
-                guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == accountId else { return }
+                guard authGeneration == expectedAuthGen else { return }
                 setStatus("已载入 \(merged.count) 首音乐（索引落盘失败：\(error.localizedDescription)）", kind: .error)
             }
-        } catch is CancellationError {
-            return
         } catch {
-            guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == accountId else { return }
+            guard libraryScanTask == scanTask, !scanTask.isCancelled,
+                  authGeneration == expectedAuthGen else { return }
             setStatus(error.localizedDescription, kind: .error)
         }
     }
@@ -2248,68 +2069,90 @@ public final class CloudTuneViewModel {
         await playTrack(track)
     }
 
+    /// Everything one playback attempt captured when it started; later steps compare against it after each `await`.
+    private struct PlaybackAttempt {
+        let track: TrackSummary
+        let modeOverride: PlaybackMode?
+        let forceStreamProxy: Bool
+        let generation: Int
+        let accountId: String
+        let store: CacheStore
+        let revokePriorSource: Task<Void, Never>?
+    }
+
+    /// Formats AVFoundation cannot decode; fetching them would only waste traffic.
+    private static func isKnownUndecodable(_ track: TrackSummary) -> Bool {
+        ["ape", "wma"].contains((track.name as NSString).pathExtension.lowercased())
+    }
+
     package func playTrack(
         _ track: TrackSummary,
         modeOverride: PlaybackMode? = nil,
         forceStreamProxy: Bool = false,
-        resumeTime: Double = 0,
-        isRecoveryRetry: Bool = false
+        resumeTime: Double = 0
     ) async {
-        await runPlaybackPreparation(
+        guard isAuthenticated, cacheStore != nil else { return }
+        activePlaybackTask?.cancel()
+        activeInAppVideoTask?.cancel()
+        inAppVideoGeneration += 1
+        if activeVideoURL != nil {
+            activeVideoURL = nil
+        } else {
+            activeVideoTrack = nil
+        }
+        timeline.currentTime = resumeTime
+        timeline.duration = track.durationSeconds ?? 0
+        guard let attempt = beginPlaybackAttempt(
             track,
             modeOverride: modeOverride,
             forceStreamProxy: forceStreamProxy,
-            resumeTime: resumeTime,
-            isRecoveryRetry: isRecoveryRetry,
-            withinManagedTaskId: nil
-        )
+            isRecoveryRetry: false
+        ) else { return }
+        await runManagedPlayback { await $0.executePlaybackAttempt(attempt) }
     }
 
-    private func runPlaybackPreparation(
+    /// Owns `activePlaybackTask`: one attempt at a time, including every retry and offline wait it leads to.
+    private func runManagedPlayback(_ body: @escaping @MainActor (CloudTuneViewModel) async -> Void) async {
+        activePlaybackTask?.cancel()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await body(self)
+        }
+        activePlaybackTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        if activePlaybackTask == task {
+            activePlaybackTask = nil
+        }
+    }
+
+    /// Synchronously switches all player state to `track`. Returns nil when there is nothing to prepare.
+    private func beginPlaybackAttempt(
         _ track: TrackSummary,
         modeOverride: PlaybackMode?,
         forceStreamProxy: Bool,
-        resumeTime: Double,
-        isRecoveryRetry: Bool,
-        withinManagedTaskId: UUID?
-    ) async {
-        guard isAuthenticated, let accountId = activeAccountKey, let capturedStore = cacheStore else { return }
-        if withinManagedTaskId == nil {
-            activePlaybackTask?.cancel()
-            activePlaybackTask = nil
-            activePlaybackTaskId = nil
-            activeInAppVideoTask?.cancel()
-            activeInAppVideoTask = nil
-            activeInAppVideoTaskId = nil
-            inAppVideoGeneration += 1
-            if activeVideoURL != nil {
-                activeVideoURL = nil
-            } else {
-                activeVideoTrack = nil
-            }
-        }
-        retrySleepTask?.cancel()
-        retrySleepTask = nil
-        let wasPrefetchingTarget = (prefetchingTrackId == track.id)
-        if !wasPrefetchingTarget {
+        isRecoveryRetry: Bool
+    ) -> PlaybackAttempt? {
+        guard isAuthenticated, let accountId = activeAccountKey, let capturedStore = cacheStore else { return nil }
+        // Joining a prefetch of this very track beats restarting it.
+        if prefetchingTrackId != track.id {
             cancelPrefetchTask()
         }
         playbackGeneration += 1
-        let gen = playbackGeneration
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
         currentPlayerItem = nil
-        if _player != nil {
-            _player?.pause()
-            _player?.replaceCurrentItem(with: nil)
-        }
+        _player?.pause()
+        _player?.replaceCurrentItem(with: nil)
         isPlaying = false
-        let revokedAudioToken = activeAudioSourceToken
-        activeAudioSourceToken = nil
-        let revokePriorOp: Task<Void, Never>? = if let revokedAudioToken, let server = streamServer {
-            Task { await server.revokeSource(token: revokedAudioToken) }
-        } else {
-            nil
+        // A retry keeps the old source until the new one is registered, so the warm cache session survives.
+        var revokePriorSource: Task<Void, Never>?
+        if !isRecoveryRetry, let token = activeAudioSourceToken, let server = streamServer {
+            activeAudioSourceToken = nil
+            revokePriorSource = Task { await server.revokeSource(token: token) }
         }
         activeTrack = track
         currentTrackId = track.id
@@ -2327,14 +2170,12 @@ public final class CloudTuneViewModel {
             sidecarLoadTask?.cancel()
             sidecarLoadTask = nil
             sidecarGeneration += 1
-            let sidecarGen = sidecarGeneration
             hasLoadedExternalLyricsForCurrentTrack = false
             recentlyPlayedTracks = [track] + recentlyPlayedTracks.filter { $0.id != track.id }
             if recentlyPlayedTracks.count > 20 {
                 recentlyPlayedTracks.removeLast(recentlyPlayedTracks.count - 20)
             }
             lyricsDocument = .empty
-            isLoadingLyrics = (track.lyricsFileId?.trimmedNilIfEmpty != nil)
             nowPlayingMetadata = NowPlayingMetadata(
                 title: track.displayTitle,
                 artist: track.displayArtist,
@@ -2343,150 +2184,104 @@ public final class CloudTuneViewModel {
                 durationSeconds: track.durationSeconds
             )
             artworkPalette = .emeraldStudioDefault
-            startSidecarLoadIfNeeded(
-                for: track,
-                sidecarGen: sidecarGen,
-                expectedAuthGen: authGeneration,
-                expectedAccount: accountId,
-                capturedStore: capturedStore
-            )
-        } else if sidecarLoadTask == nil,
-                  (!hasLoadedExternalLyricsForCurrentTrack && track.lyricsFileId?.trimmedNilIfEmpty != nil)
-                    || (nowPlayingMetadata?.artworkData == nil && track.coverFileId?.trimmedNilIfEmpty != nil) {
-            isLoadingLyrics = (!hasLoadedExternalLyricsForCurrentTrack && track.lyricsFileId?.trimmedNilIfEmpty != nil)
-            startSidecarLoadIfNeeded(
-                for: track,
-                sidecarGen: sidecarGeneration,
-                expectedAuthGen: authGeneration,
-                expectedAccount: accountId,
-                capturedStore: capturedStore
-            )
-        }
-
-        if let existingTaskId = withinManagedTaskId {
-            await executePlaybackBody(
-                track: track,
-                modeOverride: modeOverride,
-                forceStreamProxy: forceStreamProxy,
-                resumeTime: resumeTime,
-                wasPrefetchingTarget: wasPrefetchingTarget,
-                gen: gen,
-                accountId: accountId,
-                capturedStore: capturedStore,
-                revokePriorOp: revokePriorOp,
-                managedTaskId: existingTaskId
-            )
-            return
-        }
-
-        let taskId = UUID()
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                if self.activePlaybackTaskId == taskId {
-                    self.activePlaybackTask = nil
-                    self.activePlaybackTaskId = nil
-                }
+            if Self.isKnownUndecodable(track) {
+                loadingTrackId = nil
+                isLoadingLyrics = false
+                recoveryState = .failedPermanent
+                let ext = (track.name as NSString).pathExtension.lowercased()
+                setStatus("系统解码器不支持 .\(ext) 格式，请使用外部播放器打开。", kind: .error)
+                return nil
             }
-            await self.executePlaybackBody(
-                track: track,
-                modeOverride: modeOverride,
-                forceStreamProxy: forceStreamProxy,
-                resumeTime: resumeTime,
-                wasPrefetchingTarget: wasPrefetchingTarget,
-                gen: gen,
-                accountId: accountId,
-                capturedStore: capturedStore,
-                revokePriorOp: revokePriorOp,
-                managedTaskId: taskId
-            )
         }
-        activePlaybackTask = task
-        activePlaybackTaskId = taskId
-        await withTaskCancellationHandler {
-            await task.value
-        } onCancel: {
-            task.cancel()
+        if sidecarLoadTask == nil {
+            startSidecarLoadIfNeeded(for: track, store: capturedStore)
         }
+        return PlaybackAttempt(
+            track: track,
+            modeOverride: modeOverride,
+            forceStreamProxy: forceStreamProxy,
+            generation: playbackGeneration,
+            accountId: accountId,
+            store: capturedStore,
+            revokePriorSource: revokePriorSource
+        )
     }
 
-    private func executePlaybackBody(
-        track: TrackSummary,
-        modeOverride: PlaybackMode?,
-        forceStreamProxy: Bool,
-        resumeTime: Double,
-        wasPrefetchingTarget: Bool,
-        gen: Int,
-        accountId: String,
-        capturedStore: CacheStore,
-        revokePriorOp: Task<Void, Never>?,
-        managedTaskId: UUID
+    /// Runs inside the managed task of the attempt that failed.
+    private func retryPlayback(
+        _ track: TrackSummary,
+        modeOverride: PlaybackMode? = nil,
+        forceStreamProxy: Bool = false
     ) async {
+        recoveryState = .recoveringPosition
+        guard let attempt = beginPlaybackAttempt(
+            track,
+            modeOverride: modeOverride,
+            forceStreamProxy: forceStreamProxy,
+            isRecoveryRetry: true
+        ) else { return }
+        await executePlaybackAttempt(attempt)
+    }
+
+    /// An unchanged generation also proves that login, account and cache store are the same; see `invalidateAccountWork()`.
+    private func isCurrentPlayback(_ generation: Int) -> Bool {
+        !Task.isCancelled && generation == playbackGeneration
+    }
+
+    /// The track and its sidecars, which eviction must spare while it plays.
+    private static func cacheIDs(of track: TrackSummary) -> Set<String> {
+        let lyrics = track.lyricsFileId?.trimmedNilIfEmpty.map { "lrc-\($0)" }
+        let cover = track.coverFileId?.trimmedNilIfEmpty.map { "cov-\($0)" }
+        return Set([track.id, lyrics, cover].compactMap { $0 })
+    }
+
+    private func executePlaybackAttempt(_ attempt: PlaybackAttempt) async {
+        let track = attempt.track
+        let forceStreamProxy = attempt.forceStreamProxy
+        let gen = attempt.generation
+        let accountId = attempt.accountId
+        let capturedStore = attempt.store
         defer {
             if gen == playbackGeneration { loadingTrackId = nil }
         }
 
-        await revokePriorOp?.value
+        await attempt.revokePriorSource?.value
         if Task.isCancelled { return }
 
-        let effectiveMode = modeOverride ?? committedSettings.playbackMode
+        let effectiveMode = attempt.modeOverride ?? committedSettings.playbackMode
         let accountHash = Cloud189Protocol.accountBucketHash(for: accountId)
-        var protectedIds: Set<String> = [track.id]
-        if let lrcId = track.lyricsFileId?.trimmedNilIfEmpty {
-            protectedIds.insert("lrc-\(lrcId)")
-        }
-        if let covId = track.coverFileId?.trimmedNilIfEmpty {
-            protectedIds.insert("cov-\(covId)")
-        }
-
-        var acquiredSharedSession: (server: StreamProxyServer, session: MediaCacheSession)?
+        let usesProxy = forceStreamProxy || (effectiveMode == .streamCache && streamServer != nil)
 
         do {
-            await capturedStore.setProtectedTrackIDs(protectedIds)
+            await capturedStore.setProtectedTrackIDs(Self.cacheIDs(of: track))
             if let cachedURL = await capturedStore.existingCachedFile(trackId: track.id) {
-                if wasPrefetchingTarget || prefetchingTrackId == track.id {
-                    cancelPrefetchTask()
-                }
                 let usage = await capturedStore.usageBytes()
-                guard !Task.isCancelled,
-                      gen == playbackGeneration,
-                      isAuthenticated,
-                      activeAccountKey == accountId,
-                      cacheStore === capturedStore else {
-                    return
-                }
+                guard isCurrentPlayback(gen) else { return }
                 cacheUsageBytes = usage
-                try await startAVPlayer(
-                    track: track,
-                    url: cachedURL,
-                    localFileURL: cachedURL,
-                    isLoopback: false,
-                    resumeTime: resumeTime,
-                    generation: gen,
-                    expectedAccount: accountId
-                )
+                await startAVPlayer(attempt, url: cachedURL, localFileURL: cachedURL)
                 return
             }
 
             let destURL = await capturedStore.cacheFileURL(trackId: track.id, originalFileName: track.name)
-            let hasInFlightDownload = (forceStreamProxy || (effectiveMode == .streamCache && streamServer != nil))
-                ? false
-                : await transferEngine.hasInFlightCacheDownload(for: destURL)
-            if !hasInFlightDownload && (wasPrefetchingTarget || prefetchingTrackId == track.id) {
-                cancelPrefetchTask()
+            let hasInFlightDownload = usesProxy ? false : await transferEngine.hasInFlightCacheDownload(for: destURL)
+            if prefetchingTrackId == track.id, !hasInFlightDownload {
+                let prefetch = prefetchTask
+                if !usesProxy {
+                    // DOWNLOAD_FIRST only attaches a reader after taking the shared session, so the prefetch must
+                    // have let go of that session first.
+                    cancelPrefetchTask()
+                    await prefetch?.value
+                } else if track.sizeBytes < MediaCacheSession.multiConnectionThresholdBytes {
+                    // Small files are prefetched by the transfer engine, which cannot hand over to the proxy.
+                    cancelPrefetchTask()
+                }
             }
-            guard !Task.isCancelled,
-                  gen == playbackGeneration,
-                  isAuthenticated,
-                  activeAccountKey == accountId,
-                  cacheStore === capturedStore else {
-                return
-            }
+            guard isCurrentPlayback(gen) else { return }
             if hasInFlightDownload {
                 await transferEngine.promoteInFlightCacheDownload(for: destURL)
             }
 
-            let downloadFirst = (!forceStreamProxy && hasInFlightDownload)
+            let downloadFirst = hasInFlightDownload
                 || PlaybackDecisionPolicy.shouldDownloadBeforePlayback(
                     mode: effectiveMode,
                     sizeBytes: track.sizeBytes,
@@ -2496,41 +2291,16 @@ public final class CloudTuneViewModel {
             if downloadFirst {
                 let downloadedURL: URL
                 if let streamServer, !hasInFlightDownload {
-                    // Share MediaCacheSession between DOWNLOAD_FIRST and STREAM_CACHE so partial progress
-                    // survives restarts and hot-fallback to streaming reuses 100% of downloaded bytes!
                     let remoteURL = try await cloudClient.resolveDownloadURL(fileId: track.id)
-                    guard !Task.isCancelled,
-                          gen == playbackGeneration,
-                          isAuthenticated,
-                          activeAccountKey == accountId,
-                          cacheStore === capturedStore else {
-                        return
-                    }
-                    let reg = StreamSourceRegistration(
-                        accountHash: accountHash,
-                        trackId: track.id,
-                        remoteURL: remoteURL,
-                        cacheDestinationURL: destURL,
-                        expectedSize: track.sizeBytes,
-                        fileName: track.name,
-                        cacheLimitBytes: committedSettings.cacheLimitBytes,
-                        cacheThreads: committedSettings.downloadThreads
+                    guard isCurrentPlayback(gen) else { return }
+                    downloadedURL = try await downloadThroughSharedSession(
+                        makeRegistration(
+                            for: track, remoteURL: remoteURL, destinationURL: destURL,
+                            accountHash: accountHash, threads: committedSettings.downloadThreads
+                        ),
+                        server: streamServer,
+                        store: capturedStore
                     )
-                    let sharedSession = try await streamServer.acquireOrCreateSharedSession(
-                        registration: reg,
-                        cacheStore: capturedStore
-                    )
-                    acquiredSharedSession = (streamServer, sharedSession)
-                    downloadedURL = try await sharedSession.ensureFullyCached(
-                        priority: .activeStreamWindow,
-                        parallelThreads: committedSettings.downloadThreads
-                    )
-                    _ = await streamServer.releaseSharedSessionIfUnreferenced(
-                        accountHash: accountHash,
-                        trackId: track.id,
-                        session: sharedSession
-                    )
-                    acquiredSharedSession = nil
                 } else {
                     downloadedURL = try await transferEngine.downloadTrackToCache(
                         track: track,
@@ -2541,153 +2311,96 @@ public final class CloudTuneViewModel {
                         accountHash: accountHash
                     )
                 }
-                guard !Task.isCancelled,
-                      gen == playbackGeneration,
-                      isAuthenticated,
-                      activeAccountKey == accountId,
-                      cacheStore === capturedStore else {
-                    return
-                }
                 let latestUsage = await capturedStore.usageBytes()
-                guard !Task.isCancelled,
-                      gen == playbackGeneration,
-                      isAuthenticated,
-                      activeAccountKey == accountId,
-                      cacheStore === capturedStore else {
-                    return
-                }
+                guard isCurrentPlayback(gen) else { return }
                 cacheUsageBytes = latestUsage
-                try await startAVPlayer(
-                    track: track,
-                    url: downloadedURL,
-                    localFileURL: downloadedURL,
-                    isLoopback: false,
-                    resumeTime: resumeTime,
-                    generation: gen,
-                    expectedAccount: accountId
-                )
+                await startAVPlayer(attempt, url: downloadedURL, localFileURL: downloadedURL)
             } else {
-                if let streamServer {
-                    await streamServer.promoteSessionIfPresent(accountHash: accountHash, trackId: track.id)
-                }
+                await streamServer?.promoteSessionIfPresent(accountHash: accountHash, trackId: track.id)
                 let remoteURL = try await cloudClient.resolveDownloadURL(fileId: track.id)
-                guard !Task.isCancelled,
-                      gen == playbackGeneration,
-                      isAuthenticated,
-                      activeAccountKey == accountId,
-                      cacheStore === capturedStore else {
+                guard isCurrentPlayback(gen) else { return }
+                guard let streamServer else {
+                    await startAVPlayer(attempt, url: remoteURL, localFileURL: nil)
                     return
                 }
-                let playbackURL: URL
-                let registeredToken: String?
-                if let streamServer {
-                    let reg = StreamSourceRegistration(
-                        accountHash: accountHash,
-                        trackId: track.id,
-                        remoteURL: remoteURL,
-                        cacheDestinationURL: destURL,
-                        expectedSize: track.sizeBytes,
-                        fileName: track.name,
-                        cacheLimitBytes: committedSettings.cacheLimitBytes,
-                        cacheThreads: committedSettings.cacheThreads
-                    )
-                    playbackURL = await streamServer.registerSource(reg, cacheStore: capturedStore)
-                    guard !Task.isCancelled,
-                          gen == playbackGeneration,
-                          isAuthenticated,
-                          activeAccountKey == accountId,
-                          cacheStore === capturedStore else {
-                        await streamServer.revokeSource(token: reg.token)
-                        return
-                    }
-                    registeredToken = reg.token
-                } else {
-                    playbackURL = remoteURL
-                    registeredToken = nil
+                let reg = makeRegistration(
+                    for: track, remoteURL: remoteURL, destinationURL: destURL, accountHash: accountHash
+                )
+                let playbackURL = await streamServer.registerSource(reg, cacheStore: capturedStore)
+                guard isCurrentPlayback(gen) else {
+                    await streamServer.revokeSource(token: reg.token)
+                    return
                 }
-                try await startAVPlayer(
-                    track: track,
-                    url: playbackURL,
-                    localFileURL: destURL,
-                    isLoopback: true,
-                    resumeTime: resumeTime,
-                    generation: gen,
-                    expectedAccount: accountId,
-                    registeredSourceToken: registeredToken
-                )
+                await startAVPlayer(attempt, url: playbackURL, localFileURL: nil, sourceToken: reg.token)
             }
-        } catch is CancellationError {
-            if let acquired = acquiredSharedSession {
-                _ = await acquired.server.releaseSharedSessionIfUnreferenced(
-                    accountHash: accountHash,
-                    trackId: track.id,
-                    session: acquired.session
-                )
-            }
-            return
         } catch {
-            guard !Task.isCancelled,
-                  gen == playbackGeneration,
-                  isAuthenticated,
-                  activeAccountKey == accountId else {
-                if let acquired = acquiredSharedSession {
-                    _ = await acquired.server.releaseSharedSessionIfUnreferenced(
-                        accountHash: accountHash,
-                        trackId: track.id,
-                        session: acquired.session
-                    )
-                }
-                return
-            }
-            await handlePlaybackPreparationFailureInternal(
-                track: track,
+            guard isCurrentPlayback(gen) else { return }
+            await recoverFromPlaybackFailure(
+                of: track,
                 error: error,
-                wasLoopback: effectiveMode != .downloadFirst || forceStreamProxy,
-                resumeTime: resumeTime,
-                withinManagedTaskId: managedTaskId
+                wasLoopback: effectiveMode != .downloadFirst || forceStreamProxy
             )
-            if let acquired = acquiredSharedSession {
-                _ = await acquired.server.releaseSharedSessionIfUnreferenced(
-                    accountHash: accountHash,
-                    trackId: track.id,
-                    session: acquired.session
-                )
-            }
         }
     }
 
+    private func makeRegistration(
+        for track: TrackSummary,
+        remoteURL: URL,
+        destinationURL: URL,
+        accountHash: String,
+        threads: Int? = nil
+    ) -> StreamSourceRegistration {
+        StreamSourceRegistration(
+            accountHash: accountHash,
+            trackId: track.id,
+            remoteURL: remoteURL,
+            cacheDestinationURL: destinationURL,
+            expectedSize: track.sizeBytes,
+            fileName: track.name,
+            cacheLimitBytes: committedSettings.cacheLimitBytes,
+            cacheThreads: threads ?? committedSettings.cacheThreads
+        )
+    }
+
+    /// Downloads through the same `MediaCacheSession` that streaming uses, so partial progress survives restarts and
+    /// a fallback to streaming reuses every byte already on disk.
+    private func downloadThroughSharedSession(
+        _ registration: StreamSourceRegistration,
+        server: StreamProxyServer,
+        store: CacheStore
+    ) async throws -> URL {
+        let session = try await server.acquireOrCreateSharedSession(registration: registration, cacheStore: store)
+        let result: Result<URL, Error>
+        do {
+            result = .success(try await session.ensureFullyCached(
+                priority: .activeStreamWindow,
+                parallelThreads: registration.cacheThreads
+            ))
+        } catch {
+            result = .failure(error)
+        }
+        await server.releaseSharedSessionIfUnreferenced(
+            accountHash: registration.accountHash,
+            trackId: registration.trackId,
+            session: session
+        )
+        return try result.get()
+    }
+
+    /// `localFileURL` is nil when `url` is a stream; its tags then arrive through the early-metadata callback.
     private func startAVPlayer(
-        track: TrackSummary,
+        _ attempt: PlaybackAttempt,
         url: URL,
-        localFileURL: URL,
-        isLoopback: Bool,
-        resumeTime: Double,
-        generation: Int,
-        expectedAccount: String,
-        registeredSourceToken: String? = nil
-    ) async throws {
-        guard generation == playbackGeneration,
-              isAuthenticated,
-              activeAccountKey == expectedAccount else {
-            if let token = registeredSourceToken {
-                await streamServer?.revokeSource(token: token)
-            }
-            return
-        }
-        if let audioSessionWarning = nowPlayingCoordinator.configureAudioSessionIfNeeded() {
-            setStatus(audioSessionWarning, kind: .error)
-        }
-        currentPlaybackIsLoopback = isLoopback
-        activeTrack = track
-        currentTrackId = track.id
-        activeSeekToken &+= 1
-        isSeekingPlayback = false
-        timeline.duration = 0
-        timeline.currentTime = resumeTime
+        localFileURL: URL?,
+        sourceToken: String? = nil
+    ) async {
+        let track = attempt.track
+        let generation = attempt.generation
+        let audioSessionWarning = nowPlayingCoordinator.configureAudioSessionIfNeeded()
+        currentPlaybackIsLoopback = localFileURL == nil
 
         let item = AVPlayerItem(url: url)
-        item.preferredForwardBufferDuration = isLoopback ? 12.0 : 0
-        item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
+        item.preferredForwardBufferDuration = localFileURL == nil ? 12.0 : 0
         itemStatusObservation?.invalidate()
         itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
             let currentStatus = observedItem.status
@@ -2695,37 +2408,19 @@ public final class CloudTuneViewModel {
             Task { @MainActor [weak self] in
                 guard let self,
                       generation == self.playbackGeneration,
-                      self.isAuthenticated,
-                      self.activeAccountKey == expectedAccount,
-                      observedItem === self._player?.currentItem else { return }
+                      observedItem === self.currentPlayerItem else { return }
                 switch currentStatus {
                 case .readyToPlay:
-                    self.recoveryAttempts = 0
                     let dur = observedItem.duration.seconds
                     if dur.isFinite && dur > 0 {
                         self.duration = dur
-                        let rawElapsed = self._player?.currentTime().seconds ?? self.currentTime
-                        let liveElapsed = (rawElapsed.isFinite && rawElapsed >= 0) ? rawElapsed : self.currentTime
-                        let rate: Double? = (self._player?.timeControlStatus == .waitingToPlayAtSpecifiedRate) ? 0.0 : nil
-                        self.nowPlayingCoordinator.updateNowPlaying(
-                            metadata: self.nowPlayingMetadata,
-                            isPlaying: self.isPlaying,
-                            elapsedSeconds: liveElapsed,
-                            durationSeconds: dur,
-                            playbackRate: rate,
-                            forceUpdate: true
-                        )
+                        self.publishNowPlaying()
                     }
                     self.triggerPrefetchIfNeeded()
                 case .failed:
-                    self.itemStatusObservation?.invalidate()
-                    self.itemStatusObservation = nil
-                    let err = itemError ?? CloudTuneError.unsupportedLocalMediaFormat("系统解码器无法播放该音频格式")
-                    await self.handlePlaybackPreparationFailure(
-                        track: track,
-                        error: err,
-                        wasLoopback: isLoopback,
-                        resumeTime: self.currentTime
+                    await self.handlePlayerItemFailure(
+                        observedItem,
+                        error: itemError ?? CloudTuneError.unsupportedLocalMediaFormat("系统解码器无法播放该音频格式")
                     )
                 case .unknown:
                     break
@@ -2734,143 +2429,70 @@ public final class CloudTuneViewModel {
                 }
             }
         }
-        guard generation == playbackGeneration,
-              isAuthenticated,
-              activeAccountKey == expectedAccount else {
-            itemStatusObservation?.invalidate()
-            itemStatusObservation = nil
-            if let token = registeredSourceToken {
-                await streamServer?.revokeSource(token: token)
-            }
-            return
+        if let priorToken = activeAudioSourceToken, priorToken != sourceToken, let server = streamServer {
+            Task { await server.revokeSource(token: priorToken) }
         }
-        let priorAudioToken = activeAudioSourceToken
-        activeAudioSourceToken = registeredSourceToken
-        if let priorAudioToken, priorAudioToken != registeredSourceToken {
-            await streamServer?.revokeSource(token: priorAudioToken)
-        }
+        activeAudioSourceToken = sourceToken
         currentPlayerItem = item
         player.volume = Float(volume)
         player.replaceCurrentItem(with: item)
-        if resumeTime > 0 {
-            await player.seek(to: CMTime(seconds: resumeTime, preferredTimescale: 600))
+        // The timeline, not the time captured when loading began, is the resume point: the user may have scrubbed since.
+        if timeline.currentTime > 0 {
+            await seekPlayback(to: timeline.currentTime)
         }
-        guard generation == playbackGeneration,
-              isAuthenticated,
-              activeAccountKey == expectedAccount else {
-            itemStatusObservation?.invalidate()
-            itemStatusObservation = nil
+        guard generation == playbackGeneration else {
             if _player?.currentItem === item {
                 _player?.pause()
                 _player?.replaceCurrentItem(with: nil)
             }
-            if currentPlayerItem === item {
-                currentPlayerItem = nil
-            }
-            if let token = registeredSourceToken {
-                await streamServer?.revokeSource(token: token)
+            if let sourceToken {
+                await streamServer?.revokeSource(token: sourceToken)
             }
             return
         }
-        player.play()
-        isPlaying = true
-        if statusMessage == nil || !statusMessage!.hasPrefix("音频会话配置失败") {
-            setStatus(isLoopback ? "边播边缓存《\(track.name)》" : "正在播放《\(track.name)》", kind: .info)
+        // A pause, unplugged headphones or a phone call that arrived while loading must keep the track silent.
+        if userPausedOrInterrupted {
+            recoveryState = .idle
+        } else {
+            player.play()
+            isPlaying = true
+            recoveryState = .playing
         }
+        setStatus(audioSessionWarning, kind: .error)
+        publishNowPlaying()
 
-        let fallbackAlbum = track.folderPath.isEmpty
-            ? (committedSettings.musicFolder?.name ?? "天翼云盘")
-            : track.displayAlbum
-        let rich = await AudioMetadataReader.readRichMetadata(
+        guard let localFileURL else { return }
+        let parsed = await AudioMetadataReader.readRichMetadata(
             from: localFileURL,
-            fallbackTitle: track.displayTitle,
-            fallbackAlbum: fallbackAlbum,
-            maxArtworkPixelSize: 1600
-        )
-        guard generation == playbackGeneration,
-              isAuthenticated,
-              activeAccountKey == expectedAccount else {
-            return
-        }
-        backfillTrackMetadata(trackId: track.id, parsed: rich.parsed, expectedAccount: expectedAccount)
-        let mergedMeta = await applyRichMetadataToCurrentTrack(rich: rich, track: track, expectedGeneration: generation)
-        guard generation == playbackGeneration,
-              isAuthenticated,
-              activeAccountKey == expectedAccount else {
-            return
-        }
-        syncRemoteCommandAvailability()
-        let rawPlayerSeconds = _player?.currentTime().seconds ?? currentTime
-        let liveElapsed = (rawPlayerSeconds.isFinite && rawPlayerSeconds >= 0) ? rawPlayerSeconds : max(0, resumeTime)
-        let rate: Double? = (hasActivePlayerObservers && _player?.timeControlStatus == .waitingToPlayAtSpecifiedRate) ? 0.0 : nil
-        nowPlayingCoordinator.updateNowPlaying(
-            metadata: mergedMeta,
-            isPlaying: isPlaying,
-            elapsedSeconds: liveElapsed,
-            durationSeconds: duration,
-            playbackRate: rate,
-            forceUpdate: true
-        )
+            fallbackTitle: "",
+            fallbackAlbum: ""
+        ).parsed
+        guard generation == playbackGeneration else { return }
+        await mergeParsedMetadata(parsed, trackId: track.id, expectedAccount: attempt.accountId)
     }
 
     package func handleWriteThroughCompleted(accountHash: String, trackId: String, localFileURL: URL) async {
         guard isAuthenticated,
               let expectedAccount = activeAccountKey,
-              Cloud189Protocol.accountBucketHash(for: expectedAccount) == accountHash else {
+              Cloud189Protocol.accountBucketHash(for: expectedAccount) == accountHash,
+              let capturedStore = cacheStore else {
             return
         }
-        let capturedStore = cacheStore
-        let gen = playbackGeneration
-        let capturedTrack = (currentTrackId == trackId) ? currentTrack : tracksById[trackId]
-        let fallbackAlbum = capturedTrack.map {
-            $0.folderPath.isEmpty ? (committedSettings.musicFolder?.name ?? "天翼云盘") : $0.displayAlbum
-        }
+        let latestUsage = await capturedStore.usageBytes()
+        guard cacheStore === capturedStore else { return }
+        cacheUsageBytes = latestUsage
+        guard fullyTaggedStreamTrackId != trackId else { return }
 
-        if let capturedStore {
-            let latestUsage = await capturedStore.usageBytes()
-            guard isAuthenticated,
-                  activeAccountKey == expectedAccount,
-                  cacheStore === capturedStore else {
-                return
-            }
-            cacheUsageBytes = latestUsage
-        }
-
-        let resolvedFallbackTitle = capturedTrack?.displayTitle ?? ""
-        let resolvedFallbackAlbum = fallbackAlbum ?? (committedSettings.musicFolder?.name ?? "天翼云盘")
-        let rich = await AudioMetadataReader.readRichMetadata(
+        let parsed = await AudioMetadataReader.readRichMetadata(
             from: localFileURL,
-            fallbackTitle: resolvedFallbackTitle,
-            fallbackAlbum: resolvedFallbackAlbum,
-            maxArtworkPixelSize: 1600
-        )
-        guard isAuthenticated,
-              activeAccountKey == expectedAccount,
-              cacheStore === capturedStore else {
-            return
-        }
-        backfillTrackMetadata(trackId: trackId, parsed: rich.parsed, expectedAccount: expectedAccount)
-
-        guard gen == playbackGeneration,
-              currentTrackId == trackId,
-              let track = currentTrack ?? capturedTrack else {
-            return
-        }
+            fallbackTitle: "",
+            fallbackAlbum: "",
+            // Only the tags matter for a track that is not on screen.
+            maxArtworkPixelSize: currentTrackId == trackId ? 1600 : 64
+        ).parsed
+        guard cacheStore === capturedStore else { return }
         cachedArtworkNegativeKeys = cachedArtworkNegativeKeys.filter { !$0.hasPrefix("\(trackId)|") }
-        let enriched = await applyRichMetadataToCurrentTrack(rich: rich, track: track, expectedGeneration: gen)
-        guard gen == playbackGeneration,
-              currentTrackId == trackId,
-              isAuthenticated,
-              activeAccountKey == expectedAccount else {
-            return
-        }
-        nowPlayingCoordinator.updateNowPlaying(
-            metadata: enriched,
-            isPlaying: isPlaying,
-            elapsedSeconds: currentTime,
-            durationSeconds: duration,
-            forceUpdate: true
-        )
+        await mergeParsedMetadata(parsed, trackId: trackId, expectedAccount: expectedAccount)
     }
 
     package func handleEarlyStreamMetadata(
@@ -2883,149 +2505,54 @@ public final class CloudTuneViewModel {
               Cloud189Protocol.accountBucketHash(for: expectedAccount) == accountHash else {
             return
         }
-        let expectedGen = playbackGeneration
+        if parsed.title != nil, parsed.artist != nil, parsed.album != nil,
+           parsed.artworkData != nil, parsed.qualityBadge != nil, parsed.durationSeconds != nil {
+            // Reading the finished file again could not add anything.
+            fullyTaggedStreamTrackId = trackId
+        }
+        await mergeParsedMetadata(parsed, trackId: trackId, expectedAccount: expectedAccount)
+    }
+
+    /// Stores tags in the library and, for the current track, folds them into the now-playing state. The palette and
+    /// lyrics are derived before that state is read, so a sidecar cover published meanwhile is not overwritten.
+    private func mergeParsedMetadata(_ parsed: ParsedAudioMetadata, trackId: String, expectedAccount: String) async {
         backfillTrackMetadata(trackId: trackId, parsed: parsed, expectedAccount: expectedAccount)
-
         guard currentTrackId == trackId else { return }
-        let artToExtract = (parsed.artworkData?.isEmpty == false) ? parsed.artworkData : nil
-        let embLyricsToParse = (!hasLoadedExternalLyricsForCurrentTrack) ? parsed.embeddedLyrics?.trimmedNilIfEmpty : nil
-
-        let derived: (palette: ArtworkPalette?, lyrics: LyricsDocument?)
-        if artToExtract != nil || embLyricsToParse != nil {
-            derived = await Task.detached(priority: .utility) {
-                let pal = artToExtract.map { ArtworkPaletteExtractor.extract(from: $0) }
-                let doc = embLyricsToParse.map { LyricsParser.parse($0) }
-                return (pal, doc)
+        let generation = playbackGeneration
+        let artwork = parsed.artworkData.flatMap { $0.isEmpty ? nil : $0 }
+        let embeddedLyrics = parsed.embeddedLyrics?.trimmedNilIfEmpty
+        let lyricsToParse = hasLoadedExternalLyricsForCurrentTrack ? nil : embeddedLyrics
+        var palette: ArtworkPalette?
+        var lyrics: LyricsDocument?
+        if artwork != nil || lyricsToParse != nil {
+            (palette, lyrics) = await Task.detached(priority: .utility) {
+                (artwork.map { ArtworkPaletteExtractor.extract(from: $0) }, lyricsToParse.map { LyricsParser.parse($0) })
             }.value
-        } else {
-            derived = (nil, nil)
+            guard generation == playbackGeneration else { return }
         }
-
-        // Guard against track/generation switch during off-MainActor extraction!
-        guard playbackGeneration == expectedGen,
-              isAuthenticated,
-              activeAccountKey == expectedAccount,
-              currentTrackId == trackId else {
-            return
-        }
-        let track = currentTrack
-        let fallbackTitle = nowPlayingMetadata?.title.trimmedNilIfEmpty ?? track?.displayTitle ?? ""
-        let fallbackAlbum = nowPlayingMetadata?.album?.trimmedNilIfEmpty ?? track?.displayAlbum
-        var merged = nowPlayingMetadata ?? NowPlayingMetadata(
-            title: fallbackTitle,
-            artist: track?.displayArtist,
-            album: fallbackAlbum,
-            qualityBadge: track?.qualityBadge
-        )
-        if let t = parsed.title?.trimmedNilIfEmpty {
-            merged.title = t
-        }
-        if let a = parsed.artist?.trimmedNilIfEmpty {
-            merged.artist = a
-        }
-        if let al = parsed.album?.trimmedNilIfEmpty {
-            merged.album = al
-        }
-        if let art = artToExtract {
-            merged.artworkData = art
-            if let pal = derived.palette {
-                artworkPalette = pal
-            }
-        }
-        if let qb = parsed.qualityBadge?.trimmedNilIfEmpty {
-            merged.qualityBadge = qb
-        }
-        if let emb = parsed.embeddedLyrics?.trimmedNilIfEmpty {
-            merged.embeddedLyrics = emb
-            if !hasLoadedExternalLyricsForCurrentTrack, let doc = derived.lyrics, !doc.lines.isEmpty {
-                lyricsDocument = doc
-            }
-        }
-        if let d = parsed.durationSeconds, d.isFinite, d > 0 {
-            merged.durationSeconds = d
+        var merged = nowPlayingMetadata ?? NowPlayingMetadata(title: currentTrack?.displayTitle ?? "")
+        if let title = parsed.title?.trimmedNilIfEmpty { merged.title = title }
+        if let artist = parsed.artist?.trimmedNilIfEmpty { merged.artist = artist }
+        if let album = parsed.album?.trimmedNilIfEmpty { merged.album = album }
+        if let badge = parsed.qualityBadge?.trimmedNilIfEmpty { merged.qualityBadge = badge }
+        if let artwork { merged.artworkData = artwork }
+        if let embeddedLyrics { merged.embeddedLyrics = embeddedLyrics }
+        if let seconds = parsed.durationSeconds, seconds.isFinite, seconds > 0 {
+            merged.durationSeconds = seconds
             if duration <= 0 {
-                duration = d
+                duration = seconds
             }
         }
         if nowPlayingMetadata != merged {
             nowPlayingMetadata = merged
         }
-        let rate: Double? = (hasActivePlayerObservers && _player?.timeControlStatus == .waitingToPlayAtSpecifiedRate) ? 0.0 : nil
-        nowPlayingCoordinator.updateNowPlaying(
-            metadata: merged,
-            isPlaying: isPlaying,
-            elapsedSeconds: currentTime,
-            durationSeconds: duration,
-            playbackRate: rate,
-            forceUpdate: true
-        )
-    }
-
-    private func applyRichMetadataToCurrentTrack(
-        rich: (nowPlaying: NowPlayingMetadata, parsed: ParsedAudioMetadata),
-        track: TrackSummary,
-        expectedGeneration: Int
-    ) async -> NowPlayingMetadata {
-        let prior = nowPlayingMetadata
-        let resolvedTitle = rich.parsed.title?.trimmedNilIfEmpty
-            ?? prior?.title.trimmedNilIfEmpty
-            ?? rich.nowPlaying.title
-        let resolvedArtist = rich.parsed.artist?.trimmedNilIfEmpty
-            ?? prior?.artist?.trimmedNilIfEmpty
-            ?? track.displayArtist
-        let resolvedAlbum = rich.parsed.album?.trimmedNilIfEmpty
-            ?? prior?.album?.trimmedNilIfEmpty
-            ?? rich.nowPlaying.album
-        let resolvedArtwork = rich.parsed.artworkData ?? prior?.artworkData
-        let resolvedQuality = rich.parsed.qualityBadge?.trimmedNilIfEmpty
-            ?? prior?.qualityBadge?.trimmedNilIfEmpty
-            ?? track.qualityBadge
-        let resolvedEmbeddedLyrics = rich.parsed.embeddedLyrics?.trimmedNilIfEmpty
-            ?? prior?.embeddedLyrics?.trimmedNilIfEmpty
-        let resolvedDuration = rich.parsed.durationSeconds ?? prior?.durationSeconds ?? track.durationSeconds
-
-        let merged = NowPlayingMetadata(
-            title: resolvedTitle,
-            artist: resolvedArtist,
-            album: resolvedAlbum,
-            artworkData: resolvedArtwork,
-            qualityBadge: resolvedQuality,
-            embeddedLyrics: resolvedEmbeddedLyrics,
-            durationSeconds: resolvedDuration
-        )
-
-        let artForPalette: Data?
-        if let art = rich.parsed.artworkData, !art.isEmpty {
-            artForPalette = art
-        } else if let existingArt = resolvedArtwork, !existingArt.isEmpty, artworkPalette == .emeraldStudioDefault {
-            artForPalette = existingArt
-        } else {
-            artForPalette = nil
+        if let palette {
+            artworkPalette = palette
         }
-        let embForLyrics = (!hasLoadedExternalLyricsForCurrentTrack) ? resolvedEmbeddedLyrics : nil
-        let derived: (palette: ArtworkPalette?, lyrics: LyricsDocument?)
-        if artForPalette != nil || embForLyrics != nil {
-            derived = await Task.detached(priority: .utility) {
-                let pal = artForPalette.map { ArtworkPaletteExtractor.extract(from: $0) }
-                let doc = embForLyrics.map { LyricsParser.parse($0) }
-                return (pal, doc)
-            }.value
-        } else {
-            derived = (nil, nil)
+        if !hasLoadedExternalLyricsForCurrentTrack, let lyrics, !lyrics.lines.isEmpty {
+            lyricsDocument = lyrics
         }
-
-        guard expectedGeneration == playbackGeneration else { return merged }
-        nowPlayingMetadata = merged
-        if let pal = derived.palette {
-            artworkPalette = pal
-        }
-        if !hasLoadedExternalLyricsForCurrentTrack, let doc = derived.lyrics, !doc.lines.isEmpty {
-            lyricsDocument = doc
-        }
-        if let d = rich.parsed.durationSeconds, d.isFinite, d > 0, duration <= 0 {
-            duration = d
-        }
-        return merged
+        publishNowPlaying()
     }
 
     private func backfillTrackMetadata(
@@ -3098,276 +2625,135 @@ public final class CloudTuneViewModel {
             } catch {
                 return
             }
-            guard !Task.isCancelled,
-                  let self,
-                  self.authGeneration == expectedAuthGen,
-                  self.isAuthenticated,
-                  self.activeAccountKey == expectedAccount else {
-                return
-            }
+            guard !Task.isCancelled, let self, self.authGeneration == expectedAuthGen else { return }
             do {
                 try await self.accountStore.saveLibrary(self.tracks, for: expectedAccount)
             } catch {
-                if self.isAuthenticated, self.activeAccountKey == expectedAccount {
+                if self.authGeneration == expectedAuthGen {
                     self.setStatus("保存曲库元数据失败：\(error.localizedDescription)", kind: .error)
                 }
             }
         }
     }
 
-    private func startSidecarLoadIfNeeded(
-        for track: TrackSummary,
-        sidecarGen: Int,
-        expectedAuthGen: Int,
-        expectedAccount: String,
-        capturedStore: CacheStore
-    ) {
-        let lyricsFileId = track.lyricsFileId?.trimmedNilIfEmpty
-        let coverFileId = track.coverFileId?.trimmedNilIfEmpty
-        guard lyricsFileId != nil || coverFileId != nil else {
-            isLoadingLyrics = false
-            return
-        }
-        let cacheLimitBytes = committedSettings.cacheLimitBytes
-
+    private func startSidecarLoadIfNeeded(for track: TrackSummary, store: CacheStore) {
+        let sidecarGen = sidecarGeneration
+        let lyricsFileId = hasLoadedExternalLyricsForCurrentTrack ? nil : track.lyricsFileId?.trimmedNilIfEmpty
+        let coverFileId = nowPlayingMetadata?.artworkData == nil ? track.coverFileId?.trimmedNilIfEmpty : nil
+        isLoadingLyrics = lyricsFileId != nil
+        guard lyricsFileId != nil || coverFileId != nil else { return }
         sidecarLoadTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer {
-                if self.sidecarGeneration == sidecarGen {
-                    self.sidecarLoadTask = nil
-                }
+            let isCurrent: @MainActor () -> Bool = {
+                !Task.isCancelled && self.sidecarGeneration == sidecarGen
             }
-            async let lrcDone: Void = { @MainActor in
-                guard let lyricsFileId, !self.hasLoadedExternalLyricsForCurrentTrack else { return }
-                await self.loadSidecarLyrics(
-                    lyricsFileId: lyricsFileId,
-                    trackId: track.id,
-                    sidecarGen: sidecarGen,
-                    expectedAuthGen: expectedAuthGen,
-                    expectedAccount: expectedAccount,
-                    capturedStore: capturedStore,
-                    cacheLimitBytes: cacheLimitBytes
-                )
-            }()
-            async let covDone: Void = { @MainActor in
-                guard let coverFileId else { return }
-                await self.loadSidecarCover(
-                    coverFileId: coverFileId,
-                    trackId: track.id,
-                    sidecarGen: sidecarGen,
-                    expectedAuthGen: expectedAuthGen,
-                    expectedAccount: expectedAccount,
-                    capturedStore: capturedStore,
-                    cacheLimitBytes: cacheLimitBytes
-                )
-            }()
-            _ = await (lrcDone, covDone)
+            async let lyricsDone: Void = self.loadSidecarLyrics(fileId: lyricsFileId, store: store, isCurrent: isCurrent)
+            async let coverDone: Void = self.loadSidecarCover(fileId: coverFileId, trackId: track.id, store: store, isCurrent: isCurrent)
+            _ = await (lyricsDone, coverDone)
+            if self.sidecarGeneration == sidecarGen {
+                self.sidecarLoadTask = nil
+            }
         }
     }
 
-    private func loadSidecarLyrics(
-        lyricsFileId: String,
-        trackId: String,
-        sidecarGen: Int,
-        expectedAuthGen: Int,
-        expectedAccount: String,
-        capturedStore: CacheStore,
-        cacheLimitBytes: UInt64
-    ) async {
-        defer {
-            if self.sidecarGeneration == sidecarGen,
-               self.authGeneration == expectedAuthGen,
-               self.currentTrackId == trackId {
-                self.isLoadingLyrics = false
-            }
+    private func loadSidecarLyrics(fileId: String?, store: CacheStore, isCurrent: @MainActor () -> Bool) async {
+        guard let fileId else { return }
+        let data = await loadSidecarData(
+            fileId: fileId,
+            cacheKey: "lrc-\(fileId)",
+            fileName: "lyrics.lrc",
+            label: "外挂歌词",
+            maxBytes: Self.maxLyricsSidecarBytes,
+            store: store,
+            isCurrent: isCurrent
+        ) { $0 }
+        var document: LyricsDocument?
+        if let data {
+            document = await Task.detached(priority: .utility) { LyricsParser.parse(data: data) }.value
         }
-        let cacheKey = "lrc-\(lyricsFileId)"
-        let lrcData: Data
-        if let cachedURL = await capturedStore.existingCachedFile(trackId: cacheKey),
-           let diskData = await Task.detached(priority: .utility, operation: { try? Data(contentsOf: cachedURL) }).value,
-           !diskData.isEmpty {
-            lrcData = diskData
-        } else {
-            guard !Task.isCancelled,
-                  self.sidecarGeneration == sidecarGen,
-                  self.authGeneration == expectedAuthGen,
-                  self.isAuthenticated,
-                  self.activeAccountKey == expectedAccount,
-                  self.cacheStore === capturedStore else {
-                return
-            }
-            do {
-                let remoteURL = try await self.cloudClient.resolveDownloadURL(fileId: lyricsFileId)
-                guard !Task.isCancelled,
-                      self.sidecarGeneration == sidecarGen,
-                      self.authGeneration == expectedAuthGen,
-                      self.isAuthenticated,
-                      self.activeAccountKey == expectedAccount,
-                      self.cacheStore === capturedStore else {
-                    return
-                }
-                let downloaded = try await self.fetchBoundedSidecarData(
-                    url: remoteURL,
-                    maxBytes: Self.maxLyricsSidecarBytes
-                )
-                guard !downloaded.isEmpty else { return }
-                let destURL = await capturedStore.cacheFileURL(trackId: cacheKey, originalFileName: "lyrics.lrc")
-                let didWrite = await Task.detached(priority: .utility) {
-                    (try? downloaded.write(to: destURL, options: .atomic)) != nil
-                }.value
-                if didWrite {
-                    if let usage = try? await capturedStore.recordCompletedFile(
-                        trackId: cacheKey,
-                        fileURL: destURL,
-                        sizeBytes: UInt64(downloaded.count),
-                        limitBytes: cacheLimitBytes
-                    ),
-                    self.isAuthenticated,
-                    self.activeAccountKey == expectedAccount,
-                    self.cacheStore === capturedStore {
-                        self.cacheUsageBytes = usage
-                    }
-                }
-                lrcData = downloaded
-            } catch {
-                if !(error is CancellationError),
-                   !Task.isCancelled,
-                   self.sidecarGeneration == sidecarGen,
-                   self.authGeneration == expectedAuthGen,
-                   self.isAuthenticated,
-                   self.activeAccountKey == expectedAccount,
-                   self.currentTrackId == trackId,
-                   self.statusKind != .error {
-                    self.setStatus("外挂歌词加载失败：\(error.localizedDescription)", kind: .error)
-                }
-                return
-            }
-        }
-
-        let parsedDoc = await Task.detached(priority: .utility) {
-            LyricsParser.parse(data: lrcData)
-        }.value
-        guard !Task.isCancelled,
-              self.sidecarGeneration == sidecarGen,
-              self.authGeneration == expectedAuthGen,
-              self.isAuthenticated,
-              self.activeAccountKey == expectedAccount,
-              self.currentTrackId == trackId else {
-            return
-        }
-        if !parsedDoc.lines.isEmpty {
-            self.hasLoadedExternalLyricsForCurrentTrack = true
-            self.lyricsDocument = parsedDoc
+        guard isCurrent() else { return }
+        isLoadingLyrics = false
+        if let document, !document.lines.isEmpty {
+            hasLoadedExternalLyricsForCurrentTrack = true
+            lyricsDocument = document
         }
     }
 
-    private func loadSidecarCover(
-        coverFileId: String,
-        trackId: String,
-        sidecarGen: Int,
-        expectedAuthGen: Int,
-        expectedAccount: String,
-        capturedStore: CacheStore,
-        cacheLimitBytes: UInt64
-    ) async {
-        let cacheKey = "cov-\(coverFileId)"
-        let coverData: Data
-        if let cachedURL = await capturedStore.existingCachedFile(trackId: cacheKey),
-           let diskData = await Task.detached(priority: .utility, operation: { try? Data(contentsOf: cachedURL) }).value,
-           !diskData.isEmpty {
-            coverData = diskData
-        } else {
-            guard !Task.isCancelled,
-                  self.sidecarGeneration == sidecarGen,
-                  self.authGeneration == expectedAuthGen,
-                  self.isAuthenticated,
-                  self.activeAccountKey == expectedAccount,
-                  self.cacheStore === capturedStore else {
-                return
-            }
-            do {
-                let remoteURL = try await self.cloudClient.resolveDownloadURL(fileId: coverFileId)
-                guard !Task.isCancelled,
-                      self.sidecarGeneration == sidecarGen,
-                      self.authGeneration == expectedAuthGen,
-                      self.isAuthenticated,
-                      self.activeAccountKey == expectedAccount,
-                      self.cacheStore === capturedStore else {
-                    return
-                }
-                let rawImage = try await self.fetchBoundedSidecarData(
-                    url: remoteURL,
-                    maxBytes: Self.maxCoverSidecarBytes
-                )
-                guard !rawImage.isEmpty else { return }
-                let destURL = await capturedStore.cacheFileURL(trackId: cacheKey, originalFileName: "cover.img")
-                let (compacted, didWrite) = await Task.detached(priority: .utility) {
-                    let c = AudioMetadataReader.compactArtworkData(rawImage, maxPixelSize: 1600)
-                    let ok = (try? c.write(to: destURL, options: .atomic)) != nil
-                    return (c, ok)
-                }.value
-                if didWrite {
-                    if let usage = try? await capturedStore.recordCompletedFile(
-                        trackId: cacheKey,
-                        fileURL: destURL,
-                        sizeBytes: UInt64(compacted.count),
-                        limitBytes: cacheLimitBytes
-                    ),
-                    self.isAuthenticated,
-                    self.activeAccountKey == expectedAccount,
-                    self.cacheStore === capturedStore {
-                        self.cacheUsageBytes = usage
-                        self.cachedArtworkNegativeKeys = self.cachedArtworkNegativeKeys.filter {
-                            !$0.hasPrefix("\(trackId)|") && !$0.hasSuffix("|\(coverFileId)")
-                        }
-                    }
-                }
-                coverData = compacted
-            } catch {
-                if !(error is CancellationError),
-                   !Task.isCancelled,
-                   self.sidecarGeneration == sidecarGen,
-                   self.authGeneration == expectedAuthGen,
-                   self.isAuthenticated,
-                   self.activeAccountKey == expectedAccount,
-                   self.currentTrackId == trackId,
-                   self.statusKind != .error {
-                    self.setStatus("外挂封面加载失败：\(error.localizedDescription)", kind: .error)
-                }
-                return
-            }
+    private func loadSidecarCover(fileId: String?, trackId: String, store: CacheStore, isCurrent: @MainActor () -> Bool) async {
+        guard let fileId, let data = await loadSidecarData(
+            fileId: fileId,
+            cacheKey: "cov-\(fileId)",
+            fileName: "cover.img",
+            label: "外挂封面",
+            maxBytes: Self.maxCoverSidecarBytes,
+            store: store,
+            isCurrent: isCurrent,
+            transform: { AudioMetadataReader.compactArtworkData($0, maxPixelSize: 1600) }
+        ) else { return }
+        let palette = await Task.detached(priority: .utility) { ArtworkPaletteExtractor.extract(from: data) }.value
+        guard isCurrent() else { return }
+        cachedArtworkNegativeKeys = cachedArtworkNegativeKeys.filter {
+            !$0.hasPrefix("\(trackId)|") && !$0.hasSuffix("|\(fileId)")
         }
+        guard nowPlayingMetadata?.artworkData == nil else { return }
+        nowPlayingMetadata?.artworkData = data
+        artworkPalette = palette
+        publishNowPlaying()
+    }
 
-        let extractedPalette = await Task.detached(priority: .utility) {
-            ArtworkPaletteExtractor.extract(from: coverData)
-        }.value
-        guard !Task.isCancelled,
-              self.sidecarGeneration == sidecarGen,
-              self.authGeneration == expectedAuthGen,
-              self.isAuthenticated,
-              self.activeAccountKey == expectedAccount,
-              self.currentTrackId == trackId else {
-            return
+    /// Returns the sidecar from the cache, or downloads, transforms and caches it. Nil after a failure (already
+    /// reported) or once the track is no longer current.
+    private func loadSidecarData(
+        fileId: String,
+        cacheKey: String,
+        fileName: String,
+        label: String,
+        maxBytes: Int,
+        store: CacheStore,
+        isCurrent: @MainActor () -> Bool,
+        transform: @escaping @Sendable (Data) -> Data
+    ) async -> Data? {
+        if let cachedURL = await store.existingCachedFile(trackId: cacheKey),
+           let cached = await Task.detached(priority: .utility, operation: { try? Data(contentsOf: cachedURL) }).value,
+           !cached.isEmpty {
+            return cached
         }
-        if self.nowPlayingMetadata?.artworkData == nil {
-            var updated = self.nowPlayingMetadata ?? NowPlayingMetadata(
-                title: self.currentTrack?.displayTitle ?? "",
-                artist: self.currentTrack?.displayArtist,
-                album: self.currentTrack?.displayAlbum,
-                qualityBadge: self.currentTrack?.qualityBadge
-            )
-            updated.artworkData = coverData
-            self.nowPlayingMetadata = updated
-            self.artworkPalette = extractedPalette
-            let rate: Double? = (self.hasActivePlayerObservers && self._player?.timeControlStatus == .waitingToPlayAtSpecifiedRate) ? 0.0 : nil
-            self.nowPlayingCoordinator.updateNowPlaying(
-                metadata: updated,
-                isPlaying: self.isPlaying,
-                elapsedSeconds: self.currentTime,
-                durationSeconds: self.duration,
-                playbackRate: rate,
-                forceUpdate: true
-            )
+        guard isCurrent() else { return nil }
+        do {
+            let remoteURL = try await cloudClient.resolveDownloadURL(fileId: fileId)
+            guard isCurrent() else { return nil }
+            let downloaded = try await fetchBoundedSidecarData(url: remoteURL, maxBytes: maxBytes)
+            guard isCurrent(), !downloaded.isEmpty else { return nil }
+            let destination = await store.cacheFileURL(trackId: cacheKey, originalFileName: fileName)
+            let (data, writeError) = await Task.detached(priority: .utility) { () -> (Data, Error?) in
+                let data = transform(downloaded)
+                do {
+                    try data.write(to: destination, options: .atomic)
+                    return (data, nil)
+                } catch {
+                    return (data, error)
+                }
+            }.value
+            do {
+                if let writeError { throw writeError }
+                let usage = try await store.recordCompletedFile(
+                    trackId: cacheKey,
+                    fileURL: destination,
+                    sizeBytes: UInt64(data.count),
+                    limitBytes: committedSettings.cacheLimitBytes
+                )
+                if cacheStore === store {
+                    cacheUsageBytes = usage
+                }
+            } catch {
+                CoreDiagLog.ioWarning("cacheSidecar", error: error)
+            }
+            return data
+        } catch {
+            if !(error is CancellationError), isCurrent(), statusKind != .error {
+                setStatus("\(label)加载失败：\(error.localizedDescription)", kind: .error)
+            }
+            return nil
         }
     }
 
@@ -3400,29 +2786,19 @@ public final class CloudTuneViewModel {
         wasLoopback: Bool,
         resumeTime: Double
     ) async {
-        await handlePlaybackPreparationFailureInternal(
-            track: track,
-            error: error,
-            wasLoopback: wasLoopback,
-            resumeTime: resumeTime,
-            withinManagedTaskId: nil
-        )
+        timeline.currentTime = resumeTime
+        await runManagedPlayback {
+            await $0.recoverFromPlaybackFailure(of: track, error: error, wasLoopback: wasLoopback)
+        }
     }
 
-    private func handlePlaybackPreparationFailureInternal(
-        track: TrackSummary,
-        error: Error,
-        wasLoopback: Bool,
-        resumeTime: Double,
-        withinManagedTaskId: UUID?
-    ) async {
-        if error is CancellationError {
+    /// Runs inside the managed task of the failed attempt and stays there until playback resumes or is given up.
+    private func recoverFromPlaybackFailure(of track: TrackSummary, error: Error, wasLoopback: Bool) async {
+        if Task.isCancelled || error is CancellationError {
             return
         }
-        let failedGeneration = playbackGeneration
         let nsError = error as NSError
         let lower = error.localizedDescription.lowercased()
-        let lowerName = track.name.lowercased()
         if case .sessionExpired = error as? CloudTuneError {
             isPlaying = false
             recoveryState = .failedPermanent
@@ -3456,7 +2832,6 @@ public final class CloudTuneViewModel {
                 || lower.contains("502")
                 || lower.contains("504")
         )
-        let isTimeout = isURLTransient || lower.contains("timed out") || lower.contains("timeout") || lower.contains("网络连接")
 
         let isDefinitiveCodecUnsupported = (nsError.domain == AVFoundationErrorDomain && [
             AVError.decoderNotFound.rawValue,
@@ -3471,7 +2846,6 @@ public final class CloudTuneViewModel {
         ].contains(nsError.code)) || [-12847, -12848, -11828, -11829].contains(nsError.code)
         let isAVDecodeError = isDefinitiveCodecUnsupported || isDecodeOrContainerCorrupt
             || (nsError.domain == AVFoundationErrorDomain && nsError.code == AVError.decoderTemporarilyUnavailable.rawValue)
-        let isUnsupportedExt = lowerName.hasSuffix(".ape") || lowerName.hasSuffix(".wma")
         let isNetworkError = (nsError.domain == NSURLErrorDomain)
         let isCloudProtocolOrHttpError: Bool = switch error as? CloudTuneError {
         case .httpStatus, .protocolError, .sessionExpired, .unauthenticated, .invalidRequest, .storageError, .exportPermissionRevoked:
@@ -3486,7 +2860,6 @@ public final class CloudTuneViewModel {
             isDecode = false
         } else {
             isDecode = isAVDecodeError
-                || (!isTimeout && isUnsupportedExt)
                 || lower.contains("decode")
                 || lower.contains("format")
                 || lower.contains("不支持")
@@ -3502,244 +2875,102 @@ public final class CloudTuneViewModel {
             isDecodeOrContainerCorrupt: isDecodeOrContainerCorrupt
         )
         recoveryAttempts += 1
-        switch action {
-        case .fallbackToStreamProxyOnce:
-            guard isAuthenticated, playbackGeneration == failedGeneration, !userPausedOrInterrupted else { return }
-            recoveryState = .recoveringPosition
-            setStatus("《\(track.name)》优先缓存波动，改用流式代理复用已下数据直接起播", kind: .info)
-            await runPlaybackPreparation(
-                track,
-                modeOverride: .streamCache,
-                forceStreamProxy: true,
-                resumeTime: resumeTime,
-                isRecoveryRetry: true,
-                withinManagedTaskId: withinManagedTaskId
-            )
-        case .fallbackToFullDownloadOnce:
-            guard isAuthenticated, playbackGeneration == failedGeneration, !userPausedOrInterrupted else { return }
-            recoveryState = .recoveringPosition
-            setStatus("流式容器受限，回退整曲下载《\(track.name)》", kind: .info)
-            await runPlaybackPreparation(
-                track,
-                modeOverride: .downloadFirst,
-                forceStreamProxy: false,
-                resumeTime: resumeTime,
-                isRecoveryRetry: true,
-                withinManagedTaskId: withinManagedTaskId
-            )
-        case let .stopImmediatelyUnsupportedCodec(msg):
-            isPlaying = false
+        lastFailurePosition = currentTime
+        isPlaying = false
+        if case let .stopImmediatelyUnsupportedCodec(message) = action {
             recoveryState = .failedPermanent
-            setStatus(msg, kind: .error)
+            setStatus(message, kind: .error)
+            return
+        }
+        // Paused meanwhile: the next Play starts this track again from the timeline position.
+        guard !userPausedOrInterrupted else { return }
+        switch action {
+        case .stopImmediatelyUnsupportedCodec:
+            break
+        case .fallbackToStreamProxyOnce:
+            setStatus("《\(track.name)》优先缓存波动，改用流式代理复用已下数据直接起播", kind: .info)
+            await retryPlayback(track, modeOverride: .streamCache, forceStreamProxy: true)
+        case .fallbackToFullDownloadOnce:
+            setStatus("流式容器受限，回退整曲下载《\(track.name)》", kind: .info)
+            await retryPlayback(track, modeOverride: .downloadFirst)
         case .stopAfterMaxRetries:
-            isPlaying = false
-            guard isAuthenticated, playbackGeneration == failedGeneration, !userPausedOrInterrupted else { return }
             let onlineAttempt = max(1, recoveryAttempts - PlaybackDecisionPolicy.maxRecoveryAttempts)
             if !networkMonitor.isOnline {
-                await scheduleWaitForNetworkRecovery(
-                    track: track,
-                    resumeTime: resumeTime,
-                    failedGeneration: failedGeneration,
-                    withinManagedTaskId: withinManagedTaskId
-                )
-            } else if allowIndefiniteOnlineBackoff && onlineAttempt <= RecoveryRetryPolicy.maxOnlineBackoffAttempts {
+                await waitForNetworkThenRetry(track)
+            } else if onlineBackoffEnabled && onlineAttempt <= RecoveryRetryPolicy.maxOnlineBackoffAttempts {
                 recoveryState = .onlineBackoffRetry
-                let delayMs = RecoveryRetryPolicy.onlineBackoffDelayMilliseconds(
+                setStatus("云端服务波动，稍后自动原位续播《\(track.name)》", kind: .info)
+                await retryPlayback(track, afterMilliseconds: RecoveryRetryPolicy.onlineBackoffDelayMilliseconds(
                     attempt: onlineAttempt,
                     baseMs: max(200, min(retryBaseDelayMs * 2, 2_000))
-                )
-                setStatus("云端服务波动，稍后自动原位续播《\(track.name)》", kind: .info)
-                await scheduleManagedDelayedRetry(
-                    track: track,
-                    resumeTime: resumeTime,
-                    delayMs: delayMs,
-                    failedGeneration: failedGeneration,
-                    withinManagedTaskId: withinManagedTaskId
-                )
+                ))
             } else {
                 recoveryState = .failedPermanent
                 setStatus("播放异常，已停止自动重试《\(track.name)》", kind: .error)
             }
         case let .retryTransientAfterDelay(attempt):
-            isPlaying = false
-            guard isAuthenticated, playbackGeneration == failedGeneration, !userPausedOrInterrupted else { return }
-            if !networkMonitor.isOnline {
-                await scheduleWaitForNetworkRecovery(
-                    track: track,
-                    resumeTime: resumeTime,
-                    failedGeneration: failedGeneration,
-                    withinManagedTaskId: withinManagedTaskId
-                )
+            guard networkMonitor.isOnline else {
+                await waitForNetworkThenRetry(track)
                 return
             }
             recoveryState = .bufferingRetry
             setStatus("播放波动，正在重试《\(track.name)》(\(attempt)/\(PlaybackDecisionPolicy.maxRecoveryAttempts))", kind: .info)
-            let delayMs = max(0, retryBaseDelayMs) * attempt
-            await scheduleManagedDelayedRetry(
-                track: track,
-                resumeTime: resumeTime,
-                delayMs: delayMs,
-                failedGeneration: failedGeneration,
-                withinManagedTaskId: withinManagedTaskId
-            )
+            await retryPlayback(track, afterMilliseconds: max(0, retryBaseDelayMs) * attempt)
         }
     }
 
-    private func scheduleWaitForNetworkRecovery(
-        track: TrackSummary,
-        resumeTime: Double,
-        failedGeneration: Int,
-        withinManagedTaskId: UUID?
-    ) async {
-        if let existingTaskId = withinManagedTaskId {
-            await performWaitForNetworkRecovery(
-                track: track,
-                resumeTime: resumeTime,
-                failedGeneration: failedGeneration,
-                managedTaskId: existingTaskId
-            )
-        } else {
-            activePlaybackTask?.cancel()
-            activePlaybackTask = nil
-            activePlaybackTaskId = nil
-            let recoveryTaskId = UUID()
-            let recoveryTask = Task { @MainActor [weak self] in
-                guard let self else { return }
-                defer {
-                    if self.activePlaybackTaskId == recoveryTaskId {
-                        self.activePlaybackTask = nil
-                        self.activePlaybackTaskId = nil
-                    }
-                }
-                await self.performWaitForNetworkRecovery(
-                    track: track,
-                    resumeTime: resumeTime,
-                    failedGeneration: failedGeneration,
-                    managedTaskId: recoveryTaskId
-                )
-            }
-            activePlaybackTask = recoveryTask
-            activePlaybackTaskId = recoveryTaskId
-            await withTaskCancellationHandler {
-                await recoveryTask.value
-            } onCancel: {
-                recoveryTask.cancel()
-            }
-        }
-    }
-
-    private func performWaitForNetworkRecovery(
-        track: TrackSummary,
-        resumeTime: Double,
-        failedGeneration: Int,
-        managedTaskId: UUID
-    ) async {
+    private func waitForNetworkThenRetry(_ track: TrackSummary) async {
+        let generation = playbackGeneration
         recoveryState = .waitingForNetwork
         setStatus("网络已断开，恢复网络后自动续播《\(track.name)》", kind: .info)
-        await awaitNetworkOnlineOrEpochAdvance()
-        guard !Task.isCancelled,
-              isAuthenticated,
-              playbackGeneration == failedGeneration,
-              !userPausedOrInterrupted,
-              networkMonitor.isOnline else {
-            return
+        while !networkMonitor.isOnline, !Task.isCancelled, !userPausedOrInterrupted {
+            await awaitNetworkWake()
         }
+        guard !Task.isCancelled, generation == playbackGeneration, !userPausedOrInterrupted else { return }
         recoveryAttempts = 0
-        recoveryState = .recoveringPosition
-        await runPlaybackPreparation(
-            track,
-            modeOverride: nil,
-            forceStreamProxy: false,
-            resumeTime: resumeTime,
-            isRecoveryRetry: true,
-            withinManagedTaskId: managedTaskId
-        )
+        await retryPlayback(track)
     }
 
-    private func scheduleManagedDelayedRetry(
-        track: TrackSummary,
-        resumeTime: Double,
-        delayMs: Int,
-        failedGeneration: Int,
-        withinManagedTaskId: UUID?
-    ) async {
-        if let existingTaskId = withinManagedTaskId {
-            await performDelayedRetry(
-                track: track,
-                resumeTime: resumeTime,
-                delayMs: delayMs,
-                failedGeneration: failedGeneration,
-                managedTaskId: existingTaskId
-            )
-        } else {
-            activePlaybackTask?.cancel()
-            activePlaybackTask = nil
-            activePlaybackTaskId = nil
-            let recoveryTaskId = UUID()
-            let recoveryTask = Task { @MainActor [weak self] in
-                guard let self else { return }
-                defer {
-                    if self.activePlaybackTaskId == recoveryTaskId {
-                        self.activePlaybackTask = nil
-                        self.activePlaybackTaskId = nil
-                    }
-                }
-                await self.performDelayedRetry(
-                    track: track,
-                    resumeTime: resumeTime,
-                    delayMs: delayMs,
-                    failedGeneration: failedGeneration,
-                    managedTaskId: recoveryTaskId
-                )
-            }
-            activePlaybackTask = recoveryTask
-            activePlaybackTaskId = recoveryTaskId
-            await withTaskCancellationHandler {
-                await recoveryTask.value
-            } onCancel: {
-                recoveryTask.cancel()
-            }
-        }
-    }
-
-    private func performDelayedRetry(
-        track: TrackSummary,
-        resumeTime: Double,
-        delayMs: Int,
-        failedGeneration: Int,
-        managedTaskId: UUID
-    ) async {
+    private func retryPlayback(_ track: TrackSummary, afterMilliseconds delayMs: Int) async {
+        let generation = playbackGeneration
         let epochBeforeWait = networkMonitor.networkEpoch
         if delayMs > 0 {
             await sleepInterruptibleByNetworkWake(milliseconds: delayMs)
         }
-        guard !Task.isCancelled,
-              isAuthenticated,
-              playbackGeneration == failedGeneration,
-              !userPausedOrInterrupted else {
-            return
-        }
-        if !networkMonitor.isOnline {
-            await performWaitForNetworkRecovery(
-                track: track,
-                resumeTime: resumeTime,
-                failedGeneration: failedGeneration,
-                managedTaskId: managedTaskId
-            )
+        guard !Task.isCancelled, generation == playbackGeneration, !userPausedOrInterrupted else { return }
+        guard networkMonitor.isOnline else {
+            await waitForNetworkThenRetry(track)
             return
         }
         if networkMonitor.networkEpoch > epochBeforeWait {
             // Fresh network interface or reconnect resets recovery attempt budget.
             recoveryAttempts = 0
         }
-        recoveryState = .recoveringPosition
-        await runPlaybackPreparation(
-            track,
-            modeOverride: nil,
-            forceStreamProxy: false,
-            resumeTime: resumeTime,
-            isRecoveryRetry: true,
-            withinManagedTaskId: managedTaskId
+        await retryPlayback(track)
+    }
+
+    /// Playback was requested but nothing is audible yet: the track is loading or recovering from a failure.
+    package var isPlaybackPending: Bool {
+        !isPlaying && !userPausedOrInterrupted && (loadingTrackId != nil || isRecovering)
+    }
+
+    private var isRecovering: Bool {
+        switch recoveryState {
+        case .bufferingRetry, .waitingForNetwork, .onlineBackoffRetry, .recoveringPosition: true
+        case .idle, .playing, .failedPermanent: false
+        }
+    }
+
+    /// Single writer of the system media center; everything is derived from current state.
+    private func publishNowPlaying() {
+        let isStalled = hasActivePlayerObservers && _player?.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        nowPlayingCoordinator.updateNowPlaying(
+            metadata: nowPlayingMetadata,
+            isPlaying: isPlaying,
+            elapsedSeconds: currentTime,
+            durationSeconds: duration,
+            playbackRate: isStalled ? 0 : nil,
+            forceUpdate: true
         )
     }
 
@@ -3757,68 +2988,43 @@ public final class CloudTuneViewModel {
             }
             return
         }
-        let isRecovering = recoveryState == .bufferingRetry
-            || recoveryState == .waitingForNetwork
-            || recoveryState == .onlineBackoffRetry
-            || recoveryState == .recoveringPosition
-        if isPlaying || isRecovering {
-            userPausedOrInterrupted = true
-            retrySleepTask?.cancel()
-            retrySleepTask = nil
-            wakeNetworkRecoveryWaiters()
-            player.pause()
-            isPlaying = false
-            recoveryState = .idle
-        } else {
-            userPausedOrInterrupted = false
-            if player.currentItem == nil {
-                await playTrack(currentTrack)
-                return
-            }
+        if isPlaying || isPlaybackPending {
+            pauseIfPlaying()
+            return
+        }
+        userPausedOrInterrupted = false
+        if let currentPlayerItem, currentPlayerItem.status != .failed {
             player.play()
             isPlaying = true
             recoveryState = .playing
+            publishNowPlaying()
+        } else if loadingTrackId == nil {
+            await playTrack(currentTrack, resumeTime: currentTime)
         }
-        nowPlayingCoordinator.updateNowPlaying(
-            metadata: nowPlayingMetadata,
-            isPlaying: isPlaying,
-            elapsedSeconds: currentTime,
-            durationSeconds: duration,
-            forceUpdate: true
-        )
+        // Otherwise the track is still loading and starts by itself now that the pause is lifted.
     }
 
     package func playIfPaused() async {
-        guard !isPlaying else { return }
+        guard !isPlaying, !isPlaybackPending else { return }
         await togglePlayback()
     }
 
     package func pauseIfPlaying() {
         userPausedOrInterrupted = true
-        retrySleepTask?.cancel()
-        retrySleepTask = nil
         wakeNetworkRecoveryWaiters()
         recoveryState = .idle
         guard isPlaying else { return }
         _player?.pause()
         isPlaying = false
-        nowPlayingCoordinator.updateNowPlaying(
-            metadata: nowPlayingMetadata,
-            isPlaying: false,
-            elapsedSeconds: currentTime,
-            durationSeconds: duration,
-            forceUpdate: true
-        )
+        publishNowPlaying()
     }
 
     /// Handles `AVAudioSession.interruptionNotification` began (e.g. phone call / alarm):
-    /// remembers whether playback/recovery was active, halts playback & cancels any pending auto-retry.
+    /// remembers whether the user wanted playback, halts it & cancels any pending auto-retry.
+    /// The system may have paused the player already, so `isPlaying` alone cannot answer that.
     package func handleAudioInterruptionBegan() {
-        let wasRecovering = recoveryState == .bufferingRetry
-            || recoveryState == .waitingForNetwork
-            || recoveryState == .onlineBackoffRetry
-            || recoveryState == .recoveringPosition
-        wasPlayingBeforeInterruption = isPlaying || wasRecovering
+        wasPlayingBeforeInterruption = isPlaying || isPlaybackPending
+            || (!userPausedOrInterrupted && currentPlayerItem != nil)
         pauseIfPlaying()
     }
 
@@ -3850,6 +3056,17 @@ public final class CloudTuneViewModel {
             await seekPlayback(to: 0)
             return
         }
+        if direction < 0, let currentTrack, orderedIndexByIdCache[currentTrack.id] == nil {
+            // The library order says nothing about a track played from a cloud folder; walk the play history instead.
+            guard recentlyPlayedTracks.count > 1 else {
+                await seekPlayback(to: 0)
+                return
+            }
+            recentlyPlayedTracks.removeFirst()
+            upNextQueue = PlaybackQueueResolver.insertPlayNext(upNext: upNextQueue, track: currentTrack)
+            await playTrack(recentlyPlayedTracks[0])
+            return
+        }
         let step: QueueStepResult
         if direction >= 0 {
             step = PlaybackQueueResolver.resolveNext(
@@ -3877,22 +3094,26 @@ public final class CloudTuneViewModel {
         }
         upNextQueue = step.remainingUpNext
         if let target = step.track {
+            if autoAdvanceAtEnd, target.id == currentTrackId, let currentPlayerItem, currentPlayerItem.status == .readyToPlay {
+                // Repeating the loaded track needs no new source, tags or artwork.
+                await seekPlayback(to: 0)
+                guard self.currentPlayerItem === currentPlayerItem, !userPausedOrInterrupted else { return }
+                player.play()
+                isPlaying = true
+                publishNowPlaying()
+                return
+            }
             await playTrack(target)
         } else if autoAdvanceAtEnd {
+            // Rewind so the next Play starts over; a player parked at the end ignores play().
             isPlaying = false
-            nowPlayingCoordinator.updateNowPlaying(
-                metadata: nowPlayingMetadata,
-                isPlaying: false,
-                elapsedSeconds: duration,
-                durationSeconds: duration,
-                forceUpdate: true
-            )
+            userPausedOrInterrupted = true
+            await seekPlayback(to: 0)
         }
     }
 
     package func seekPlayback(to seconds: Double) async {
         let expectedGen = playbackGeneration
-        let expectedAccount = activeAccountKey
         let clamped = max(0, min(seconds, duration > 0 ? duration : seconds))
         activeSeekToken &+= 1
         let mySeekToken = activeSeekToken
@@ -3906,162 +3127,81 @@ public final class CloudTuneViewModel {
         if _player?.currentItem != nil {
             await player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600))
         }
-        guard expectedGen == playbackGeneration,
-              isAuthenticated,
-              activeAccountKey == expectedAccount else {
-            return
-        }
-        nowPlayingCoordinator.updateNowPlaying(
-            metadata: nowPlayingMetadata,
-            isPlaying: isPlaying,
-            elapsedSeconds: clamped,
-            durationSeconds: duration,
-            playbackRate: (hasActivePlayerObservers && _player?.timeControlStatus == .waitingToPlayAtSpecifiedRate) ? 0.0 : nil,
-            forceUpdate: true
-        )
+        guard expectedGen == playbackGeneration else { return }
+        publishNowPlaying()
     }
 
     // MARK: - Video (Loopback Proxy + Safe External Handoff) & Transfers
 
     package func openVideoInApp(_ video: TrackSummary) async {
-        guard isAuthenticated, let expectedAccount = activeAccountKey else { return }
-        let hadIncompleteAudioPrep = (activePlaybackTask != nil || retrySleepTask != nil || loadingTrackId != nil)
-        activePlaybackTask?.cancel()
-        activePlaybackTask = nil
-        activePlaybackTaskId = nil
-        retrySleepTask?.cancel()
-        retrySleepTask = nil
-        activeInAppVideoTask?.cancel()
-        activeInAppVideoTask = nil
-        activeInAppVideoTaskId = nil
-        sidecarLoadTask?.cancel()
-        sidecarLoadTask = nil
-        isLoadingLyrics = false
-        cancelPrefetchTask()
-        prefetchedTrackId = nil
-        if hadIncompleteAudioPrep {
+        guard isAuthenticated else { return }
+        if activePlaybackTask != nil || loadingTrackId != nil {
+            activePlaybackTask?.cancel()
+            activePlaybackTask = nil
             playbackGeneration += 1
             loadingTrackId = nil
         }
-        inAppVideoGeneration += 1
-        externalVideoGeneration += 1
-        pendingExternalVideoChoice = nil
-        let vidGen = inAppVideoGeneration
-        recoveryAttempts = 0
+        cancelPrefetchTask()
+        prefetchedTrackId = nil
         pauseIfPlaying()
-        let revokedPriorVideoToken = activeVideoSourceToken
+        supersedeExternalVideoRequest()
+        activeInAppVideoTask?.cancel()
+        inAppVideoGeneration += 1
+        let generation = inAppVideoGeneration
+        let priorToken = activeVideoSourceToken
         activeVideoSourceToken = nil
-        let revokePriorVideoOp: Task<Void, Never>? = if let revokedPriorVideoToken, let server = streamServer {
-            Task { await server.revokeSource(token: revokedPriorVideoToken) }
-        } else {
-            nil
-        }
 
-        let taskId = UUID()
         let videoTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let assignedBusy = "准备视频流 \(video.name)..."
-            self.busyLabel = assignedBusy
-            defer {
-                if self.activeInAppVideoTaskId == taskId {
-                    self.activeInAppVideoTask = nil
-                    self.activeInAppVideoTaskId = nil
-                }
-                if self.busyLabel == assignedBusy {
-                    self.busyLabel = nil
-                }
+            let busy = self.beginBusy("准备视频流 \(video.name)...")
+            defer { self.endBusy(busy) }
+            let isCurrent = { !Task.isCancelled && generation == self.inAppVideoGeneration }
+            if let priorToken {
+                await self.streamServer?.revokeSource(token: priorToken)
             }
-            await revokePriorVideoOp?.value
-            if Task.isCancelled { return }
+            guard isCurrent() else { return }
             do {
-                if let capturedStore = self.cacheStore, let cached = await capturedStore.existingCachedFile(trackId: video.id) {
-                    guard !Task.isCancelled,
-                          vidGen == self.inAppVideoGeneration,
-                          self.isAuthenticated,
-                          self.activeAccountKey == expectedAccount,
-                          self.cacheStore === capturedStore else {
-                        return
-                    }
-                    if let priorVideoToken = self.activeVideoSourceToken {
-                        self.activeVideoSourceToken = nil
-                        await self.streamServer?.revokeSource(token: priorVideoToken)
-                    }
+                if let cached = await self.cacheStore?.existingCachedFile(trackId: video.id) {
+                    guard isCurrent() else { return }
                     self.activeVideoTrack = video
                     self.activeVideoURL = cached
-                    self.setStatus("正在播放已缓存视频：\(video.name)", kind: .info)
                     return
                 }
                 let remoteURL = try await self.cloudClient.resolveDownloadURL(fileId: video.id)
-                guard !Task.isCancelled,
-                      vidGen == self.inAppVideoGeneration,
-                      self.isAuthenticated,
-                      self.activeAccountKey == expectedAccount else {
-                    return
-                }
-                let playbackURL: URL
-                let registeredToken: String?
-                if let streamServer = self.streamServer, let capturedStore = self.cacheStore, let accountId = self.activeAccountKey, accountId == expectedAccount {
-                    let accountHash = Cloud189Protocol.accountBucketHash(for: accountId)
-                    let destURL = await capturedStore.cacheFileURL(trackId: video.id, originalFileName: video.name)
-                    guard !Task.isCancelled,
-                          vidGen == self.inAppVideoGeneration,
-                          self.isAuthenticated,
-                          self.activeAccountKey == accountId,
-                          self.cacheStore === capturedStore else {
-                        return
-                    }
-                    let reg = StreamSourceRegistration(
-                        accountHash: accountHash,
-                        trackId: video.id,
-                        remoteURL: remoteURL,
-                        cacheDestinationURL: destURL,
-                        expectedSize: video.sizeBytes,
-                        fileName: video.name,
-                        cacheLimitBytes: self.committedSettings.cacheLimitBytes,
-                        cacheThreads: self.committedSettings.cacheThreads
-                    )
-                    playbackURL = await streamServer.registerSource(reg, cacheStore: capturedStore)
-                    registeredToken = reg.token
-                } else {
-                    playbackURL = remoteURL
-                    registeredToken = nil
-                }
-                guard !Task.isCancelled,
-                      vidGen == self.inAppVideoGeneration,
-                      self.isAuthenticated,
-                      self.activeAccountKey == expectedAccount else {
-                    if let token = registeredToken {
-                        await self.streamServer?.revokeSource(token: token)
+                guard isCurrent() else { return }
+                let source = await self.registerVideoSource(video, remoteURL: remoteURL)
+                guard isCurrent() else {
+                    if let source {
+                        await self.streamServer?.revokeSource(token: source.token)
                     }
                     return
                 }
-                let priorVideoToken = self.activeVideoSourceToken
-                self.activeVideoSourceToken = registeredToken
-                if let priorVideoToken, priorVideoToken != registeredToken {
-                    await self.streamServer?.revokeSource(token: priorVideoToken)
-                }
+                self.activeVideoSourceToken = source?.token
                 self.activeVideoTrack = video
-                self.activeVideoURL = playbackURL
-                self.setStatus("正在应用内播放视频：\(video.name)", kind: .info)
-            } catch is CancellationError {
-                return
+                self.activeVideoURL = source?.url ?? remoteURL
             } catch {
-                guard !Task.isCancelled,
-                      vidGen == self.inAppVideoGeneration,
-                      self.isAuthenticated,
-                      self.activeAccountKey == expectedAccount else {
-                    return
-                }
+                guard isCurrent(), !(error is CancellationError) else { return }
                 self.setStatus(error.localizedDescription, kind: .error)
             }
         }
         activeInAppVideoTask = videoTask
-        activeInAppVideoTaskId = taskId
         await withTaskCancellationHandler {
             await videoTask.value
         } onCancel: {
             videoTask.cancel()
         }
+    }
+
+    /// Nil when the loopback proxy is unavailable or the account changed meanwhile.
+    private func registerVideoSource(_ video: TrackSummary, remoteURL: URL) async -> (url: URL, token: String)? {
+        guard let streamServer, let store = cacheStore, let accountId = activeAccountKey else { return nil }
+        let destURL = await store.cacheFileURL(trackId: video.id, originalFileName: video.name)
+        guard cacheStore === store else { return nil }
+        let registration = makeRegistration(
+            for: video, remoteURL: remoteURL, destinationURL: destURL,
+            accountHash: Cloud189Protocol.accountBucketHash(for: accountId)
+        )
+        return (await streamServer.registerSource(registration, cacheStore: store), registration.token)
     }
 
     /// Returns a local cached `file://` URL immediately if available; otherwise prepares a loopback stream URL
@@ -4070,30 +3210,15 @@ public final class CloudTuneViewModel {
         _ video: TrackSummary,
         prepareLoopbackStream: Bool = true
     ) async -> URL? {
-        guard isAuthenticated, let expectedAccount = activeAccountKey else { return nil }
-        externalVideoGeneration += 1
-        let extGen = externalVideoGeneration
-        let assignedBusy = "检查本地视频缓存 \(video.name)..."
-        busyLabel = assignedBusy
-        defer {
-            if busyLabel == assignedBusy {
-                busyLabel = nil
-            }
-        }
-        if let capturedStore = cacheStore, let cached = await capturedStore.existingCachedFile(trackId: video.id) {
-            guard extGen == externalVideoGeneration,
-                  isAuthenticated,
-                  activeAccountKey == expectedAccount,
-                  cacheStore === capturedStore else {
-                return nil
-            }
+        guard isAuthenticated else { return nil }
+        let generation = supersedeExternalVideoRequest()
+        let busy = beginBusy("检查本地视频缓存 \(video.name)...")
+        defer { endBusy(busy) }
+        let cached = await cacheStore?.existingCachedFile(trackId: video.id)
+        guard generation == externalVideoGeneration else { return nil }
+        if let cached {
             shareFileURL = cached
             return cached
-        }
-        guard extGen == externalVideoGeneration,
-              isAuthenticated,
-              activeAccountKey == expectedAccount else {
-            return nil
         }
         guard prepareLoopbackStream else {
             pendingExternalVideoChoice = PendingExternalVideoChoice(video: video, streamURL: nil)
@@ -4101,64 +3226,29 @@ public final class CloudTuneViewModel {
         }
         do {
             let remoteURL = try await cloudClient.resolveDownloadURL(fileId: video.id)
-            guard extGen == externalVideoGeneration,
-                  isAuthenticated,
-                  activeAccountKey == expectedAccount else {
-                return nil
-            }
-            let loopbackStreamURL: URL?
-            let registeredToken: String?
-            if let streamServer, let capturedStore = cacheStore, let accountId = activeAccountKey, accountId == expectedAccount {
-                let accountHash = Cloud189Protocol.accountBucketHash(for: accountId)
-                let destURL = await capturedStore.cacheFileURL(trackId: video.id, originalFileName: video.name)
-                guard extGen == externalVideoGeneration,
-                      isAuthenticated,
-                      activeAccountKey == expectedAccount,
-                      cacheStore === capturedStore else {
-                    return nil
-                }
-                let reg = StreamSourceRegistration(
-                    accountHash: accountHash,
-                    trackId: video.id,
-                    remoteURL: remoteURL,
-                    cacheDestinationURL: destURL,
-                    expectedSize: video.sizeBytes,
-                    fileName: video.name,
-                    cacheLimitBytes: committedSettings.cacheLimitBytes,
-                    cacheThreads: committedSettings.cacheThreads
-                )
-                loopbackStreamURL = await streamServer.registerSource(reg, cacheStore: capturedStore)
-                registeredToken = reg.token
-            } else {
-                loopbackStreamURL = nil
-                registeredToken = nil
-            }
-            guard extGen == externalVideoGeneration,
-                  isAuthenticated,
-                  activeAccountKey == expectedAccount else {
-                if let token = registeredToken {
-                    await streamServer?.revokeSource(token: token)
+            guard generation == externalVideoGeneration else { return nil }
+            let source = await registerVideoSource(video, remoteURL: remoteURL)
+            guard generation == externalVideoGeneration else {
+                if let source {
+                    await streamServer?.revokeSource(token: source.token)
                 }
                 return nil
             }
-            let priorExternalToken = activeExternalVideoSourceToken
-            activeExternalVideoSourceToken = registeredToken
-            if let priorExternalToken, priorExternalToken != registeredToken {
-                await streamServer?.revokeSource(token: priorExternalToken)
+            let priorToken = activeExternalVideoSourceToken
+            activeExternalVideoSourceToken = source?.token
+            pendingExternalVideoChoice = PendingExternalVideoChoice(video: video, streamURL: source?.url)
+            if let priorToken {
+                await streamServer?.revokeSource(token: priorToken)
             }
-            pendingExternalVideoChoice = PendingExternalVideoChoice(video: video, streamURL: loopbackStreamURL)
-            return nil
-        } catch is CancellationError {
-            return nil
         } catch {
-            guard extGen == externalVideoGeneration,
-                  isAuthenticated,
-                  activeAccountKey == expectedAccount else {
-                return nil
-            }
+            guard generation == externalVideoGeneration, !(error is CancellationError) else { return nil }
             setStatus("获取视频源失败：\(error.localizedDescription)", kind: .error)
-            return nil
         }
+        return nil
+    }
+
+    private nonisolated static func externalVideoDirectory(in cacheDirectory: URL) -> URL {
+        cacheDirectory.appendingPathComponent(".external-video", isDirectory: true)
     }
 
     package func downloadVideoAndPrepareLocalFile(_ video: TrackSummary) async -> URL? {
@@ -4166,17 +3256,21 @@ public final class CloudTuneViewModel {
             setStatus("请先登录后再缓存视频。", kind: .error)
             return nil
         }
-        externalVideoGeneration += 1
-        let extGen = externalVideoGeneration
-        pendingExternalVideoChoice = nil
-        let assignedBusy = "正在下载视频至本地缓存：《\(video.name)》..."
-        busyLabel = assignedBusy
-        defer {
-            if busyLabel == assignedBusy {
-                busyLabel = nil
-            }
-        }
+        let generation = supersedeExternalVideoRequest()
+        let busy = beginBusy("正在下载视频至本地缓存：《\(video.name)》...")
+        defer { endBusy(busy) }
         let cacheDir = capturedStore.cacheDirectory
+        let settings = committedSettings
+        let standaloneURL: URL? = settings.cacheLimitBytes > 0 && video.sizeBytes > settings.cacheLimitBytes / 2
+            ? Self.externalVideoDirectory(in: cacheDir)
+                .appendingPathComponent("\(video.id)-\(Cloud189Protocol.sanitizeFileName(video.name))", isDirectory: false)
+            : nil
+        if let standaloneURL,
+           let existingSize = try? standaloneURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           UInt64(existingSize) == video.sizeBytes {
+            shareFileURL = standaloneURL
+            return standaloneURL
+        }
         if video.sizeBytes > 0,
            let resourceValues = try? cacheDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
             let freeBytes: UInt64?
@@ -4194,59 +3288,42 @@ public final class CloudTuneViewModel {
             }
         }
         let accountHash = Cloud189Protocol.accountBucketHash(for: accountId)
-        let isOversizedForMusicQuota = committedSettings.cacheLimitBytes > 0
-            && video.sizeBytes > (committedSettings.cacheLimitBytes / 2)
-        do {
-            let localURL: URL
-            if isOversizedForMusicQuota {
-                let externalDir = cacheDir.appendingPathComponent(".external-video", isDirectory: true)
-                try? FileManager.default.removeItem(at: externalDir)
-                try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
-                let standaloneDest = externalDir.appendingPathComponent(
-                    "\(video.id)-\(Cloud189Protocol.sanitizeFileName(video.name))",
-                    isDirectory: false
-                )
-                localURL = try await transferEngine.downloadTrackToStandaloneFile(
-                    track: video,
-                    destinationURL: standaloneDest,
-                    parallelThreads: committedSettings.downloadThreads,
-                    accountHash: accountHash
-                )
-            } else {
-                localURL = try await transferEngine.downloadTrackToCache(
+        let downloadTask = Task.detached { [transferEngine] in
+            guard let standaloneURL else {
+                return try await transferEngine.downloadTrackToCache(
                     track: video,
                     cacheStore: capturedStore,
-                    parallelThreads: committedSettings.downloadThreads,
-                    cacheLimitBytes: committedSettings.cacheLimitBytes,
+                    parallelThreads: settings.downloadThreads,
+                    cacheLimitBytes: settings.cacheLimitBytes,
                     kind: "playback",
                     accountHash: accountHash
                 )
             }
-            guard extGen == externalVideoGeneration,
-                  isAuthenticated,
-                  activeAccountKey == accountId,
-                  cacheStore === capturedStore else {
-                return nil
+            // Only one oversized copy is kept at a time.
+            try? FileManager.default.removeItem(at: standaloneURL.deletingLastPathComponent())
+            return try await transferEngine.downloadTrackToStandaloneFile(
+                track: video,
+                destinationURL: standaloneURL,
+                parallelThreads: settings.downloadThreads,
+                accountHash: accountHash
+            )
+        }
+        externalVideoTask = downloadTask
+        do {
+            let localURL = try await withTaskCancellationHandler {
+                try await downloadTask.value
+            } onCancel: {
+                downloadTask.cancel()
             }
+            guard generation == externalVideoGeneration else { return nil }
             let latestUsage = await capturedStore.usageBytes()
-            guard extGen == externalVideoGeneration,
-                  isAuthenticated,
-                  activeAccountKey == accountId,
-                  cacheStore === capturedStore else {
-                return nil
-            }
+            guard generation == externalVideoGeneration else { return nil }
             cacheUsageBytes = latestUsage
             shareFileURL = localURL
             setStatus("视频缓存完成，正在调用本地播放器打开", kind: .info)
             return localURL
-        } catch is CancellationError {
-            return nil
         } catch {
-            guard extGen == externalVideoGeneration,
-                  isAuthenticated,
-                  activeAccountKey == accountId else {
-                return nil
-            }
+            guard generation == externalVideoGeneration, !(error is CancellationError) else { return nil }
             setStatus("缓存视频失败：\(error.localizedDescription)", kind: .error)
             return nil
         }
@@ -4255,7 +3332,7 @@ public final class CloudTuneViewModel {
     package func enqueueTrackDownload(_ track: TrackSummary, explicitDirectoryURL: URL? = nil) async {
         guard let accountId = activeAccountKey else { return }
         do {
-            let taskId = try await transferEngine.enqueueExportDownload(
+            try await transferEngine.enqueueExportDownload(
                 accountId: accountId,
                 track: track,
                 relativeExportSubpath: track.name,
@@ -4264,7 +3341,7 @@ public final class CloudTuneViewModel {
                 accountStore: accountStore
             )
             transferSnapshot = await transferEngine.snapshot()
-            setStatus("已创建下载任务 \(taskId)", kind: .info)
+            setStatus("已开始导出《\(track.name)》", kind: .info)
         } catch is CancellationError {
             return
         } catch {
@@ -4280,25 +3357,14 @@ public final class CloudTuneViewModel {
             ? nonRootCrumbs.map(\.name).filter { !$0.isEmpty }.joined(separator: "/")
             : nil
         let rootExportFolder = (crumbPath?.isEmpty == false ? crumbPath! : payload.currentFolderName)
-        let assignedBusy = "扫描文件夹 \(payload.currentFolderName)..."
-        busyLabel = assignedBusy
-        operationBusyToken += 1
-        let myBusyToken = operationBusyToken
-        defer {
-            if operationBusyToken == myBusyToken, busyLabel == assignedBusy {
-                busyLabel = nil
-            }
-        }
+        let busy = beginBusy("扫描文件夹 \(payload.currentFolderName)...")
+        defer { endBusy(busy) }
         do {
             let allFiles = try await cloudClient.scanAllFiles(
                 folderId: payload.currentFolderId,
                 folderName: rootExportFolder
             )
-            guard authGeneration == expectedAuthGen,
-                  isAuthenticated,
-                  activeAccountKey == accountId else {
-                return
-            }
+            guard authGeneration == expectedAuthGen else { return }
             let batchItems: [(track: TrackSummary, relativeExportSubpath: String)] = allFiles.map { item in
                 let rel = item.folderPath.hasPrefix(rootExportFolder)
                     ? "\(item.folderPath)/\(item.name)"
@@ -4315,21 +3381,13 @@ public final class CloudTuneViewModel {
                 )
             }
             let latestSnap = await transferEngine.snapshot()
-            guard authGeneration == expectedAuthGen,
-                  isAuthenticated,
-                  activeAccountKey == accountId else {
-                return
-            }
+            guard authGeneration == expectedAuthGen else { return }
             transferSnapshot = latestSnap
             setStatus("目录下载已入队（共 \(allFiles.count) 个文件）", kind: .info)
         } catch is CancellationError {
             return
         } catch {
-            guard authGeneration == expectedAuthGen,
-                  isAuthenticated,
-                  activeAccountKey == accountId else {
-                return
-            }
+            guard authGeneration == expectedAuthGen else { return }
             setStatus(error.localizedDescription, kind: .error)
         }
     }
@@ -4386,9 +3444,8 @@ public final class CloudTuneViewModel {
         transferSnapshot = snapshot
         if !hasActive {
             if let store = cacheStore {
-                let expectedAccount = activeAccountKey
                 let bytes = await store.usageBytes()
-                if isAuthenticated, activeAccountKey == expectedAccount, cacheStore === store {
+                if cacheStore === store {
                     cacheUsageBytes = bytes
                 }
             }
@@ -4408,40 +3465,18 @@ public final class CloudTuneViewModel {
         guard enableLiveObservers, !hasActivePlayerObservers else { return }
         hasActivePlayerObservers = true
 
-        timeObserverToken = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.15, preferredTimescale: 600),
-            queue: .main
-        ) { [weak self] cmTime in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                let secs = cmTime.seconds
-                if !self.isSeekingPlayback,
-                   secs.isFinite,
-                   secs >= 0,
-                   abs(secs - self.timeline.currentTime) >= 0.04 {
-                    self.timeline.currentTime = secs
-                }
-                if let itemDur = self._player?.currentItem?.duration.seconds,
-                   itemDur.isFinite,
-                   itemDur > 0,
-                   abs(itemDur - self.timeline.duration) >= 0.05 {
-                    self.timeline.duration = itemDur
-                }
-                // Avoid 6.7 Hz idle prefetch evaluation: only trigger on track change or when crossing <= 30s remaining
-                let remaining = self.timeline.duration - self.timeline.currentTime
-                let crossed = (self.committedSettings.playbackMode == .downloadFirst)
-                    || (remaining.isFinite && remaining > 0 && remaining <= 30)
-                if self.currentTrackId != self.lastPrefetchEvaluatedTrackId || (crossed && !self.lastPrefetchThresholdCrossed) {
-                    self.lastPrefetchEvaluatedTrackId = self.currentTrackId
-                    self.lastPrefetchThresholdCrossed = crossed
-                    if crossed {
-                        self.triggerPrefetchIfNeeded()
-                    }
-                } else if !crossed {
-                    self.lastPrefetchThresholdCrossed = false
-                }
+        startTimelineUpdates(every: 0.15)
+        #if os(iOS)
+        // Nobody watches the progress bar in the background; playback only needs a coarse position there.
+        appStateObservers = [
+            (UIApplication.didEnterBackgroundNotification, 1.0),
+            (UIApplication.willEnterForegroundNotification, 0.15)
+        ].map { name, interval in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.startTimelineUpdates(every: interval) }
             }
         }
+        #endif
 
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
             let status = observedPlayer.timeControlStatus
@@ -4476,16 +3511,13 @@ public final class CloudTuneViewModel {
             object: nil,
             queue: .main
         ) { [weak self] note in
-            let itemObj = note.object as? AVPlayerItem
-            let err = itemObj?.error ?? CloudTuneError.unsupportedLocalMediaFormat("系统解码器无法播放该音频格式")
+            guard let item = note.object as? AVPlayerItem else { return }
+            // The item's own `error` is often still nil here; the real cause travels in the notification.
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+                ?? item.error
+                ?? URLError(.networkConnectionLost)
             Task { @MainActor [weak self] in
-                guard let self, itemObj === self._player?.currentItem, let track = self.currentTrack else { return }
-                await self.handlePlaybackPreparationFailure(
-                    track: track,
-                    error: err,
-                    wasLoopback: self.currentPlaybackIsLoopback,
-                    resumeTime: self.currentTime
-                )
+                await self?.handlePlayerItemFailure(item, error: error)
             }
         }
 
@@ -4523,6 +3555,64 @@ public final class CloudTuneViewModel {
         syncRemoteCommandAvailability()
     }
 
+    private func startTimelineUpdates(every interval: Double) {
+        if let timeObserverToken {
+            player.removeTimeObserver(timeObserverToken)
+        }
+        timeObserverToken = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: interval, preferredTimescale: 600),
+            queue: .main
+        ) { [weak self] cmTime in
+            MainActor.assumeIsolated { self?.handleTimelineTick(cmTime.seconds) }
+        }
+    }
+
+    private func handleTimelineTick(_ seconds: Double) {
+        // Without this item check a tick from the outgoing track would overwrite the pending resume point.
+        guard let item = currentPlayerItem, item === _player?.currentItem else { return }
+        if !isSeekingPlayback, seconds.isFinite, seconds >= 0, abs(seconds - timeline.currentTime) >= 0.04 {
+            timeline.currentTime = seconds
+        }
+        let itemDuration = item.duration.seconds
+        if itemDuration.isFinite, itemDuration > 0, abs(itemDuration - timeline.duration) >= 0.05 {
+            timeline.duration = itemDuration
+        }
+        if recoveryAttempts > 0, seconds > lastFailurePosition + 10 {
+            // Merely becoming ready proves nothing; a spot that keeps failing must exhaust the retry budget.
+            recoveryAttempts = 0
+        }
+        // While preparation is still running the trigger would be rejected, so do not mark it evaluated yet.
+        guard activePlaybackTask == nil else { return }
+        // Evaluate prefetching once per track and once when its last 30 seconds begin, not on every tick.
+        let remaining = timeline.duration - timeline.currentTime
+        let crossed = committedSettings.playbackMode == .downloadFirst
+            || (remaining.isFinite && remaining > 0 && remaining <= 30)
+        if currentTrackId != lastPrefetchEvaluatedTrackId || (crossed && !lastPrefetchThresholdCrossed) {
+            lastPrefetchEvaluatedTrackId = currentTrackId
+            lastPrefetchThresholdCrossed = crossed
+            if crossed {
+                triggerPrefetchIfNeeded()
+            }
+        } else if !crossed {
+            lastPrefetchThresholdCrossed = false
+        }
+    }
+
+    /// One failure can arrive through both the status observation and the notification; dropping `currentPlayerItem`
+    /// makes the second report a no-op so the retry budget is only charged once.
+    private func handlePlayerItemFailure(_ item: AVPlayerItem, error: Error) async {
+        guard item === currentPlayerItem, let track = currentTrack else { return }
+        currentPlayerItem = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        await handlePlaybackPreparationFailure(
+            track: track,
+            error: error,
+            wasLoopback: currentPlaybackIsLoopback,
+            resumeTime: currentTime
+        )
+    }
+
     private func handleTimeControlStatusChange(
         status: AVPlayer.TimeControlStatus,
         rawSeconds: Double
@@ -4532,52 +3622,24 @@ public final class CloudTuneViewModel {
               activeItem === currentPlayerItem else {
             return
         }
-        let finiteSeconds = (rawSeconds.isFinite && rawSeconds >= 0) ? rawSeconds : nil
+        if !isSeekingPlayback, rawSeconds.isFinite, rawSeconds >= 0 {
+            currentTime = rawSeconds
+        }
         switch status {
         case .waitingToPlayAtSpecifiedRate:
-            cancelPrefetchTask()
-            let liveElapsed = finiteSeconds ?? currentTime
-            if let finiteSeconds {
-                currentTime = finiteSeconds
+            // Free bandwidth for the stalled track, unless the running prefetch is what feeds it.
+            if prefetchingTrackId != currentTrackId {
+                cancelPrefetchTask()
             }
-            nowPlayingCoordinator.updateNowPlaying(
-                metadata: nowPlayingMetadata,
-                isPlaying: isPlaying,
-                elapsedSeconds: liveElapsed,
-                durationSeconds: duration,
-                playbackRate: 0.0,
-                forceUpdate: true
-            )
         case .playing:
             isPlaying = true
-            if let finiteSeconds {
-                currentTime = finiteSeconds
-            }
-            nowPlayingCoordinator.updateNowPlaying(
-                metadata: nowPlayingMetadata,
-                isPlaying: true,
-                elapsedSeconds: currentTime,
-                durationSeconds: duration,
-                playbackRate: 1.0,
-                forceUpdate: true
-            )
             triggerPrefetchIfNeeded()
         case .paused:
             isPlaying = false
-            if let finiteSeconds {
-                currentTime = finiteSeconds
-            }
-            nowPlayingCoordinator.updateNowPlaying(
-                metadata: nowPlayingMetadata,
-                isPlaying: false,
-                elapsedSeconds: currentTime,
-                durationSeconds: duration,
-                playbackRate: 0.0,
-                forceUpdate: true
-            )
         @unknown default:
             break
         }
+        publishNowPlaying()
     }
 
     package func teardownPlayerAndRemoteCommands() {
@@ -4590,6 +3652,8 @@ public final class CloudTuneViewModel {
             _player?.removeTimeObserver(token)
             timeObserverToken = nil
         }
+        appStateObservers.forEach(NotificationCenter.default.removeObserver)
+        appStateObservers = []
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
             self.endObserver = nil
@@ -4606,18 +3670,14 @@ public final class CloudTuneViewModel {
         guard isAuthenticated,
               loopMode != .one,
               activePlaybackTask == nil,
-              retrySleepTask == nil,
               loadingTrackId == nil,
               let capturedStore = cacheStore,
-              let expectedAccount = activeAccountKey,
+              let accountId = activeAccountKey,
               currentTrack != nil else {
             return
         }
-        if hasActivePlayerObservers, let activePlayer = _player, currentPlayerItem != nil {
-            guard activePlayer.timeControlStatus == .playing,
-                  currentPlayerItem?.status == .readyToPlay else {
-                return
-            }
+        if hasActivePlayerObservers {
+            guard currentPlayerItem?.status == .readyToPlay, _player?.timeControlStatus == .playing else { return }
         }
         let remaining = duration - currentTime
         let shouldPrefetch = (committedSettings.playbackMode == .downloadFirst)
@@ -4635,80 +3695,41 @@ public final class CloudTuneViewModel {
             orderedIndexById: orderedIndexByIdCache
         ),
         next.id != prefetchedTrackId,
-        next.id != prefetchingTrackId else {
+        next.id != prefetchingTrackId,
+        !Self.isKnownUndecodable(next) else {
             return
         }
 
         prefetchTask?.cancel()
         prefetchingTrackId = next.id
-        let expectedAuthGen = authGeneration
-        let expectedPlayGen = playbackGeneration
-        let activeId = currentTrackId ?? ""
-        let accountHash = Cloud189Protocol.accountBucketHash(for: expectedAccount)
-        let cacheThreads = committedSettings.cacheThreads
-        let cacheLimitBytes = committedSettings.cacheLimitBytes
-
-        let spawned = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.performPrefetchUpcomingTrack(
+        let generation = playbackGeneration
+        prefetchTask = Task { @MainActor [weak self] in
+            await self?.performPrefetchUpcomingTrack(
                 next: next,
-                activeId: activeId,
-                expectedAuthGen: expectedAuthGen,
-                expectedPlayGen: expectedPlayGen,
-                expectedAccount: expectedAccount,
-                accountHash: accountHash,
-                capturedStore: capturedStore,
-                cacheThreads: cacheThreads,
-                cacheLimitBytes: cacheLimitBytes
+                generation: generation,
+                accountHash: Cloud189Protocol.accountBucketHash(for: accountId),
+                capturedStore: capturedStore
             )
         }
-        prefetchTask = spawned
     }
 
     private func performPrefetchUpcomingTrack(
         next: TrackSummary,
-        activeId: String,
-        expectedAuthGen: Int,
-        expectedPlayGen: Int,
-        expectedAccount: String,
+        generation: Int,
         accountHash: String,
-        capturedStore: CacheStore,
-        cacheThreads: Int,
-        cacheLimitBytes: UInt64
+        capturedStore: CacheStore
     ) async {
         defer {
             if self.prefetchingTrackId == next.id {
                 self.prefetchingTrackId = nil
             }
         }
-        var protectedIds: Set<String> = [activeId, next.id]
-        if let cur = self.currentTrack {
-            if let lrcId = cur.lyricsFileId?.trimmedNilIfEmpty {
-                protectedIds.insert("lrc-\(lrcId)")
-            }
-            if let covId = cur.coverFileId?.trimmedNilIfEmpty {
-                protectedIds.insert("cov-\(covId)")
-            }
-        }
-        await capturedStore.setProtectedTrackIDs(protectedIds)
-        if await capturedStore.existingCachedFile(trackId: next.id) != nil {
-            guard !Task.isCancelled,
-                  self.authGeneration == expectedAuthGen,
-                  self.playbackGeneration == expectedPlayGen,
-                  self.isAuthenticated,
-                  self.activeAccountKey == expectedAccount,
-                  self.cacheStore === capturedStore else {
-                return
-            }
+        let playingIds = currentTrack.map(Self.cacheIDs) ?? []
+        await capturedStore.setProtectedTrackIDs(playingIds.union([next.id]))
+        let isCached = await capturedStore.peekCachedFile(trackId: next.id) != nil
+        guard isCurrentPlayback(generation) else { return }
+        if isCached {
             self.prefetchedTrackId = next.id
-            return
-        }
-        guard !Task.isCancelled,
-              self.authGeneration == expectedAuthGen,
-              self.playbackGeneration == expectedPlayGen,
-              self.isAuthenticated,
-              self.activeAccountKey == expectedAccount,
-              self.cacheStore === capturedStore else {
             return
         }
         do {
@@ -4717,53 +3738,35 @@ public final class CloudTuneViewModel {
                let streamServer = self.streamServer,
                next.sizeBytes >= MediaCacheSession.multiConnectionThresholdBytes {
                 let remoteURL = try await self.cloudClient.resolveDownloadURL(fileId: next.id)
-                guard !Task.isCancelled,
-                      self.authGeneration == expectedAuthGen,
-                      self.playbackGeneration == expectedPlayGen,
-                      self.isAuthenticated,
-                      self.activeAccountKey == expectedAccount,
-                      self.cacheStore === capturedStore else {
-                    return
-                }
+                guard isCurrentPlayback(generation) else { return }
                 let destURL = await capturedStore.cacheFileURL(trackId: next.id, originalFileName: next.name)
-                let reg = StreamSourceRegistration(
-                    accountHash: accountHash,
-                    trackId: next.id,
-                    remoteURL: remoteURL,
-                    cacheDestinationURL: destURL,
-                    expectedSize: next.sizeBytes,
-                    fileName: next.name,
-                    cacheLimitBytes: cacheLimitBytes,
-                    cacheThreads: cacheThreads
+                let reg = makeRegistration(
+                    for: next, remoteURL: remoteURL, destinationURL: destURL, accountHash: accountHash
                 )
                 let session = try await streamServer.obtainOrCreateSession(for: reg, cacheStore: capturedStore)
-                let sessionOk = await session.runNextTrackPrefetch()
-                await session.deactivateIfIdle()
-                if sessionOk {
-                    prefetchSucceeded = true
-                } else {
-                    prefetchSucceeded = await capturedStore.existingCachedFile(trackId: next.id) != nil
+                prefetchSucceeded = await session.runNextTrackPrefetch()
+                // A track that ends up fully cached plays from disk and never registers a source, so nothing
+                // else would ever close this session and its file handle.
+                await streamServer.releaseSharedSessionIfUnreferenced(
+                    accountHash: accountHash,
+                    trackId: next.id,
+                    session: session
+                )
+                if !prefetchSucceeded {
+                    prefetchSucceeded = await capturedStore.peekCachedFile(trackId: next.id) != nil
                 }
             } else {
                 _ = try await self.transferEngine.downloadTrackToCache(
                     track: next,
                     cacheStore: capturedStore,
-                    parallelThreads: cacheThreads,
-                    cacheLimitBytes: cacheLimitBytes,
+                    parallelThreads: committedSettings.cacheThreads,
+                    cacheLimitBytes: committedSettings.cacheLimitBytes,
                     kind: "prefetch",
                     accountHash: accountHash
                 )
                 prefetchSucceeded = true
             }
-            guard prefetchSucceeded,
-                  !Task.isCancelled,
-                  self.authGeneration == expectedAuthGen,
-                  self.playbackGeneration == expectedPlayGen,
-                  self.isAuthenticated,
-                  self.activeAccountKey == expectedAccount,
-                  self.cacheStore === capturedStore else {
-                return
-            }
+            guard prefetchSucceeded, isCurrentPlayback(generation) else { return }
             self.prefetchedTrackId = next.id
         } catch {
             // Best-effort prefetch; errors do not interrupt active playback

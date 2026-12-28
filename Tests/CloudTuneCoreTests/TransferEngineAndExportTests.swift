@@ -1678,4 +1678,19 @@ struct TransferEngineAndExportTests {
         try await Self.waitUntilIdle(engine)
         #expect(await states() == ["completed": 6])
     }
+
+    @Test("waitUntilOnline returns at once while online, resumes on reconnect and stops waiting when cancelled")
+    func verifyWaitUntilOnline() async throws {
+        let monitor = NetworkPathMonitor()
+        try await monitor.waitUntilOnline()
+
+        monitor.simulatePathChangeForTest(isOnline: false, interfaceKey: "offline")
+        let resumed = Task { try await monitor.waitUntilOnline() }
+        let cancelled = Task { try await monitor.waitUntilOnline() }
+        try await Task.sleep(for: .milliseconds(30))
+        cancelled.cancel()
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+        monitor.simulatePathChangeForTest(isOnline: true, interfaceKey: "wifi")
+        try await resumed.value
+    }
 }

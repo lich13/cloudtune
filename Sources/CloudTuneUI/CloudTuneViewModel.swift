@@ -630,6 +630,9 @@ public final class CloudTuneViewModel {
             },
             cachedFileResolver: { [relay] accountKey, trackId in
                 await relay.owner?.existingCachedFileForExport(accountKey: accountKey, trackId: trackId)
+            },
+            waitUntilOnline: { [networkMonitor] in
+                try await networkMonitor.waitUntilOnline()
             }
         ) { [cloudClient] trackId in
             try await cloudClient.resolveDownloadURL(fileId: trackId)

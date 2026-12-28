@@ -92,6 +92,16 @@ package final class NetworkPathMonitor: @unchecked Sendable {
         }
     }
 
+    /// Returns at once while online; otherwise suspends until the network is back or the task is cancelled.
+    package func waitUntilOnline() async throws {
+        let (changes, continuation) = AsyncStream.makeStream(of: Bool.self)
+        let listenerID = addListener { snapshot, _ in continuation.yield(snapshot.isOnline) }
+        defer { removeListener(listenerID) }
+        if isOnline { return }
+        for await online in changes where online { break }
+        try Task.checkCancellation()
+    }
+
     /// Deterministic test hook for simulating offline/online transitions and Wi-Fi <-> Cellular handoffs.
     package func simulatePathChangeForTest(isOnline: Bool, interfaceKey: String) {
         applyPathUpdate(isOnline: isOnline, interfaceKey: interfaceKey)

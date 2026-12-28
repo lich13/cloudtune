@@ -1248,8 +1248,8 @@ struct MediaCacheSessionConcurrencyTests {
         _ = try await restartedStore.pruneToLimit(limitBytes: 8 * 1024 * 1024)
         #expect(await restartedStore.existingCachedFile(trackId: "keep-song") != nil)
 
-        // 6) Oversized video session detachReader keeps blocks warm during brief reconnect grace window (and reuses on re-attach),
-        // then deletes 4 MiB block-*.bin files & session dir once grace expires (or immediately on revokeAndCancelAll).
+        // 6) An oversized video session keeps its blocks while no reader is attached (a paused video reconnects to them) and
+        // deletes the 4 MiB block-*.bin files & session dir when it is revoked.
         let liveVidSession = try await MediaCacheSession(
             registration: StreamSourceRegistration(
                 accountHash: "acctVid2",
@@ -1268,27 +1268,23 @@ struct MediaCacheSessionConcurrencyTests {
             onEdgeURLResolved: nil,
             onStatusUpdate: nil,
             onWriteThroughCompleted: nil,
-            onEarlyMetadata: nil,
-            oversizedIdleGraceDuration: .milliseconds(120)
+            onEarlyMetadata: nil
         )
         liveVidSession.attachReader(initialOffset: 0)
         _ = try await liveVidSession.readThroughSession(at: 0, maxLength: 65_536, windowCapEnd: 65_536)
         #expect(liveVidSession.residentOversizedBlockCount >= 1)
         liveVidSession.detachReader()
-        // Brief reconnect grace preserves blocks when reader immediately re-attaches
-        #expect(liveVidSession.residentOversizedBlockCount >= 1)
-        liveVidSession.attachReader(initialOffset: 0)
-        #expect(liveVidSession.residentOversizedBlockCount >= 1)
-        liveVidSession.detachReader()
+        // Nothing scheduled by the detach may take the blocks away, not even once the ledger has caught up.
         let liveVidDir = await restartedStore.sessionDirectoryURL(for: "live-big-vid")
-        let vidPurgeDeadline = ContinuousClock.now + .seconds(5)
-        while (liveVidSession.residentOversizedBlockCount > 0 || FileManager.default.fileExists(atPath: liveVidDir.path))
-            && ContinuousClock.now < vidPurgeDeadline {
-            try await Task.sleep(for: .milliseconds(15))
-        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(liveVidSession.residentOversizedBlockCount >= 1)
+        #expect(FileManager.default.fileExists(atPath: liveVidDir.path))
+        liveVidSession.attachReader(initialOffset: 0)
+        #expect(try liveVidSession.readCachedImmediate(at: 0, maxLength: 65_536)?.count == 65_536)
+        liveVidSession.detachReader()
+        await liveVidSession.revokeAndCancelAll().value
         #expect(liveVidSession.residentOversizedBlockCount == 0)
         #expect(!FileManager.default.fileExists(atPath: liveVidDir.path))
-        liveVidSession.revokeAndCancelAll()
 
         // Prefetch deactivation & attachReader reactivation (28 MiB > 16 MiB window + 8 MiB tail threshold so prefetch stays incomplete at 16 MiB)
         let bigPrefetchTotal: UInt64 = 28 * 1024 * 1024

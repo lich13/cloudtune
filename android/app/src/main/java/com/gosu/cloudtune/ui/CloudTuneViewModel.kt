@@ -656,9 +656,9 @@ class CloudTuneAppRuntime(
         updateUiProgressClock()
         if (visible && isAuthenticated) {
             transferSnapshot = transferEngine.snapshot()
-            mediaController?.let { mc ->
+            mediaController?.takeIf { isCurrentPlaybackMediaItem(it.currentMediaItem) }?.let { mc ->
                 if (mc.duration > 0L) duration = mc.duration / 1000.0
-                if (!isUserScrubbing) updateCurrentTimeAndSyncThreshold(mc.currentPosition.coerceAtLeast(0L) / 1000.0)
+                updateCurrentTimeAndSyncThreshold(mc.currentPosition.coerceAtLeast(0L) / 1000.0)
                 isPlaying = mc.isPlaying
             }
         }
@@ -3225,11 +3225,11 @@ class CloudTuneAppRuntime(
                     }
                     val actuallyPlaying = runCatching { controller.isPlaying }.getOrDefault(false)
                     isPlaying = actuallyPlaying
-                    isBuffering = !actuallyPlaying
-                    recoveryState = if (actuallyPlaying) {
-                        PlaybackRecoveryState.PLAYING
-                    } else {
-                        PlaybackRecoveryState.RECOVERING_POSITION
+                    isBuffering = !actuallyPlaying && !userPausedOrInterrupted
+                    recoveryState = when {
+                        actuallyPlaying -> PlaybackRecoveryState.PLAYING
+                        userPausedOrInterrupted -> PlaybackRecoveryState.IDLE
+                        else -> PlaybackRecoveryState.RECOVERING_POSITION
                     }
                     CloudTuneDiagLog.record(
                         level = CloudTuneDiagLog.Level.INFO,
@@ -3897,6 +3897,12 @@ class CloudTuneAppRuntime(
             updateUiProgressClock()
             return null
         }
+        // During a switch the previous track keeps sounding until the new one is ready; once the new one fails,
+        // nothing on screen could stop it any more.
+        mediaController?.takeIf { it.mediaItemCount > 0 && it.currentMediaItem?.mediaId != track.id }?.let { mc ->
+            mc.pause()
+            userPausedOrInterrupted = false
+        }
         val isLocalServerClosed = reasonCode == "SERVER_CLOSED"
         val lower = message.lowercase()
         val authExpired = !isLocalServerClosed && (
@@ -4309,6 +4315,20 @@ class CloudTuneAppRuntime(
         }
     }
 
+    /** Marks playback as paused on purpose and drops every pending job that would start it again. */
+    private fun cancelPlaybackWorkForUserPause() {
+        userPausedOrInterrupted = true
+        pendingMediaItemPlayWhenReady = false
+        retryRecoveryJob?.cancel()
+        retryRecoveryJob = null
+        stablePlaybackConfirmJob?.cancel()
+        stablePlaybackConfirmJob = null
+        activePlaybackJob?.cancel()
+        activePlaybackJob = null
+        lastPlaybackJob = null
+        loadingTrackId = null
+    }
+
     fun togglePlayback() {
         val curr = currentTrack ?: run {
             if (upNextQueue.isNotEmpty()) {
@@ -4333,16 +4353,7 @@ class CloudTuneAppRuntime(
         if (controller == null) {
             val shouldPause = isPlaying || isBuffering || isRecoveringNow
             if (shouldPause) {
-                userPausedOrInterrupted = true
-                pendingMediaItemPlayWhenReady = false
-                retryRecoveryJob?.cancel()
-                retryRecoveryJob = null
-                stablePlaybackConfirmJob?.cancel()
-                stablePlaybackConfirmJob = null
-                activePlaybackJob?.cancel()
-                activePlaybackJob = null
-                lastPlaybackJob = null
-                loadingTrackId = null
+                cancelPlaybackWorkForUserPause()
                 isBuffering = false
                 recoveryState = PlaybackRecoveryState.IDLE
                 isPlaying = false
@@ -4362,26 +4373,18 @@ class CloudTuneAppRuntime(
         }
         val controllerMatchesCurrent = controller.mediaItemCount > 0 &&
             isCurrentPlaybackMediaItem(runCatching { controller.currentMediaItem }.getOrNull())
-        // Fix STATE_BUFFERING toggle bug: check playWhenReady & recoveryState, not only controller.isPlaying!
-        // Only treat controller.isPlaying / controller.playWhenReady as active playback when the controller
-        // holds the current track/generation; otherwise a failed switch rollback leaves the prior track on
-        // the controller while the UI shows the newly selected failed track.
-        val shouldPause = (controllerMatchesCurrent && (controller.isPlaying || controller.playWhenReady)) ||
+        // Only treat the controller as active when it holds the current track/generation; otherwise a failed
+        // switch leaves the prior track on it while the UI shows the newly selected one. playWhenReady stays
+        // true in STATE_ENDED and after an error (STATE_IDLE), so it only counts while the player can advance.
+        val playerCanAdvance = controller.playbackState == Player.STATE_READY ||
+            controller.playbackState == Player.STATE_BUFFERING
+        val shouldPause = (controllerMatchesCurrent && controller.playWhenReady && playerCanAdvance) ||
             isPlaying ||
             isBuffering ||
             isRecoveringNow ||
             loadingTrackId != null
         if (shouldPause) {
-            userPausedOrInterrupted = true
-            pendingMediaItemPlayWhenReady = false
-            retryRecoveryJob?.cancel()
-            retryRecoveryJob = null
-            stablePlaybackConfirmJob?.cancel()
-            stablePlaybackConfirmJob = null
-            activePlaybackJob?.cancel()
-            activePlaybackJob = null
-            lastPlaybackJob = null
-            loadingTrackId = null
+            cancelPlaybackWorkForUserPause()
             val posBeforePause = controller
                 .takeIf { isPlayerReadyForResumptionSnapshot(it) }
                 ?.let { runCatching { it.currentPosition }.getOrNull() }
@@ -4396,15 +4399,12 @@ class CloudTuneAppRuntime(
             if (activeVideoUrl != null || videoPlayer != null || activeInAppVideoJob != null) {
                 closeVideoPlayer()
             }
-            if (!controllerMatchesCurrent) {
-                if (activeAccountKey != null && cacheManager != null) {
-                    playTrack(curr, resumePositionMs = (currentTime * 1000.0).toLong().coerceAtLeast(0L))
-                    return
-                }
+            if (!controllerMatchesCurrent || recoveryState == PlaybackRecoveryState.FAILED_PERMANENT) {
+                // A fresh start also resolves a new link and restores the retry budget.
+                playTrack(curr, resumePositionMs = (currentTime * 1000.0).toLong().coerceAtLeast(0L))
                 return
-            } else {
-                controller.play()
             }
+            controller.play()
             isPlaying = true
             recoveryState = PlaybackRecoveryState.PLAYING
         }
@@ -4478,20 +4478,13 @@ class CloudTuneAppRuntime(
     fun openVideoInApp(video: TrackSummary) {
         if (!isAuthenticated) return
         val hadIncompleteAudioPrep = activePlaybackJob != null || retryRecoveryJob != null || loadingTrackId != null
-        activePlaybackJob?.cancel()
-        activePlaybackJob = null
-        lastPlaybackJob = null
-        retryRecoveryJob?.cancel()
-        retryRecoveryJob = null
+        cancelPlaybackWorkForUserPause()
         activeInAppVideoJob?.cancel()
         activeInAppVideoJob = null
         lastInAppVideoJob = null
         if (hadIncompleteAudioPrep) {
             playbackGeneration += 1
-            loadingTrackId = null
             clearPendingMediaItem(revokePendingToken = true)
-        } else if (pendingMediaItem != null) {
-            pendingMediaItemPlayWhenReady = false
         }
         inAppVideoGeneration += 1
         clearInAppVideoBusyLabelIfOwned()
@@ -5297,16 +5290,15 @@ class CloudTuneAppRuntime(
         if (uiProgressClockJob?.isActive == true) return
         uiProgressClockJob = scope.launch {
             while (isActive && attachedUiCount > 0 && isUiForegroundVisible && isPlaying) {
-                mediaController?.let { mc ->
+                // The previous track stays on the player until a switch completes; its position belongs to that track.
+                mediaController?.takeIf { isCurrentPlaybackMediaItem(it.currentMediaItem) }?.let { mc ->
                     if (mc.duration > 0L) {
                         duration = mc.duration / 1000.0
                     }
                     val posMs = mc.currentPosition.coerceAtLeast(0L)
                     maybeConfirmStablePlayback(posMs, mc.isPlaying)
-                    if (!isUserScrubbing) {
-                        updateCurrentTimeAndSyncThreshold(posMs / 1000.0)
-                        persistActiveResumptionFromPlayer(mc, force = false)
-                    }
+                    updateCurrentTimeAndSyncThreshold(posMs / 1000.0)
+                    persistActiveResumptionFromPlayer(mc, force = false)
                 }
                 delay(150L)
             }
@@ -5878,14 +5870,7 @@ class CloudTuneAppRuntime(
                 } else {
                     stablePlaybackConfirmJob?.cancel()
                     stablePlaybackConfirmJob = null
-                    if (!controller.playWhenReady && controller.playbackState == Player.STATE_READY) {
-                        // External pause (notification / Bluetooth / audio focus loss / headphone unplug)
-                        userPausedOrInterrupted = true
-                        retryRecoveryJob?.cancel()
-                        retryRecoveryJob = null
-                        recoveryState = PlaybackRecoveryState.IDLE
-                        persistActiveResumptionFromPlayer(controller, force = true)
-                    } else if (controller.playbackState == Player.STATE_READY || controller.playbackState == Player.STATE_BUFFERING) {
+                    if (controller.playbackState == Player.STATE_READY || controller.playbackState == Player.STATE_BUFFERING) {
                         persistActiveResumptionFromPlayer(controller, force = true)
                     }
                 }
@@ -5894,9 +5879,23 @@ class CloudTuneAppRuntime(
                 scheduleUpcomingPrefetch()
             }
 
+            // Pauses from the notification, lock screen, headset, unplugged headphones or lost audio focus.
+            // isPlaying is already false while buffering or after an error, so only this callback sees them there;
+            // it also applies while the previous track is still on the player during a switch.
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                userPausedOrInterrupted = !playWhenReady
+                isBuffering = playWhenReady && controller.playbackState == Player.STATE_BUFFERING &&
+                    isCurrentPlaybackMediaItem(controller.currentMediaItem)
+                if (!playWhenReady) {
+                    retryRecoveryJob?.cancel()
+                    retryRecoveryJob = null
+                    recoveryState = PlaybackRecoveryState.IDLE
+                }
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (!isCurrentPlaybackMediaItem(controller.currentMediaItem)) return
-                isBuffering = (playbackState == Player.STATE_BUFFERING)
+                isBuffering = playbackState == Player.STATE_BUFFERING && controller.playWhenReady
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
                         scheduledPrefetchJob?.cancel()
@@ -5930,9 +5929,7 @@ class CloudTuneAppRuntime(
                 reason: Int
             ) {
                 if (!isCurrentPlaybackMediaItem(newPosition.mediaItem ?: controller.currentMediaItem)) return
-                if (!isUserScrubbing) {
-                    updateCurrentTimeAndSyncThreshold(newPosition.positionMs.coerceAtLeast(0L) / 1000.0)
-                }
+                updateCurrentTimeAndSyncThreshold(newPosition.positionMs.coerceAtLeast(0L) / 1000.0)
                 if (reason == Player.DISCONTINUITY_REASON_SEEK ||
                     reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
                 ) {

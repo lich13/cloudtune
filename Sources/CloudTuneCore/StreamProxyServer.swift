@@ -1389,7 +1389,7 @@ package actor StreamProxyServer {
     private nonisolated func awaitSocketReady(
         fd: Int32,
         isWrite: Bool,
-        timeoutSeconds: Int
+        timeoutSeconds: Int? = nil
     ) async -> Bool {
         guard fd >= 0, !Task.isCancelled else { return false }
         final class Gate: @unchecked Sendable {
@@ -1428,30 +1428,25 @@ package actor StreamProxyServer {
                     cont.resume(returning: false)
                     return
                 }
-                let timer = DispatchSource.makeTimerSource(queue: queue)
-                timer.schedule(deadline: .now() + .seconds(timeoutSeconds))
-                timer.setEventHandler {
-                    gate.finish(false)
-                }
-                let cancelBoth: () -> Void
+                let readiness: any DispatchSourceProtocol
                 if isWrite {
-                    let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
-                    ws.setEventHandler { gate.finish(true) }
-                    ws.resume()
-                    timer.resume()
-                    cancelBoth = {
-                        timer.cancel()
-                        ws.cancel()
-                    }
+                    readiness = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
                 } else {
-                    let rs = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-                    rs.setEventHandler { gate.finish(true) }
-                    rs.resume()
-                    timer.resume()
-                    cancelBoth = {
-                        timer.cancel()
-                        rs.cancel()
-                    }
+                    readiness = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+                }
+                readiness.setEventHandler { gate.finish(true) }
+                readiness.resume()
+                var timer: DispatchSourceTimer?
+                if let timeoutSeconds {
+                    let created = DispatchSource.makeTimerSource(queue: queue)
+                    created.schedule(deadline: .now() + .seconds(timeoutSeconds))
+                    created.setEventHandler { gate.finish(false) }
+                    created.resume()
+                    timer = created
+                }
+                let cancelBoth: () -> Void = { [timer] in
+                    timer?.cancel()
+                    readiness.cancel()
                 }
                 let needsImmediateCancel = gate.lock.withLock { () -> Bool in
                     if gate.resumed {
@@ -1488,7 +1483,9 @@ package actor StreamProxyServer {
                 continue
             }
             if sendResult.sent < 0 && (sendResult.err == EAGAIN || sendResult.err == EWOULDBLOCK) {
-                let ready = await awaitSocketReady(fd: fd, isWrite: true, timeoutSeconds: 30)
+                // No deadline: a paused player stops reading for as long as it likes. Closing the peer, revoking the
+                // source or cancelling the worker all end this wait.
+                let ready = await awaitSocketReady(fd: fd, isWrite: true)
                 if !ready { return false }
                 continue
             }
@@ -1555,7 +1552,9 @@ package actor StreamProxyServer {
                 )
             }
             conn.attachCancelHandler { worker.cancel() }
+            let disconnectWatch = watchForDisconnect(clientFD) { worker.cancel() }
             let canKeepAlive = await worker.value
+            disconnectWatch?.cancel()
             unregisterConnection(id: conn.id)
             await evictInactiveSourcesIfNeeded(preservingToken: nil)
             if !canKeepAlive || conn.isRevoked || Task.isCancelled {
@@ -1564,6 +1563,28 @@ package actor StreamProxyServer {
             }
         }
         Darwin.close(clientFD)
+    }
+
+    /// A worker waiting for upstream bytes never touches its socket, so without this a client that seeked away would keep
+    /// steering the session's playhead (and hold an urgent slice) until the next write fails.
+    private nonisolated func watchForDisconnect(
+        _ fd: Int32,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) -> DispatchSourceRead? {
+        let watchedFD = Darwin.dup(fd)
+        guard watchedFD >= 0 else { return nil }
+        let source = DispatchSource.makeReadSource(fileDescriptor: watchedFD, queue: clientIOQueue)
+        source.setEventHandler {
+            var byte: UInt8 = 0
+            let received = Darwin.recv(watchedFD, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+            if received < 0 && (errno == EAGAIN || errno == EINTR) { return }
+            // Bytes of a pipelined request are not a disconnect, but they would keep this level-triggered source firing.
+            source.cancel()
+            if received <= 0 { onDisconnect() }
+        }
+        source.setCancelHandler { _ = Darwin.close(watchedFD) }
+        source.resume()
+        return source
     }
 
     private nonisolated func readHTTPRequestAsync(
@@ -1747,6 +1768,11 @@ package actor StreamProxyServer {
         return (true, cursor > sliceEnd && !wantsClose && !conn.isRevoked)
     }
 
+    private nonisolated func respondBadGateway(_ clientFD: Int32, reason: String, error: Error) async {
+        CoreDiagLog.ioWarning("StreamProxyServer.badGateway.\(reason)", error: error)
+        _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+    }
+
     private nonisolated func serveSingleClientRequest(
         clientFD: Int32,
         conn: ActiveStreamConnection,
@@ -1791,13 +1817,15 @@ package actor StreamProxyServer {
         }
 
         let session: MediaCacheSession
-        switch try? await obtainOrCreateSessionForClient(conn: conn, registration: source, cacheStore: cacheStore) {
-        case let .active(resolved):
-            session = resolved
-        case .revoked:
-            return false
-        case nil:
-            _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+        do {
+            switch try await obtainOrCreateSessionForClient(conn: conn, registration: source, cacheStore: cacheStore) {
+            case let .active(resolved):
+                session = resolved
+            case .revoked:
+                return false
+            }
+        } catch {
+            await respondBadGateway(clientFD, reason: "createSession", error: error)
             return false
         }
 
@@ -1838,6 +1866,7 @@ package actor StreamProxyServer {
                 guard !conn.isRevoked, !Task.isCancelled else { return false }
 
                 let mime = Cloud189Protocol.guessMimeType(for: source.fileName)
+                var streamEpoch = session.currentStorageEpoch
                 if let totalLength = session.knownTotalSize, totalLength > 0 {
                     let sliceStart: UInt64
                     let sliceEnd: UInt64
@@ -1877,6 +1906,14 @@ package actor StreamProxyServer {
                             maxLength: maxTake,
                             windowCapEnd: sliceEnd + 1
                         )
+                        let epoch = session.currentStorageEpoch
+                        if epoch != streamEpoch {
+                            // The upstream asset changed. Bytes of two versions must never share one response, so carry on
+                            // only while nothing but matching headers has been sent.
+                            guard cursor == sliceStart, session.knownTotalSize == totalLength else { return false }
+                            streamEpoch = epoch
+                            continue
+                        }
                         if chunk.isEmpty { break }
                         let nextCursor = cursor + UInt64(chunk.count)
                         if sliceStart == 0 && nextCursor > sliceEnd {
@@ -1893,18 +1930,27 @@ package actor StreamProxyServer {
                     return cursor > sliceEnd && !wantsClose && !conn.isRevoked
                 } else {
                     // Unknown total length (200-only without Content-Length): stream sequentially through session
+                    guard initialOffset == 0 else {
+                        throw CloudTuneError.protocolError("上游未提供总长度，无法按 Range 续传")
+                    }
                     let respHeader = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nConnection: close\r\n\r\n"
                     guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, Data(respHeader.utf8)) else {
                         return false
                     }
                     headersSent = true
-                    var cursor = initialOffset
+                    var cursor: UInt64 = 0
                     while !conn.isRevoked && !Task.isCancelled {
                         let chunk = try await session.readThroughSession(
                             at: cursor,
                             maxLength: Self.localCacheSliceBytes,
                             windowCapEnd: nil
                         )
+                        let epoch = session.currentStorageEpoch
+                        if epoch != streamEpoch {
+                            guard cursor == 0 else { return false }
+                            streamEpoch = epoch
+                            continue
+                        }
                         if chunk.isEmpty { break }
                         if !(await writeSocketAsync(clientFD, chunk)) {
                             return false
@@ -1917,7 +1963,7 @@ package actor StreamProxyServer {
                 return false
             } catch {
                 if !headersSent && !conn.isRevoked {
-                    _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                    await respondBadGateway(clientFD, reason: "session", error: error)
                 }
                 return false
             }
@@ -2292,7 +2338,7 @@ package actor StreamProxyServer {
             return streamCompletedCleanly && canKeepAliveAfterBody && !conn.isRevoked
         } catch {
             if !directHeadersSent && !conn.isRevoked {
-                _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                await respondBadGateway(clientFD, reason: "direct", error: error)
             }
             return false
         }

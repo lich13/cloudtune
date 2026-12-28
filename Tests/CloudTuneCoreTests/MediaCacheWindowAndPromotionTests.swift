@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import CloudTuneCore
@@ -364,6 +365,102 @@ struct MediaCacheWindowAndPromotionTests {
         #expect(!session.hasCachedSpan(start: 1_048_576, endExclusive: 1_048_577))
         #expect(session.knownSupportsRange == false)
         await session.revokeAndCancelAll().value
+    }
+
+    /// Serves 206 slices of one version until `isReplaced` flips; slices past the first MiB wait for that moment.
+    private func replaceableOrigin(old: Data, new: Data, isReplaced: LockedBox<Bool>) -> MockUpstreamFetcher {
+        MockUpstreamFetcher { _, rangeHeader in
+            let total = UInt64(old.count)
+            let span = rangeHeader
+                .flatMap { RangeHeaderValidator.parseRequestRange($0) }?
+                .resolve(totalLength: total) ?? (start: 0, end: total - 1)
+            while span.start >= 1_048_576 && !isReplaced.withValue({ $0 }) {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            let replaced = isReplaced.withValue { $0 }
+            let asset = replaced ? new : old
+            return (
+                206,
+                ["content-range": "bytes \(span.start)-\(span.end)/\(total)", "etag": replaced ? "\"v2\"" : "\"v1\""],
+                AsyncThrowingStream { cont in
+                    cont.yield(asset.subdata(in: Int(span.start)..<(Int(span.end) + 1)))
+                    cont.finish()
+                }
+            )
+        }
+    }
+
+    @Test("The proxy cuts a response short instead of splicing in a replaced upstream asset")
+    func proxyNeverSplicesReplacedAssetIntoRunningResponse() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let old = makePeriodicData(count: 4 * 1_048_576, mul: 59, add: 1)
+        let new = makePeriodicData(count: 4 * 1_048_576, mul: 61, add: 2)
+        let isReplaced = LockedBox(false)
+        let server = try StreamProxyServer(
+            semaphore: GlobalTransferSemaphore(),
+            fetcher: replaceableOrigin(old: old, new: new, isReplaced: isReplaced)
+        )
+        let url = await server.registerSource(
+            await harness.registration(trackId: "swap1", fileName: "swap1.flac", size: old.count),
+            cacheStore: harness.store
+        )
+        let client = try await openPausedRangeSocket(url: url, rangeSpec: "bytes=0-", initialBodyBytesToRead: 65_536)
+        #expect(client.headerText.hasPrefix("HTTP/1.1 206"))
+        isReplaced.withValue { $0 = true }
+        let received = try await drainSocketRemaining(fd: client.fd, prefix: client.bodyPrefix)
+        Darwin.close(client.fd)
+        #expect(received.count < old.count)
+        #expect(received == old.prefix(received.count))
+        await server.shutdown()
+    }
+
+    @Test("A client that disconnects while its reader waits for upstream releases the session at once")
+    func proxyNoticesDisconnectWhileWaitingForUpstream() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let asset = makePeriodicData(count: 4 * 1_048_576, mul: 67, add: 1)
+        let server = try StreamProxyServer(
+            semaphore: GlobalTransferSemaphore(),
+            fetcher: replaceableOrigin(old: asset, new: asset, isReplaced: LockedBox(false))
+        )
+        let registration = await harness.registration(trackId: "gone1", fileName: "gone1.flac", size: asset.count)
+        let url = await server.registerSource(registration, cacheStore: harness.store)
+        let client = try await openPausedRangeSocket(url: url, rangeSpec: "bytes=2097152-", initialBodyBytesToRead: 0)
+        let session = try await server.obtainOrCreateSession(for: registration, cacheStore: harness.store)
+        #expect(session.hasActiveActivity)
+        Darwin.close(client.fd)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while session.hasActiveActivity && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(!session.hasActiveActivity)
+        await server.shutdown()
+    }
+
+    @Test("A mid-file range is refused when the upstream neither honours ranges nor declares a length")
+    func proxyRefusesMidFileRangeWithoutTotalLength() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let asset = makePeriodicData(count: 2 * 1_048_576, mul: 71, add: 1)
+        let server = try StreamProxyServer(
+            semaphore: GlobalTransferSemaphore(),
+            fetcher: MockUpstreamFetcher { _, _ in
+                (200, [:], AsyncThrowingStream { cont in
+                    cont.yield(asset)
+                    cont.finish()
+                })
+            }
+        )
+        let url = await server.registerSource(
+            await harness.registration(trackId: "nolen1", fileName: "nolen1.flac", size: asset.count),
+            cacheStore: harness.store
+        )
+        var request = URLRequest(url: url)
+        request.setValue("bytes=1000-", forHTTPHeaderField: "Range")
+        let (_, response) = try await URLSession.shared.data(for: request)
+        #expect((response as? HTTPURLResponse)?.statusCode == 502)
+        await server.shutdown()
     }
 
     @Test("A 200-only upstream feeding the block pool is paced by the reader instead of stranding it")

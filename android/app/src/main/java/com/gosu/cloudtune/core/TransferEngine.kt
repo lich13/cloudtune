@@ -464,8 +464,7 @@ class TransferEngine(
         }
     }
 
-    fun hasActiveTransfers(): Boolean =
-        statuses.values.any { it.state == "running" || it.state == "streaming" }
+    fun hasActiveTransfers(): Boolean = statuses.values.any { it.isActive }
 
     private fun notifyActivityChanged(force: Boolean = false) {
         val listener = onActivityChange ?: return
@@ -524,7 +523,9 @@ class TransferEngine(
             if (accountHash != null) {
                 statusAccountHashes[id] = accountHash
             }
-            notifyActivityChanged(force = (prev == null || prev.state != status.state))
+            // Nothing follows a drop to zero speed, so throttling it would leave the old speed on screen.
+            val stalled = prev != null && prev.bytesPerSecond > 0L && status.bytesPerSecond == 0L
+            notifyActivityChanged(force = prev == null || prev.state != status.state || stalled)
         } else {
             val removed = statuses.remove(id) != null
             statusAccountHashes.remove(id)
@@ -1213,6 +1214,7 @@ class TransferEngine(
         val stagedFile = File(stagingRootDir, "$safe.part")
         val sidecarFile = File(stagingRootDir, "$safe.part.intervals.json")
         stagingRootDir.mkdirs()
+        var inNetworkPhase = false
         try {
             // Fast-path: if the track is already present in local media cache, export directly with 0 network bytes!
             val cachedFile = cachedFileResolver?.invoke(
@@ -1235,6 +1237,7 @@ class TransferEngine(
             }
 
             if (!isOnline()) return false
+            inNetworkPhase = true
             val remoteUrl = urlResolver(manifest.trackId)
             val (probedFinalUrl, probedTotal, supportsRange) = probeTarget(
                 trackId = manifest.trackId,
@@ -1299,6 +1302,7 @@ class TransferEngine(
                     activeStagingFiles.remove(id, staging)
                 }
             }
+            inNetworkPhase = false
 
             if (!stagedFile.isFile || (totalSize > 0L && stagedFile.length() != totalSize)) {
                 throw CloudTuneException("暂存文件长度不匹配：${stagedFile.length()} != $totalSize", reasonCode = "SIZE_MISMATCH")
@@ -1317,7 +1321,9 @@ class TransferEngine(
         } catch (err: Exception) {
             // Errors raised by our own cancellation must not overwrite the paused state.
             currentCoroutineContext().ensureActive()
-            if (!isOnline() && generateSequence<Throwable>(err) { it.cause }.take(8).any { it is IOException }) {
+            if (inNetworkPhase && !isOnline() &&
+                generateSequence<Throwable>(err) { it.cause }.take(8).any { it is IOException }
+            ) {
                 return false
             }
             manifests.computeIfPresent(id) { _, latest ->

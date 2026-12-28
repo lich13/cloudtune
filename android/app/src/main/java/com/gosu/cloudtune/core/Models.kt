@@ -262,6 +262,10 @@ data class TransferStatus(
     val transferredBytes: Long = 0L,
     val totalBytes: Long? = null
 ) {
+    /** Unfinished and not stopped by the user, including tasks that are queued or waiting for the network. */
+    val isActive: Boolean
+        get() = state == "running" || state == "streaming" || state == "queued" || state == "waiting_network"
+
     val localizedStateLabel: String
         get() = when {
             state == "queued" -> "等待中"
@@ -284,7 +288,7 @@ data class TransferSnapshotPayload(
     val items: List<TransferStatus> = emptyList()
 ) {
     val hasActiveItems: Boolean
-        get() = items.any { it.state == "running" || it.state == "streaming" }
+        get() = items.any { it.isActive }
 }
 
 data class QueueStepResult(

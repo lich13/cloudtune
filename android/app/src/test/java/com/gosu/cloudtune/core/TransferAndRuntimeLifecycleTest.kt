@@ -1558,6 +1558,18 @@ class TransferAndRuntimeLifecycleTest {
     }
 
     @Test
+    fun verifyExternalSpeedDropToZeroIsPushedInsideThrottleWindow() {
+        val engine = TransferEngine(limiter = GlobalTransferLimiter(1), nanoClock = { 1L }, urlResolver = { "" })
+        val pushedSpeeds = mutableListOf<Long>()
+        engine.setOnActivityChange { snapshot, _ -> pushedSpeeds += snapshot.totalSpeedBytesPerSecond }
+        val streaming = TransferStatus("stream:t1", "a.flac", "stream", "streaming", bytesPerSecond = 900L, transferredBytes = 10L)
+        engine.updateExternalTransferStatus("stream:t1", streaming)
+        engine.updateExternalTransferStatus("stream:t1", streaming.copy(bytesPerSecond = 800L))
+        engine.updateExternalTransferStatus("stream:t1", streaming.copy(bytesPerSecond = 0L))
+        assertEquals("Only the final zero may bypass the 200 ms throttle", listOf(900L, 0L), pushedSpeeds)
+    }
+
+    @Test
     fun verifyExportQueueWaitsOfflineKeepsOrderAndSurvivesManifestWriteFailure(): Unit = runBlocking {
         val tempRoot = Files.createTempDirectory("cloudtune-export-queue").toFile()
         try {
@@ -1607,6 +1619,7 @@ class TransferAndRuntimeLifecycleTest {
             awaitUntil { statesOf(offlineIds) == List(5) { "waiting_network" } }
             assertEquals(0, opens.get())
             assertEquals("等待网络", engine.snapshot().items.first().localizedStateLabel)
+            assertTrue("Waiting tasks are unfinished", engine.snapshot().hasActiveItems)
             online.set(true)
             backOnline.complete(Unit)
             awaitUntil { statesOf(offlineIds) == List(5) { "completed" } }

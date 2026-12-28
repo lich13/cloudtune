@@ -768,7 +768,8 @@ package enum AudioMetadataReader {
     private static func looksLikeGBK(_ raw: Data) -> Bool {
         let bytes = [UInt8](raw)
         var hasCommonHanzi = false
-        var hasAdjacentPairs = false
+        // Four non-ASCII bytes in a row, or a common character built from a byte that is a symbol in Latin-1.
+        var hasUnlikelyLatin1 = false
         var previousPairEnd = -1
         var index = 0
         while index + 1 < bytes.count {
@@ -776,14 +777,19 @@ package enum AudioMetadataReader {
                 index += 1
                 continue
             }
-            if (0xB0...0xD7).contains(bytes[index]), bytes[index + 1] >= 0xA1 { hasCommonHanzi = true }
-            if previousPairEnd == index { hasAdjacentPairs = true }
+            let (lead, trail) = (bytes[index], bytes[index + 1])
+            if (0xB0...0xD7).contains(lead), trail >= 0xA1 {
+                hasCommonHanzi = true
+                if lead < 0xC0 || trail < 0xC0 { hasUnlikelyLatin1 = true }
+            }
+            if previousPairEnd == index, bytes[index - 1] >= 0x80, trail >= 0x80 { hasUnlikelyLatin1 = true }
             index += 2
             previousPairEnd = index
         }
         guard hasCommonHanzi else { return false }
-        return hasAdjacentPairs
-            || bytes.contains { (0x80...0xBF).contains($0) }
+        // 0x80–0x9F are control codes in Latin-1.
+        return hasUnlikelyLatin1
+            || bytes.contains { (0x80...0x9F).contains($0) }
             || !bytes.contains { (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) }
     }
 

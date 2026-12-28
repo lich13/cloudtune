@@ -2,6 +2,7 @@ package com.gosu.cloudtune.core
 
 import java.io.File
 import java.util.UUID
+import kotlin.concurrent.thread
 import org.json.JSONObject
 
 data class CacheEntry(
@@ -109,6 +110,13 @@ class CacheManager(
                 op = "index_rebuild",
                 reasonCode = "INDEX_CORRUPT"
             )
+        }
+        // Whole videos handed to an external player by an earlier process; nothing else counts or evicts them.
+        val leftovers = File(cacheDir, EXTERNAL_VIDEO_DIR_NAME).listFiles { f -> f.lastModified() < processStartMs }
+        if (!leftovers.isNullOrEmpty()) {
+            thread(name = "cloudtune-external-video-cleanup", isDaemon = true) {
+                for (f in leftovers) f.deleteRecursively()
+            }
         }
     }
 
@@ -723,6 +731,10 @@ class CacheManager(
         const val DIRTY_FLUSH_HITS = 16
         const val DIRTY_FLUSH_INTERVAL_MS = 5_000L
         const val SESSIONS_DIR_NAME = ".sessions"
+        const val EXTERNAL_VIDEO_DIR_NAME = ".external-video"
+
+        /** Set before this process can hand out any file, so newer files may still be playing elsewhere. */
+        private val processStartMs = System.currentTimeMillis()
 
         fun sessionDirName(trackId: String): String {
             val safe = Cloud189Protocol.sanitizeFileName(trackId).take(40)

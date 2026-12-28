@@ -1005,11 +1005,16 @@ class TransferAndRuntimeLifecycleTest {
 
             val strayPart = File(rebuildDir, "orphan.flac.part").apply { writeBytes(byteArrayOf(1, 2, 3)) }
             val strayTmp = File(rebuildDir, ".index.json.stale.tmp").apply { writeText("stale") }
+            val externalVideoDir = File(rebuildDir, CacheManager.EXTERNAL_VIDEO_DIR_NAME).apply { mkdirs() }
+            val abandonedVideo = File(externalVideoDir, "old.mkv").apply { writeBytes(bytesA); setLastModified(1_700_000_000_000L) }
+            val playingVideo = File(externalVideoDir, "playing.mkv").apply { writeBytes(bytesB) }
             cmSeed.indexFile.writeText("{corrupt-json-payload", Charsets.UTF_8)
 
             val cmRebuilt = CacheManager(rebuildDir, clockMs = { fakeClock.get() })
             assertFalse(strayPart.exists())
             assertFalse(strayTmp.exists())
+            awaitUntil { !abandonedVideo.exists() }
+            assertTrue("A video this process handed out may still be playing", playingVideo.isFile)
             assertEquals((bytesA.size + bytesB.size).toLong(), cmRebuilt.usageBytes())
             val repairedJson = JSONObject(cmRebuilt.indexFile.readText(Charsets.UTF_8))
             assertEquals(2, repairedJson.length())

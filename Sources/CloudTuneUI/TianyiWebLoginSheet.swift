@@ -114,7 +114,10 @@ package struct TianyiWebLoginSheet: View {
                         isSubmittingCallback = true
                         loadErrorMessage = nil
                         Task { @MainActor in
-                            await viewModel.completeEmbeddedWebLogin(callbackURL: url, cookies: cookies)
+                            // Restoring the stored session closes this sheet, possibly while the page was redirecting.
+                            if viewModel.isShowingWebLoginSheet {
+                                await viewModel.completeEmbeddedWebLogin(callbackURL: url, cookies: cookies)
+                            }
                             isSubmittingCallback = false
                             if !viewModel.isAuthenticated {
                                 resetGuard()

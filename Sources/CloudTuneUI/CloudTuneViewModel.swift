@@ -1379,10 +1379,15 @@ public final class CloudTuneViewModel {
             await self.performBootstrap(userInitiatedKeychainRetry: userInitiatedKeychainRetry)
         }
         activeBootstrapTask = task
+        let epochBeforeRestore = networkMonitor.networkEpoch
         await task.value
         if activeBootstrapTask == task {
             activeBootstrapTask = nil
             bootstrappingAccountKeyHint = nil
+        }
+        // The network came back while this attempt was still waiting on a dead connection; no further event will follow.
+        if networkMonitor.networkEpoch > epochBeforeRestore {
+            await retrySessionRestoreAfterReconnect()
         }
     }
 
@@ -1550,8 +1555,6 @@ public final class CloudTuneViewModel {
                         if let persisted {
                             self.saveCredentialReportingIssue(persisted.withAccountKey(identity.storageKey))
                         }
-                        self.qrContent = nil
-                        self.qrPNGData = nil
                         await self.activateAuthenticatedAccount(
                             storageKey: identity.storageKey,
                             displayName: identity.displayName
@@ -1619,11 +1622,6 @@ public final class CloudTuneViewModel {
             if let persisted = parsed.persistedCredential {
                 credentialWarning = saveCredentialReportingIssue(persisted.withAccountKey(identity.storageKey))
             }
-            canRetryStoredSessionRestore = false
-            isShowingWebLoginSheet = false
-            qrPollTask?.cancel()
-            qrContent = nil
-            qrPNGData = nil
             await activateAuthenticatedAccount(
                 storageKey: identity.storageKey,
                 displayName: identity.displayName
@@ -1661,6 +1659,10 @@ public final class CloudTuneViewModel {
         self.accountName = displayName
         self.credentialIssue = nil
         self.canRetryStoredSessionRestore = false
+        // Whichever login finishes first closes the others, so none of them can switch accounts underneath this one.
+        self.isShowingWebLoginSheet = false
+        self.qrContent = nil
+        self.qrPNGData = nil
         self.invalidateAccountWork()
 
         do {

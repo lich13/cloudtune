@@ -411,4 +411,56 @@ struct Slice3PlaybackRecoveryUITests {
         await vm.logout()
         #expect(await download.value == nil)
     }
+
+    @MainActor
+    @Test("A reconnect during a failing restore retries it, and a finished restore closes the other logins", .timeLimit(.minutes(1)))
+    func verifyRestoreRacingReconnectAndOtherLogins() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-restore-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let isOffline = MutableTestState(true)
+        let gate = AsyncTestGate()
+        let transport = ConfigurableMockCloudTransport { request in
+            guard request.url!.path.contains("refreshToken.do") else { return try await LocalTransport().send(request) }
+            let sentOffline = isOffline.withValue { $0 }
+            await gate.enterAndWaitIfClosed()
+            if sentOffline { throw URLError(.notConnectedToInternet) }
+            return CloudHTTPResponse(
+                statusCode: 200,
+                body: Data(#"{"accessToken":"at","refreshToken":"rt"}"#.utf8),
+                finalURL: request.url!
+            )
+        }
+        func makeViewModel() throws -> CloudTuneViewModel {
+            CloudTuneViewModel(
+                cloudClient: Cloud189Client(transport: transport),
+                accountStore: try AccountScopedStore(rootDirectory: root),
+                keychainBackend: InMemoryKeychainBackend(
+                    PersistedRefreshCredential(refreshToken: "rt", accountName: "dlfirst@example.invalid")
+                ),
+                enableLiveObservers: false
+            )
+        }
+
+        let reconnecting = try makeViewModel()
+        reconnecting.networkMonitor.simulatePathChangeForTest(isOnline: false, interfaceKey: "offline")
+        let failing = Task { @MainActor in await reconnecting.bootstrap() }
+        await gate.waitUntilEntered()
+        isOffline.withValue { $0 = false }
+        reconnecting.networkMonitor.simulatePathChangeForTest(isOnline: true, interfaceKey: "wifi")
+        await gate.open()
+        await failing.value
+        #expect(reconnecting.isAuthenticated)
+
+        await gate.reset(open: false)
+        let impatient = try makeViewModel()
+        let restoring = Task { @MainActor in await impatient.bootstrap() }
+        await gate.waitUntilEntered()
+        impatient.isShowingWebLoginSheet = true
+        impatient.qrContent = "https://example.invalid/qr"
+        await gate.open()
+        await restoring.value
+        #expect(impatient.isAuthenticated)
+        #expect(impatient.isShowingWebLoginSheet == false)
+        #expect(impatient.qrContent == nil)
+    }
 }

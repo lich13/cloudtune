@@ -2730,16 +2730,17 @@ class MediaCacheSessionConcurrencyTest {
                                 totalSize = totalLen,
                                 supportsRange = true
                             )
-                            start < 1_048_576L -> {
-                                // Urgent playhead slice fails with 403
+                            start == 512L -> {
+                                // Urgent playhead slice answers 403 only after a background window slice already failed
+                                windowFailedLatch.await(5L, java.util.concurrent.TimeUnit.SECONDS)
                                 OpenedUpstreamStream(403, emptyMap(), ByteArrayInputStream(ByteArray(0)))
                             }
-                            else -> {
-                                // Later window slices fail with 404 after urgent fails
-                                Thread.sleep(20L)
-                                windowFailedLatch.countDown()
-                                OpenedUpstreamStream(404, emptyMap(), ByteArrayInputStream(ByteArray(0)))
-                            }
+                            else -> OpenedUpstreamStream(
+                                404,
+                                emptyMap(),
+                                ByteArrayInputStream(ByteArray(0)),
+                                onClose = { windowFailedLatch.countDown() }
+                            )
                         }
                     }
                 )
@@ -2750,6 +2751,7 @@ class MediaCacheSessionConcurrencyTest {
                     val playheadErr = runCatching { s3Sess.readThroughSession(512L, buf, 0, buf.size) }.exceptionOrNull()
                     assertNotNull("Playhead error must be preserved and reported to reader", playheadErr)
                     assertEquals(403, CloudTuneDiagLog.extractHttpStatus(playheadErr))
+                    assertEquals("A background window slice must have failed first", 0L, windowFailedLatch.count)
                     s3Sess.detachReader()
                 } finally {
                     s3Sess.revokeAndCancelAll()

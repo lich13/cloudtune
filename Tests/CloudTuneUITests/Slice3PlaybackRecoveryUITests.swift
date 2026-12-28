@@ -286,4 +286,77 @@ struct Slice3PlaybackRecoveryUITests {
         await reloading.value
         #expect(vm.currentTrackId == first.id)
     }
+
+    @MainActor
+    @Test("A reconnect restores the stored session, the newest folder scan wins, and logout aborts an external video download", .timeLimit(.minutes(1)))
+    func verifyReconnectRestoreScanOrderAndVideoCancellation() async throws {
+        struct PendingFetcher: UpstreamStreamFetcher {
+            func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
+                try await Task.sleep(for: .seconds(3600))
+                throw CancellationError()
+            }
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-reconnect-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let isOffline = MutableTestState(true)
+        let slowScan = AsyncTestGate()
+        let transport = ConfigurableMockCloudTransport { request in
+            if isOffline.withValue({ $0 }) { throw URLError(.notConnectedToInternet) }
+            let url = request.url!
+            if url.path.contains("refreshToken.do") {
+                return CloudHTTPResponse(statusCode: 200, body: Data(#"{"accessToken":"at","refreshToken":"rt"}"#.utf8), finalURL: url)
+            }
+            if url.path.contains("listFiles.action") {
+                let folder = url.query?.contains("folderId=slow") == true ? "slow" : "fast"
+                if folder == "slow" { await slowScan.enterAndWaitIfClosed() }
+                let b = #"{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"\#(folder)-1","name":"\#(folder).flac","size":1024}]}}"#
+                return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+            }
+            return try await LocalTransport().send(request)
+        }
+        let vm = CloudTuneViewModel(
+            cloudClient: Cloud189Client(transport: transport),
+            accountStore: try AccountScopedStore(rootDirectory: root),
+            keychainBackend: InMemoryKeychainBackend(
+                PersistedRefreshCredential(refreshToken: "rt", accountName: "dlfirst@example.invalid")
+            ),
+            upstreamFetcher: PendingFetcher(),
+            enableLiveObservers: false
+        )
+        defer { vm.shutdownForTermination() }
+
+        vm.networkMonitor.simulatePathChangeForTest(isOnline: false, interfaceKey: "offline")
+        await vm.bootstrap()
+        #expect(vm.isAuthenticated == false)
+        #expect(vm.canRetryStoredSessionRestore)
+        isOffline.withValue { $0 = false }
+        vm.networkMonitor.simulatePathChangeForTest(isOnline: true, interfaceKey: "wifi")
+        while !vm.isAuthenticated || vm.cloudBrowser.payload == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        func pane(_ id: String) -> BrowserPaneState {
+            BrowserPaneState(
+                breadcrumbs: [.root, BreadcrumbItem(id: id, name: id)],
+                payload: FolderBrowsePayload(
+                    currentFolderId: id, currentFolderName: id, isRoot: false,
+                    folders: [], audioFiles: [], videoFiles: [], otherFiles: []
+                )
+            )
+        }
+        let slowTask = Task { @MainActor in await vm.setFolderAsMusicLibrary(from: pane("slow")) }
+        await slowScan.waitUntilEntered()
+        await vm.setFolderAsMusicLibrary(from: pane("fast"))
+        await slowScan.open()
+        await slowTask.value
+        #expect(vm.tracks.map(\.id) == ["fast-1"])
+
+        let video = TrackSummary(id: "vid-big", name: "Big.mp4", folderPath: "Videos", sizeBytes: 600_000_000)
+        let download = Task { @MainActor in await vm.downloadVideoAndPrepareLocalFile(video) }
+        while await vm.transferEngine.snapshot().items.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await vm.logout()
+        #expect(await download.value == nil)
+    }
 }

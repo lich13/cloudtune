@@ -495,6 +495,8 @@ public final class CloudTuneViewModel {
     private var prefetchTask: Task<Void, Never>?
     private var sidecarLoadTask: Task<Void, Never>?
     private var libraryPersistTask: Task<Void, Never>?
+    private var libraryScanTask: Task<[TrackSummary], Error>?
+    private var externalVideoTask: Task<URL, Error>?
     private var hasLoadedExternalLyricsForCurrentTrack: Bool = false
     private var activeAudioSourceToken: String?
     private var activeVideoSourceToken: String?
@@ -716,6 +718,7 @@ public final class CloudTuneViewModel {
             if snap.isOnline || epochAdvanced {
                 Task { @MainActor [weak self] in
                     self?.wakeNetworkRecoveryWaiters()
+                    await self?.retrySessionRestoreAfterReconnect()
                 }
             }
         }
@@ -723,6 +726,14 @@ public final class CloudTuneViewModel {
             networkMonitor.start()
             setupPlayerAndRemoteCommands()
         }
+    }
+
+    /// Launching offline leaves the stored session unrestored; pick it up once the network is back unless the user
+    /// is already signing in another way.
+    private func retrySessionRestoreAfterReconnect() async {
+        guard canRetryStoredSessionRestore, credentialIssue == nil, networkMonitor.isOnline,
+              !isAuthenticated, !isBootstrapping, qrContent == nil, !isShowingWebLoginSheet else { return }
+        await bootstrap()
     }
 
     private func wakeNetworkRecoveryWaiters() {
@@ -1624,6 +1635,7 @@ public final class CloudTuneViewModel {
         qrPollTask?.cancel()
         let expectedAuthGen = authGeneration
         qrPollTask = Task { [weak self] in
+            var consecutiveFailures = 0
             while !Task.isCancelled {
                 do {
                     try await Task.sleep(for: .milliseconds(2500))
@@ -1634,6 +1646,7 @@ public final class CloudTuneViewModel {
                 do {
                     let poll = try await self.cloudClient.pollQrLogin()
                     guard !Task.isCancelled, self.authGeneration == expectedAuthGen else { return }
+                    consecutiveFailures = 0
                     self.qrHint = poll.message
                     self.setStatus(poll.message, kind: .info)
                     switch poll.state {
@@ -1695,9 +1708,19 @@ public final class CloudTuneViewModel {
                 } catch is CancellationError {
                     return
                 } catch {
-                    if self.authGeneration == expectedAuthGen {
-                        self.setStatus(error.localizedDescription, kind: .error)
+                    guard self.authGeneration == expectedAuthGen else { return }
+                    // Switching to the Tianyi app to confirm suspends us, so the first poll afterwards often finds
+                    // a dead connection; only a persistent outage or a protocol error ends the QR session.
+                    consecutiveFailures += 1
+                    let isTransient = switch error {
+                    case is URLError: true
+                    case let CloudTuneError.httpStatus(code, _): code >= 500
+                    default: false
                     }
+                    if isTransient, consecutiveFailures < 5 { continue }
+                    self.setStatus(error.localizedDescription, kind: .error)
+                    self.qrContent = nil
+                    self.qrPNGData = nil
                     return
                 }
             }
@@ -1786,6 +1809,9 @@ public final class CloudTuneViewModel {
         self.credentialIssue = nil
         self.canRetryStoredSessionRestore = false
         self.lastAppliedSettingsSeq = 0
+        self.cacheStore = nil
+        self.libraryScanTask?.cancel()
+        self.externalVideoTask?.cancel()
         self.activePlaybackTask?.cancel()
         self.activePlaybackTask = nil
         self.activePlaybackTaskId = nil
@@ -1810,7 +1836,13 @@ public final class CloudTuneViewModel {
         do {
             let paths = try await accountStore.paths(for: storageKey)
             guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == storageKey else { return }
-            let store = try CacheStore(cacheDirectory: paths.cacheDir, indexURL: paths.cacheIndexURL)
+            // Opening the store reads the index and stats every cached file, so keep it off the main thread.
+            let store = try await Task.detached(priority: .userInitiated) {
+                // Oversized copies made for an external player live outside the quota, so drop them on every launch.
+                try? FileManager.default.removeItem(at: Self.externalVideoDirectory(in: paths.cacheDir))
+                return try CacheStore(cacheDirectory: paths.cacheDir, indexURL: paths.cacheIndexURL)
+            }.value
+            guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == storageKey else { return }
             self.cacheStore = store
             let bytes = await store.usageBytes()
             guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == storageKey, cacheStore === store else { return }
@@ -1880,6 +1912,8 @@ public final class CloudTuneViewModel {
         sidecarLoadTask = nil
         libraryPersistTask?.cancel()
         libraryPersistTask = nil
+        libraryScanTask?.cancel()
+        externalVideoTask?.cancel()
         hasLoadedExternalLyricsForCurrentTrack = false
         playbackGeneration += 1
         inAppVideoGeneration += 1
@@ -1982,6 +2016,7 @@ public final class CloudTuneViewModel {
         sidecarLoadTask = nil
         libraryPersistTask?.cancel()
         libraryPersistTask = nil
+        externalVideoTask?.cancel()
         cancelPrefetchTask()
         currentPlayerItem = nil
         teardownPlayerAndRemoteCommands()
@@ -2144,9 +2179,22 @@ public final class CloudTuneViewModel {
                 busyLabel = nil
             }
         }
+        libraryScanTask?.cancel()
+        let scanTask = Task { [cloudClient] in
+            try await cloudClient.scanMusicLibrary(folderId: folder.id, folderName: folder.name)
+        }
+        libraryScanTask = scanTask
+        defer {
+            if libraryScanTask == scanTask {
+                libraryScanTask = nil
+            }
+        }
         do {
-            let scanned = try await cloudClient.scanMusicLibrary(folderId: folder.id, folderName: folder.name)
-            guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == accountId else { return }
+            let scanned = try await scanTask.value
+            // A slower scan of a previously chosen folder must not replace the current library.
+            guard libraryScanTask == scanTask,
+                  committedSettings.musicFolder?.id == folder.id,
+                  authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == accountId else { return }
             libraryPersistTask?.cancel()
             libraryPersistTask = nil
             let merged = TrackSummary.mergingCachedMetadata(fresh: scanned, cached: tracks)
@@ -2159,10 +2207,9 @@ public final class CloudTuneViewModel {
                 guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == accountId else { return }
                 setStatus("已载入 \(merged.count) 首音乐（索引落盘失败：\(error.localizedDescription)）", kind: .error)
             }
-        } catch is CancellationError {
-            return
         } catch {
-            guard authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == accountId else { return }
+            guard libraryScanTask == scanTask, !scanTask.isCancelled,
+                  authGeneration == expectedAuthGen, isAuthenticated, activeAccountKey == accountId else { return }
             setStatus(error.localizedDescription, kind: .error)
         }
     }
@@ -3925,6 +3972,7 @@ public final class CloudTuneViewModel {
         }
         inAppVideoGeneration += 1
         externalVideoGeneration += 1
+        externalVideoTask?.cancel()
         pendingExternalVideoChoice = nil
         let vidGen = inAppVideoGeneration
         recoveryAttempts = 0
@@ -4052,6 +4100,7 @@ public final class CloudTuneViewModel {
     ) async -> URL? {
         guard isAuthenticated, let expectedAccount = activeAccountKey else { return nil }
         externalVideoGeneration += 1
+        externalVideoTask?.cancel()
         let extGen = externalVideoGeneration
         let assignedBusy = "检查本地视频缓存 \(video.name)..."
         busyLabel = assignedBusy
@@ -4141,12 +4190,17 @@ public final class CloudTuneViewModel {
         }
     }
 
+    private nonisolated static func externalVideoDirectory(in cacheDirectory: URL) -> URL {
+        cacheDirectory.appendingPathComponent(".external-video", isDirectory: true)
+    }
+
     package func downloadVideoAndPrepareLocalFile(_ video: TrackSummary) async -> URL? {
         guard isAuthenticated, let accountId = activeAccountKey, let capturedStore = cacheStore else {
             setStatus("请先登录后再缓存视频。", kind: .error)
             return nil
         }
         externalVideoGeneration += 1
+        externalVideoTask?.cancel()
         let extGen = externalVideoGeneration
         pendingExternalVideoChoice = nil
         let assignedBusy = "正在下载视频至本地缓存：《\(video.name)》..."
@@ -4157,6 +4211,17 @@ public final class CloudTuneViewModel {
             }
         }
         let cacheDir = capturedStore.cacheDirectory
+        let settings = committedSettings
+        let standaloneURL: URL? = settings.cacheLimitBytes > 0 && video.sizeBytes > settings.cacheLimitBytes / 2
+            ? Self.externalVideoDirectory(in: cacheDir)
+                .appendingPathComponent("\(video.id)-\(Cloud189Protocol.sanitizeFileName(video.name))", isDirectory: false)
+            : nil
+        if let standaloneURL,
+           let existingSize = try? standaloneURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           UInt64(existingSize) == video.sizeBytes {
+            shareFileURL = standaloneURL
+            return standaloneURL
+        }
         if video.sizeBytes > 0,
            let resourceValues = try? cacheDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
             let freeBytes: UInt64?
@@ -4174,33 +4239,32 @@ public final class CloudTuneViewModel {
             }
         }
         let accountHash = Cloud189Protocol.accountBucketHash(for: accountId)
-        let isOversizedForMusicQuota = committedSettings.cacheLimitBytes > 0
-            && video.sizeBytes > (committedSettings.cacheLimitBytes / 2)
-        do {
-            let localURL: URL
-            if isOversizedForMusicQuota {
-                let externalDir = cacheDir.appendingPathComponent(".external-video", isDirectory: true)
-                try? FileManager.default.removeItem(at: externalDir)
-                try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
-                let standaloneDest = externalDir.appendingPathComponent(
-                    "\(video.id)-\(Cloud189Protocol.sanitizeFileName(video.name))",
-                    isDirectory: false
-                )
-                localURL = try await transferEngine.downloadTrackToStandaloneFile(
-                    track: video,
-                    destinationURL: standaloneDest,
-                    parallelThreads: committedSettings.downloadThreads,
-                    accountHash: accountHash
-                )
-            } else {
-                localURL = try await transferEngine.downloadTrackToCache(
+        let downloadTask = Task.detached { [transferEngine] in
+            guard let standaloneURL else {
+                return try await transferEngine.downloadTrackToCache(
                     track: video,
                     cacheStore: capturedStore,
-                    parallelThreads: committedSettings.downloadThreads,
-                    cacheLimitBytes: committedSettings.cacheLimitBytes,
+                    parallelThreads: settings.downloadThreads,
+                    cacheLimitBytes: settings.cacheLimitBytes,
                     kind: "playback",
                     accountHash: accountHash
                 )
+            }
+            // Only one oversized copy is kept at a time.
+            try? FileManager.default.removeItem(at: standaloneURL.deletingLastPathComponent())
+            return try await transferEngine.downloadTrackToStandaloneFile(
+                track: video,
+                destinationURL: standaloneURL,
+                parallelThreads: settings.downloadThreads,
+                accountHash: accountHash
+            )
+        }
+        externalVideoTask = downloadTask
+        do {
+            let localURL = try await withTaskCancellationHandler {
+                try await downloadTask.value
+            } onCancel: {
+                downloadTask.cancel()
             }
             guard extGen == externalVideoGeneration,
                   isAuthenticated,

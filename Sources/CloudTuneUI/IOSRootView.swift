@@ -1702,7 +1702,7 @@ private struct IOSMiniPlayerSubtitleView: View {
     let palette: CloudTunePalette
 
     var body: some View {
-        let text = artist ?? "\(CloudTuneFormatters.formatClock(timeline.currentTime)) / \(CloudTuneFormatters.formatClock(timeline.duration))"
+        let text = artist ?? "\(CloudTuneFormatters.formatClock(Double(timeline.displaySecond))) / \(CloudTuneFormatters.formatClock(timeline.duration))"
         Text(text)
             .font(.system(size: 11.5).monospacedDigit())
             .foregroundStyle(palette.inkTertiary)

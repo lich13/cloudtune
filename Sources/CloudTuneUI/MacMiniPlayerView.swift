@@ -14,7 +14,7 @@ private struct MiniTimelineClockLabel: View {
     let palette: CloudTunePalette
 
     var body: some View {
-        Text("\(CloudTuneFormatters.formatClock(timeline.currentTime)) / \(CloudTuneFormatters.formatClock(timeline.duration))")
+        Text("\(CloudTuneFormatters.formatClock(Double(timeline.displaySecond))) / \(CloudTuneFormatters.formatClock(timeline.duration))")
             .font(.system(size: 11, weight: .medium).monospacedDigit())
             .foregroundStyle(palette.inkTertiary)
             .lineLimit(1)

@@ -1051,7 +1051,44 @@ package enum ScrubberLayoutStyle: Sendable {
     case iosStacked(fontSize: CGFloat)
 }
 
-/// Isolated leaf scrubber view observing ONLY `PlaybackTimeline` (`currentTime` & `duration`),
+/// Follows the exact position, so it is the only part of the scrubber that redraws on every tick.
+private struct PlaybackPositionSlider: View {
+    let timeline: PlaybackTimeline
+    let previewSeconds: Double?
+    let palette: CloudTunePalette
+    let touchHeight: CGFloat
+    let onPreviewChange: (Double?) -> Void
+    let onSeek: (Double) -> Void
+
+    var body: some View {
+        InteractiveScrubSlider(
+            value: previewSeconds ?? timeline.currentTime,
+            total: timeline.duration,
+            palette: palette,
+            touchHeight: touchHeight,
+            onPreviewChange: onPreviewChange,
+            onSeek: onSeek
+        )
+    }
+}
+
+private struct PlaybackClockText: View {
+    let timeline: PlaybackTimeline
+    let previewSeconds: Double?
+    var showsRemaining = false
+
+    var body: some View {
+        let seconds = previewSeconds ?? Double(timeline.displaySecond)
+        Text(
+            showsRemaining
+                ? "-\(CloudTuneFormatters.formatClock(max(0, timeline.duration - seconds)))"
+                : CloudTuneFormatters.formatClock(seconds)
+        )
+        .lineLimit(1)
+    }
+}
+
+/// Isolated leaf scrubber view observing ONLY `PlaybackTimeline`,
 /// holding `scrubPreviewSeconds` across in-flight `seekPlayback` calls to prevent release bounce-back flicker.
 package struct NowPlayingScrubberView: View {
     package let timeline: PlaybackTimeline
@@ -1076,16 +1113,29 @@ package struct NowPlayingScrubberView: View {
         self.onSeek = onSeek
     }
 
-    private var displayedSeconds: Double {
-        scrubPreviewSeconds ?? timeline.currentTime
+    private var elapsedLabel: some View {
+        PlaybackClockText(timeline: timeline, previewSeconds: scrubPreviewSeconds)
     }
 
-    private var trailingDurationLabel: String {
+    @ViewBuilder
+    private var trailingLabel: some View {
         if showRemainingTime && timeline.duration > 0 {
-            let remaining = max(0, timeline.duration - displayedSeconds)
-            return "-\(CloudTuneFormatters.formatClock(remaining))"
+            PlaybackClockText(timeline: timeline, previewSeconds: scrubPreviewSeconds, showsRemaining: true)
+        } else {
+            Text(CloudTuneFormatters.formatClock(timeline.duration))
+                .lineLimit(1)
         }
-        return CloudTuneFormatters.formatClock(timeline.duration)
+    }
+
+    private func slider(touchHeight: CGFloat) -> some View {
+        PlaybackPositionSlider(
+            timeline: timeline,
+            previewSeconds: scrubPreviewSeconds,
+            palette: palette,
+            touchHeight: touchHeight,
+            onPreviewChange: handlePreviewChange,
+            onSeek: commitSeek
+        )
     }
 
     private func handlePreviewChange(_ preview: Double?) {
@@ -1114,63 +1164,36 @@ package struct NowPlayingScrubberView: View {
         switch layout {
         case .macHorizontal:
             HStack(spacing: 8) {
-                Text(CloudTuneFormatters.formatClock(displayedSeconds))
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(palette.inkTertiary)
-                    .lineLimit(1)
+                elapsedLabel
                     .frame(width: 40, alignment: .trailing)
 
-                InteractiveScrubSlider(
-                    value: displayedSeconds,
-                    total: timeline.duration,
-                    palette: palette,
-                    touchHeight: 20,
-                    onPreviewChange: handlePreviewChange,
-                    onSeek: commitSeek
-                )
+                slider(touchHeight: 20)
 
                 Button {
                     showRemainingTime.toggle()
                 } label: {
-                    Text(trailingDurationLabel)
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(palette.inkTertiary)
-                        .lineLimit(1)
+                    trailingLabel
                         .frame(width: 46, alignment: .leading)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 4))
             }
+            .font(.system(size: 11, weight: .medium).monospacedDigit())
+            .foregroundStyle(palette.inkTertiary)
 
         case .compactStrip:
-            InteractiveScrubSlider(
-                value: displayedSeconds,
-                total: timeline.duration,
-                palette: palette,
-                touchHeight: 20,
-                onPreviewChange: handlePreviewChange,
-                onSeek: commitSeek
-            )
+            slider(touchHeight: 20)
 
         case let .iosStacked(fontSize):
             VStack(spacing: 2) {
-                InteractiveScrubSlider(
-                    value: displayedSeconds,
-                    total: timeline.duration,
-                    palette: palette,
-                    touchHeight: 32,
-                    onPreviewChange: handlePreviewChange,
-                    onSeek: commitSeek
-                )
+                slider(touchHeight: 32)
                 HStack {
-                    Text(CloudTuneFormatters.formatClock(displayedSeconds))
-                        .lineLimit(1)
+                    elapsedLabel
                     Spacer()
                     Button {
                         showRemainingTime.toggle()
                     } label: {
-                        Text(trailingDurationLabel)
-                            .lineLimit(1)
+                        trailingLabel
                             .padding(.vertical, 2)
                             .contentShape(Rectangle())
                     }
@@ -2072,10 +2095,12 @@ package struct TransferRowCardView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Text("\(CloudTuneFormatters.formatBytes(item.bytesPerSecond))/s")
-                    .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    .foregroundStyle(palette.inkTertiary)
-                    .fixedSize(horizontal: true, vertical: false)
+                if ["running", "streaming"].contains(item.state) {
+                    Text("\(CloudTuneFormatters.formatBytes(item.bytesPerSecond))/s")
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(palette.inkTertiary)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
             }
             if let pct {
                 progressBar(pct: pct)

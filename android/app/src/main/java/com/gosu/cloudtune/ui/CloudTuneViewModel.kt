@@ -63,7 +63,6 @@ import com.gosu.cloudtune.core.CloudTuneException
 import com.gosu.cloudtune.core.CloudTuneHttp
 import com.gosu.cloudtune.core.CloudTuneNetworkMonitor
 import com.gosu.cloudtune.core.ExportDownloadItem
-import com.gosu.cloudtune.core.FolderBrowsePayload
 import com.gosu.cloudtune.core.FolderSelection
 import com.gosu.cloudtune.core.GlobalTransferLimiter
 import com.gosu.cloudtune.core.OkHttpUpstreamStreamOpener
@@ -87,7 +86,6 @@ import com.gosu.cloudtune.core.TrackSummary
 import com.gosu.cloudtune.core.TransferEngine
 import com.gosu.cloudtune.core.TransferPriority
 import com.gosu.cloudtune.core.TransferSnapshotPayload
-import com.gosu.cloudtune.core.TransferStatus
 import com.gosu.cloudtune.core.openWithCancelAbort
 import com.gosu.cloudtune.core.useWithCancelAbort
 import com.gosu.cloudtune.data.AccountPaths
@@ -596,7 +594,6 @@ class CloudTuneAppRuntime(
     private var prefetchedTrackId: String? = null
     private var prefetchingTrackId: String? = null
     private var hasSidecarLyricsForCurrentTrack: Boolean = false
-    private var hasEmbeddedArtworkForCurrentTrack: Boolean = false
     private var fullyTaggedGeneration: Int = -1
     internal data class PlaybackEventOrigin(
         val mediaId: String?,
@@ -2126,7 +2123,6 @@ class CloudTuneAppRuntime(
         clearResumptionPoint()
         prefetchedTrackId = null
         hasSidecarLyricsForCurrentTrack = false
-        hasEmbeddedArtworkForCurrentTrack = false
         activeAudioSourceToken?.let { token ->
             activeAudioSourceToken = null
             streamServer?.revokeSource(token)
@@ -2552,7 +2548,6 @@ class CloudTuneAppRuntime(
             recoveryAttempts = 0
             recoveryState = PlaybackRecoveryState.IDLE
             hasSidecarLyricsForCurrentTrack = false
-            hasEmbeddedArtworkForCurrentTrack = false
             nowPlayingTitle = track.title?.takeIf { it.isNotBlank() } ?: track.name
             nowPlayingArtist = track.displayArtist
             nowPlayingAlbum = fallbackAlbum
@@ -3173,7 +3168,6 @@ class CloudTuneAppRuntime(
         metadata.qualityBadge?.takeIf { it.isNotBlank() }?.let { nowPlayingQualityBadge = it }
         metadata.durationSeconds?.takeIf { it > 0.0 && duration <= 0.0 }?.let { duration = it }
         if (assets.artwork != null && assets.palette != null) {
-            hasEmbeddedArtworkForCurrentTrack = true
             nowPlayingArtwork = assets.artwork
             artworkPalette = assets.palette
         }
@@ -3290,118 +3284,48 @@ class CloudTuneAppRuntime(
         if (lyricsId == null && coverId == null) return null
         val capturedEpoch = authEpoch
         return scope.launch {
-            try {
-                if (lyricsId != null && !hasSidecarLyricsForCurrentTrack) {
-                    val lyricsKey = "lrc-${Cloud189Protocol.sanitizeFileName(lyricsId)}"
-                    val lrcBytes = runCatching {
-                        fetchSidecarBytesCached(
-                            fileId = lyricsId,
-                            cacheKey = lyricsKey,
-                            fileName = "$lyricsKey.lrc",
-                            maxBytes = MAX_LYRICS_SIDECAR_BYTES,
-                            expectedAccount = expectedAccount,
-                            expectedEpoch = capturedEpoch,
-                            expectedGen = expectedGen,
-                            cm = cm
-                        )
-                    }.onFailure { err ->
-                        if (err is CancellationException) throw err
-                        if (
-                            isActive &&
-                            isAuthenticated &&
-                            authEpoch == capturedEpoch &&
-                            activeAccountKey == expectedAccount &&
-                            playbackGeneration == expectedGen &&
-                            currentTrackId == track.id &&
-                            statusKind != StatusKind.ERROR
-                        ) {
-                            setStatus("加载外挂歌词失败：${err.message ?: err.javaClass.simpleName}", StatusKind.ERROR)
-                        }
-                    }.getOrNull()
-                    if (lrcBytes != null && lrcBytes.isNotEmpty()) {
-                        val parsedDoc = withContext(ioDispatcher) { LyricsParser.parse(lrcBytes) }
-                        if (
-                            isActive &&
-                            isAuthenticated &&
-                            authEpoch == capturedEpoch &&
-                            activeAccountKey == expectedAccount &&
-                            playbackGeneration == expectedGen &&
-                            currentTrackId == track.id &&
-                            parsedDoc.lines.isNotEmpty()
-                        ) {
-                            hasSidecarLyricsForCurrentTrack = true
-                            lyricsDocument = parsedDoc
-                        }
+            fun stale() = !isActive || !isAuthenticated || authEpoch != capturedEpoch || activeAccountKey != expectedAccount ||
+                playbackGeneration != expectedGen || currentTrackId != track.id || cacheManager !== cm
+
+            suspend fun load(kind: String, fileId: String, extension: String, maxBytes: Int, failureText: String): ByteArray? =
+                try {
+                    fetchSidecarBytesCached(fileId, "$kind-${Cloud189Protocol.sanitizeFileName(fileId)}", extension, maxBytes, cm, ::stale)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    if (!stale() && statusKind != StatusKind.ERROR) {
+                        setStatus("$failureText：${e.message ?: e.javaClass.simpleName}", StatusKind.ERROR)
                     }
-                    if (playbackGeneration == expectedGen && currentTrackId == track.id) {
-                        isLoadingLyrics = false
-                    }
+                    null
                 }
 
-                if (
-                    coverId != null &&
-                    !hasEmbeddedArtworkForCurrentTrack &&
-                    nowPlayingArtwork == null &&
-                    playbackGeneration == expectedGen &&
-                    currentTrackId == track.id
-                ) {
-                    val coverKey = "cov-${Cloud189Protocol.sanitizeFileName(coverId)}"
-                    val covBytes = runCatching {
-                        fetchSidecarBytesCached(
-                            fileId = coverId,
-                            cacheKey = coverKey,
-                            fileName = "$coverKey.img",
-                            maxBytes = MAX_COVER_SIDECAR_BYTES,
-                            expectedAccount = expectedAccount,
-                            expectedEpoch = capturedEpoch,
-                            expectedGen = expectedGen,
-                            cm = cm
-                        )
-                    }.onFailure { err ->
-                        if (err is CancellationException) throw err
-                        if (
-                            isActive &&
-                            isAuthenticated &&
-                            authEpoch == capturedEpoch &&
-                            activeAccountKey == expectedAccount &&
-                            playbackGeneration == expectedGen &&
-                            currentTrackId == track.id &&
-                            statusKind != StatusKind.ERROR
-                        ) {
-                            setStatus("加载外挂封面失败：${err.message ?: err.javaClass.simpleName}", StatusKind.ERROR)
-                        }
-                    }.getOrNull()
-                    if (covBytes != null && covBytes.isNotEmpty()) {
-                        invalidateCachedArtworkMiss(track.id)
-                        val (bmp, palette, notificationArt) = withContext(ioDispatcher) {
-                            val decoded = decodeUiArtworkBitmap(covBytes)
-                            val pal = if (decoded != null) ArtworkPaletteExtractor.extractFromBitmap(decoded) else null
-                            val thumb = AudioMetadataHelper.compactArtworkBytes(covBytes)
-                            Triple(decoded, pal, notificationArtwork(thumb, track.id, expectedGen))
-                        }
-                        if (
-                            isActive &&
-                            isAuthenticated &&
-                            authEpoch == capturedEpoch &&
-                            activeAccountKey == expectedAccount &&
-                            playbackGeneration == expectedGen &&
-                            currentTrackId == track.id &&
-                            !hasEmbeddedArtworkForCurrentTrack &&
-                            nowPlayingArtwork == null &&
-                            bmp != null
-                        ) {
-                            nowPlayingArtwork = bmp
-                            artworkPalette = palette ?: ArtworkPalette.emeraldStudioDefault
-                            updateCurrentMediaItemMetadataSafely(
-                                expectedGen = expectedGen,
-                                expectedTrackId = track.id,
-                                mutateMetadata = notificationArt
-                            )
-                        }
+            try {
+                if (lyricsId != null && !hasSidecarLyricsForCurrentTrack) {
+                    val parsed = load("lrc", lyricsId, "lrc", MAX_LYRICS_SIDECAR_BYTES, "加载外挂歌词失败")
+                        ?.let { bytes -> withContext(ioDispatcher) { LyricsParser.parse(bytes) } }
+                    if (stale()) return@launch
+                    if (parsed != null && parsed.lines.isNotEmpty()) {
+                        hasSidecarLyricsForCurrentTrack = true
+                        lyricsDocument = parsed
                     }
+                    isLoadingLyrics = false
                 }
-            } catch (ce: CancellationException) {
-                throw ce
+                // The cover inside the file wins; the sidecar only fills in while there is none.
+                if (coverId == null || nowPlayingArtwork != null) return@launch
+                val coverBytes = load("cov", coverId, "img", MAX_COVER_SIDECAR_BYTES, "加载外挂封面失败") ?: return@launch
+                invalidateCachedArtworkMiss(track.id)
+                val (artwork, palette, notificationArt) = withContext(ioDispatcher) {
+                    val decoded = decodeUiArtworkBitmap(coverBytes)
+                    Triple(
+                        decoded,
+                        decoded?.let { ArtworkPaletteExtractor.extractFromBitmap(it) },
+                        notificationArtwork(AudioMetadataHelper.compactArtworkBytes(coverBytes), track.id, expectedGen)
+                    )
+                }
+                if (stale() || artwork == null || palette == null || nowPlayingArtwork != null) return@launch
+                nowPlayingArtwork = artwork
+                artworkPalette = palette
+                updateCurrentMediaItemMetadataSafely(expectedGen, track.id, notificationArt)
             } finally {
                 if (playbackGeneration == expectedGen && currentTrackId == track.id) {
                     isLoadingLyrics = false
@@ -3413,86 +3337,51 @@ class CloudTuneAppRuntime(
     private suspend fun fetchSidecarBytesCached(
         fileId: String,
         cacheKey: String,
-        fileName: String,
+        extension: String,
         maxBytes: Int,
-        expectedAccount: String,
-        expectedEpoch: Int,
-        expectedGen: Int,
-        cm: CacheManager
+        cm: CacheManager,
+        stale: () -> Boolean
     ): ByteArray? {
-        val targetFile = File(cm.cacheDir, fileName)
+        val targetFile = File(cm.cacheDir, "$cacheKey.$extension")
         val cachedBytes = withContext(ioDispatcher) {
-            val hit = cm.existingCachedFile(cacheKey)
-                ?: targetFile.takeIf { it.isFile && it.length() in 1L..maxBytes.toLong() }
-            if (hit != null && hit.isFile && hit.length() in 1L..maxBytes.toLong()) {
-                runCatching { hit.readBytes() }.getOrNull()
-            } else {
-                null
-            }
+            (cm.existingCachedFile(cacheKey) ?: targetFile)
+                .takeIf { it.isFile && it.length() in 1L..maxBytes.toLong() }
+                ?.let { runCatching { it.readBytes() }.getOrNull() }
         }
-        if (cachedBytes != null && cachedBytes.isNotEmpty()) return cachedBytes
-        if (
-            !isAuthenticated ||
-            authEpoch != expectedEpoch ||
-            activeAccountKey != expectedAccount ||
-            playbackGeneration != expectedGen ||
-            cacheManager !== cm
-        ) {
-            return null
-        }
+        if (cachedBytes != null) return cachedBytes
+        if (stale()) return null
         val remoteUrl = cloudClient.resolveDownloadUrl(fileId)
-        if (
-            !isAuthenticated ||
-            authEpoch != expectedEpoch ||
-            activeAccountKey != expectedAccount ||
-            playbackGeneration != expectedGen ||
-            cacheManager !== cm
-        ) {
-            return null
-        }
-        val (downloaded, updatedUsage) = withContext(ioDispatcher) {
+        if (stale()) return null
+        return withContext(ioDispatcher) {
             val bytes = limiter.withPermit(priority = TransferPriority.NEXT_TRACK_PREFETCH) {
                 val opened = sidecarOpener.openWithCancelAbort(remoteUrl, null)
                 opened.useWithCancelAbort { abortedFlag ->
-                    if (opened.statusCode !in 200..299) {
-                        return@useWithCancelAbort null
-                    }
+                    if (opened.statusCode !in 200..299) return@useWithCancelAbort null
                     val out = ByteArrayOutputStream()
                     val buf = ByteArray(16_384)
-                    var total = 0
-                    while (!abortedFlag.get() && isActive) {
+                    while (true) {
                         val n = opened.bodyStream.read(buf)
                         if (abortedFlag.get() || !isActive) return@useWithCancelAbort null
                         if (n < 0) break
-                        if (n == 0) continue
-                        if (total + n > maxBytes) {
-                            return@useWithCancelAbort null
-                        }
+                        if (out.size() + n > maxBytes) return@useWithCancelAbort null
                         out.write(buf, 0, n)
-                        total += n
                     }
                     out.toByteArray().takeIf { it.isNotEmpty() }
                 }
-            } ?: return@withContext (null to null)
-
-            if (!isAuthenticated || authEpoch != expectedEpoch || activeAccountKey != expectedAccount || cacheManager !== cm) {
-                return@withContext (bytes to null)
             }
-            val usage = runCatching {
-                AtomicFileIO.writeBytes(targetFile, bytes)
-                cm.recordCompletedFile(
-                    trackId = cacheKey,
-                    file = targetFile,
-                    sizeBytes = bytes.size.toLong(),
-                    limitBytes = committedSettings.cacheLimitBytes
-                )
-            }.getOrNull()
-            bytes to usage
-        }
-        if (updatedUsage != null && isAuthenticated && authEpoch == expectedEpoch && activeAccountKey == expectedAccount && cacheManager === cm) {
-            cacheUsageBytes = updatedUsage
-        }
-        return downloaded
+            if (bytes != null && !stale()) {
+                runCatching {
+                    AtomicFileIO.writeBytes(targetFile, bytes)
+                    cm.recordCompletedFile(
+                        trackId = cacheKey,
+                        file = targetFile,
+                        sizeBytes = bytes.size.toLong(),
+                        limitBytes = committedSettings.cacheLimitBytes
+                    )
+                }
+            }
+            bytes
+        }.also { if (it != null && !stale()) refreshCacheUsage() }
     }
 
     private fun buildDiagnosticBannerSuffix(

@@ -1747,16 +1747,14 @@ class MediaCacheSession(
 
     /**
      * RFC 9110 §15.3.7.3: a response that omits or mismatches the known validator may carry another version, and so may
-     * a sequential or weak-ETag response that nothing ties to the cached bytes. Such responses are never spliced.
+     * one that brings the first validator, or a sequential one, after bytes nothing identifies. None is ever spliced.
      */
     private fun isOtherVersionLocked(newTotal: Long?, incoming: AssetVersionValidator?, requireConfirmedSameVersion: Boolean): Boolean {
         val known = validator
         val total = totalSize
         if (total != null && newTotal != null && newTotal > 0L && newTotal != total) return true
-        if (known != null && !known.matches(incoming)) return true
-        val mustConfirm = requireConfirmedSameVersion || AssetVersionValidator.isWeakEtag(incoming?.etag)
-        if (!mustConfirm || (intervals.isEmpty && memoryIntervals.isEmpty)) return false
-        return known == null || (known.etag == null && known.lastModified == null)
+        if (known != null) return !known.matches(incoming)
+        return (incoming != null || requireConfirmedSameVersion) && !(intervals.isEmpty && memoryIntervals.isEmpty)
     }
 
     fun recordDirectStreamChunk(

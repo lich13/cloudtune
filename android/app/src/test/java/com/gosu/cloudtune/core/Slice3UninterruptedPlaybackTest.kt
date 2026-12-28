@@ -214,6 +214,43 @@ class Slice3UninterruptedPlaybackTest {
         }
     }
 
+    @Test
+    fun verifyBytesOfUnknownVersionNeverJoinAnIdentifiedOne(): Unit = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-late-etag").toFile()
+        try {
+            val cm = CacheManager(root)
+            val total = 900_000L
+            val identified = AtomicBoolean(false)
+            MediaCacheSession(
+                registration = trackRegistration(cm, "late-etag", "late.flac", total),
+                cacheManager = cm,
+                limiter = GlobalTransferLimiter(),
+                opener = { _, rangeHeader ->
+                    if (!identified.get()) {
+                        rangeAssetStream(rangeHeader, total)
+                    } else {
+                        rangeAssetStream(rangeHeader, total, mul = 29L).copy(validator = AssetVersionValidator(etag = "\"v2\""))
+                    }
+                }
+            ).use { sess ->
+                sess.attachReader(0L)
+                assertArrayEquals(makePeriodicBytes(4096, mul = 17L), readExact(sess, 0L, 4096))
+                awaitUntil { !sess.hasInFlightTransferWork }
+                val servedEpoch = sess.currentStorageEpoch
+                identified.set(true)
+                assertEquals(1, sess.readThroughSession(total - 1L, ByteArray(1), 0, 1))
+                val resumed = runCatching { sess.readThroughSession(4096L, ByteArray(1), 0, 1, expectedDeliveredEpoch = servedEpoch) }
+                assertTrue("A response that began with the unidentified bytes must stop", resumed.exceptionOrNull() is IOException)
+                assertArrayEquals(makePeriodicBytes(total.toInt(), mul = 29L), readExact(sess, 0L, total.toInt()))
+                awaitUntil { cm.peekCachedFile("late-etag") != null }
+                assertArrayEquals(makePeriodicBytes(total.toInt(), mul = 29L), cm.peekCachedFile("late-etag")!!.readBytes())
+                sess.detachReader()
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     /** Holds the cache manager's lock on another thread, so a promotion can be frozen right before it commits. */
     private class CacheLockGate(private val cm: () -> CacheManager) {
         @Volatile private var armed = false

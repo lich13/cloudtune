@@ -560,6 +560,45 @@ struct MediaCacheWindowAndPromotionTests {
         await server.shutdown()
     }
 
+    @Test("A stream restarted after a lost connection never joins a version that only now carries an ETag")
+    func restartedStreamNeverJoinsNewlyTaggedVersion() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let old = makePeriodicData(count: 2 * 1_048_576, mul: 83, add: 1)
+        let new = makePeriodicData(count: 2 * 1_048_576, mul: 89, add: 2)
+        let opens = LockedBox(0)
+        let clientHasOldBytes = LockedBox(false)
+        let server = try StreamProxyServer(
+            semaphore: GlobalTransferSemaphore(),
+            fetcher: MockUpstreamFetcher { _, _ in
+                let isFirst = opens.withValue { count -> Bool in
+                    count += 1
+                    return count == 1
+                }
+                while !isFirst && !clientHasOldBytes.withValue({ $0 }) {
+                    try await Task.sleep(for: .milliseconds(1))
+                }
+                var headers = ["content-length": "\(old.count)"]
+                if !isFirst { headers["etag"] = "\"v2\"" }
+                return (200, headers, AsyncThrowingStream { cont in
+                    cont.yield(isFirst ? old.prefix(1_048_576) : new)
+                    cont.finish(throwing: isFirst ? URLError(.networkConnectionLost) : nil)
+                })
+            }
+        )
+        let url = await server.registerSource(
+            await harness.registration(trackId: "tag1", fileName: "tag1.flac", size: old.count),
+            cacheStore: harness.store
+        )
+        let client = try await openPausedRangeSocket(url: url, rangeSpec: "bytes=0-", initialBodyBytesToRead: 65_536)
+        clientHasOldBytes.withValue { $0 = true }
+        let received = try await drainSocketRemaining(fd: client.fd, prefix: client.bodyPrefix)
+        Darwin.close(client.fd)
+        #expect(received.count < old.count)
+        #expect(received == old.prefix(received.count))
+        await server.shutdown()
+    }
+
     @Test("AVPlayer's two-byte probe already starts the first slice, and playback continues from it")
     func probeAndPlaybackShareTheFirstUpstreamRequest() async throws {
         let harness = try Harness()
@@ -588,8 +627,8 @@ struct MediaCacheWindowAndPromotionTests {
         await server.shutdown()
     }
 
-    @Test("A weakly tagged asset reaches the player as one uninterrupted response after the probe")
-    func weaklyTaggedAssetIsServedFromOneUpstreamResponse() async throws {
+    @Test("A weakly tagged asset reaches the player as one uninterrupted response after the probe", arguments: [false, true])
+    func weaklyTaggedAssetIsServedFromOneUpstreamResponse(startsWithHead: Bool) async throws {
         let harness = try Harness()
         defer { harness.cleanUp() }
         let asset = makePeriodicData(count: 2 * 1_048_576, mul: 79, add: 1)
@@ -616,6 +655,11 @@ struct MediaCacheWindowAndPromotionTests {
             await harness.registration(trackId: "weak1", fileName: "weak1.flac", size: asset.count),
             cacheStore: harness.store
         )
+        if startsWithHead {
+            var head = URLRequest(url: url)
+            head.httpMethod = "HEAD"
+            _ = try await URLSession.shared.data(for: head)
+        }
         var probe = URLRequest(url: url)
         probe.setValue("bytes=0-1", forHTTPHeaderField: "Range")
         let (probeBody, _) = try await URLSession.shared.data(for: probe)

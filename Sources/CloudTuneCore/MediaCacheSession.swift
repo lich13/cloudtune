@@ -770,10 +770,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         await deactivateIfIdle()
         return lock.withLock {
             // A session that finished its track may already have been closed for having nothing left to do.
-            isPromoted || (
-                !isRevoked && probeSucceeded &&
-                    (intervals.totalCoveredBytes > 1 || (totalSize == 1 && intervals.totalCoveredBytes == 1))
-            )
+            isPromoted || (!isRevoked && probeSucceeded && !intervals.isEmpty)
         }
     }
 
@@ -1558,8 +1555,9 @@ package final class MediaCacheSession: @unchecked Sendable {
     ) -> Bool {
         if let validator, !validator.matches(incomingValidator) { return true }
         if let totalSize, totalSize > 0, let newTotal, newTotal > 0, totalSize != newTotal { return true }
+        // Bytes stored without a validator cannot be shown to belong to a version that names one now.
         let hasStoredBytes = !intervals.isEmpty || !memoryIntervals.isEmpty
-        return requiresProof && hasStoredBytes && validator == nil
+        return hasStoredBytes && validator == nil && (requiresProof || incomingValidator != nil)
     }
 
     private func adoptUpstreamMetadataLocked(
@@ -1846,22 +1844,14 @@ package final class MediaCacheSession: @unchecked Sendable {
                         await releaseHeldPermit()
                         throw CloudTuneError.protocolError("上游 206 Content-Range 头无效")
                     }
-                    let probeEpoch = try applyUpstreamMetadata(
+                    _ = try applyUpstreamMetadata(
                         totalSize: cr.totalLength ?? opened.totalSize,
                         supportsRange: true,
                         validator: opened.validator
                     )
-                    var probeByte = Data()
-                    for try await ch in opened.chunks {
-                        if probeByte.isEmpty, let first = ch.first {
-                            probeByte.append(first)
-                        }
-                        if !probeByte.isEmpty { break }
-                    }
+                    // Taking the one byte body off the wire leaves the connection reusable for the first slice.
+                    for try await chunk in opened.chunks where !chunk.isEmpty { break }
                     await releaseHeldPermit()
-                    if !probeByte.isEmpty {
-                        try? writeBytesToStorage(probeByte, at: 0, expectedEpoch: probeEpoch)
-                    }
                     return
                 } else if opened.statusCode == 200 {
                     _ = try applyUpstreamMetadata(

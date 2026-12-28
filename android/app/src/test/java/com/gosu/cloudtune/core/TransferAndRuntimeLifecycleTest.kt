@@ -1017,7 +1017,6 @@ class TransferAndRuntimeLifecycleTest {
             assertArrayEquals(bytesB, cmRebuilt.existingCachedFile("31384910")!!.readBytes())
 
             // Throttled flush check: < 16 hits within < 5_000ms does NOT rewrite index.json; >= 5_000ms flushes
-            cmRebuilt.flushIndexIfDirty()
             val baselineIndexText = cmRebuilt.indexFile.readText(Charsets.UTF_8)
             fakeClock.addAndGet(200L)
             repeat(5) {
@@ -1027,6 +1026,10 @@ class TransferAndRuntimeLifecycleTest {
             fakeClock.addAndGet(CacheManager.DIRTY_FLUSH_INTERVAL_MS + 10L)
             assertNotNull(cmRebuilt.existingCachedFile("31384910"))
             val flushedJson = JSONObject(cmRebuilt.indexFile.readText(Charsets.UTF_8))
+            fileB.appendBytes(byteArrayOf(1))
+            assertNull("A read-only lookup must not hand out a file whose length no longer matches the index", cmRebuilt.peekCachedFile("31384910"))
+            fileB.writeBytes(bytesB)
+            assertEquals(fileB, cmRebuilt.peekCachedFile("31384910"))
             assertEquals(fakeClock.get(), flushedJson.getJSONObject("31384910").getLong("lastAccessedMs"))
 
             // 3) Resilient per-item AccountStore.loadLibrary decoding + .migrated-v2 marker

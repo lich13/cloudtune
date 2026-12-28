@@ -653,20 +653,6 @@ object RangeHeaderValidator {
         }
         return cr
     }
-
-    fun splitByteRanges(totalSize: Long, partCount: Int): List<Pair<Long, Long>> {
-        if (totalSize <= 0L) return emptyList()
-        val parts = partCount.coerceAtLeast(1)
-        val partSize = (totalSize + parts - 1L) / parts
-        val out = mutableListOf<Pair<Long, Long>>()
-        var start = 0L
-        while (start < totalSize) {
-            val end = minOf(start + partSize - 1L, totalSize - 1L)
-            out += start to end
-            start = end + 1L
-        }
-        return out
-    }
 }
 
 enum class PlaybackRecoveryState {

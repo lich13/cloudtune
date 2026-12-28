@@ -959,10 +959,8 @@ class Cloud189Client(
                 stage = "api",
                 op = "url_resolve",
                 urlForHost = Cloud189Constants.API_URL,
-                httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
-                reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
-                exc = CloudTuneDiagLog.describeExceptionChain(t),
-                durMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+                err = t,
+                durMs = elapsedMsSince(startNs)
             )
             throw t
         }
@@ -1267,16 +1265,13 @@ class Cloud189Client(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            val durMs = ((System.nanoTime() - signStartNs) / 1_000_000L).coerceAtLeast(0L)
             CloudTuneDiagLog.record(
                 level = CloudTuneDiagLog.Level.WARN,
                 stage = "api",
                 op = "api_sign",
                 urlForHost = Cloud189Constants.API_URL,
-                httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
-                reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
-                exc = CloudTuneDiagLog.describeExceptionChain(t),
-                durMs = durMs
+                err = t,
+                durMs = elapsedMsSince(signStartNs)
             )
             throw t
         }
@@ -1297,16 +1292,13 @@ class Cloud189Client(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            val durMs = ((System.nanoTime() - sendStartNs) / 1_000_000L).coerceAtLeast(0L)
             CloudTuneDiagLog.record(
                 level = CloudTuneDiagLog.Level.WARN,
                 stage = "api",
                 op = "http_send",
                 urlForHost = Cloud189Constants.API_URL,
-                httpStatus = CloudTuneDiagLog.extractHttpStatus(t),
-                reasonCode = CloudTuneDiagLog.classifyThrowableReason(t),
-                exc = CloudTuneDiagLog.describeExceptionChain(t),
-                durMs = durMs
+                err = t,
+                durMs = elapsedMsSince(sendStartNs)
             )
             throw t
         }
@@ -1529,6 +1521,8 @@ class Cloud189Client(
             }
         }
     }
+
+    private fun elapsedMsSince(startNs: Long): Long = (System.nanoTime() - startNs) / 1_000_000L
 
     private fun clientSuffix(): List<Pair<String, String>> = listOf(
         "clientType" to Cloud189Constants.PC_CLIENT,

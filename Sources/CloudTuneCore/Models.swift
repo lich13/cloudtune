@@ -5,12 +5,6 @@ package enum LoopMode: String, Codable, CaseIterable, Sendable {
     case off
     case all
     case one
-
-    package init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        let raw = (try? container.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "all"
-        self = LoopMode(rawValue: raw) ?? .all
-    }
 }
 
 package enum StatusKind: String, Codable, Equatable, Sendable {
@@ -52,7 +46,7 @@ package enum PlaybackMode: String, Codable, CaseIterable, Sendable {
     }
 }
 
-package enum ModuleTab: String, Codable, CaseIterable, Identifiable, Sendable {
+package enum ModuleTab: String, CaseIterable, Identifiable, Sendable {
     case music
     case video
     case cloud
@@ -78,16 +72,6 @@ package enum ModuleTab: String, Codable, CaseIterable, Identifiable, Sendable {
         case .cloud: return "icloud"
         case .transfers: return "arrow.up.arrow.down.circle"
         case .settings: return "gearshape"
-        }
-    }
-
-    package init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        let raw = (try? container.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "music"
-        if raw == "download" {
-            self = .transfers
-        } else {
-            self = ModuleTab(rawValue: raw) ?? .music
         }
     }
 }
@@ -232,13 +216,6 @@ package struct RemoteFolder: Codable, Equatable, Identifiable, Sendable {
         self.id = id
         self.name = name
         self.parentId = parentId
-    }
-
-    package init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
-        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
-        self.parentId = try c.decodeIfPresent(String.self, forKey: .parentId)
     }
 }
 
@@ -401,18 +378,6 @@ package struct FolderBrowsePayload: Codable, Equatable, Sendable {
         self.videoFiles = videoFiles
         self.otherFiles = otherFiles
     }
-
-    package init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.currentFolderId = try c.decodeIfPresent(String.self, forKey: .currentFolderId) ?? Cloud189Constants.rootFolderId
-        self.currentFolderName = try c.decodeIfPresent(String.self, forKey: .currentFolderName) ?? Cloud189Constants.rootFolderName
-        self.parentFolderId = try c.decodeIfPresent(String.self, forKey: .parentFolderId)
-        self.isRoot = try c.decodeIfPresent(Bool.self, forKey: .isRoot) ?? false
-        self.folders = try c.decodeIfPresent([RemoteFolder].self, forKey: .folders) ?? []
-        self.audioFiles = try c.decodeIfPresent([TrackSummary].self, forKey: .audioFiles) ?? []
-        self.videoFiles = try c.decodeIfPresent([TrackSummary].self, forKey: .videoFiles) ?? []
-        self.otherFiles = try c.decodeIfPresent([TrackSummary].self, forKey: .otherFiles) ?? []
-    }
 }
 
 package struct AccountSettings: Codable, Equatable, Sendable {
@@ -508,21 +473,6 @@ package struct TransferStatus: Codable, Equatable, Identifiable, Sendable {
         self.bytesPerSecond = bytesPerSecond
         self.transferredBytes = transferredBytes
         self.totalBytes = totalBytes
-    }
-
-    package init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
-        self.label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
-        self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "download"
-        self.state = try c.decodeIfPresent(String.self, forKey: .state) ?? "running"
-        self.path = try c.decodeIfPresent(String.self, forKey: .path)
-        self.canPause = try c.decodeIfPresent(Bool.self, forKey: .canPause) ?? false
-        self.canResume = try c.decodeIfPresent(Bool.self, forKey: .canResume) ?? false
-        self.canDelete = try c.decodeIfPresent(Bool.self, forKey: .canDelete) ?? false
-        self.bytesPerSecond = try c.decodeIfPresent(UInt64.self, forKey: .bytesPerSecond) ?? 0
-        self.transferredBytes = try c.decodeIfPresent(UInt64.self, forKey: .transferredBytes) ?? 0
-        self.totalBytes = try c.decodeIfPresent(UInt64.self, forKey: .totalBytes)
     }
 
     package var localizedStateLabel: String {

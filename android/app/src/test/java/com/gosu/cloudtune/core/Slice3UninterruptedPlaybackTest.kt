@@ -13,10 +13,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -259,7 +263,7 @@ class Slice3UninterruptedPlaybackTest {
                 rangeAssetStream(rangeHeader, total)
             })
             doomed.attachReader(0L)
-            val reader = async(kotlinx.coroutines.Dispatchers.IO) { runCatching { readExact(doomed, 0L, total.toInt()) } }
+            val reader = async(Dispatchers.IO) { runCatching { readExact(doomed, 0L, total.toInt()) } }
             awaitUntil { doomed.hasInFlightTransferWork }
             revokeGate.close()
             bodyGate.complete(Unit)
@@ -306,7 +310,7 @@ class Slice3UninterruptedPlaybackTest {
                 server.registerInProcessSource(releaseReg, releaseCm)
                 val lease = server.acquireInProcessLease(releaseReg.accountHash, releaseReg.token)!!
                 val session = lease.bindAndAttachSession(0L)
-                val releaseReader = async(kotlinx.coroutines.Dispatchers.IO) { runCatching { readExact(session, 0L, total.toInt()) } }
+                val releaseReader = async(Dispatchers.IO) { runCatching { readExact(session, 0L, total.toInt()) } }
                 awaitUntil { session.hasInFlightTransferWork }
                 releaseGate.close()
                 releaseBody.complete(Unit)
@@ -721,6 +725,19 @@ class Slice3UninterruptedPlaybackTest {
     }
 
     @Test
+    fun verifyEveryWaiterResumesWhenTheNetworkReturns(): Unit = runBlocking {
+        val monitor = CloudTuneNetworkMonitor(null)
+        repeat(200) {
+            monitor.simulateNetworkTransitionForTest(online = false)
+            val waiters = List(16) {
+                async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) { monitor.awaitOnline() }
+            }
+            monitor.simulateNetworkTransitionForTest(online = true)
+            withTimeout(10_000L) { waiters.awaitAll() }
+        }
+    }
+
+    @Test
     fun verifyOnlineBackoffRetryModeAndDualStateHandoffPreservesActiveToken() = runBlocking {
         val root = Files.createTempDirectory("cloudtune-s3-handoff").toFile()
         try {
@@ -752,7 +769,7 @@ class Slice3UninterruptedPlaybackTest {
                 credentialStore = null,
                 enableLiveLoops = true,
                 dispatcher = kotlinx.coroutines.Dispatchers.Default,
-                ioDispatcher = kotlinx.coroutines.Dispatchers.IO
+                ioDispatcher = Dispatchers.IO
             )
             try {
                 rt.activateAccount("s3@example.invalid", "s3@example.invalid")

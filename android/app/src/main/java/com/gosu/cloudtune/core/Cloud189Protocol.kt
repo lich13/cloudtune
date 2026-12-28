@@ -237,10 +237,10 @@ object Cloud189Protocol {
             return ParsedSessionPayload(active, persisted)
         }
 
-        extractApiErrorMessage(cleaned)?.let { throw CloudTuneException(it) }
-        val json = runCatching { JSONObject(cleaned) }.getOrElse {
+        val json = parseJsonBody(cleaned).getOrElse {
             throw CloudTuneException("会话接口返回非预期响应，HTTP $statusCode")
         }
+        extractApiErrorMessage(json)?.let { throw CloudTuneException(it) }
         val accessToken = optNonBlank(json, "accessToken") ?: fallbackAccessToken
         val refreshToken = optNonBlank(json, "refreshToken") ?: fallbackRefreshToken
         val loginName = optNonBlank(json, "loginName")
@@ -366,8 +366,14 @@ object Cloud189Protocol {
         return AccountIdentity(storageKey = derived, displayName = Cloud189Constants.DEFAULT_ACCOUNT_DISPLAY_NAME)
     }
 
-    fun extractApiErrorMessage(body: String): String? {
-        val json = runCatching { JSONObject(normalizeBody(body)) }.getOrNull() ?: return null
+    /** Listing pages reach 1000 entries, so callers parse once and pass the object to every response check. */
+    internal fun parseJsonBody(body: String): Result<JSONObject> =
+        runCatching { JSONObject(normalizeBody(body)) }
+
+    fun extractApiErrorMessage(body: String): String? =
+        parseJsonBody(body).getOrNull()?.let(::extractApiErrorMessage)
+
+    fun extractApiErrorMessage(json: JSONObject): String? {
         if (json.has("res_code") && !json.isNull("res_code")) {
             val raw = json.get("res_code").toString().trim()
             if (raw.isNotEmpty() && raw != "0") {
@@ -461,6 +467,9 @@ object Cloud189Protocol {
         }
         return true
     }
+
+    private val INVALID_SESSION_FIELDS =
+        listOf("errorCode", "code", "res_message", "errorMsg", "msg", "message", "error")
 
     private const val MIN_VALID_EXPIRATION_EPOCH_SECONDS: Long = 946_684_800L
 
@@ -608,36 +617,20 @@ object Cloud189Protocol {
         return runCatching { fmt.parse(trimmed)?.time }.getOrNull()
     }
 
-    fun isInvalidSessionKeyResponse(statusCode: Int, body: String): Boolean {
-        @Suppress("UNUSED_PARAMETER")
-        val unused = statusCode
-        val cleaned = normalizeBody(body)
-        if (cleaned.isEmpty()) return false
-        if (cleaned.startsWith("{")) {
-            val json = runCatching { JSONObject(cleaned) }.getOrNull()
-            if (json != null) {
-                if (json.optJSONObject("fileListAO") != null || json.has("fileDownloadUrl")) {
-                    return false
-                }
-                val errorFields = listOf(
-                    optNonBlank(json, "errorCode"),
-                    optNonBlank(json, "code"),
-                    optNonBlank(json, "res_message"),
-                    optNonBlank(json, "errorMsg"),
-                    optNonBlank(json, "msg"),
-                    optNonBlank(json, "message"),
-                    optNonBlank(json, "error")
-                )
-                return errorFields.any { field ->
-                    field != null && (
-                        field.contains("InvalidSessionKey", ignoreCase = true) ||
-                            field.contains("userSessionBO is null", ignoreCase = true)
-                        )
-                }
-            }
+    fun isInvalidSessionKeyResponse(
+        body: String,
+        json: JSONObject? = parseJsonBody(body).getOrNull()
+    ): Boolean {
+        fun mentionsInvalidKey(text: String): Boolean =
+            text.contains("InvalidSessionKey", ignoreCase = true) ||
+                text.contains("userSessionBO is null", ignoreCase = true)
+
+        if (json == null) return mentionsInvalidKey(body)
+        // A payload may legitimately contain a file named "InvalidSessionKey".
+        if (json.optJSONObject("fileListAO") != null || json.has("fileDownloadUrl")) return false
+        return INVALID_SESSION_FIELDS.any { field ->
+            optNonBlank(json, field)?.let(::mentionsInvalidKey) == true
         }
-        return cleaned.contains("InvalidSessionKey", ignoreCase = true) ||
-            cleaned.contains("userSessionBO is null", ignoreCase = true)
     }
 
     fun isInvalidOpenTokenError(bodyOrMessage: String): Boolean {

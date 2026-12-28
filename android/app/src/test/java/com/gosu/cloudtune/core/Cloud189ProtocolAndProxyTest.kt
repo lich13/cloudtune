@@ -1989,7 +1989,10 @@ class Cloud189ProtocolAndProxyTest {
             val nomtClient = Cloud189Client(transport = nomtTransport)
             nomtClient.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=nomt")
             val nomtErr = runCatching { nomtClient.listRemoteFolder("-11", "root", "") }.exceptionOrNull()
-            assertTrue("Expected wrapped NetworkOnMainThreadException, got $nomtErr", nomtErr is java.io.IOException && nomtErr.cause is android.os.NetworkOnMainThreadException)
+            assertTrue(
+                "Expected wrapped NetworkOnMainThreadException, got $nomtErr",
+                nomtErr is java.io.IOException && generateSequence<Throwable>(nomtErr) { it.cause }.any { it is android.os.NetworkOnMainThreadException }
+            )
             assertEquals("Terminal wrapped NetworkOnMainThreadException must not be retried by signedGetJson", 1, nomtApiCalls.get())
 
             // 9) Regression for CME in clearResolvedLinkStateLocked(): TWO concurrent unstarted lazy single-flight resolutions

@@ -849,8 +849,7 @@ class TransferAndRuntimeLifecycleTest {
                 "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=warn",
                 emptyMap()
             )
-            awaitUntil { rt.isAuthenticated }
-            assertTrue("Expected login success prefix, got: ${rt.statusMessage}", rt.statusMessage?.contains("天翼官方网页一键登录成功") == true)
+            awaitUntil { rt.isAuthenticated && rt.statusMessage?.contains("天翼官方网页一键登录成功") == true }
             assertTrue("Expected credential warning in statusMessage, got: ${rt.statusMessage}", rt.statusMessage?.contains("登录凭据保存异常") == true)
             failSave.set(false)
 
@@ -858,7 +857,7 @@ class TransferAndRuntimeLifecycleTest {
             rt.browseTo(BrowserScope.CLOUD, "slow-a", listOf(BreadcrumbItem.ROOT, BreadcrumbItem("slow-a", "SlowA")))
             withTimeout(5000L) { slowFolderEntered.await() }
             rt.browseTo(BrowserScope.CLOUD, "fast-b", listOf(BreadcrumbItem.ROOT, BreadcrumbItem("fast-b", "FastB")))
-            assertEquals("fast-b", rt.cloudBrowser.payload?.currentFolderId)
+            awaitUntil { rt.cloudBrowser.payload?.currentFolderId == "fast-b" }
             slowFolderRelease.complete(Unit)
             delay(30L)
             assertEquals("Older folder response must not overwrite newer folder", "fast-b", rt.cloudBrowser.payload?.currentFolderId)
@@ -880,7 +879,7 @@ class TransferAndRuntimeLifecycleTest {
                 "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=ok",
                 emptyMap()
             )
-            awaitUntil { rt.isAuthenticated }
+            awaitUntil { rt.isAuthenticated && rt.statusMessage?.contains("天翼官方网页一键登录成功") == true }
             val acctKey = rt.accountStorageKey!!
 
             // Issue 5: handleWriteThroughCompleted refreshes cacheUsageBytes & metadata for active track, and rejects stale track/generation

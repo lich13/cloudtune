@@ -403,6 +403,58 @@ class Cloud189ProtocolAndProxyTest {
     }
 
     @Test
+    fun verifyPlayerHangUpIsNoticedWhileTheSourceStalls(): Unit = runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-hang-up").toFile()
+        try {
+            val cacheManager = CacheManager(tempRoot)
+            val total = 300_000L
+            val sourceAnswers = CompletableDeferred<Unit>()
+            val requested = Collections.synchronizedList(mutableListOf<String?>())
+            LocalStreamServer(
+                limiter = GlobalTransferLimiter(4),
+                opener = { _, rangeHeader ->
+                    requested.add(rangeHeader)
+                    if (rangeHeader != "bytes=0-0") sourceAnswers.await()
+                    val (start, end) = RangeHeaderValidator.parseRequestRange(rangeHeader)!!.resolve(total)!!
+                    OpenedUpstreamStream(
+                        statusCode = 206,
+                        headers = mapOf("content-range" to "bytes $start-$end/$total", "etag" to "\"v1\""),
+                        bodyStream = ByteArrayInputStream(makePeriodicBytes((end - start + 1L).toInt(), startOffset = start, mul = 17L))
+                    )
+                }
+            ).use { server ->
+                val source = StreamSourceRegistration(
+                    accountHash = "acctHangUp",
+                    trackId = "hang-up",
+                    remoteUrl = "https://media.example.invalid/stall.flac",
+                    cacheDestination = cacheManager.cacheFile("hang-up", "stall.flac"),
+                    expectedSize = total,
+                    fileName = "stall.flac",
+                    cacheLimitBytes = 64L * 1024L * 1024L
+                )
+                val streamUrl = server.registerSource(source, cacheManager)
+                val session = server.obtainOrCreateSession(source, cacheManager)
+                openPausedRangeSocket(streamUrl, "bytes=1000-", initialBodyBytesToRead = 0).use {
+                    awaitUntil { session.parkedWaiterCount == 1 }
+                    assertTrue(session.hasActiveActivity)
+                }
+                awaitUntil(timeoutMs = 3_000L) { !session.hasActiveActivity }
+                assertEquals(0, session.parkedWaiterCount)
+
+                sourceAnswers.complete(Unit)
+                val reopened = (URL(streamUrl).openConnection() as HttpURLConnection).apply { setRequestProperty("Range", "bytes=1000-") }
+                assertArrayEquals(
+                    makePeriodicBytes(total.toInt() - 1_000, startOffset = 1_000L, mul = 17L),
+                    reopened.inputStream.use { it.readBytes() }
+                )
+                assertEquals("The slice under way serves the next connection", 1, requested.count { it == "bytes=1000-299999" })
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
     fun verifyRedirectCredentialGuardAndApiStatusValidation(): Unit = runBlocking {
         assertTrue(Cloud189Protocol.isTrustedTianyiOrigin(URI("https://api.cloud.189.cn/listFiles.action")))
         assertTrue(Cloud189Protocol.isTrustedTianyiOrigin(URI("https://open.e.189.cn/api/oauth2/refreshToken.do")))

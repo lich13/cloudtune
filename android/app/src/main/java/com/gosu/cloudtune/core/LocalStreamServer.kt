@@ -1320,6 +1320,11 @@ class LocalStreamServer(
                     return refuse(out, "416 Range Not Satisfiable", "OUT_OF_RANGE", fileName, source.expectedSize.takeIf { it > 0L })
                 }
 
+                // While the source stalls there is nothing to write, so only a read tells that the player hung up.
+                scope.launch {
+                    runCatching { while (client.getInputStream().read() >= 0) Unit }
+                    clientJob?.cancel()
+                }
                 val mediaSession = obtainOrCreateSessionGuarded(source, cacheManager) {
                     !isClosed && !session.revoked.get() && sources[session.token]?.first === source
                 } ?: return

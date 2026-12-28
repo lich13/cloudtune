@@ -557,9 +557,14 @@ object CloudTuneFormatters {
     fun formatClock(seconds: Double): String {
         if (!seconds.isFinite() || seconds < 0.0) return "00:00"
         val total = seconds.toInt()
-        val m = total / 60
+        val h = total / 3600
+        val m = total / 60 % 60
         val s = total % 60
-        return String.format(Locale.US, "%02d:%02d", m, s)
+        return if (h > 0) {
+            String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        } else {
+            String.format(Locale.US, "%02d:%02d", m, s)
+        }
     }
 
     fun formatPercent(transferred: Long, total: Long?): Double? {

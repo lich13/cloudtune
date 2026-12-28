@@ -10,6 +10,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.exp
 import kotlin.math.roundToLong
 import kotlinx.coroutines.CancellationException
@@ -28,7 +29,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
@@ -320,25 +323,11 @@ private class DynamicLeaseCoordinator(
         LeaseClaimOutcome.Claimed(stolen)
     }
 
-    fun advanceAndReadLimit(workerId: Int, newCursor: Long): Long = synchronized(lock) {
-        val state = activeWorkers[workerId] ?: return newCursor
-        state.cursor = minOf(newCursor, state.endExclusive)
+    /** Publishes the worker's progress and returns where its lease currently ends (it shrinks when stolen from). */
+    fun advanceAndReadLimit(workerId: Int, cursor: Long): Long = synchronized(lock) {
+        val state = activeWorkers[workerId] ?: return cursor
+        state.cursor = minOf(cursor, state.endExclusive)
         state.endExclusive
-    }
-
-    fun currentEndExclusive(workerId: Int, fallback: Long): Long = synchronized(lock) {
-        activeWorkers[workerId]?.endExclusive ?: fallback
-    }
-
-    fun requeueUnfinished(workerId: Int, fromOffset: Long, fallbackEnd: Long) = synchronized(lock) {
-        val end = activeWorkers.remove(workerId)?.endExclusive ?: fallbackEnd
-        if (end > fromOffset) {
-            pendingLeases.addFirst(ByteInterval(fromOffset, end))
-        }
-    }
-
-    fun finishLease(workerId: Int): Unit = synchronized(lock) {
-        activeWorkers.remove(workerId)
     }
 
     companion object {
@@ -360,13 +349,26 @@ class TransferEngine(
     private val awaitOnline: suspend () -> Unit = {},
     private val urlResolver: suspend (String) -> String
 ) {
-    private class InFlightTrackRefresh(
-        val failedUrl: String?,
-        val waiterIds: HashSet<UUID> = HashSet(),
-        val deferred: kotlinx.coroutines.CompletableDeferred<String> = kotlinx.coroutines.CompletableDeferred()
-    ) {
-        @Volatile var job: Job? = null
+    /** Media URL shared by the workers of one download: a redirect is adopted once, a burst of 403s refreshes once. */
+    private inner class TaskUrl(val trackId: String, resolved: String) {
+        private val refreshLock = Mutex()
+        private val currentUrl = AtomicReference(resolved)
+        val current: String get() = currentUrl.get()
+
+        fun adoptRedirect(requestedUrl: String, finalUrl: String?) {
+            if (finalUrl.isNullOrEmpty() || finalUrl == requestedUrl) return
+            if (currentUrl.compareAndSet(requestedUrl, finalUrl)) {
+                edgeUrlRecorder?.invoke(trackId, finalUrl)
+            }
+        }
+
+        suspend fun refresh(failedUrl: String) = refreshLock.withLock {
+            if (current == failedUrl) {
+                currentUrl.set(urlRefresher?.invoke(trackId, failedUrl) ?: urlResolver(trackId))
+            }
+        }
     }
+
     private class InFlightCacheDownload(
         val workerId: UUID,
         val cacheKey: String,
@@ -680,14 +682,6 @@ class TransferEngine(
                 }
             }
         }
-        synchronized(trackRefreshLock) {
-            for (entry in inFlightTrackRefreshes.values) {
-                entry.job?.cancel()
-                entry.deferred.cancel()
-            }
-            inFlightTrackRefreshes.clear()
-            latestTrackUrls.clear()
-        }
         notifyActivityChanged(force = true)
     }
 
@@ -828,48 +822,19 @@ class TransferEngine(
         val stagedFile = File(dest.parentFile, ".${dest.name}.$workerId.part")
         speedCounters[statusId] = TaskSpeedCounter(initialBytes = 0L, startNs = nanoClock())
         try {
-            val remoteUrl = urlResolver(track.id)
-            val (probedFinalUrl, totalSize, supportsRange) = probeTarget(
-                trackId = track.id,
-                url = remoteUrl,
-                fallbackSize = track.sizeBytes,
+            val totalSize = downloadToStagedFile(
+                track = track,
+                statusId = statusId,
+                stagedFile = stagedFile,
+                maxWorkers = parallelThreads.coerceIn(1, AccountSettings.MAX_CACHE_THREADS),
                 priority = priority,
                 ownerKey = cacheKey
             )
-            val workerCount = if (supportsRange && totalSize >= 524_288L) {
-                parallelThreads.coerceIn(1, AccountSettings.MAX_CACHE_THREADS)
-            } else {
-                1
-            }
-            if (totalSize > 0L) {
-                statuses.computeIfPresent(statusId) { _, prev -> prev.copy(totalBytes = totalSize) }
-            }
-
-            stagedFile.delete()
-            PositionedStagingFile(stagedFile, sidecarFile = null).use { staging ->
-                downloadWithDynamicLeases(
-                    taskId = statusId,
-                    trackId = track.id,
-                    initialUrl = probedFinalUrl,
-                    totalSize = totalSize,
-                    supportsRange = supportsRange,
-                    workerCount = workerCount,
-                    priority = priority,
-                    ownerKey = cacheKey,
-                    stagingFile = staging
-                )
-                ensureActive()
-                staging.syncAndClose(totalSize.takeIf { it > 0L })
-            }
-
-            if (!stagedFile.isFile || (totalSize > 0L && stagedFile.length() != totalSize)) {
-                throw CloudTuneException("缓存文件长度不匹配：${stagedFile.length()} != $totalSize", reasonCode = "SIZE_MISMATCH")
-            }
             cacheManager.promoteSessionPayloadToCache(
                 trackId = track.id,
                 stagedPayloadFile = stagedFile,
                 destinationFile = dest,
-                sizeBytes = if (totalSize > 0L) totalSize else stagedFile.length(),
+                sizeBytes = totalSize,
                 limitBytes = cacheLimitBytes,
                 sourceExpectedSizeBytes = track.sizeBytes.takeIf { it > 0L }
             )
@@ -887,6 +852,49 @@ class TransferEngine(
             stagedFile.delete()
             notifyActivityChanged(force = true)
         }
+    }
+
+    /** Downloads the whole track without resume support and returns the verified file length. */
+    private suspend fun downloadToStagedFile(
+        track: TrackSummary,
+        statusId: String,
+        stagedFile: File,
+        maxWorkers: Int,
+        priority: TransferPriority,
+        ownerKey: String
+    ): Long {
+        val url = TaskUrl(track.id, urlResolver(track.id))
+        val (totalSize, supportsRange) = probeTarget(url, track.sizeBytes, priority, ownerKey)
+        if (totalSize > 0L) {
+            statuses.computeIfPresent(statusId) { _, prev -> prev.copy(totalBytes = totalSize) }
+        }
+        stagedFile.delete()
+        PositionedStagingFile(stagedFile, sidecarFile = null).use { staging ->
+            downloadWithDynamicLeases(
+                taskId = statusId,
+                url = url,
+                totalSize = totalSize,
+                supportsRange = supportsRange,
+                workerCount = workerCountFor(totalSize, supportsRange, maxWorkers),
+                priority = priority,
+                ownerKey = ownerKey,
+                stagingFile = staging
+            )
+            currentCoroutineContext().ensureActive()
+            staging.syncAndClose(totalSize.takeIf { it > 0L })
+        }
+        return verifiedLength(stagedFile, totalSize)
+    }
+
+    private fun workerCountFor(totalSize: Long, supportsRange: Boolean, maxWorkers: Int): Int =
+        if (supportsRange && totalSize >= 524_288L) maxWorkers else 1
+
+    private fun verifiedLength(stagedFile: File, totalSize: Long): Long {
+        val length = stagedFile.length()
+        if (!stagedFile.isFile || (totalSize > 0L && length != totalSize)) {
+            throw CloudTuneException("暂存文件长度不匹配：$length != $totalSize", reasonCode = "SIZE_MISMATCH")
+        }
+        return length
     }
 
     fun promoteInFlightCacheDownload(cacheFile: File) {
@@ -927,40 +935,14 @@ class TransferEngine(
         destinationFile.parentFile?.mkdirs()
         val stagedFile = File(destinationFile.parentFile, ".${destinationFile.name}.${UUID.randomUUID()}.part")
         try {
-            val remoteUrl = urlResolver(track.id)
-            val (probedFinalUrl, totalSize, supportsRange) = probeTarget(
-                trackId = track.id,
-                url = remoteUrl,
-                fallbackSize = track.sizeBytes,
+            downloadToStagedFile(
+                track = track,
+                statusId = statusId,
+                stagedFile = stagedFile,
+                maxWorkers = parallelThreads.coerceIn(1, AccountSettings.MAX_DOWNLOAD_THREADS),
                 priority = TransferPriority.ACTIVE_STREAM_WINDOW,
                 ownerKey = ownerKey
             )
-            val workerCount = if (supportsRange && totalSize >= 524_288L) {
-                parallelThreads.coerceIn(1, AccountSettings.MAX_DOWNLOAD_THREADS)
-            } else {
-                1
-            }
-            if (totalSize > 0L) {
-                statuses.computeIfPresent(statusId) { _, prev -> prev.copy(totalBytes = totalSize) }
-            }
-            PositionedStagingFile(stagedFile, sidecarFile = null).use { staging ->
-                downloadWithDynamicLeases(
-                    taskId = statusId,
-                    trackId = track.id,
-                    initialUrl = probedFinalUrl,
-                    totalSize = totalSize,
-                    supportsRange = supportsRange,
-                    workerCount = workerCount,
-                    priority = TransferPriority.ACTIVE_STREAM_WINDOW,
-                    ownerKey = ownerKey,
-                    stagingFile = staging
-                )
-                ensureActive()
-                staging.syncAndClose(totalSize.takeIf { it > 0L })
-            }
-            if (!stagedFile.isFile || (totalSize > 0L && stagedFile.length() != totalSize)) {
-                throw CloudTuneException("独立视频文件长度不匹配：${stagedFile.length()} != $totalSize", reasonCode = "SIZE_MISMATCH")
-            }
             AtomicFileIO.replaceAtomically(stagedFile, destinationFile)
             destinationFile
         } finally {
@@ -1238,20 +1220,18 @@ class TransferEngine(
 
             if (!isOnline()) return false
             inNetworkPhase = true
-            val remoteUrl = urlResolver(manifest.trackId)
-            val (probedFinalUrl, probedTotal, supportsRange) = probeTarget(
-                trackId = manifest.trackId,
-                url = remoteUrl,
+            val url = TaskUrl(manifest.trackId, urlResolver(manifest.trackId))
+            val (totalSize, supportsRange) = probeTarget(
+                url = url,
                 fallbackSize = manifest.totalSize,
                 priority = TransferPriority.USER_EXPORT_DOWNLOAD,
                 ownerKey = id
             )
-            val totalSize = maxOf(probedTotal, manifest.totalSize)
-            val effectiveParts = if (supportsRange && totalSize >= 524_288L) {
-                manifest.partCount.coerceIn(1, AccountSettings.MAX_DOWNLOAD_THREADS)
-            } else {
-                1
-            }
+            val workerCount = workerCountFor(
+                totalSize,
+                supportsRange,
+                maxWorkers = manifest.partCount.coerceIn(1, AccountSettings.MAX_DOWNLOAD_THREADS)
+            )
 
             var knownIntervals = manifest.completedIntervals
             if (!supportsRange && !DisjointByteIntervals(knownIntervals).isComplete(totalSize)) {
@@ -1268,7 +1248,6 @@ class TransferEngine(
                     manifests.computeIfPresent(id) { _, latest ->
                         latest.copy(
                             totalSize = totalSize,
-                            partCount = effectiveParts,
                             completedIntervals = initialIntervals.intervals
                         )
                     }
@@ -1287,11 +1266,10 @@ class TransferEngine(
 
                     downloadWithDynamicLeases(
                         taskId = id,
-                        trackId = manifest.trackId,
-                        initialUrl = probedFinalUrl,
+                        url = url,
                         totalSize = totalSize,
                         supportsRange = supportsRange,
-                        workerCount = effectiveParts,
+                        workerCount = workerCount,
                         priority = TransferPriority.USER_EXPORT_DOWNLOAD,
                         ownerKey = id,
                         stagingFile = staging
@@ -1304,9 +1282,7 @@ class TransferEngine(
             }
             inNetworkPhase = false
 
-            if (!stagedFile.isFile || (totalSize > 0L && stagedFile.length() != totalSize)) {
-                throw CloudTuneException("暂存文件长度不匹配：${stagedFile.length()} != $totalSize", reasonCode = "SIZE_MISMATCH")
-            }
+            verifiedLength(stagedFile, totalSize)
 
             exporter.export(
                 stagedFile = stagedFile,
@@ -1380,165 +1356,55 @@ class TransferEngine(
         notifyActivityChanged(force = true)
     }
 
-    private data class TrackRefreshKey(
-        val trackId: String,
-        val failedUrl: String?
-    )
-
-    private val trackRefreshLock = Any()
-    private val latestTrackUrls = HashMap<String, String>()
-    private val inFlightTrackRefreshes = HashMap<TrackRefreshKey, InFlightTrackRefresh>()
-
-    private suspend fun refreshTrackUrl(trackId: String, failedUrl: String?): String {
-        currentCoroutineContext().ensureActive()
-        val refreshKey = TrackRefreshKey(trackId = trackId, failedUrl = failedUrl)
-        val waiterId = UUID.randomUUID()
-        val entry: InFlightTrackRefresh
-        val shouldLaunch: Boolean
-        synchronized(trackRefreshLock) {
-            val cached = latestTrackUrls[trackId]
-            if (!cached.isNullOrEmpty() && cached != failedUrl) {
-                return cached
-            }
-            val current = inFlightTrackRefreshes[refreshKey]
-            if (current != null && current.deferred.isActive) {
-                current.waiterIds.add(waiterId)
-                entry = current
-                shouldLaunch = false
-            } else {
-                val created = InFlightTrackRefresh(failedUrl = failedUrl)
-                created.waiterIds.add(waiterId)
-                inFlightTrackRefreshes[refreshKey] = created
-                entry = created
-                shouldLaunch = true
-            }
-        }
-        if (shouldLaunch) {
-            val launchedJob = scope.launch(Dispatchers.IO) {
-                try {
-                    val fresh = if (urlRefresher != null) {
-                        urlRefresher.invoke(trackId, failedUrl)
-                    } else {
-                        urlResolver(trackId)
-                    }
-                    synchronized(trackRefreshLock) {
-                        if (inFlightTrackRefreshes[refreshKey] === entry) {
-                            inFlightTrackRefreshes.remove(refreshKey)
-                            val curCached = latestTrackUrls[trackId]
-                            if (curCached.isNullOrEmpty() || curCached == failedUrl) {
-                                latestTrackUrls[trackId] = fresh
-                            }
-                        }
-                    }
-                    entry.deferred.complete(fresh)
-                } catch (t: Throwable) {
-                    synchronized(trackRefreshLock) {
-                        if (inFlightTrackRefreshes[refreshKey] === entry) {
-                            inFlightTrackRefreshes.remove(refreshKey)
-                        }
-                    }
-                    entry.deferred.completeExceptionally(t)
-                }
-            }
-            var cancelImmediately = false
-            synchronized(trackRefreshLock) {
-                entry.job = launchedJob
-                if ((entry.waiterIds.isEmpty() || inFlightTrackRefreshes[refreshKey] !== entry) && !entry.deferred.isCompleted) {
-                    inFlightTrackRefreshes.remove(refreshKey, entry)
-                    cancelImmediately = true
-                }
-            }
-            if (cancelImmediately) {
-                launchedJob.cancel()
-            }
-        }
-        return try {
-            entry.deferred.await()
-        } catch (ce: CancellationException) {
-            var jobToCancel: Job? = null
-            synchronized(trackRefreshLock) {
-                if (entry.waiterIds.remove(waiterId) && entry.waiterIds.isEmpty()) {
-                    if (inFlightTrackRefreshes[refreshKey] === entry) {
-                        inFlightTrackRefreshes.remove(refreshKey)
-                    }
-                    jobToCancel = entry.job
-                }
-            }
-            jobToCancel?.cancel()
-            throw ce
-        }
-    }
-
+    /** Returns the total size and whether the upstream honours Range. */
     private suspend fun probeTarget(
-        trackId: String,
-        url: String,
+        url: TaskUrl,
         fallbackSize: Long,
         priority: TransferPriority,
         ownerKey: String?
-    ): Triple<String, Long, Boolean> =
-        withContext(Dispatchers.IO) {
-            var candidateUrl = url
-            for (attempt in 0 until 2) {
-                var needsRefresh = false
-                val probeOutcome: Triple<String, Long, Boolean>? = limiter.withPermit(priority = priority, ownerKey = ownerKey) {
-                    val opened = opener.openWithCancelAbort(candidateUrl, "bytes=0-0")
-                    opened.useWithCancelAbort { _ ->
-                        if (opened.statusCode in listOf(403, 404, 410) && attempt == 0) {
-                            opened.abortImmediately()
-                            needsRefresh = true
-                            null
-                        } else {
-                            if (opened.statusCode != 200 && opened.statusCode != 206) {
-                                throw CloudTuneException(
-                                    "探测媒体长度失败 (HTTP ${opened.statusCode})",
-                                    httpStatusCode = opened.statusCode
-                                )
-                            }
-                            val probeContentLength = Cloud189Protocol.headerValue(opened.headers, "content-length")
-                            val probeContentRange = Cloud189Protocol.headerValue(opened.headers, "content-range")
-                            if (opened.statusCode == 206 && probeContentLength == "1") {
-                                runCatching { while (opened.bodyStream.read() >= 0) { /* drain 1-byte probe for keep-alive */ } }
-                            }
-                            val total = opened.totalSize
-                                ?: RangeHeaderValidator.extractFullAssetLength(
-                                    statusCode = opened.statusCode,
-                                    requestHadRange = opened.statusCode == 206,
-                                    contentRangeHeader = probeContentRange,
-                                    contentLengthHeader = probeContentLength
-                                )
-                                ?: fallbackSize
-                            val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() } ?: candidateUrl
-                            Triple(resolvedFinal, maxOf(total, fallbackSize), opened.supportsRange)
+    ): Pair<Long, Boolean> = withContext(Dispatchers.IO) {
+        for (attempt in 0 until 2) {
+            val requestUrl = url.current
+            val outcome: Pair<Long, Boolean>? = limiter.withPermit(priority = priority, ownerKey = ownerKey) {
+                val opened = opener.openWithCancelAbort(requestUrl, "bytes=0-0")
+                opened.useWithCancelAbort { abortedFlag ->
+                    if (opened.statusCode in EXPIRED_URL_STATUS_CODES && attempt == 0) {
+                        opened.abortImmediately()
+                        null
+                    } else {
+                        if (opened.statusCode != 200 && opened.statusCode != 206) {
+                            throw CloudTuneException(
+                                "探测媒体长度失败 (HTTP ${opened.statusCode})",
+                                httpStatusCode = opened.statusCode
+                            )
                         }
-                    }
-                }
-                if (needsRefresh) {
-                    candidateUrl = refreshTrackUrl(trackId, candidateUrl)
-                    continue
-                }
-                if (probeOutcome != null) {
-                    val finalUrl = probeOutcome.first
-                    var updatedUrl = false
-                    synchronized(trackRefreshLock) {
-                        val cur = latestTrackUrls[trackId]
-                        if (isActive && (cur.isNullOrEmpty() || cur == candidateUrl || cur == finalUrl)) {
-                            latestTrackUrls[trackId] = finalUrl
-                            updatedUrl = true
+                        val probeContentLength = Cloud189Protocol.headerValue(opened.headers, "content-length")
+                        val probeContentRange = Cloud189Protocol.headerValue(opened.headers, "content-range")
+                        if (opened.statusCode == 206 && probeContentLength == "1") {
+                            runCatching { while (opened.bodyStream.read() >= 0) { /* drain 1-byte probe for keep-alive */ } }
                         }
+                        val total = opened.totalSize
+                            ?: RangeHeaderValidator.extractFullAssetLength(
+                                statusCode = opened.statusCode,
+                                requestHadRange = opened.statusCode == 206,
+                                contentRangeHeader = probeContentRange,
+                                contentLengthHeader = probeContentLength
+                            )
+                            ?: fallbackSize
+                        if (!abortedFlag.get()) url.adoptRedirect(requestUrl, opened.finalUrl)
+                        maxOf(total, fallbackSize) to opened.supportsRange
                     }
-                    if (updatedUrl && finalUrl != candidateUrl) {
-                        edgeUrlRecorder?.invoke(trackId, finalUrl)
-                    }
-                    return@withContext probeOutcome
                 }
             }
-            throw CloudTuneException("探测媒体长度失败")
+            if (outcome != null) return@withContext outcome
+            url.refresh(requestUrl)
         }
+        throw CloudTuneException("探测媒体长度失败")
+    }
 
     private suspend fun downloadWithDynamicLeases(
         taskId: String,
-        trackId: String,
-        initialUrl: String,
+        url: TaskUrl,
         totalSize: Long,
         supportsRange: Boolean,
         workerCount: Int,
@@ -1547,15 +1413,8 @@ class TransferEngine(
         stagingFile: PositionedStagingFile
     ) = withContext(Dispatchers.IO) {
         if (!supportsRange || totalSize <= 0L) {
-            downloadUnboundedStream(
-                taskId = taskId,
-                trackId = trackId,
-                initialUrl = initialUrl,
-                expectedTotal = totalSize.takeIf { it > 0L },
-                priority = priority,
-                ownerKey = ownerKey,
-                stagingFile = stagingFile
-            )
+            val end = totalSize.takeIf { it > 0L } ?: Long.MAX_VALUE
+            downloadLease(0, ByteInterval(0L, end), null, taskId, url, priority, ownerKey, stagingFile, ByteArray(131_072))
             return@withContext
         }
 
@@ -1570,6 +1429,7 @@ class TransferEngine(
         coroutineScope {
             (0 until clampedWorkers).map { workerId ->
                 async(Dispatchers.IO) {
+                    val buf = ByteArray(131_072)
                     while (true) {
                         ensureActive()
                         val allowSteal = if (coordinator.hasPendingLeases()) {
@@ -1579,16 +1439,8 @@ class TransferEngine(
                         }
                         when (val outcome = coordinator.claimNextLease(workerId, allowSteal)) {
                             is DynamicLeaseCoordinator.LeaseClaimOutcome.Claimed -> {
-                                executeDynamicLease(
-                                    workerId = workerId,
-                                    lease = outcome.interval,
-                                    coordinator = coordinator,
-                                    taskId = taskId,
-                                    trackId = trackId,
-                                    initialUrl = initialUrl,
-                                    priority = priority,
-                                    ownerKey = ownerKey,
-                                    stagingFile = stagingFile
+                                downloadLease(
+                                    workerId, outcome.interval, coordinator, taskId, url, priority, ownerKey, stagingFile, buf
                                 )
                             }
                             is DynamicLeaseCoordinator.LeaseClaimOutcome.WaitForCooldown -> {
@@ -1607,74 +1459,53 @@ class TransferEngine(
         }
     }
 
-    private suspend fun executeDynamicLease(
+    /**
+     * Downloads [lease] in bounded Range requests. Without a [coordinator] the upstream ignores Range,
+     * so a single request covers everything and every retry starts over ([Long.MAX_VALUE] = unknown length).
+     */
+    private suspend fun downloadLease(
         workerId: Int,
         lease: ByteInterval,
-        coordinator: DynamicLeaseCoordinator,
+        coordinator: DynamicLeaseCoordinator?,
         taskId: String,
-        trackId: String,
-        initialUrl: String,
+        url: TaskUrl,
         priority: TransferPriority,
         ownerKey: String?,
-        stagingFile: PositionedStagingFile
+        stagingFile: PositionedStagingFile,
+        buf: ByteArray
     ) {
         var cursor = lease.start
-        var currentUrl = synchronized(trackRefreshLock) { latestTrackUrls[trackId] } ?: initialUrl
         var attempt = 0
-        val buf = ByteArray(131_072)
 
         while (true) {
             currentCoroutineContext().ensureActive()
-            val activeLimit = coordinator.currentEndExclusive(workerId, lease.endExclusive)
-            if (cursor >= activeLimit) {
-                coordinator.finishLease(workerId)
-                return
-            }
-
-            val sliceEndExclusive = minOf(activeLimit, cursor + BOUNDED_RANGE_SLICE_BYTES)
-            val rangeSpec = ParsedByteRange(cursor, sliceEndExclusive - 1L).headerValue
-            var bytesThisSlice = 0L
-            var refreshExhaustedErr: CloudTuneException? = null
+            if (coordinator == null) cursor = lease.start
+            val leaseEnd = coordinator?.advanceAndReadLimit(workerId, cursor) ?: lease.endExclusive
+            if (cursor >= leaseEnd) return
+            val requestStart = cursor
+            val requestEnd = if (coordinator != null) minOf(leaseEnd, cursor + BOUNDED_RANGE_SLICE_BYTES) else leaseEnd
+            val rangeSpec = if (coordinator != null) ParsedByteRange(cursor, requestEnd - 1L).headerValue else null
+            val requestUrl = url.current
 
             try {
-                var needsRefresh = false
-                var refreshStatusCode = 403
-                val failedUrlSnapshot = currentUrl
-                limiter.withPermit(priority = priority, ownerKey = ownerKey) {
-                    val opened = opener.openWithCancelAbort(currentUrl, rangeSpec)
+                val expiredStatus: Int? = limiter.withPermit(priority = priority, ownerKey = ownerKey) {
+                    val opened = opener.openWithCancelAbort(requestUrl, rangeSpec)
                     opened.useWithCancelAbort { abortedFlag ->
-                        if (opened.statusCode in listOf(403, 404, 410)) {
+                        if (opened.statusCode in EXPIRED_URL_STATUS_CODES) {
                             opened.abortImmediately()
-                            refreshStatusCode = opened.statusCode
-                            needsRefresh = true
+                            opened.statusCode
                         } else {
-                            val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() }
-                            if (resolvedFinal != null && resolvedFinal != currentUrl) {
-                                val preRedirectUrl = currentUrl
-                                currentUrl = resolvedFinal
-                                var updatedUrl = false
-                                synchronized(trackRefreshLock) {
-                                    val cur = latestTrackUrls[trackId]
-                                    if (!abortedFlag.get() && (cur.isNullOrEmpty() || cur == preRedirectUrl || cur == resolvedFinal)) {
-                                        latestTrackUrls[trackId] = resolvedFinal
-                                        updatedUrl = true
-                                    }
-                                }
-                                if (updatedUrl) {
-                                    edgeUrlRecorder?.invoke(trackId, resolvedFinal)
-                                }
-                            }
+                            if (!abortedFlag.get()) url.adoptRedirect(requestUrl, opened.finalUrl)
                             RangeHeaderValidator.validateResumeResponse(
-                                expectedStartOffset = cursor,
+                                expectedStartOffset = requestStart,
                                 statusCode = opened.statusCode,
                                 contentRangeHeader = Cloud189Protocol.headerValue(opened.headers, "content-range")
                             )
-
                             while (!abortedFlag.get()) {
                                 currentCoroutineContext().ensureActive()
-                                val currentLimit = coordinator.currentEndExclusive(workerId, sliceEndExclusive)
-                                val targetStop = minOf(sliceEndExclusive, currentLimit)
-                                if (cursor >= targetStop) break
+                                val stop = coordinator?.let { minOf(requestEnd, it.advanceAndReadLimit(workerId, cursor)) }
+                                    ?: requestEnd
+                                if (cursor >= stop) break
                                 val n = opened.bodyStream.read(buf)
                                 if (abortedFlag.get() || !currentCoroutineContext().isActive) {
                                     currentCoroutineContext().ensureActive()
@@ -1682,183 +1513,47 @@ class TransferEngine(
                                 }
                                 if (n < 0) break
                                 if (n == 0) continue
-                                val toWrite = minOf(n.toLong(), targetStop - cursor).toInt()
-                                if (toWrite <= 0) break
+                                val toWrite = minOf(n.toLong(), stop - cursor).toInt()
                                 stagingFile.writePositioned(buf, 0, toWrite, cursor)
                                 cursor += toWrite.toLong()
-                                bytesThisSlice += toWrite.toLong()
-                                val updatedEnd = coordinator.advanceAndReadLimit(workerId, cursor)
                                 recordProgressDelta(taskId, toWrite.toLong())
-                                attempt = 0
-                                if (cursor >= minOf(sliceEndExclusive, updatedEnd)) {
-                                    break
-                                }
-                                if (priority == TransferPriority.USER_EXPORT_DOWNLOAD &&
-                                    bytesThisSlice >= 524_288L &&
-                                    limiter.hasHigherPriorityWaiters(priority)
-                                ) {
-                                    break
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (needsRefresh) {
-                    attempt += 1
-                    if (attempt > MAX_PART_RETRIES) {
-                        refreshExhaustedErr = CloudTuneException(
-                            "下载地址刷新后仍不可用 (HTTP $refreshStatusCode)",
-                            httpStatusCode = refreshStatusCode
-                        )
-                    } else {
-                        currentUrl = refreshTrackUrl(trackId, failedUrlSnapshot)
-                        continue
-                    }
-                } else {
-                    val latestEnd = coordinator.currentEndExclusive(workerId, lease.endExclusive)
-                    if (cursor >= latestEnd) {
-                        coordinator.finishLease(workerId)
-                        return
-                    }
-                    if (bytesThisSlice > 0L) {
-                        attempt = 0
-                        continue
-                    }
-                    throw IOException("上游分片提前 EOF")
-                }
-            } catch (ce: CancellationException) {
-                coordinator.requeueUnfinished(workerId, cursor, lease.endExclusive)
-                throw ce
-            } catch (err: Exception) {
-                val isTerminal = RecoveryRetryPolicy.isTerminalNonRetryableError(err)
-                attempt += 1
-                if (isTerminal || attempt > MAX_PART_RETRIES) {
-                    CloudTuneDiagLog.record(
-                        level = CloudTuneDiagLog.Level.WARN,
-                        stage = "cache",
-                        op = "cache_download",
-                        httpStatus = CloudTuneDiagLog.extractHttpStatus(err),
-                        reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
-                        exc = CloudTuneDiagLog.describeExceptionChain(err),
-                        attempt = attempt
-                    )
-                    coordinator.requeueUnfinished(workerId, cursor, lease.endExclusive)
-                    throw err
-                }
-                val backoff = retryDelayBaseMs.coerceAtLeast(0L) * attempt
-                if (backoff > 0L) delay(backoff)
-            }
-            refreshExhaustedErr?.let { err ->
-                CloudTuneDiagLog.record(
-                    level = CloudTuneDiagLog.Level.WARN,
-                    stage = "cache",
-                    op = "cache_download",
-                    httpStatus = CloudTuneDiagLog.extractHttpStatus(err),
-                    reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
-                    exc = CloudTuneDiagLog.describeExceptionChain(err),
-                    attempt = attempt
-                )
-                coordinator.requeueUnfinished(workerId, cursor, lease.endExclusive)
-                throw err
-            }
-        }
-    }
-
-    private suspend fun downloadUnboundedStream(
-        taskId: String,
-        trackId: String,
-        initialUrl: String,
-        expectedTotal: Long?,
-        priority: TransferPriority,
-        ownerKey: String?,
-        stagingFile: PositionedStagingFile
-    ) {
-        var currentUrl = synchronized(trackRefreshLock) { latestTrackUrls[trackId] } ?: initialUrl
-        var attempt = 0
-        val buf = ByteArray(131_072)
-
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            var written = 0L
-            var refreshExhaustedErr: CloudTuneException? = null
-            try {
-                var needsRefresh = false
-                var refreshStatusCode = 403
-                val failedUrlSnapshot = currentUrl
-                limiter.withPermit(priority = priority, ownerKey = ownerKey) {
-                    val opened = opener.openWithCancelAbort(currentUrl, null)
-                    opened.useWithCancelAbort { abortedFlag ->
-                        if (opened.statusCode in listOf(403, 404, 410)) {
-                            opened.abortImmediately()
-                            refreshStatusCode = opened.statusCode
-                            needsRefresh = true
-                        } else {
-                            val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() }
-                            if (resolvedFinal != null && resolvedFinal != currentUrl) {
-                                val preRedirectUrl = currentUrl
-                                currentUrl = resolvedFinal
-                                var updatedUrl = false
-                                synchronized(trackRefreshLock) {
-                                    val cur = latestTrackUrls[trackId]
-                                    if (!abortedFlag.get() && (cur.isNullOrEmpty() || cur == preRedirectUrl || cur == resolvedFinal)) {
-                                        latestTrackUrls[trackId] = resolvedFinal
-                                        updatedUrl = true
+                                if (coordinator != null) {
+                                    attempt = 0
+                                    if (priority == TransferPriority.USER_EXPORT_DOWNLOAD &&
+                                        cursor - requestStart >= 524_288L &&
+                                        limiter.hasHigherPriorityWaiters(priority)
+                                    ) {
+                                        break
                                     }
                                 }
-                                if (updatedUrl) {
-                                    edgeUrlRecorder?.invoke(trackId, resolvedFinal)
-                                }
                             }
-                            RangeHeaderValidator.validateResumeResponse(
-                                expectedStartOffset = 0L,
-                                statusCode = opened.statusCode,
-                                contentRangeHeader = Cloud189Protocol.headerValue(opened.headers, "content-range")
-                            )
-                            while (!abortedFlag.get()) {
-                                currentCoroutineContext().ensureActive()
-                                val n = opened.bodyStream.read(buf)
-                                if (abortedFlag.get() || !currentCoroutineContext().isActive) {
-                                    currentCoroutineContext().ensureActive()
-                                    break
-                                }
-                                if (n < 0) break
-                                if (n == 0) continue
-                                val toWrite = if (expectedTotal != null) {
-                                    minOf(n.toLong(), expectedTotal - written).toInt()
-                                } else n
-                                if (toWrite <= 0) break
-                                stagingFile.writePositioned(buf, 0, toWrite, written)
-                                written += toWrite.toLong()
-                                recordProgressDelta(taskId, toWrite.toLong())
-                                if (expectedTotal != null && written >= expectedTotal) break
-                            }
+                            null
                         }
                     }
                 }
-                if (needsRefresh) {
-                    attempt += 1
-                    if (attempt > MAX_PART_RETRIES) {
-                        refreshExhaustedErr = CloudTuneException(
-                            "下载地址刷新后仍不可用 (HTTP $refreshStatusCode)",
-                            httpStatusCode = refreshStatusCode
-                        )
-                    } else {
-                        currentUrl = refreshTrackUrl(trackId, failedUrlSnapshot)
-                        continue
+
+                when {
+                    expiredStatus != null -> {
+                        if (attempt >= MAX_PART_RETRIES) {
+                            throw CloudTuneException(
+                                "下载地址刷新后仍不可用 (HTTP $expiredStatus)",
+                                httpStatusCode = expiredStatus
+                            )
+                        }
+                        attempt += 1
+                        url.refresh(requestUrl)
                     }
-                } else {
-                    if (expectedTotal != null && written < expectedTotal) {
-                        throw IOException("无 Range 上游提前 EOF ($written / $expectedTotal)")
+                    coordinator == null -> {
+                        if (cursor >= leaseEnd || leaseEnd == Long.MAX_VALUE) return
+                        throw IOException("无 Range 上游提前 EOF ($cursor / $leaseEnd)")
                     }
-                    return
+                    cursor == requestStart -> throw IOException("上游分片提前 EOF")
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Exception) {
-                val isTerminal = RecoveryRetryPolicy.isTerminalNonRetryableError(err)
                 attempt += 1
-                if (isTerminal || attempt > MAX_PART_RETRIES) {
+                if (attempt > MAX_PART_RETRIES || RecoveryRetryPolicy.isTerminalNonRetryableError(err)) {
                     CloudTuneDiagLog.record(
                         level = CloudTuneDiagLog.Level.WARN,
                         stage = "cache",
@@ -1870,20 +1565,7 @@ class TransferEngine(
                     )
                     throw err
                 }
-                val backoff = retryDelayBaseMs.coerceAtLeast(0L) * attempt
-                if (backoff > 0L) delay(backoff)
-            }
-            refreshExhaustedErr?.let { err ->
-                CloudTuneDiagLog.record(
-                    level = CloudTuneDiagLog.Level.WARN,
-                    stage = "cache",
-                    op = "cache_download",
-                    httpStatus = CloudTuneDiagLog.extractHttpStatus(err),
-                    reasonCode = CloudTuneDiagLog.classifyThrowableReason(err),
-                    exc = CloudTuneDiagLog.describeExceptionChain(err),
-                    attempt = attempt
-                )
-                throw err
+                delay(retryDelayBaseMs * attempt)
             }
         }
     }
@@ -1971,6 +1653,7 @@ class TransferEngine(
     companion object {
         const val MAX_PART_RETRIES = 4
         const val MAX_CONCURRENT_EXPORT_JOBS = 3
+        private val EXPIRED_URL_STATUS_CODES = setOf(403, 404, 410)
         private const val BOUNDED_RANGE_SLICE_BYTES = 2L * 1024L * 1024L
         private const val SPEED_SAMPLE_WINDOW_NS = 200_000_000L
         private const val EMA_TAU_SECONDS = 2.0

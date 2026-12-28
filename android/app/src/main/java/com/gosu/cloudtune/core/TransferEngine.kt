@@ -501,7 +501,9 @@ class TransferEngine(
             counter.sampleIfElapsed(nowNs)
             publishSample(taskId, counter)
         }
-        val list = statuses.values.sortedWith(compareBy({ it.state == "completed" }, { it.order }, { it.id }))
+        // Collection.toList() and sortedWith() throw when the only entry of a concurrent map vanishes meanwhile.
+        val list = ArrayList(statuses.values)
+        list.sortWith(compareBy({ it.state == "completed" }, { it.order }, { it.id }))
         val speed = list.filter { it.state == "running" || it.state == "streaming" }
             .sumOf { it.bytesPerSecond }
         return TransferSnapshotPayload(speed, list)
@@ -639,7 +641,7 @@ class TransferEngine(
         }
         cacheDownloads.forEach { it.deferred.cancel() }
         // Statuses without an owner cannot be attributed to another account, so they go as well.
-        for (id in statuses.keys.toList()) {
+        for (id in statuses.keys) {
             if ((statusAccountHashes[id] ?: targetHash) != targetHash) continue
             jobs[id]?.cancel()
             speedCounters.remove(id)

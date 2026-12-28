@@ -1558,6 +1558,28 @@ class TransferAndRuntimeLifecycleTest {
     }
 
     @Test
+    fun verifySnapshotAndCancelAllTolerateTheOnlyStatusDisappearing() {
+        val engine = TransferEngine(limiter = GlobalTransferLimiter(2), urlResolver = { "" })
+        val status = TransferStatus(id = "stream:solo", label = "solo", kind = "stream", state = "streaming")
+        val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+        val toggler = kotlin.concurrent.thread {
+            while (!stop.get()) {
+                engine.updateExternalTransferStatus(status.id, status)
+                engine.updateExternalTransferStatus(status.id, null)
+            }
+        }
+        try {
+            repeat(200_000) {
+                assertTrue(engine.snapshot().items.size <= 1)
+                engine.cancelAll("alice@example.invalid")
+            }
+        } finally {
+            stop.set(true)
+            toggler.join()
+        }
+    }
+
+    @Test
     fun verifyExternalSpeedDropToZeroIsPushedInsideThrottleWindow() {
         val engine = TransferEngine(limiter = GlobalTransferLimiter(1), nanoClock = { 1L }, urlResolver = { "" })
         val pushedSpeeds = mutableListOf<Long>()

@@ -243,7 +243,7 @@ class PlaybackRuntimeBehaviorTest {
 
     private suspend fun startPlaying(track: TrackSummary, positionMs: Long = 0L) {
         rt.playTrack(track, modeOverride = PlaybackMode.STREAM_CACHE)
-        awaitUntil { rt.loadingTrackId == null && controller.item?.mediaId == track.id }
+        rt.lastPlaybackJob?.join()
         controller.moveTo(Player.STATE_READY)
         controller.positionMs = positionMs
         assertTrue(rt.isPlaying)
@@ -292,7 +292,7 @@ class PlaybackRuntimeBehaviorTest {
         assertEquals("trk-held", rt.loadingTrackId)
         controller.pause()
         holdUrl.complete(Unit)
-        awaitUntil { controller.item?.mediaId == "trk-held" }
+        rt.lastPlaybackJob?.join()
         controller.moveTo(Player.STATE_READY)
         assertFalse(controller.wantsPlay)
         assertFalse(rt.isPlaying)
@@ -340,7 +340,7 @@ class PlaybackRuntimeBehaviorTest {
             assertFalse(controller.wantsPlay)
             holdUrl.complete(Unit)
             rt.togglePlayback()
-            awaitUntil { controller.item?.mediaId == "trk-held" }
+            rt.lastPlaybackJob?.join()
             assertEquals(0L, controller.lastStartPositionMs)
         } finally {
             rt.onUiDetached()
@@ -367,6 +367,7 @@ class PlaybackRuntimeBehaviorTest {
             assertEquals("cycle $cycle", PlaybackRecoveryState.WAITING_FOR_NETWORK, rt.recoveryState)
             rt.networkMonitor.simulateNetworkTransitionForTest(online = true, transportKey = "wifi", networkHandle = 10L + cycle)
             awaitUntil { rt.loadingTrackId == null && controller.state == Player.STATE_BUFFERING }
+            rt.lastPlaybackJob?.join()
             controller.moveTo(Player.STATE_READY)
             controller.positionMs += 30_000L
             delay(300L)
@@ -392,6 +393,7 @@ class PlaybackRuntimeBehaviorTest {
         assertEquals(PlaybackRecoveryState.FAILED_PERMANENT, rt.recoveryState)
         rt.togglePlayback()
         awaitUntil { rt.loadingTrackId == null && controller.state == Player.STATE_BUFFERING }
+        rt.lastPlaybackJob?.join()
         assertTrue(controller.wantsPlay)
         assertEquals(null, controller.error)
     }

@@ -1540,6 +1540,38 @@ class CloudTuneSnapshotTest {
 
     @Test
     @Config(qualifiers = "w412dp-h915dp-xhdpi")
+    fun verifyVideoControlsHideDuringPlaybackAndReturnOnTap() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val rt = CloudTuneAppRuntime.fixture(SnapshotScene.VIDEO, locateFixture(), appearanceMode = AppearanceMode.LIGHT)
+            rt.activeVideoUrl = "http://127.0.0.1:18080/live-concert.mp4"
+            val decor = activity.window.decorView
+            val driver = CompositionDriver(decor, 824, 1830)
+            activity.setContent { CloudTuneRootApp(viewModel = CloudTuneViewModel(runtime = rt)) }
+            fun controlsShown() = findNodeByContentDescription(findSemanticsNodes(decor), "关闭视频") != null
+
+            driver.advance(5_000)
+            assertTrue("Controls stay while paused", controlsShown())
+
+            rt.isVideoPlaying = true
+            driver.advance(4_000)
+            assertFalse("Controls hide after three seconds of playback", controlsShown())
+
+            val tapTarget = findSemanticsNodes(decor).first {
+                it.config.getOrNull(SemanticsActions.OnClick)?.label == "显示控制栏"
+            }
+            assertTrue(clickSemanticsNode(tapTarget))
+            driver.advance(500)
+            assertTrue("A tap brings the controls back", controlsShown())
+            driver.close()
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-xhdpi")
     fun verifyScrollPositionsSurviveTabSwitchesAndFoldersStartAtTheTop() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         try {

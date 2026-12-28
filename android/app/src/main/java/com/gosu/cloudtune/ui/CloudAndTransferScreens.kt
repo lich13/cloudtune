@@ -2,7 +2,9 @@ package com.gosu.cloudtune.ui
 
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -14,7 +16,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.FlowRowScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
@@ -23,20 +24,17 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
-import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
 import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -47,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
@@ -56,16 +55,24 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.util.UnstableApi
 import com.gosu.cloudtune.core.BreadcrumbItem
 import com.gosu.cloudtune.core.BrowserPaneState
@@ -74,6 +81,7 @@ import com.gosu.cloudtune.core.Cloud189Protocol
 import com.gosu.cloudtune.core.CloudTuneFormatters
 import com.gosu.cloudtune.core.FolderBrowsePayload
 import com.gosu.cloudtune.core.TrackSummary
+import com.gosu.cloudtune.core.TransferStatus
 import java.util.Locale
 import kotlinx.coroutines.delay
 
@@ -274,7 +282,6 @@ internal fun CloudBrowserContent(runtime: CloudTuneAppRuntime) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun VideoWorkspaceContent(runtime: CloudTuneAppRuntime) {
     val colors = LocalCloudTuneColors.current
@@ -291,55 +298,40 @@ internal fun VideoWorkspaceContent(runtime: CloudTuneAppRuntime) {
             key = { "vid-${it.id}" },
             contentType = { "video_card" }
         ) { video ->
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = ShapeRounded14,
-                color = colors.surface,
-                border = BorderStroke(0.5.dp, colors.separator)
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = video.name,
-                        color = colors.inkPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+            CardSurface {
+                Text(
+                    text = video.name,
+                    color = colors.inkPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${video.folderPath} · ${CloudTuneFormatters.formatBytes(video.sizeBytes)}",
+                    style = MaterialTheme.typography.bodySmall.tabularNums(),
+                    color = colors.inkTertiary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PineActionButton(
+                        text = "应用内播放",
+                        modifier = Modifier.weight(1f),
+                        onClick = { runtime.openVideoInApp(video) }
                     )
-                    Text(
-                        text = "${video.folderPath} · ${CloudTuneFormatters.formatBytes(video.sizeBytes)}",
-                        style = MaterialTheme.typography.bodySmall.tabularNums(),
-                        color = colors.inkTertiary,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                    NeutralOutlineButton(
+                        text = "外部播放器",
+                        modifier = Modifier.weight(1f),
+                        onClick = { runtime.openVideoExternally(context, video) }
                     )
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        PineActionButton(
-                            text = "应用内播放",
-                            modifier = Modifier.weight(1f),
-                            onClick = { runtime.openVideoInApp(video) }
-                        )
-                        NeutralOutlineButton(
-                            text = "外部播放器",
-                            modifier = Modifier.weight(1f),
-                            onClick = { runtime.openVideoExternally(context, video) }
-                        )
-                    }
                 }
             }
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun TransfersWorkspaceContent(runtime: CloudTuneAppRuntime) {
     val colors = LocalCloudTuneColors.current
@@ -360,16 +352,8 @@ internal fun TransfersWorkspaceContent(runtime: CloudTuneAppRuntime) {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item(key = "transfers-summary", contentType = "summary_card") {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = ShapeRounded14,
-                color = colors.surface,
-                border = BorderStroke(0.5.dp, colors.separator)
-            ) {
+            CardSurface {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -381,8 +365,7 @@ internal fun TransfersWorkspaceContent(runtime: CloudTuneAppRuntime) {
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.widthIn(min = 44.dp)
+                            softWrap = false
                         )
                         Text(
                             "导出目录：${runtime.committedSettings.exportFolderDisplayName ?: "尚未授权"}",
@@ -404,137 +387,122 @@ internal fun TransfersWorkspaceContent(runtime: CloudTuneAppRuntime) {
         }
 
         val allItems = runtime.transferSnapshot.items
-        if (allItems.isEmpty()) {
-            item(key = "transfers-empty", contentType = "empty_state") {
-                Text(
-                    "暂无传输任务。可在「曲库」或「云盘」中将文件加入导出队列。",
-                    color = colors.inkTertiary,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(vertical = 12.dp)
-                )
-            }
-        } else {
-            items(
-                items = allItems,
-                key = { it.id },
-                contentType = { "transfer_card" }
-            ) { item ->
-                val pct = CloudTuneFormatters.formatPercent(item.transferredBytes, item.totalBytes)
-                val pctLabel = pct?.let {
-                    if (it >= 99.95) "100%" else String.format(Locale.US, "%.1f%%", it)
+        if (allItems.isEmpty()) emptyHint("暂无传输任务。可在「曲库」或「云盘」中将文件加入导出队列。")
+        items(
+            items = allItems,
+            key = { it.id },
+            contentType = { "transfer_card" }
+        ) { item ->
+            TransferCard(
+                runtime = runtime,
+                item = item,
+                onPickAnotherFolder = {
+                    pendingResumeTaskId = item.id
+                    launchSafPicker()
                 }
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = ShapeRounded14,
-                    color = colors.surface,
-                    border = BorderStroke(0.5.dp, colors.separator)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = item.label,
-                                color = colors.inkPrimary,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = "${CloudTuneFormatters.formatBytes(item.bytesPerSecond)}/s",
-                                style = MaterialTheme.typography.labelMedium.tabularNums(),
-                                color = colors.inkSecondary,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                softWrap = false,
-                                textAlign = TextAlign.End,
-                                modifier = Modifier.widthIn(min = 44.dp)
-                            )
-                        }
+            )
+        }
+    }
+}
 
-                        if (pct != null) {
-                            LinearProgressIndicator(
-                                progress = { (pct / 100.0).toFloat() },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(5.dp)
-                                    .clip(CircleShape),
-                                color = colors.accent,
-                                trackColor = colors.inkPrimary.copy(alpha = 0.10f)
-                            )
-                        }
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TransferCard(runtime: CloudTuneAppRuntime, item: TransferStatus, onPickAnotherFolder: () -> Unit) {
+    val colors = LocalCloudTuneColors.current
+    val context = LocalContext.current
+    CardSurface(spacing = 8.dp) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = item.label,
+                color = colors.inkPrimary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (item.state == "running" || item.state == "streaming") {
+                TransferFigure("${CloudTuneFormatters.formatBytes(item.bytesPerSecond)}/s")
+            }
+        }
 
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            val kindTag = when (item.kind) {
-                                "stream" -> "流式缓存"
-                                "prefetch" -> "预取"
-                                "playback" -> "播放缓存"
-                                else -> "导出下载"
-                            }
-                            val pathSuffix = item.path?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
-                            val baseMeta = "$kindTag · ${item.localizedStateLabel}$pathSuffix"
-                            Text(
-                                text = baseMeta,
-                                style = MaterialTheme.typography.bodySmall.tabularNums(),
-                                color = colors.inkTertiary,
-                                fontSize = 12.sp,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (pctLabel != null) {
-                                Text(
-                                    text = pctLabel,
-                                    style = MaterialTheme.typography.labelMedium.tabularNums(),
-                                    color = colors.inkSecondary,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    textAlign = TextAlign.End,
-                                    modifier = Modifier.widthIn(min = 44.dp)
-                                )
-                            }
-                        }
+        val percent = CloudTuneFormatters.formatPercent(item.transferredBytes, item.totalBytes)
+        if (percent != null) {
+            LinearProgressIndicator(
+                progress = { (percent / 100.0).toFloat() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp),
+                color = colors.accent,
+                trackColor = colors.inkPrimary.copy(alpha = 0.10f),
+                gapSize = 0.dp,
+                drawStopIndicator = {}
+            )
+        }
 
-                        if (item.canPause || item.canResume || item.canDelete) {
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                if (item.canPause) {
-                                    NeutralOutlineButton("暂停") { runtime.pauseTransfer(item.id) }
-                                }
-                                if (item.canResume) {
-                                    NeutralOutlineButton("继续") { runtime.resumeTransfer(context, item.id) }
-                                }
-                                if (item.kind == "download" && item.state.startsWith("failed")) {
-                                    NeutralOutlineButton("重选目录") {
-                                        pendingResumeTaskId = item.id
-                                        launchSafPicker()
-                                    }
-                                }
-                                if (item.canDelete) {
-                                    NeutralOutlineButton("移除") { runtime.deleteTransfer(item.id) }
-                                }
-                            }
-                        }
-                    }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            val kindTag = when (item.kind) {
+                "stream" -> "流式缓存"
+                "prefetch" -> "预取"
+                "playback" -> "播放缓存"
+                else -> "导出下载"
+            }
+            Text(
+                text = listOfNotNull(kindTag, item.localizedStateLabel, item.path?.takeIf { it.isNotBlank() }).joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall.tabularNums(),
+                color = colors.inkTertiary,
+                fontSize = 12.sp,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (percent != null) {
+                TransferFigure(if (percent >= 99.95) "100%" else String.format(Locale.US, "%.1f%%", percent))
+            }
+        }
+
+        if (item.canPause || item.canResume || item.canDelete) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (item.canPause) {
+                    NeutralOutlineButton("暂停") { runtime.pauseTransfer(item.id) }
+                }
+                if (item.canResume) {
+                    NeutralOutlineButton("继续") { runtime.resumeTransfer(context, item.id) }
+                }
+                if (item.kind == "download" && item.state.startsWith("failed")) {
+                    NeutralOutlineButton("重选目录", onClick = onPickAnotherFolder)
+                }
+                if (item.canDelete) {
+                    NeutralOutlineButton("移除") { runtime.deleteTransfer(item.id) }
                 }
             }
         }
     }
 }
 
+@Composable
+private fun TransferFigure(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelMedium.tabularNums(),
+        color = LocalCloudTuneColors.current.inkSecondary,
+        fontSize = 12.sp,
+        maxLines = 1,
+        softWrap = false
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 internal fun InAppVideoOverlay(
@@ -543,6 +511,7 @@ internal fun InAppVideoOverlay(
     onRequestPip: () -> Unit
 ) {
     var showControls by remember { mutableStateOf(true) }
+    var isTouchingControls by remember { mutableStateOf(false) }
     var videoPositionSec by remember { mutableDoubleStateOf(0.0) }
     var videoDurationSec by remember { mutableDoubleStateOf(0.0) }
     // While buffering the player is not "playing" yet, but the button must already offer pause.
@@ -556,6 +525,26 @@ internal fun InAppVideoOverlay(
     BackHandler(enabled = !isInPipMode) {
         runtime.closeVideoPlayer()
     }
+
+    fun seekTo(positionMs: Long) {
+        val player = runtime.videoPlayer ?: return
+        val end = player.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val target = positionMs.coerceIn(0L, end)
+        player.seekTo(target)
+        videoPositionSec = target / 1000.0
+    }
+    fun seekBy(deltaMs: Long) {
+        runtime.videoPlayer?.let { seekTo(it.currentPosition + deltaMs) }
+    }
+
+    val accessibilityManager = LocalAccessibilityManager.current
+    LaunchedEffect(showControls, runtime.isVideoPlaying, isTouchingControls) {
+        if (showControls && runtime.isVideoPlaying && !isTouchingControls) {
+            delay(accessibilityManager?.calculateRecommendedTimeoutMillis(3_000L, containsControls = true) ?: 3_000L)
+            showControls = false
+        }
+    }
+    ImmersiveSystemBars(hidden = !isInPipMode && !showControls)
 
     // Read video position once when controls appear, and ONLY poll every 200ms while video is actually playing!
     LaunchedEffect(runtime.videoPlayer, runtime.isVideoPlaying, showControls, isInPipMode) {
@@ -586,12 +575,16 @@ internal fun InAppVideoOverlay(
         typography = MaterialTheme.typography
     ) {
         CompositionLocalProvider(LocalCloudTuneColors provides DarkCloudTuneColors) {
-            val theaterColors = LocalCloudTuneColors.current
             Surface(modifier = Modifier.fillMaxSize(), color = Color.Black) {
                 BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clickable(enabled = !isInPipMode) { showControls = !showControls },
+                        .clickable(
+                            interactionSource = null,
+                            indication = null,
+                            enabled = !isInPipMode,
+                            onClickLabel = if (showControls) "隐藏控制栏" else "显示控制栏"
+                        ) { showControls = !showControls },
                     contentAlignment = Alignment.Center
                 ) {
                     val containerRatio = if (maxWidth > 0.dp && maxHeight > 0.dp) {
@@ -645,103 +638,56 @@ internal fun InAppVideoOverlay(
                         CircularProgressIndicator(modifier = Modifier.size(40.dp), color = Color.White, strokeWidth = 3.dp)
                     }
 
-                    if (!isInPipMode && showControls) {
-                        val topOverlayInsets = WindowInsets.statusBars
-                            .union(WindowInsets.displayCutout)
-                            .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
-                        Row(
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .fillMaxWidth()
-                                .background(VideoTopOverlayScrim)
-                                .windowInsetsPadding(topOverlayInsets)
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = runtime.activeVideoTitle ?: "视频播放",
-                                color = Color.White,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            IconButton(
-                                onClick = onRequestPip,
-                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    if (!isInPipMode) {
+                        AnimatedVisibility(visible = showControls, enter = fadeIn(), exit = fadeOut()) {
+                            Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .pointerInput(Unit) {
+                                        awaitPointerEventScope {
+                                            while (true) {
+                                                isTouchingControls = awaitPointerEvent(PointerEventPass.Initial).changes.any { it.pressed }
+                                            }
+                                        }
+                                    }
                             ) {
-                                Icon(AppIcons.Pip, contentDescription = "画中画", tint = Color.White)
-                            }
-                            NeutralOutlineButton("关闭") { runtime.closeVideoPlayer() }
-                        }
-
-                        val bottomOverlayInsets = WindowInsets.navigationBars
-                            .union(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .background(VideoBottomOverlayScrim)
-                                .windowInsetsPadding(bottomOverlayInsets)
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            InteractivePlayerSlider(
-                                itemKey = runtime.activeVideoUrl,
-                                currentTimeProvider = { videoPositionSec },
-                                durationProvider = { videoDurationSec },
-                                onSeekCommitted = { sec ->
-                                    val targetMs = (sec * 1000.0).toLong().coerceAtLeast(0L)
-                                    videoPositionSec = sec
-                                    runtime.videoPlayer?.seekTo(targetMs)
-                                }
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                TextButton(
-                                    onClick = {
-                                        val p = runtime.videoPlayer ?: return@TextButton
-                                        val target = (p.currentPosition - 10_000L).coerceAtLeast(0L)
-                                        p.seekTo(target)
-                                        videoPositionSec = target.toDouble() / 1000.0
-                                    },
-                                    modifier = Modifier.sizeIn(minWidth = 56.dp, minHeight = 44.dp)
-                                ) {
-                                    Text("-10s", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                }
-                                Spacer(Modifier.width(16.dp))
-                                Box(
+                                VideoTopBar(
+                                    title = runtime.activeVideoTitle ?: "视频播放",
+                                    onRequestPip = onRequestPip,
+                                    onClose = { runtime.closeVideoPlayer() }
+                                )
+                                Column(
                                     modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(CircleShape)
-                                        .background(theaterColors.accent)
-                                        .clickable { runtime.toggleVideoPlayback() },
-                                    contentAlignment = Alignment.Center
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                        .background(VideoBottomOverlayScrim)
+                                        .windowInsetsPadding(
+                                            WindowInsets.navigationBarsIgnoringVisibility.union(
+                                                WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+                                            )
+                                        )
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = if (isPlaybackActive) AppIcons.Pause else AppIcons.Play,
-                                        contentDescription = if (isPlaybackActive) "暂停" else "播放",
-                                        tint = theaterColors.accentForeground,
-                                        modifier = Modifier.size(22.dp)
+                                    InteractivePlayerSlider(
+                                        itemKey = runtime.activeVideoUrl,
+                                        currentTimeProvider = { videoPositionSec },
+                                        durationProvider = { videoDurationSec },
+                                        onSeekCommitted = { seekTo((it * 1000.0).toLong()) }
                                     )
-                                }
-                                Spacer(Modifier.width(16.dp))
-                                TextButton(
-                                    onClick = {
-                                        val p = runtime.videoPlayer ?: return@TextButton
-                                        val dur = p.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
-                                        val target = (p.currentPosition + 10_000L).coerceAtMost(dur)
-                                        p.seekTo(target)
-                                        videoPositionSec = target.toDouble() / 1000.0
-                                    },
-                                    modifier = Modifier.sizeIn(minWidth = 56.dp, minHeight = 44.dp)
-                                ) {
-                                    Text("+10s", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(20.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        VideoSkipButton("-10s", "后退 10 秒") { seekBy(-10_000L) }
+                                        PlayPauseButton(
+                                            isPlaying = isPlaybackActive,
+                                            size = 52.dp,
+                                            onClick = { runtime.toggleVideoPlayback() }
+                                        )
+                                        VideoSkipButton("+10s", "前进 10 秒") { seekBy(10_000L) }
+                                    }
                                 }
                             }
                         }
@@ -749,5 +695,65 @@ internal fun InAppVideoOverlay(
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun VideoTopBar(title: String, onRequestPip: () -> Unit, onClose: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(VideoTopOverlayScrim)
+            .windowInsetsPadding(
+                WindowInsets.statusBarsIgnoringVisibility
+                    .union(WindowInsets.displayCutout)
+                    .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+            )
+            .padding(horizontal = 4.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
+            Icon(AppIcons.ArrowBack, contentDescription = "关闭视频", tint = Color.White)
+        }
+        Text(
+            text = title,
+            color = Color.White,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        IconButton(onClick = onRequestPip, modifier = Modifier.size(48.dp)) {
+            Icon(AppIcons.Pip, contentDescription = "画中画", tint = Color.White)
+        }
+    }
+}
+
+@Composable
+private fun VideoSkipButton(text: String, description: String, onClick: () -> Unit) {
+    TextButton(onClick = onClick, modifier = Modifier.sizeIn(minWidth = 56.dp, minHeight = 48.dp)) {
+        Text(
+            text,
+            color = Color.White,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.semantics { contentDescription = description }
+        )
+    }
+}
+
+/** Hides the system bars while [hidden]; a swipe from the edge still peeks at them. */
+@Composable
+private fun ImmersiveSystemBars(hidden: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(view, hidden) {
+        val controller = view.context.findActivity()?.window
+            ?.takeIf { hidden }
+            ?.let { WindowCompat.getInsetsController(it, view) }
+        controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller?.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose { controller?.show(WindowInsetsCompat.Type.systemBars()) }
     }
 }

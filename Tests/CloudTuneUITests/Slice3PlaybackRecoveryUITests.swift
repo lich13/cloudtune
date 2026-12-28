@@ -1,5 +1,6 @@
 import Foundation
 import MediaPlayer
+import Observation
 import Testing
 @testable import CloudTuneCore
 @testable import CloudTuneUI
@@ -357,6 +358,7 @@ struct Slice3PlaybackRecoveryUITests {
         let first = TrackSummary(id: "t-started-1", name: "started1.wav", folderPath: "Music", sizeBytes: UInt64(wav.count))
 
         await vm.playTrack(first)
+        #expect(vm.canSkipPrevious == false)
         while vm.cacheUsageBytes < UInt64(wav.count) { try await Task.sleep(for: .milliseconds(5)) }
 
         // The cached file starts at once; an interruption while its tags are still being read must resume it.
@@ -384,6 +386,8 @@ struct Slice3PlaybackRecoveryUITests {
         await vm.playTrack(second)
         #expect(vm.nowPlayingMetadata?.title == "Tagged")
         #expect(vm.nowPlayingMetadata?.artworkData == tags.artworkData)
+        // Neither track is in the (empty) library, so the play history leads back.
+        #expect(vm.canSkipPrevious)
         // Lyrics may lie beyond the prefix a stream parses; only the finished file has them for sure.
         await vm.handleEarlyStreamMetadata(accountHash: accountHash, trackId: second.id, parsed: tags)
         let lyricsText = Data([3]) + Data("eng".utf8) + Data([0]) + Data("[00:01.00]Late line".utf8)
@@ -392,6 +396,16 @@ struct Slice3PlaybackRecoveryUITests {
         try (Data("ID3".utf8) + Data([4, 0, 0, 0, 0, 0, UInt8(lyricsFrame.count)]) + lyricsFrame).write(to: finishedFile)
         await vm.handleWriteThroughCompleted(accountHash: accountHash, trackId: second.id, localFileURL: finishedFile)
         #expect(vm.lyricsDocument.lines.map(\.primaryText) == ["Late line"])
+
+        // Sorting the library moves the current track away from its end, and the buttons have to notice.
+        vm.shuffle = false
+        vm.loopMode = .off
+        vm.tracks = [first, second]
+        let noticed = MutableTestState(false)
+        withObservationTracking { #expect(vm.canSkipNext == false) } onChange: { noticed.withValue { $0 = true } }
+        vm.setLibraryOrder(ids: [second.id, first.id])
+        #expect(noticed.withValue { $0 })
+        #expect(vm.canSkipNext)
 
         await vm.playTrack(TrackSummary(id: "t-started-ape", name: "Archive.ape", folderPath: "Music", sizeBytes: 1024))
         let published = MPNowPlayingInfoCenter.default().nowPlayingInfo

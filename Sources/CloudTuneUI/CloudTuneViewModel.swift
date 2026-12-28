@@ -344,7 +344,9 @@ public final class CloudTuneViewModel {
     }
     package var isLoadingLyrics: Bool = false
     package var artworkPalette: ArtworkPalette = .emeraldStudioDefault
-    package private(set) var recentlyPlayedTracks: [TrackSummary] = []
+    package private(set) var recentlyPlayedTracks: [TrackSummary] = [] {
+        didSet { syncRemoteCommandAvailability() }
+    }
     package var isPlaying: Bool = false
     package var loadingTrackId: String?
     package var shuffle: Bool = true {
@@ -1022,6 +1024,7 @@ public final class CloudTuneViewModel {
     package var canSkipNext: Bool {
         _ = tracks.count
         _ = shuffleOrderIds.count
+        _ = libraryOrderIds
         return PlaybackQueueResolver.canSkipNext(
             currentTrack: currentTrack,
             libraryTracks: tracks,
@@ -1037,6 +1040,11 @@ public final class CloudTuneViewModel {
     package var canSkipPrevious: Bool {
         _ = tracks.count
         _ = shuffleOrderIds.count
+        _ = libraryOrderIds
+        if let currentTrack, orderedIndexByIdCache[currentTrack.id] == nil {
+            // `playAdjacent` leaves such a track through the play history.
+            return timeline.isPastRestartThreshold || recentlyPlayedTracks.count > 1
+        }
         let effectiveTime = timeline.isPastRestartThreshold ? PlaybackQueueResolver.restartThresholdSeconds : 0
         return PlaybackQueueResolver.canSkipPrevious(
             currentTrack: currentTrack,

@@ -38,6 +38,156 @@ class Slice3UninterruptedPlaybackTest {
         return if (filled == length) out else out.copyOf(filled)
     }
 
+    private fun rangeAssetStream(rangeHeader: String?, total: Long): OpenedUpstreamStream {
+        val resolved = RangeHeaderValidator.parseRequestRange(rangeHeader)?.resolve(total) ?: (0L to (total - 1L))
+        val len = (resolved.second - resolved.first + 1L).toInt()
+        return OpenedUpstreamStream(
+            statusCode = 206,
+            headers = mapOf(
+                "content-range" to "bytes ${resolved.first}-${resolved.second}/$total",
+                "content-length" to len.toString()
+            ),
+            bodyStream = ByteArrayInputStream(makePeriodicBytes(len, startOffset = resolved.first, mul = 17L)),
+            totalSize = total,
+            supportsRange = true
+        )
+    }
+
+    private fun trackRegistration(cm: CacheManager, trackId: String, fileName: String, total: Long) = StreamSourceRegistration(
+        accountHash = "acctWindow",
+        trackId = trackId,
+        remoteUrl = "https://cdn.example.invalid/$fileName",
+        cacheDestination = cm.cacheFile(trackId, fileName),
+        expectedSize = total,
+        fileName = fileName,
+        cacheLimitBytes = 256L * 1024 * 1024,
+        cacheThreads = 4
+    )
+
+    @Test
+    fun verifySequentialReadKeepsRequestCountBoundedAndReportsZeroSpeedOnceDrained(): Unit = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-window-count").toFile()
+        try {
+            val cm = CacheManager(root)
+            val total = 32L * 1024 * 1024
+            val opens = AtomicInteger(0)
+            val statuses = java.util.concurrent.CopyOnWriteArrayList<TransferStatus?>()
+            MediaCacheSession(
+                registration = trackRegistration(cm, "seq-count", "seq.flac", total),
+                cacheManager = cm,
+                limiter = GlobalTransferLimiter(),
+                opener = { _, rangeHeader ->
+                    opens.incrementAndGet()
+                    rangeAssetStream(rangeHeader, total)
+                },
+                onStatusUpdate = { _, _, status -> statuses.add(status) }
+            ).use { sess ->
+                sess.attachReader(0L)
+                sess.ensureMetadataProbed()
+                val buf = ByteArray(32_768)
+                var off = 0L
+                while (off < total) {
+                    val n = sess.readThroughSession(off, buf, 0, buf.size)
+                    assertTrue(n > 0)
+                    assertEquals(periodicByte(off, 17L), buf[0])
+                    off += n
+                }
+                assertTrue("Reading a 32 MiB track in 32 KiB steps must not issue a request per read, opens=${opens.get()}", opens.get() <= 40)
+                awaitUntil { cm.peekCachedFile("seq-count") != null && !sess.hasInFlightTransferWork }
+                awaitUntil { statuses.lastOrNull()?.bytesPerSecond == 0L }
+                assertEquals("running", statuses.last()?.state)
+                sess.detachReader()
+                assertNull(statuses.last())
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyFailedReadAheadStopsRetryingAndLeavesNoStaleErrorBehind(): Unit = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-window-offline").toFile()
+        try {
+            val cm = CacheManager(root)
+            val total = 12L * 1024 * 1024
+            val offline = AtomicBoolean(true)
+            val failedOpens = AtomicInteger(0)
+            MediaCacheSession(
+                registration = trackRegistration(cm, "offline-window", "offline.flac", total),
+                cacheManager = cm,
+                limiter = GlobalTransferLimiter(),
+                opener = { _, rangeHeader ->
+                    val start = RangeHeaderValidator.parseRequestRange(rangeHeader)?.start ?: 0L
+                    if (offline.get() && start >= 1_048_576L) {
+                        failedOpens.incrementAndGet()
+                        throw IOException("network unreachable")
+                    }
+                    rangeAssetStream(rangeHeader, total)
+                }
+            ).use { sess ->
+                sess.attachReader(0L)
+                sess.ensureMetadataProbed()
+                assertEquals(65_536, readExact(sess, 0L, 65_536).size)
+                awaitUntil { failedOpens.get() > 0 && !sess.hasInFlightTransferWork }
+                val settled = failedOpens.get()
+                assertEquals(65_536, readExact(sess, 65_536L, 65_536).size)
+                delay(300L)
+                assertEquals("Read-ahead must stay paused while the playhead has not moved on", settled, failedOpens.get())
+                assertFalse(sess.hasInFlightTransferWork)
+
+                offline.set(false)
+                val resumed = readExact(sess, 0L, 4 * 1024 * 1024)
+                assertArrayEquals("Playback reaching the failed gap must refetch it, not replay the old error", makePeriodicBytes(4 * 1024 * 1024, mul = 17L), resumed)
+                sess.detachReader()
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifySeekHolesAreBackfilledForAudioOnly(): Unit = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-window-backfill").toFile()
+        try {
+            val cm = CacheManager(root)
+            val total = 12L * 1024 * 1024
+            val seekTo = 6L * 1024 * 1024
+            suspend fun playFromMiddle(
+                trackId: String,
+                fileName: String,
+                total: Long,
+                seekTo: Long,
+                check: suspend (MediaCacheSession) -> Unit
+            ) {
+                MediaCacheSession(
+                    registration = trackRegistration(cm, trackId, fileName, total),
+                    cacheManager = cm,
+                    limiter = GlobalTransferLimiter(),
+                    opener = { _, rangeHeader -> rangeAssetStream(rangeHeader, total) }
+                ).use { sess ->
+                    sess.attachReader(seekTo)
+                    sess.ensureMetadataProbed()
+                    assertEquals(65_536, readExact(sess, seekTo, 65_536).size)
+                    check(sess)
+                    sess.detachReader()
+                }
+            }
+            playFromMiddle("hole-short", "short.mp3", total = 900_000L, seekTo = 600_000L) {
+                awaitUntil { cm.peekCachedFile("hole-short") != null }
+            }
+            playFromMiddle("hole-audio", "hole.flac", total, seekTo) {
+                awaitUntil { cm.peekCachedFile("hole-audio") != null }
+                assertArrayEquals(makePeriodicBytes(total.toInt(), mul = 17L), cm.peekCachedFile("hole-audio")!!.readBytes())
+            }
+            playFromMiddle("hole-video", "hole.mkv", total, seekTo) { sess ->
+                awaitUntil { sess.hasCachedSpan(seekTo, total) && !sess.hasInFlightTransferWork }
+                assertFalse("Video must not download the part the user skipped", sess.hasCachedSpan(0L, 1_048_576L))
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     @Test
     fun verifyLinkExpirationDualPlatformContract() {
         // 1) expired= absolute epoch seconds (2030-01-01T00:00:00Z = 1893456000)

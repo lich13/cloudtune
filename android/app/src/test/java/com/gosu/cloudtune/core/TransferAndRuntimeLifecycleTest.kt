@@ -1573,7 +1573,7 @@ class TransferAndRuntimeLifecycleTest {
     fun verifyExportQueueWaitsOfflineKeepsOrderAndSurvivesManifestWriteFailure(): Unit = runBlocking {
         val tempRoot = Files.createTempDirectory("cloudtune-export-queue").toFile()
         try {
-            val payload = ByteArray(4096) { (it and 0x7F).toByte() }
+            val payload = ByteArray(300_000) { (it and 0x7F).toByte() }
             val online = java.util.concurrent.atomic.AtomicBoolean(false)
             val dropMidTransfer = java.util.concurrent.atomic.AtomicBoolean(false)
             val opens = AtomicInteger(0)
@@ -1583,12 +1583,12 @@ class TransferAndRuntimeLifecycleTest {
                 opener = { _, rangeHeader ->
                     opens.incrementAndGet()
                     if (rangeHeader == "bytes=0-0") {
-                        OpenedUpstreamStream(206, mapOf("content-range" to "bytes 0-0/4096", "content-length" to "1"), ByteArrayInputStream(payload, 0, 1))
+                        OpenedUpstreamStream(206, mapOf("content-range" to "bytes 0-0/300000", "content-length" to "1"), ByteArrayInputStream(payload, 0, 1))
                     } else if (dropMidTransfer.get()) {
                         online.set(false)
                         throw IOException("connection lost")
                     } else {
-                        OpenedUpstreamStream(200, mapOf("content-length" to "4096"), ByteArrayInputStream(payload))
+                        OpenedUpstreamStream(200, mapOf("content-length" to "300000"), ByteArrayInputStream(payload))
                     }
                 },
                 isOnline = { online.get() },
@@ -1606,7 +1606,7 @@ class TransferAndRuntimeLifecycleTest {
             fun enqueue(names: List<String>, manifestsFile: File = paths.transfersFile, target: StagedFileExporter = exporter) =
                 engine.enqueueExportDownloads(
                     accountId = "queue@example.invalid",
-                    items = names.map { ExportDownloadItem(TrackSummary(it, "$it.flac", "Q", 4096L), "Q/$it.flac") },
+                    items = names.map { ExportDownloadItem(TrackSummary(it, "$it.flac", "Q", payload.size.toLong()), "Q/$it.flac") },
                     parallelThreads = 1,
                     stagingRootDir = paths.stagingDir,
                     manifestsFile = manifestsFile,
@@ -1651,6 +1651,13 @@ class TransferAndRuntimeLifecycleTest {
             val failedId = enqueue(listOf("fail"), target = { _, _, _, _ -> breakManifest(); throw CloudTuneException("导出目录授权已失效") })
             awaitUntil { statesOf(failedId) == listOf("failed: 导出目录授权已失效") }
             assertTrue(engine.snapshot().items.first { it.id == failedId.first() }.canResume)
+
+            // 5) Retrying a failed export reuses the finished download: one probe, no media request
+            paths.transfersFile.delete()
+            val opensBeforeRetry = opens.get()
+            engine.resumeTransfer(failedId.first(), paths.stagingDir, paths.transfersFile, exporter = exporter)
+            awaitUntil { statesOf(failedId) == listOf("completed") }
+            assertEquals(1, opens.get() - opensBeforeRetry)
         } finally {
             tempRoot.deleteRecursively()
         }

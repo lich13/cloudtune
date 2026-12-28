@@ -169,8 +169,6 @@ private class PositionedStagingFile(
         synchronized(lock) {
             if (closed) return
             closed = true
-            dirtyBytesSincePersist = 0L
-            persistedSeq = mutationSeq
         }
         try {
             if (expectedTotalBytes != null && expectedTotalBytes > 0L) {
@@ -181,6 +179,8 @@ private class PositionedStagingFile(
             runCatching { channel.close() }
             runCatching { raf.close() }
         }
+        // A failed export retries from the sidecar, so it has to say the download is complete.
+        persistLatestSidecar()
     }
 
     override fun close() {
@@ -1642,70 +1642,65 @@ class TransferEngine(
                 val failedUrlSnapshot = currentUrl
                 limiter.withPermit(priority = priority, ownerKey = ownerKey) {
                     val opened = opener.openWithCancelAbort(currentUrl, rangeSpec)
-                    try {
-                        opened.useWithCancelAbort { abortedFlag ->
-                            if (opened.statusCode in listOf(403, 404, 410)) {
-                                opened.abortImmediately()
-                                refreshStatusCode = opened.statusCode
-                                needsRefresh = true
-                            } else {
-                                val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() }
-                                if (resolvedFinal != null && resolvedFinal != currentUrl) {
-                                    val preRedirectUrl = currentUrl
-                                    currentUrl = resolvedFinal
-                                    var updatedUrl = false
-                                    synchronized(trackRefreshLock) {
-                                        val cur = latestTrackUrls[trackId]
-                                        if (!abortedFlag.get() && (cur.isNullOrEmpty() || cur == preRedirectUrl || cur == resolvedFinal)) {
-                                            latestTrackUrls[trackId] = resolvedFinal
-                                            updatedUrl = true
-                                        }
-                                    }
-                                    if (updatedUrl) {
-                                        edgeUrlRecorder?.invoke(trackId, resolvedFinal)
+                    opened.useWithCancelAbort { abortedFlag ->
+                        if (opened.statusCode in listOf(403, 404, 410)) {
+                            opened.abortImmediately()
+                            refreshStatusCode = opened.statusCode
+                            needsRefresh = true
+                        } else {
+                            val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() }
+                            if (resolvedFinal != null && resolvedFinal != currentUrl) {
+                                val preRedirectUrl = currentUrl
+                                currentUrl = resolvedFinal
+                                var updatedUrl = false
+                                synchronized(trackRefreshLock) {
+                                    val cur = latestTrackUrls[trackId]
+                                    if (!abortedFlag.get() && (cur.isNullOrEmpty() || cur == preRedirectUrl || cur == resolvedFinal)) {
+                                        latestTrackUrls[trackId] = resolvedFinal
+                                        updatedUrl = true
                                     }
                                 }
-                                RangeHeaderValidator.validateResumeResponse(
-                                    expectedStartOffset = cursor,
-                                    statusCode = opened.statusCode,
-                                    contentRangeHeader = Cloud189Protocol.headerValue(opened.headers, "content-range")
-                                )
+                                if (updatedUrl) {
+                                    edgeUrlRecorder?.invoke(trackId, resolvedFinal)
+                                }
+                            }
+                            RangeHeaderValidator.validateResumeResponse(
+                                expectedStartOffset = cursor,
+                                statusCode = opened.statusCode,
+                                contentRangeHeader = Cloud189Protocol.headerValue(opened.headers, "content-range")
+                            )
 
-                                while (!abortedFlag.get()) {
+                            while (!abortedFlag.get()) {
+                                currentCoroutineContext().ensureActive()
+                                val currentLimit = coordinator.currentEndExclusive(workerId, sliceEndExclusive)
+                                val targetStop = minOf(sliceEndExclusive, currentLimit)
+                                if (cursor >= targetStop) break
+                                val n = opened.bodyStream.read(buf)
+                                if (abortedFlag.get() || !currentCoroutineContext().isActive) {
                                     currentCoroutineContext().ensureActive()
-                                    val currentLimit = coordinator.currentEndExclusive(workerId, sliceEndExclusive)
-                                    val targetStop = minOf(sliceEndExclusive, currentLimit)
-                                    if (cursor >= targetStop) break
-                                    val n = opened.bodyStream.read(buf)
-                                    if (abortedFlag.get() || !currentCoroutineContext().isActive) {
-                                        currentCoroutineContext().ensureActive()
-                                        break
-                                    }
-                                    if (n < 0) break
-                                    if (n == 0) continue
-                                    val toWrite = minOf(n.toLong(), targetStop - cursor).toInt()
-                                    if (toWrite <= 0) break
-                                    stagingFile.writePositioned(buf, 0, toWrite, cursor)
-                                    cursor += toWrite.toLong()
-                                    bytesThisSlice += toWrite.toLong()
-                                    val updatedEnd = coordinator.advanceAndReadLimit(workerId, cursor)
-                                    recordProgressDelta(taskId, toWrite.toLong())
-                                    attempt = 0
-                                    if (cursor >= minOf(sliceEndExclusive, updatedEnd)) {
-                                        break
-                                    }
-                                    if (priority == TransferPriority.USER_EXPORT_DOWNLOAD &&
-                                        bytesThisSlice >= 524_288L &&
-                                        limiter.hasHigherPriorityWaiters(priority)
-                                    ) {
-                                        break
-                                    }
+                                    break
                                 }
-                                stagingFile.flushSidecarNow()
+                                if (n < 0) break
+                                if (n == 0) continue
+                                val toWrite = minOf(n.toLong(), targetStop - cursor).toInt()
+                                if (toWrite <= 0) break
+                                stagingFile.writePositioned(buf, 0, toWrite, cursor)
+                                cursor += toWrite.toLong()
+                                bytesThisSlice += toWrite.toLong()
+                                val updatedEnd = coordinator.advanceAndReadLimit(workerId, cursor)
+                                recordProgressDelta(taskId, toWrite.toLong())
+                                attempt = 0
+                                if (cursor >= minOf(sliceEndExclusive, updatedEnd)) {
+                                    break
+                                }
+                                if (priority == TransferPriority.USER_EXPORT_DOWNLOAD &&
+                                    bytesThisSlice >= 524_288L &&
+                                    limiter.hasHigherPriorityWaiters(priority)
+                                ) {
+                                    break
+                                }
                             }
                         }
-                    } finally {
-                        stagingFile.flushSidecarNow()
                     }
                 }
 
@@ -1793,57 +1788,52 @@ class TransferEngine(
                 val failedUrlSnapshot = currentUrl
                 limiter.withPermit(priority = priority, ownerKey = ownerKey) {
                     val opened = opener.openWithCancelAbort(currentUrl, null)
-                    try {
-                        opened.useWithCancelAbort { abortedFlag ->
-                            if (opened.statusCode in listOf(403, 404, 410)) {
-                                opened.abortImmediately()
-                                refreshStatusCode = opened.statusCode
-                                needsRefresh = true
-                            } else {
-                                val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() }
-                                if (resolvedFinal != null && resolvedFinal != currentUrl) {
-                                    val preRedirectUrl = currentUrl
-                                    currentUrl = resolvedFinal
-                                    var updatedUrl = false
-                                    synchronized(trackRefreshLock) {
-                                        val cur = latestTrackUrls[trackId]
-                                        if (!abortedFlag.get() && (cur.isNullOrEmpty() || cur == preRedirectUrl || cur == resolvedFinal)) {
-                                            latestTrackUrls[trackId] = resolvedFinal
-                                            updatedUrl = true
-                                        }
-                                    }
-                                    if (updatedUrl) {
-                                        edgeUrlRecorder?.invoke(trackId, resolvedFinal)
+                    opened.useWithCancelAbort { abortedFlag ->
+                        if (opened.statusCode in listOf(403, 404, 410)) {
+                            opened.abortImmediately()
+                            refreshStatusCode = opened.statusCode
+                            needsRefresh = true
+                        } else {
+                            val resolvedFinal = opened.finalUrl?.takeIf { it.isNotEmpty() }
+                            if (resolvedFinal != null && resolvedFinal != currentUrl) {
+                                val preRedirectUrl = currentUrl
+                                currentUrl = resolvedFinal
+                                var updatedUrl = false
+                                synchronized(trackRefreshLock) {
+                                    val cur = latestTrackUrls[trackId]
+                                    if (!abortedFlag.get() && (cur.isNullOrEmpty() || cur == preRedirectUrl || cur == resolvedFinal)) {
+                                        latestTrackUrls[trackId] = resolvedFinal
+                                        updatedUrl = true
                                     }
                                 }
-                                RangeHeaderValidator.validateResumeResponse(
-                                    expectedStartOffset = 0L,
-                                    statusCode = opened.statusCode,
-                                    contentRangeHeader = Cloud189Protocol.headerValue(opened.headers, "content-range")
-                                )
-                                while (!abortedFlag.get()) {
+                                if (updatedUrl) {
+                                    edgeUrlRecorder?.invoke(trackId, resolvedFinal)
+                                }
+                            }
+                            RangeHeaderValidator.validateResumeResponse(
+                                expectedStartOffset = 0L,
+                                statusCode = opened.statusCode,
+                                contentRangeHeader = Cloud189Protocol.headerValue(opened.headers, "content-range")
+                            )
+                            while (!abortedFlag.get()) {
+                                currentCoroutineContext().ensureActive()
+                                val n = opened.bodyStream.read(buf)
+                                if (abortedFlag.get() || !currentCoroutineContext().isActive) {
                                     currentCoroutineContext().ensureActive()
-                                    val n = opened.bodyStream.read(buf)
-                                    if (abortedFlag.get() || !currentCoroutineContext().isActive) {
-                                        currentCoroutineContext().ensureActive()
-                                        break
-                                    }
-                                    if (n < 0) break
-                                    if (n == 0) continue
-                                    val toWrite = if (expectedTotal != null) {
-                                        minOf(n.toLong(), expectedTotal - written).toInt()
-                                    } else n
-                                    if (toWrite <= 0) break
-                                    stagingFile.writePositioned(buf, 0, toWrite, written)
-                                    written += toWrite.toLong()
-                                    recordProgressDelta(taskId, toWrite.toLong())
-                                    if (expectedTotal != null && written >= expectedTotal) break
+                                    break
                                 }
-                                stagingFile.flushSidecarNow()
+                                if (n < 0) break
+                                if (n == 0) continue
+                                val toWrite = if (expectedTotal != null) {
+                                    minOf(n.toLong(), expectedTotal - written).toInt()
+                                } else n
+                                if (toWrite <= 0) break
+                                stagingFile.writePositioned(buf, 0, toWrite, written)
+                                written += toWrite.toLong()
+                                recordProgressDelta(taskId, toWrite.toLong())
+                                if (expectedTotal != null && written >= expectedTotal) break
                             }
                         }
-                    } finally {
-                        stagingFile.flushSidecarNow()
                     }
                 }
                 if (needsRefresh) {

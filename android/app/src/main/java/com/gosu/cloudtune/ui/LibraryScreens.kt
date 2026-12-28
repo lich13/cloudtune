@@ -45,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -121,10 +122,7 @@ internal fun AlbumGridCard(
                             .align(Alignment.BottomEnd)
                             .size(48.dp)
                             .clip(CircleShape)
-                            .clickable(
-                                onClickLabel = if (isActive && isPlaying) "暂停专辑 ${album.title}" else "播放专辑 ${album.title}",
-                                onClick = onPlayNow
-                            ),
+                            .clickable(role = Role.Button, onClick = onPlayNow),
                         contentAlignment = Alignment.Center
                     ) {
                         Box(
@@ -136,7 +134,7 @@ internal fun AlbumGridCard(
                         ) {
                             Icon(
                                 imageVector = if (isActive && isPlaying) AppIcons.Pause else AppIcons.Play,
-                                contentDescription = null,
+                                contentDescription = if (isActive && isPlaying) "暂停专辑 ${album.title}" else "播放专辑 ${album.title}",
                                 tint = colors.accentForeground,
                                 modifier = Modifier.size(14.dp)
                             )

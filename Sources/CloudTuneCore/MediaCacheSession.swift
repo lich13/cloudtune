@@ -293,7 +293,9 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
 
         if self.isOversizedBlockPool {
-            rebuildOversizedBlockInventory()
+            // Blocks are scratch space without a sidecar: whatever a killed process left behind cannot be trusted.
+            Self.removeOversizedBlockFiles(in: dirURL)
+            self.intervals = DisjointByteIntervals()
         } else {
             let fd = Darwin.open(payloadURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
             guard fd >= 0 else {
@@ -1141,39 +1143,6 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
     }
 
-    private func rebuildOversizedBlockInventory() {
-        var rebuilt = DisjointByteIntervals()
-        residentBlockAccessSeq.removeAll()
-        let prefix = "block-"
-        let suffix = ".bin"
-        if let children = try? FileManager.default.contentsOfDirectory(at: sessionDirURL, includingPropertiesForKeys: [.fileSizeKey]) {
-            for url in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let name = url.lastPathComponent
-                guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { continue }
-                let numPart = name.dropFirst(prefix.count).dropLast(suffix.count)
-                guard let blockIdx = UInt64(numPart),
-                      let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                      let sz = (attrs[.size] as? NSNumber)?.uint64Value,
-                      sz > 0 else {
-                    try? FileManager.default.removeItem(at: url)
-                    continue
-                }
-                let blockStart = blockIdx * Self.oversizedBlockBytes
-                let clampedLen = min(sz, Self.oversizedBlockBytes)
-                blockAccessClock &+= 1
-                residentBlockAccessSeq[blockIdx] = blockAccessClock
-                for span in intervals.intervals {
-                    let s = max(span.start, blockStart)
-                    let e = min(span.endExclusive, blockStart + clampedLen)
-                    if e > s {
-                        rebuilt.insert(start: s, endExclusive: e)
-                    }
-                }
-            }
-        }
-        intervals = rebuilt
-    }
-
     private func blockFileURL(index: UInt64) -> URL {
         sessionDirURL.appendingPathComponent(String(format: "block-%06llu.bin", index), isDirectory: false)
     }
@@ -1226,23 +1195,6 @@ package final class MediaCacheSession: @unchecked Sendable {
         return err.error
     }
 
-    private static func removeSpanInterval(_ intervals: inout DisjointByteIntervals, start vStart: UInt64, endExclusive vEnd: UInt64) {
-        var kept = DisjointByteIntervals()
-        for span in intervals.intervals {
-            if span.endExclusive <= vStart || span.start >= vEnd {
-                kept.insert(start: span.start, endExclusive: span.endExclusive)
-            } else {
-                if span.start < vStart {
-                    kept.insert(start: span.start, endExclusive: vStart)
-                }
-                if span.endExclusive > vEnd {
-                    kept.insert(start: vEnd, endExclusive: span.endExclusive)
-                }
-            }
-        }
-        intervals = kept
-    }
-
     private func writeBytesToMemoryPassthroughLocked(_ data: Data, at offset: UInt64) {
         memoryPassthroughMode = true
         var rem = data[...]
@@ -1276,7 +1228,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                     memoryChunks.removeValue(forKey: victim)
                     memoryChunkAccessSeq.removeValue(forKey: victim)
                     let vStart = victim * Self.memoryChunkBytes
-                    Self.removeSpanInterval(&memoryIntervals, start: vStart, endExclusive: vStart + Self.memoryChunkBytes)
+                    memoryIntervals.remove(start: vStart, endExclusive: vStart + Self.memoryChunkBytes)
                 }
             }
             cursor += UInt64(take)
@@ -1449,23 +1401,9 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
     }
 
-    private static func removeBlockInterval(_ intervals: inout DisjointByteIntervals, blockIndex: UInt64) {
-        let vStart = blockIndex * oversizedBlockBytes
-        let vEnd = vStart + oversizedBlockBytes
-        var kept = DisjointByteIntervals()
-        for span in intervals.intervals {
-            if span.endExclusive <= vStart || span.start >= vEnd {
-                kept.insert(start: span.start, endExclusive: span.endExclusive)
-            } else {
-                if span.start < vStart {
-                    kept.insert(start: span.start, endExclusive: vStart)
-                }
-                if span.endExclusive > vEnd {
-                    kept.insert(start: vEnd, endExclusive: span.endExclusive)
-                }
-            }
-        }
-        intervals = kept
+    private func forgetBlockIntervalLocked(index: UInt64) {
+        let start = index * Self.oversizedBlockBytes
+        intervals.remove(start: start, endExclusive: start + Self.oversizedBlockBytes)
     }
 
     private func openOrGetOversizedBlockFDLocked(index: UInt64, createIfMissing: Bool) -> Int32 {
@@ -1560,7 +1498,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                         }
                     }
                     for victim in evictedBlocks {
-                        Self.removeBlockInterval(&intervals, blockIndex: victim)
+                        forgetBlockIntervalLocked(index: victim)
                     }
                 }
                 if abortedInactive {
@@ -1646,7 +1584,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                         if errno == ENOENT {
                             lock.withLock {
                                 residentBlockAccessSeq.removeValue(forKey: blockIdx)
-                                Self.removeBlockInterval(&intervals, blockIndex: blockIdx)
+                                forgetBlockIntervalLocked(index: blockIdx)
                             }
                             return nil
                         }

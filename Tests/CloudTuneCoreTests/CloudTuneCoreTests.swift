@@ -1238,24 +1238,6 @@ struct CloudTuneCoreTests {
 
         #expect(observedRanges.withValue { $0.isEmpty })
         for _ in 0..<4 { await semaphore.release() }
-
-        // 5) sourcesByToken caps history at <= 128 entries
-        for idx in 0..<150 {
-            _ = await proxy.registerSource(
-                StreamSourceRegistration(
-                    token: "tok-cap-\(idx)",
-                    accountHash: "acctS2",
-                    trackId: "t-\(idx)",
-                    remoteURL: URL(string: "https://media.example.invalid/\(idx).flac")!,
-                    cacheDestinationURL: tempDir.appendingPathComponent("\(idx).flac"),
-                    expectedSize: 10,
-                    fileName: "\(idx).flac",
-                    cacheLimitBytes: 64 * 1024 * 1024
-                ),
-                cacheStore: cacheStore
-            )
-        }
-        #expect(await proxy.registeredSourceCount <= 128)
     }
 
 }

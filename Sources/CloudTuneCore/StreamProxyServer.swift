@@ -122,11 +122,6 @@ package struct OpenedUpstreamStream: Sendable {
     }
 }
 
-package struct UpstreamConnectionMetricsSnapshot: Equatable, Sendable {
-    package let reusedConnectionCount: Int
-    package let freshConnectionCount: Int
-}
-
 package protocol UpstreamStreamFetcher: Sendable {
     func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream
     /// `isUrgent` marks a request a reader is stalled on, so it is not queued behind bulk downloads to the same host.
@@ -413,8 +408,6 @@ package final class UpstreamSessionPool: NSObject, URLSessionDataDelegate, @unch
     private var contextsByTaskID: [Int: UpstreamTaskContext] = [:]
     private var _session: URLSession?
     private var activeNetworkEpoch: UInt64 = 1
-    private var reusedConnections: Int = 0
-    private var freshConnections: Int = 0
 
     package func currentNetworkEpoch() -> UInt64 {
         lock.withLock { activeNetworkEpoch }
@@ -598,43 +591,9 @@ package final class UpstreamSessionPool: NSObject, URLSessionDataDelegate, @unch
         ctx?.handleData(data)
     }
 
-    package func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        didFinishCollecting metrics: URLSessionTaskMetrics
-    ) {
-        recordMetrics(metrics)
-    }
-
     package func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let ctx = lock.withLock { contextsByTaskID.removeValue(forKey: task.taskIdentifier) }
         ctx?.handleCompletion(error: error)
-    }
-
-    func recordMetrics(_ metrics: URLSessionTaskMetrics) {
-        var reusedDelta = 0
-        var freshDelta = 0
-        for tx in metrics.transactionMetrics where tx.resourceFetchType == .networkLoad {
-            if tx.isReusedConnection {
-                reusedDelta += 1
-            } else {
-                freshDelta += 1
-            }
-        }
-        guard reusedDelta > 0 || freshDelta > 0 else { return }
-        lock.withLock {
-            reusedConnections += reusedDelta
-            freshConnections += freshDelta
-        }
-    }
-
-    func metricsSnapshot() -> UpstreamConnectionMetricsSnapshot {
-        lock.withLock {
-            UpstreamConnectionMetricsSnapshot(
-                reusedConnectionCount: reusedConnections,
-                freshConnectionCount: freshConnections
-            )
-        }
     }
 }
 
@@ -651,10 +610,6 @@ package struct URLSessionUpstreamStreamFetcher: UpstreamStreamFetcher {
         self.highWaterMarkBytes = highWaterMarkBytes
         self.lowWaterMarkBytes = lowWaterMarkBytes
         self.pool = pool
-    }
-
-    package static func connectionMetricsSnapshot() -> UpstreamConnectionMetricsSnapshot {
-        UpstreamSessionPool.shared.metricsSnapshot()
     }
 
     @discardableResult
@@ -770,12 +725,6 @@ private final class ConnectionRegistry: @unchecked Sendable {
         }
     }
 
-    func activeTokens() -> Set<String> {
-        lock.withLock {
-            Set(entries.values.map(\.token))
-        }
-    }
-
     func drainAll() -> [ActiveStreamConnection] {
         lock.withLock {
             let all = Array(entries.values)
@@ -787,7 +736,6 @@ private final class ConnectionRegistry: @unchecked Sendable {
 
 /// Localhost (`127.0.0.1:0`) HTTP/1.1 Range streaming proxy with strict write-through & `206` resume validation.
 package actor StreamProxyServer {
-    private static let maxRegisteredSources = 128
     private static let localCacheSliceBytes = 64 * 1024
 
     package nonisolated var port: UInt16 {
@@ -812,7 +760,6 @@ package actor StreamProxyServer {
     }
 
     private var sourcesByToken: [String: StreamSourceRegistration] = [:]
-    private var tokenInsertionOrder: [String] = []
     private var cacheStoresByAccount: [String: CacheStore] = [:]
     private var sessionsByKey: [String: MediaCacheSession] = [:]
     private var inFlightSessionCreations: [String: InFlightSessionCreation] = [:]
@@ -1210,13 +1157,11 @@ package actor StreamProxyServer {
         let activePort = ensureListeningSocketHealthy()
         let previousReg = sourcesByToken[registration.token]
         if previousReg != nil {
-            tokenInsertionOrder.removeAll { $0 == registration.token }
             for conn in connectionRegistry.removeAll(matchingToken: registration.token) {
                 conn.revokeAndShutdownSocket()
             }
         }
         sourcesByToken[registration.token] = registration
-        tokenInsertionOrder.append(registration.token)
         cacheStoresByAccount[registration.accountHash] = cacheStore
         if let previousReg,
            previousReg.accountHash != registration.accountHash || previousReg.trackId != registration.trackId {
@@ -1231,34 +1176,10 @@ package actor StreamProxyServer {
                 existing.revokeAndCancelAll()
             }
         }
-        evictInactiveSourcesIfNeeded(preservingToken: registration.token)
 
         let encodedName = Cloud189Protocol.sanitizeFileName(registration.fileName)
             .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "track.bin"
         return URL(string: "http://127.0.0.1:\(activePort)/stream/\(registration.token)/\(encodedName)")!
-    }
-
-    private func evictInactiveSourcesIfNeeded(preservingToken: String?) {
-        guard sourcesByToken.count > Self.maxRegisteredSources else { return }
-        let activeTokens = connectionRegistry.activeTokens()
-        var idx = 0
-        while sourcesByToken.count > Self.maxRegisteredSources && idx < tokenInsertionOrder.count {
-            let candidate = tokenInsertionOrder[idx]
-            if candidate == preservingToken || activeTokens.contains(candidate) {
-                idx += 1
-                continue
-            }
-            if let reg = sourcesByToken[candidate],
-               let sess = sessionsByKey[Self.sessionKey(accountHash: reg.accountHash, trackId: reg.trackId)],
-               sess.hasActiveActivity {
-                idx += 1
-                continue
-            }
-            tokenInsertionOrder.remove(at: idx)
-            if let removed = sourcesByToken.removeValue(forKey: candidate) {
-                revokeOrphanedSessionIfNoOtherTokens(accountHash: removed.accountHash, trackId: removed.trackId)
-            }
-        }
     }
 
     private func revokeOrphanedSessionIfNoOtherTokens(
@@ -1286,7 +1207,6 @@ package actor StreamProxyServer {
 
     package func revokeSource(token: String) {
         let removedReg = sourcesByToken.removeValue(forKey: token)
-        tokenInsertionOrder.removeAll { $0 == token }
         for conn in connectionRegistry.removeAll(matchingToken: token) {
             conn.revokeAndShutdownSocket()
         }
@@ -1297,7 +1217,6 @@ package actor StreamProxyServer {
 
     package func revokeAllSources(forAccountHash accountHash: String) {
         sourcesByToken = sourcesByToken.filter { $0.value.accountHash != accountHash }
-        tokenInsertionOrder.removeAll { sourcesByToken[$0] == nil }
         cacheStoresByAccount.removeValue(forKey: accountHash)
         let prefix = "\(accountHash):"
         for (key, sess) in sessionsByKey where key.hasPrefix(prefix) {
@@ -1311,7 +1230,6 @@ package actor StreamProxyServer {
 
     package func shutdown() {
         sourcesByToken.removeAll()
-        tokenInsertionOrder.removeAll()
         cacheStoresByAccount.removeAll()
         let sessions = Array(sessionsByKey.values)
         sessionsByKey.removeAll()
@@ -1346,7 +1264,6 @@ package actor StreamProxyServer {
 
     private func clearSourcesOnTermination() {
         sourcesByToken.removeAll()
-        tokenInsertionOrder.removeAll()
         cacheStoresByAccount.removeAll()
         let sessions = Array(sessionsByKey.values)
         sessionsByKey.removeAll()
@@ -1370,11 +1287,6 @@ package actor StreamProxyServer {
 
     private nonisolated func unregisterConnection(id: UUID) {
         connectionRegistry.remove(id: id)
-    }
-
-    private func isSourceStillRegistered(token: String, registrationID: UUID, accountHash: String) -> Bool {
-        guard let reg = sourcesByToken[token], reg.registrationID == registrationID else { return false }
-        return reg.accountHash == accountHash && cacheStoresByAccount[accountHash] != nil
     }
 
     private func updateSourceURL(token: String, registrationID: UUID, newURL: URL) -> Bool {
@@ -1556,7 +1468,6 @@ package actor StreamProxyServer {
             let canKeepAlive = await worker.value
             disconnectWatch?.cancel()
             unregisterConnection(id: conn.id)
-            await evictInactiveSourcesIfNeeded(preservingToken: nil)
             if !canKeepAlive || conn.isRevoked || Task.isCancelled {
                 conn.closeOnce()
                 return

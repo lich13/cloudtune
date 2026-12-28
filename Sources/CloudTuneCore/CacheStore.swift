@@ -288,19 +288,6 @@ package actor CacheStore {
         sessionLedger[trackId]?.isActive == true
     }
 
-    package func removeSession(trackId: String) {
-        let dirName: String
-        if let removed = sessionLedger.removeValue(forKey: trackId) {
-            if removed.countsTowardQuota {
-                sessionQuotaBytes = sessionQuotaBytes >= removed.allocatedBytes ? (sessionQuotaBytes - removed.allocatedBytes) : 0
-            }
-            dirName = removed.dirName
-        } else {
-            dirName = Self.sessionDirName(for: trackId)
-        }
-        try? fm.removeItem(at: sessionsRootDirectory.appendingPathComponent(dirName, isDirectory: true))
-    }
-
     @discardableResult
     package func reserveSessionBytes(
         trackId: String,
@@ -391,10 +378,6 @@ package actor CacheStore {
         totalBytes + sessionQuotaBytes
     }
 
-    package func completedUsageBytes() -> UInt64 {
-        totalBytes
-    }
-
     package func hasIncompleteSession(trackId: String) -> Bool {
         sessionLedger[trackId] != nil
     }
@@ -404,40 +387,6 @@ package actor CacheStore {
         let outcome = evictIfNeededInternal(limitBytes: limitBytes, extraProtected: extraProtected)
         try flushIndexNow()
         return outcome.usageBytes
-    }
-
-    package func clearAll() throws {
-        for (_, entry) in entries {
-            let target = cacheDirectory.appendingPathComponent(entry.fileName)
-            try? fm.removeItem(at: target)
-        }
-        entries = [:]
-        totalBytes = 0
-
-        var retainedSessions: [String: SessionLedgerEntry] = [:]
-        var retainedSessionQuota: UInt64 = 0
-        for (trackId, sess) in sessionLedger {
-            if sess.isActive {
-                retainedSessions[trackId] = sess
-                if sess.countsTowardQuota {
-                    retainedSessionQuota += sess.allocatedBytes
-                }
-                continue
-            }
-            try? fm.removeItem(at: sessionsRootDirectory.appendingPathComponent(sess.dirName, isDirectory: true))
-        }
-        sessionLedger = retainedSessions
-        sessionQuotaBytes = retainedSessionQuota
-        if sessionLedger.isEmpty {
-            try? fm.removeItem(at: sessionsRootDirectory)
-        }
-
-        Self.cleanupOrphanedTemporaryFiles(
-            in: cacheDirectory,
-            indexFileName: indexURL.lastPathComponent,
-            validNames: Set(entries.values.map(\.fileName))
-        )
-        try flushIndexNow()
     }
 
     private func evictIfNeededInternal(

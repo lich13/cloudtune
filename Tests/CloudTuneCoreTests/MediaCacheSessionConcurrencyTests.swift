@@ -850,10 +850,11 @@ struct MediaCacheSessionConcurrencyTests {
         s2.revokeAndCancelAll()
         await server.shutdown()
 
-        // 4) Odd-size (3_145_731 B) DynamicLeaseCoordinator work-stealing + URLSession pool transaction metrics
+        // 4) Odd-size (3_145_731 B) DynamicLeaseCoordinator work-stealing over the real URLSession pool
         let oddAsset = makePeriodicData(count: 3_145_731, mul: 43, add: 9)
-        let baselineMetrics = URLSessionUpstreamStreamFetcher.connectionMetricsSnapshot()
+        let servedRequests = LockedBox(0)
         let loopback = try OneShotLoopbackServer { reqText in
+            servedRequests.withValue { $0 += 1 }
             let parsed = reqText
                 .split(separator: "\r\n")
                 .first { $0.lowercased().hasPrefix("range:") }
@@ -901,10 +902,7 @@ struct MediaCacheSessionConcurrencyTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(try Data(contentsOf: exportedOddFile) == oddAsset)
-        let metrics = URLSessionUpstreamStreamFetcher.connectionMetricsSnapshot()
-        let deltaTx = (metrics.reusedConnectionCount + metrics.freshConnectionCount) -
-            (baselineMetrics.reusedConnectionCount + baselineMetrics.freshConnectionCount)
-        #expect(deltaTx >= 2)
+        #expect(servedRequests.withValue { $0 } >= 2)
     }
 
 

@@ -38,8 +38,6 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.UUID
-import java.util.concurrent.CopyOnWriteArrayList
 import javax.net.ssl.SSLException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -237,7 +235,6 @@ object CloudTuneDiagLog {
     private val lock = Any()
     private val entries = ArrayDeque<Entry>(MAX_ENTRIES)
     private var nextEntryId: Long = 1L
-    private val listeners = CopyOnWriteArrayList<Pair<UUID, () -> Unit>>()
 
     fun sanitizeStage(raw: String?): String = raw?.takeIf(WORD_TOKEN_REGEX::matches) ?: "general"
 
@@ -586,7 +583,6 @@ object CloudTuneDiagLog {
                 Level.ERROR -> Log.e(LOG_TAG, entry.formattedLine)
             }
         }
-        notifyListeners()
         return entry
     }
 
@@ -598,17 +594,6 @@ object CloudTuneDiagLog {
         synchronized(lock) {
             entries.clear()
         }
-        notifyListeners()
-    }
-
-    fun addListener(listener: () -> Unit): UUID {
-        val id = UUID.randomUUID()
-        listeners.add(id to listener)
-        return id
-    }
-
-    fun removeListener(id: UUID) {
-        listeners.removeAll { it.first == id }
     }
 
     fun formatExportText(
@@ -640,12 +625,6 @@ object CloudTuneDiagLog {
                     append(entry.formattedLine)
                 }
             }
-        }
-    }
-
-    private fun notifyListeners() {
-        for ((_, listener) in listeners) {
-            runCatching { listener() }
         }
     }
 }

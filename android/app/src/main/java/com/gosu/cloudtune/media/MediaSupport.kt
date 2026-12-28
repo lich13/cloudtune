@@ -36,7 +36,6 @@ import androidx.media3.exoplayer.upstream.Loader
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
-import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.gosu.cloudtune.MainActivity
 import com.gosu.cloudtune.R
@@ -1736,14 +1735,8 @@ class PlaybackService : MediaSessionService() {
                 mediaSession: MediaSession,
                 controller: MediaSession.ControllerInfo,
                 isForPlayback: Boolean
-            ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
-                val restored = runtime.preparePlaybackResumptionSnapshot(isForPlayback = isForPlayback)
-                return if (restored != null) {
-                    Futures.immediateFuture(restored)
-                } else {
-                    Futures.immediateFailedFuture(UnsupportedOperationException("无可恢复的播放进度"))
-                }
-            }
+            ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> =
+                runtime.preparePlaybackResumption(isForPlayback)
         }
 
         mediaSession = MediaSession.Builder(this, forwardingPlayer)

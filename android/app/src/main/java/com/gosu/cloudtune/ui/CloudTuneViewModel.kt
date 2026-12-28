@@ -353,8 +353,6 @@ class CloudTuneAppRuntime(
     var shuffleOrderIds by mutableStateOf<List<String>>(emptyList())
         internal set
     var isShowingNowPlayingSheet by mutableStateOf(false)
-    // Unused here; can go once the player screens stop writing it.
-    var isUserScrubbing by mutableStateOf(false)
 
     // Lifecycle-safe Video player state
     var activeVideoTrack by mutableStateOf<TrackSummary?>(null)
@@ -494,7 +492,9 @@ class CloudTuneAppRuntime(
             } else {
                 null
             }
-        }
+        },
+        isOnline = { networkMonitor.isOnline },
+        awaitOnline = { networkMonitor.awaitOnline() }
     ) { trackId ->
         cloudClient.resolveDownloadUrl(trackId)
     }
@@ -799,9 +799,7 @@ class CloudTuneAppRuntime(
                 } else {
                     // Not on disk yet is no miss: the cover may arrive with the next download.
                     val audioFile = cm.peekCachedFile(trackId) ?: return@withContext null
-                    runCatching { AudioMetadataHelper.extract(localFile = audioFile, fallbackTitle = "", fallbackAlbum = "") }
-                        .getOrNull()
-                        ?.let { it.hiResArtworkBytes ?: it.artworkBytes }
+                    AudioMetadataHelper.extractCoverBytes(audioFile)
                 }
                 val key = if (sidecarFile != null) sidecarKey else trackId
                 thumbnailKey(key, maxDimensionPx) to
@@ -1227,10 +1225,6 @@ class CloudTuneAppRuntime(
         }
         return future
     }
-
-    @OptIn(UnstableApi::class)
-    fun preparePlaybackResumptionSnapshot(isForPlayback: Boolean = true): MediaSession.MediaItemsWithStartPosition? =
-        resumptionPointReader()()?.let { applyResumptionPoint(it, isForPlayback) }
 
     @OptIn(UnstableApi::class)
     private fun applyResumptionPoint(

@@ -1042,7 +1042,7 @@ class SafExportAndMediaRuntimeTest {
                     enableLiveLoops = false
                 )
                 coldRuntime.uiPrefs = prefs
-                val coldSnapshot = coldRuntime.preparePlaybackResumptionSnapshot(isForPlayback = true)
+                val coldSnapshot = resumeFromDisk(coldRuntime)
                 assertNotNull("Cold resumption must succeed using bucket hash without loginName/filename in prefs", coldSnapshot)
                 assertEquals(95_000L, coldSnapshot!!.startPositionMs)
                 assertEquals(1, coldSnapshot.mediaItems.size)
@@ -1059,7 +1059,7 @@ class SafExportAndMediaRuntimeTest {
                     enableLiveLoops = false
                 )
                 coldNoLibRuntime.uiPrefs = prefs
-                val fallbackSnapshot = coldNoLibRuntime.preparePlaybackResumptionSnapshot(isForPlayback = true)
+                val fallbackSnapshot = resumeFromDisk(coldNoLibRuntime)
                 assertNotNull(fallbackSnapshot)
                 assertEquals(95_000L, fallbackSnapshot!!.startPositionMs)
                 assertEquals(track.id, fallbackSnapshot.mediaItems[0].mediaId)
@@ -1225,7 +1225,7 @@ class SafExportAndMediaRuntimeTest {
             val clockMs = java.util.concurrent.atomic.AtomicLong(10_000L)
             coldRuntime.resumeClockMs = { clockMs.get() }
             try {
-                val snap = coldRuntime.preparePlaybackResumptionSnapshot(isForPlayback = true)
+                val snap = resumeFromDisk(coldRuntime)
                 assertNotNull(snap)
                 val resumedItem = snap!!.mediaItems[0]
                 val genAtResume = coldRuntime.currentPlaybackGenerationForTest
@@ -1587,7 +1587,7 @@ class SafExportAndMediaRuntimeTest {
             )
             mismatchRt.uiPrefs = prefs
             try {
-                val snapA = mismatchRt.preparePlaybackResumptionSnapshot(isForPlayback = true)
+                val snapA = resumeFromDisk(mismatchRt)
                 assertNotNull(snapA)
                 val stopCalls = java.util.concurrent.atomic.AtomicInteger(0)
                 val clearCalls = java.util.concurrent.atomic.AtomicInteger(0)
@@ -2430,4 +2430,10 @@ class SafExportAndMediaRuntimeTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    /** What the media session gets back when the system asks to resume, or null when there is nothing to resume. */
+    private fun resumeFromDisk(runtime: CloudTuneAppRuntime): androidx.media3.session.MediaSession.MediaItemsWithStartPosition? =
+        runCatching {
+            runtime.preparePlaybackResumption(isForPlayback = true).get(10L, java.util.concurrent.TimeUnit.SECONDS)
+        }.getOrNull()
 }

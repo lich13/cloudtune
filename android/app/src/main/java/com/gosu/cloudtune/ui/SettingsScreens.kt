@@ -70,6 +70,7 @@ import com.gosu.cloudtune.core.CloudTuneDiagLog
 import com.gosu.cloudtune.core.CloudTuneFormatters
 import com.gosu.cloudtune.core.PlaybackMode
 import com.gosu.cloudtune.core.UpdateCheckState
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -371,6 +372,7 @@ internal fun AboutAndDiagnosticsCard(runtime: CloudTuneAppRuntime) {
     val context = LocalContext.current
     var showDiagDialog by remember { mutableStateOf(false) }
     val isChecking = runtime.updateCheckState is UpdateCheckState.Checking
+    LaunchedEffect(runtime) { runtime.refreshDiagLogs() }
 
     CardSurface(padding = 16.dp) {
         CardTitle("关于与诊断")
@@ -421,6 +423,7 @@ internal fun LoginAboutFooter(runtime: CloudTuneAppRuntime) {
     var showDiagDialog by remember { mutableStateOf(false) }
     val isChecking = runtime.updateCheckState is UpdateCheckState.Checking
     val logCount = runtime.diagLogs.size
+    LaunchedEffect(runtime) { runtime.refreshDiagLogs() }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -496,6 +499,12 @@ internal fun DiagnosticLogDialog(
     val context = LocalContext.current
     val entries = runtime.diagLogs
     var copiedNotice by remember { mutableStateOf(false) }
+    LaunchedEffect(runtime) {
+        while (true) {
+            runtime.refreshDiagLogs()
+            delay(1_000L)
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,

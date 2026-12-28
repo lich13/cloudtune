@@ -2329,6 +2329,8 @@ public final class CloudTuneViewModel {
             sidecarGeneration += 1
             let sidecarGen = sidecarGeneration
             hasLoadedExternalLyricsForCurrentTrack = false
+            timeline.currentTime = resumeTime
+            timeline.duration = track.durationSeconds ?? 0
             recentlyPlayedTracks = [track] + recentlyPlayedTracks.filter { $0.id != track.id }
             if recentlyPlayedTracks.count > 20 {
                 recentlyPlayedTracks.removeLast(recentlyPlayedTracks.count - 20)
@@ -2678,16 +2680,8 @@ public final class CloudTuneViewModel {
             setStatus(audioSessionWarning, kind: .error)
         }
         currentPlaybackIsLoopback = isLoopback
-        activeTrack = track
-        currentTrackId = track.id
-        activeSeekToken &+= 1
-        isSeekingPlayback = false
-        timeline.duration = 0
-        timeline.currentTime = resumeTime
-
         let item = AVPlayerItem(url: url)
         item.preferredForwardBufferDuration = isLoopback ? 12.0 : 0
-        item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
         itemStatusObservation?.invalidate()
         itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
             let currentStatus = observedItem.status
@@ -2697,7 +2691,7 @@ public final class CloudTuneViewModel {
                       generation == self.playbackGeneration,
                       self.isAuthenticated,
                       self.activeAccountKey == expectedAccount,
-                      observedItem === self._player?.currentItem else { return }
+                      observedItem === self.currentPlayerItem else { return }
                 switch currentStatus {
                 case .readyToPlay:
                     self.recoveryAttempts = 0
@@ -2718,14 +2712,9 @@ public final class CloudTuneViewModel {
                     }
                     self.triggerPrefetchIfNeeded()
                 case .failed:
-                    self.itemStatusObservation?.invalidate()
-                    self.itemStatusObservation = nil
-                    let err = itemError ?? CloudTuneError.unsupportedLocalMediaFormat("系统解码器无法播放该音频格式")
-                    await self.handlePlaybackPreparationFailure(
-                        track: track,
-                        error: err,
-                        wasLoopback: isLoopback,
-                        resumeTime: self.currentTime
+                    await self.handlePlayerItemFailure(
+                        observedItem,
+                        error: itemError ?? CloudTuneError.unsupportedLocalMediaFormat("系统解码器无法播放该音频格式")
                     )
                 case .unknown:
                     break
@@ -2733,16 +2722,6 @@ public final class CloudTuneViewModel {
                     break
                 }
             }
-        }
-        guard generation == playbackGeneration,
-              isAuthenticated,
-              activeAccountKey == expectedAccount else {
-            itemStatusObservation?.invalidate()
-            itemStatusObservation = nil
-            if let token = registeredSourceToken {
-                await streamServer?.revokeSource(token: token)
-            }
-            return
         }
         let priorAudioToken = activeAudioSourceToken
         activeAudioSourceToken = registeredSourceToken
@@ -2752,8 +2731,9 @@ public final class CloudTuneViewModel {
         currentPlayerItem = item
         player.volume = Float(volume)
         player.replaceCurrentItem(with: item)
-        if resumeTime > 0 {
-            await player.seek(to: CMTime(seconds: resumeTime, preferredTimescale: 600))
+        // The timeline, not the time captured when loading began, is the resume point: the user may have scrubbed since.
+        if timeline.currentTime > 0 {
+            await seekPlayback(to: timeline.currentTime)
         }
         guard generation == playbackGeneration,
               isAuthenticated,
@@ -2772,8 +2752,11 @@ public final class CloudTuneViewModel {
             }
             return
         }
-        player.play()
-        isPlaying = true
+        // A pause, unplugged headphones or a phone call that arrived while loading must keep the track silent.
+        if !userPausedOrInterrupted {
+            player.play()
+            isPlaying = true
+        }
         if statusMessage == nil || !statusMessage!.hasPrefix("音频会话配置失败") {
             setStatus(isLoopback ? "边播边缓存《\(track.name)》" : "正在播放《\(track.name)》", kind: .info)
         }
@@ -2801,7 +2784,7 @@ public final class CloudTuneViewModel {
         }
         syncRemoteCommandAvailability()
         let rawPlayerSeconds = _player?.currentTime().seconds ?? currentTime
-        let liveElapsed = (rawPlayerSeconds.isFinite && rawPlayerSeconds >= 0) ? rawPlayerSeconds : max(0, resumeTime)
+        let liveElapsed = (rawPlayerSeconds.isFinite && rawPlayerSeconds >= 0) ? rawPlayerSeconds : currentTime
         let rate: Double? = (hasActivePlayerObservers && _player?.timeControlStatus == .waitingToPlayAtSpecifiedRate) ? 0.0 : nil
         nowPlayingCoordinator.updateNowPlaying(
             metadata: mergedMeta,
@@ -3400,6 +3383,7 @@ public final class CloudTuneViewModel {
         wasLoopback: Bool,
         resumeTime: Double
     ) async {
+        timeline.currentTime = resumeTime
         await handlePlaybackPreparationFailureInternal(
             track: track,
             error: error,
@@ -3771,8 +3755,8 @@ public final class CloudTuneViewModel {
             recoveryState = .idle
         } else {
             userPausedOrInterrupted = false
-            if player.currentItem == nil {
-                await playTrack(currentTrack)
+            guard let currentPlayerItem, currentPlayerItem.status != .failed else {
+                await playTrack(currentTrack, resumeTime: currentTime)
                 return
             }
             player.play()
@@ -3879,14 +3863,10 @@ public final class CloudTuneViewModel {
         if let target = step.track {
             await playTrack(target)
         } else if autoAdvanceAtEnd {
+            // Rewind so the next Play starts over; a player parked at the end ignores play().
             isPlaying = false
-            nowPlayingCoordinator.updateNowPlaying(
-                metadata: nowPlayingMetadata,
-                isPlaying: false,
-                elapsedSeconds: duration,
-                durationSeconds: duration,
-                forceUpdate: true
-            )
+            userPausedOrInterrupted = true
+            await seekPlayback(to: 0)
         }
     }
 
@@ -4413,7 +4393,8 @@ public final class CloudTuneViewModel {
             queue: .main
         ) { [weak self] cmTime in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                // Without this item check a tick from the outgoing track would overwrite the pending resume point.
+                guard let self, let item = self.currentPlayerItem, item === self._player?.currentItem else { return }
                 let secs = cmTime.seconds
                 if !self.isSeekingPlayback,
                    secs.isFinite,
@@ -4421,8 +4402,8 @@ public final class CloudTuneViewModel {
                    abs(secs - self.timeline.currentTime) >= 0.04 {
                     self.timeline.currentTime = secs
                 }
-                if let itemDur = self._player?.currentItem?.duration.seconds,
-                   itemDur.isFinite,
+                let itemDur = item.duration.seconds
+                if itemDur.isFinite,
                    itemDur > 0,
                    abs(itemDur - self.timeline.duration) >= 0.05 {
                     self.timeline.duration = itemDur
@@ -4478,16 +4459,13 @@ public final class CloudTuneViewModel {
             object: nil,
             queue: .main
         ) { [weak self] note in
-            let itemObj = note.object as? AVPlayerItem
-            let err = itemObj?.error ?? CloudTuneError.unsupportedLocalMediaFormat("系统解码器无法播放该音频格式")
+            guard let item = note.object as? AVPlayerItem else { return }
+            // The item's own `error` is often still nil here; the real cause travels in the notification.
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+                ?? item.error
+                ?? URLError(.networkConnectionLost)
             Task { @MainActor [weak self] in
-                guard let self, itemObj === self._player?.currentItem, let track = self.currentTrack else { return }
-                await self.handlePlaybackPreparationFailure(
-                    track: track,
-                    error: err,
-                    wasLoopback: self.currentPlaybackIsLoopback,
-                    resumeTime: self.currentTime
-                )
+                await self?.handlePlayerItemFailure(item, error: error)
             }
         }
 
@@ -4523,6 +4501,21 @@ public final class CloudTuneViewModel {
             }
         ))
         syncRemoteCommandAvailability()
+    }
+
+    /// One failure can arrive through both the status observation and the notification; dropping `currentPlayerItem`
+    /// makes the second report a no-op so the retry budget is only charged once.
+    private func handlePlayerItemFailure(_ item: AVPlayerItem, error: Error) async {
+        guard item === currentPlayerItem, let track = currentTrack else { return }
+        currentPlayerItem = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        await handlePlaybackPreparationFailure(
+            track: track,
+            error: error,
+            wasLoopback: currentPlaybackIsLoopback,
+            resumeTime: currentTime
+        )
     }
 
     private func handleTimeControlStatusChange(
@@ -4615,11 +4608,8 @@ public final class CloudTuneViewModel {
               currentTrack != nil else {
             return
         }
-        if hasActivePlayerObservers, let activePlayer = _player, currentPlayerItem != nil {
-            guard activePlayer.timeControlStatus == .playing,
-                  currentPlayerItem?.status == .readyToPlay else {
-                return
-            }
+        if hasActivePlayerObservers {
+            guard currentPlayerItem?.status == .readyToPlay, _player?.timeControlStatus == .playing else { return }
         }
         let remaining = duration - currentTime
         let shouldPrefetch = (committedSettings.playbackMode == .downloadFirst)

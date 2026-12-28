@@ -62,6 +62,30 @@ private struct LocalFetcher: UpstreamStreamFetcher {
     }
 }
 
+@MainActor
+private func makeLoggedInLiveViewModel(
+    root: URL,
+    defaults: UserDefaults,
+    transport: any CloudHTTPTransport = LocalTransport(),
+    payload: Data
+) async throws -> CloudTuneViewModel {
+    let vm = CloudTuneViewModel(
+        cloudClient: Cloud189Client(transport: transport),
+        accountStore: try AccountScopedStore(rootDirectory: root),
+        keychainBackend: InMemoryKeychainBackend(),
+        upstreamFetcher: LocalFetcher(payload: payload),
+        upstreamSessionPool: UpstreamSessionPool(shardCount: 1),
+        userDefaults: defaults,
+        enableLiveObservers: true
+    )
+    vm.setVolume(0)
+    await vm.completeEmbeddedWebLogin(
+        callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=s3")!,
+        cookies: []
+    )
+    return vm
+}
+
 @Suite("Slice 3: Apple Recovery State Machine, Network Wakeup & Interruption Obedience")
 struct Slice3PlaybackRecoveryUITests {
 
@@ -159,30 +183,15 @@ struct Slice3PlaybackRecoveryUITests {
         }
 
         let wav = makeSilentWAV(pcmBytes: 8192)
-        let store = try AccountScopedStore(rootDirectory: root)
-        let vm = CloudTuneViewModel(
-            cloudClient: Cloud189Client(transport: LocalTransport()),
-            accountStore: store,
-            keychainBackend: InMemoryKeychainBackend(),
-            upstreamFetcher: LocalFetcher(payload: wav),
-            upstreamSessionPool: UpstreamSessionPool(shardCount: 1),
-            userDefaults: defaults,
-            enableLiveObservers: true
-        )
+        let vm = try await makeLoggedInLiveViewModel(root: root, defaults: defaults, payload: wav)
         defer { vm.shutdownForTermination() }
-        vm.setVolume(0)
-
-        await vm.completeEmbeddedWebLogin(
-            callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=dlfirst")!,
-            cookies: []
-        )
         let track = TrackSummary(id: "t-dlfirst-1", name: "dlfirst.wav", folderPath: "Music", sizeBytes: UInt64(wav.count))
         await vm.playTrack(track, modeOverride: .downloadFirst)
 
         let acctHash = Cloud189Protocol.accountBucketHash(for: "dlfirst@example.invalid")
         let stillHeld = await vm.streamServer?.hasActiveOrWarmSession(accountHash: acctHash, trackId: track.id) ?? false
         #expect(stillHeld == false, "DOWNLOAD_FIRST must release its shared MediaCacheSession after promotion")
-        let verifyPaths = try await store.paths(for: "dlfirst@example.invalid")
+        let verifyPaths = try await vm.accountStore.paths(for: "dlfirst@example.invalid")
         let verifyStore = try CacheStore(cacheDirectory: verifyPaths.cacheDir)
         let cachedURL = await verifyStore.existingCachedFile(trackId: track.id)
         #expect(cachedURL != nil)
@@ -199,20 +208,8 @@ struct Slice3PlaybackRecoveryUITests {
             try? FileManager.default.removeItem(at: root)
         }
         let wav = makeSilentWAV(pcmBytes: 1_500_000)
-        let vm = CloudTuneViewModel(
-            cloudClient: Cloud189Client(transport: LocalTransport()),
-            accountStore: try AccountScopedStore(rootDirectory: root),
-            keychainBackend: InMemoryKeychainBackend(),
-            upstreamFetcher: LocalFetcher(payload: wav),
-            upstreamSessionPool: UpstreamSessionPool(shardCount: 1),
-            userDefaults: defaults,
-            enableLiveObservers: true
-        )
+        let vm = try await makeLoggedInLiveViewModel(root: root, defaults: defaults, payload: wav)
         defer { vm.shutdownForTermination() }
-        await vm.completeEmbeddedWebLogin(
-            callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=prefetch")!,
-            cookies: []
-        )
         await vm.updatePlaybackMode(.streamCache)
         // Only the queue state matters here; without observers the trigger does not wait for a live player.
         vm.teardownPlayerAndRemoteCommands()
@@ -238,5 +235,55 @@ struct Slice3PlaybackRecoveryUITests {
         }
         #expect(completed)
         #expect(await server.hasActiveOrWarmSession(accountHash: acctHash, trackId: tracks[1].id) == false)
+    }
+
+    @MainActor
+    @Test("A pause during loading keeps the track silent, and Previous during loading leaves the loading track")
+    func verifyPauseAndPreviousWhileLoading() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-loading-\(UUID().uuidString)")
+        let suiteName = "com.gosu.cloudtune.s3.loading.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let gate = AsyncTestGate()
+        let transport = ConfigurableMockCloudTransport { request in
+            if request.url?.query?.contains("fileId=t-gated") == true {
+                await gate.enterAndWaitIfClosed()
+            }
+            return try await LocalTransport().send(request)
+        }
+        let wav = makeSilentWAV(pcmBytes: 882_000)
+        let vm = try await makeLoggedInLiveViewModel(root: root, defaults: defaults, transport: transport, payload: wav)
+        defer { vm.shutdownForTermination() }
+        await vm.updatePlaybackMode(.streamCache)
+        let first = TrackSummary(id: "t-first", name: "first.wav", folderPath: "Music", sizeBytes: UInt64(wav.count))
+        let gated = TrackSummary(id: "t-gated", name: "gated.wav", folderPath: "Music", sizeBytes: UInt64(wav.count), durationSeconds: 10)
+        vm.shuffle = false
+        vm.tracks = [first, gated]
+
+        await vm.playTrack(first)
+        await vm.seekPlayback(to: 6)
+        let loading = Task { @MainActor in await vm.playTrack(gated) }
+        await gate.waitUntilEntered()
+        #expect(vm.timeline.currentTime == 0)
+        #expect(vm.timeline.duration == 10)
+        vm.pauseIfPlaying()
+        await gate.open()
+        await loading.value
+        #expect(vm.player.currentItem != nil)
+        #expect(vm.player.rate == 0)
+        #expect(vm.isPlaying == false)
+        await vm.togglePlayback()
+        #expect(vm.isPlaying == true)
+
+        await vm.playTrack(first)
+        await vm.seekPlayback(to: 6)
+        let reloading = Task { @MainActor in await vm.playTrack(gated) }
+        while vm.currentTrackId != gated.id { await Task.yield() }
+        await vm.playAdjacent(direction: -1)
+        await reloading.value
+        #expect(vm.currentTrackId == first.id)
     }
 }

@@ -19,7 +19,7 @@ private func repoRootURL() -> URL {
 }
 
 /// Shared suspension gate replacing per-test duplicate continuation boilerplate across UI tests.
-private actor AsyncTestGate {
+actor AsyncTestGate {
     private var isOpen: Bool
     private var hasEntered = false
     private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
@@ -78,7 +78,7 @@ private actor AsyncTestGate {
 }
 
 /// Shared configurable `CloudHTTPTransport` actor replacing the 7 duplicate inline mock transport actors.
-private actor ConfigurableMockCloudTransport: CloudHTTPTransport {
+actor ConfigurableMockCloudTransport: CloudHTTPTransport {
     private let handler: @Sendable (URLRequest) async throws -> CloudHTTPResponse
 
     init(handler: @escaping @Sendable (URLRequest) async throws -> CloudHTTPResponse) {
@@ -93,7 +93,7 @@ private actor ConfigurableMockCloudTransport: CloudHTTPTransport {
     func clearCookies() async {}
 }
 
-private final class MutableTestState<Value>: @unchecked Sendable {
+final class MutableTestState<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Value
 

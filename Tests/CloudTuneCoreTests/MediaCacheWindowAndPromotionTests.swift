@@ -348,6 +348,24 @@ struct MediaCacheWindowAndPromotionTests {
         await session.revokeAndCancelAll().value
     }
 
+    @Test("Unvalidated partial bytes are dropped when the upstream answers a ranged request with a full 200")
+    func fullResponseNeverJoinsUnvalidatedPartialBytes() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let session = try await harness.makeSession(
+            trackId: "mix1", fileName: "mix1.flac", size: 4 * 1_048_576,
+            fetcher: MockUpstreamFetcher { _, _ in throw URLError(.notConnectedToInternet) }
+        )
+        let rangedEpoch = try session.applyUpstreamMetadata(totalSize: 4 * 1_048_576, supportsRange: true, validator: nil)
+        try session.recordDirectStreamChunk(Data(repeating: 0xA1, count: 65_536), at: 1_048_576, expectedEpoch: rangedEpoch)
+
+        let fullEpoch = try session.applyUpstreamMetadata(totalSize: nil, supportsRange: false, validator: nil, ignoredRange: true)
+        #expect(fullEpoch != rangedEpoch)
+        #expect(!session.hasCachedSpan(start: 1_048_576, endExclusive: 1_048_577))
+        #expect(session.knownSupportsRange == false)
+        await session.revokeAndCancelAll().value
+    }
+
     @Test("A 200-only upstream feeding the block pool is paced by the reader instead of stranding it")
     func sequentialStreamDoesNotOutrunBlockPoolReader() async throws {
         let harness = try Harness()

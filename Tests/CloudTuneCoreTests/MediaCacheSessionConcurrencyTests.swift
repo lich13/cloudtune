@@ -233,6 +233,12 @@ struct MediaCacheSessionConcurrencyTests {
         try Data(repeating: 0x22, count: 5 * 1024 * 1024).write(to: abandonedDir.appendingPathComponent("payload.part"), options: .atomic)
         await quotaStore.markSessionInactive(trackId: "abandoned-session", allocatedBytes: 5 * 1024 * 1024)
 
+        // A reservation overtaken by promotion/eviction must not bring the track back as a phantom quota consumer.
+        let usageWithoutSession = await quotaStore.usageBytes()
+        #expect(await quotaStore.reserveSessionBytes(
+            trackId: "active-music", allocatedBytes: 4 * 1024 * 1024, limitBytes: quotaLimit, countsTowardQuota: true
+        ) == usageWithoutSession)
+        _ = await quotaStore.markSessionActive(trackId: "active-music", countsTowardQuota: true)
         let postReserveUsage = await quotaStore.reserveSessionBytes(
             trackId: "active-music",
             allocatedBytes: 4 * 1024 * 1024,
@@ -829,6 +835,7 @@ struct MediaCacheSessionConcurrencyTests {
         try s1.recordDirectStreamChunk(Data(repeating: 0xAA, count: 65_536), at: 0)
         await evictStore.markSessionInactive(trackId: "track-stale", allocatedBytes: 65_536)
         // Force quota eviction of inactive .sessions/track-stale
+        _ = await evictStore.markSessionActive(trackId: "other-active", countsTowardQuota: true)
         _ = await evictStore.reserveSessionBytes(
             trackId: "other-active",
             allocatedBytes: 2 * 1024 * 1024,

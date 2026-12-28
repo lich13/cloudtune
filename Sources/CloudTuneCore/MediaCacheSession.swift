@@ -767,7 +767,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                 t.cancel()
             }
         } else if hasPayloadOnDisk {
-            persistMetadataIfNeeded(force: true, allowWhenRevoked: true)
+            persistMetadataIfNeeded(allowWhenRevoked: true)
         }
         closeFDs()
 
@@ -938,15 +938,13 @@ package final class MediaCacheSession: @unchecked Sendable {
                 // During brief grace window, session stays active in ledger so blocks stay synced & protected
                 // until either attachReader() reuses them or grace timer / revokeAndCancelAll() purges them.
             } else {
-                persistMetadataIfNeeded(force: true)
+                persistMetadataIfNeeded()
                 if let allocated = idleInfo.allocated {
                     let store = cacheStore
                     let tid = trackId
                     Task { await store.markSessionInactive(trackId: tid, allocatedBytes: allocated, transitionSeq: clearSeq) }
                 }
             }
-        } else {
-            persistMetadataIfNeeded(force: true)
         }
         if let clearedStatus {
             Task { await self.publish(clearedStatus) }
@@ -993,7 +991,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                 t.cancel()
             }
         } else {
-            persistMetadataIfNeeded(force: true)
+            persistMetadataIfNeeded()
         }
         await cacheStore.markSessionInactive(
             trackId: trackId,
@@ -1093,7 +1091,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                         t.cancel()
                     }
                 } else {
-                    persistMetadataIfNeeded(force: true)
+                    persistMetadataIfNeeded()
                 }
                 await cacheStore.markSessionInactive(
                     trackId: trackId,
@@ -1101,7 +1099,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                     transitionSeq: idleInfo.seq
                 )
             } else {
-                persistMetadataIfNeeded(force: true)
+                persistMetadataIfNeeded()
             }
         }
         await publish(clearedStatus)
@@ -1438,7 +1436,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             w.continuation.resume(returning: ())
         }
         if shouldFlushMeta {
-            persistMetadataIfNeeded(force: false)
+            persistMetadataIfNeeded()
         }
         if let (covered, counts) = reserveRequest {
             let store = cacheStore
@@ -1658,14 +1656,15 @@ package final class MediaCacheSession: @unchecked Sendable {
                 }
             }
 
-            let (retryNeeded, pfd, cfd, promotedPath) = lock.withLock { () -> (Bool, Int32, Int32, URL?) in
-                if (expectedEpoch != nil && storageEpoch != expectedEpoch) ||
-                   (!isPromoted && availableBytesLocked(from: offset) == 0) {
-                    return (true, -1, -1, nil)
+            // Clamp to what is on disk: with memory passthrough the caller's length may come from chunks evicted since.
+            let (diskAvailable, pfd, cfd, promotedPath) = lock.withLock { () -> (UInt64, Int32, Int32, URL?) in
+                if let expectedEpoch, storageEpoch != expectedEpoch {
+                    return (0, -1, -1, nil)
                 }
-                return (false, payloadFD, promotedFD, promotedURL)
+                let onDisk = isPromoted ? availableBytesLocked(from: offset) : intervals.contiguousAvailable(from: offset)
+                return (onDisk, payloadFD, promotedFD, promotedURL)
             }
-            if retryNeeded {
+            guard diskAvailable > 0 else {
                 return nil
             }
             var activeFD = cfd >= 0 ? cfd : pfd
@@ -1688,15 +1687,16 @@ package final class MediaCacheSession: @unchecked Sendable {
             guard activeFD >= 0 else {
                 throw CloudTuneError.storageError("缓存会话文件句柄不可用")
             }
-            return try POSIXFileIO.preadBytes(fd: activeFD, offset: offset, length: maxLength, errorPrefix: "读取缓存会话失败")
+            let length = Int(min(UInt64(maxLength), diskAvailable))
+            return try POSIXFileIO.preadBytes(fd: activeFD, offset: offset, length: length, errorPrefix: "读取缓存会话失败")
         }
     }
 
-    private func persistMetadataIfNeeded(force: Bool, allowWhenRevoked: Bool = false) {
+    private func persistMetadataIfNeeded(allowWhenRevoked: Bool = false) {
         sidecarLock.withLock {
             let snapshot: (UInt64, MediaCacheSessionMetadata)? = lock.withLock {
                 if (isRevoked && !allowWhenRevoked) || isPromoted || isOversizedBlockPool { return nil }
-                if !force && mutationSeq <= persistedSeq { return nil }
+                if mutationSeq <= persistedSeq { return nil }
                 if intervals.isEmpty && totalSize == nil { return nil }
                 dirtySidecarBytes = 0
                 lastSidecarPersistInstant = .now
@@ -1982,26 +1982,54 @@ package final class MediaCacheSession: @unchecked Sendable {
         return try readBytesFromStorage(at: offset, maxLength: take, expectedEpoch: epoch)
     }
 
+    /// Whether the stored bytes must be dropped before bytes of this response may join them (RFC 9110 §15.3.7.3: never blind-splice).
+    private func conflictsWithStoredVersionLocked(
+        total newTotal: UInt64?,
+        validator incomingValidator: AssetVersionValidator?,
+        requiresProof: Bool
+    ) -> Bool {
+        if let validator, !validator.matches(incomingValidator) { return true }
+        if let totalSize, totalSize > 0, let newTotal, newTotal > 0, totalSize != newTotal { return true }
+        let hasStoredBytes = !intervals.isEmpty || !memoryIntervals.isEmpty
+        return requiresProof && hasStoredBytes && validator == nil
+    }
+
+    private func adoptUpstreamMetadataLocked(
+        total newTotal: UInt64?,
+        supportsRange newSupportsRange: Bool,
+        validator incomingValidator: AssetVersionValidator?,
+        ignoredRange: Bool
+    ) {
+        if let newTotal, newTotal > 0 {
+            totalSize = newTotal
+        }
+        // Weak ETags cannot be combined across 206 ranges (RFC 9110 §15.3.7.3), so such assets are read as one
+        // sequential stream instead of livelocking on repeated cross-slice epoch resets.
+        if ignoredRange || AssetVersionValidator.isWeakEtag(incomingValidator?.etag) {
+            supportsRange = false
+            pendingWindowSlices.removeAll()
+        } else if newSupportsRange {
+            supportsRange = true
+        } else if supportsRange == nil {
+            supportsRange = false
+        }
+        if let incomingValidator {
+            validator = incomingValidator
+        }
+    }
+
     @discardableResult
     package func applyUpstreamMetadata(
         totalSize newTotal: UInt64?,
         supportsRange newSupportsRange: Bool,
-        validator incomingValidator: AssetVersionValidator?
+        validator incomingValidator: AssetVersionValidator?,
+        ignoredRange: Bool = false
     ) throws -> UInt64 {
-        let incomingHasWeakEtag = AssetVersionValidator.isWeakEtag(incomingValidator?.etag)
         var fastWaitersToWake: [ReaderWaiter] = []
         let fastEpoch: UInt64? = lock.withLock {
-            var needsReset = false
-            // RFC 9110 §15.3.7.3: if a previous strong validator exists and incoming omits it or mismatches,
-            // NEVER blind-splice — reset storage conservatively!
-            if let existingVal = self.validator, !existingVal.matches(incomingValidator) {
-                needsReset = true
-            }
-            if let existingTotal = self.totalSize, existingTotal > 0,
-               let nt = newTotal, nt > 0,
-               existingTotal != nt {
-                needsReset = true
-            }
+            let needsReset = conflictsWithStoredVersionLocked(
+                total: newTotal, validator: incomingValidator, requiresProof: ignoredRange
+            )
             let resolvedTotal = (newTotal != nil && newTotal! > 0) ? newTotal : self.totalSize
             let wantOversized = Self.shouldUseOversizedBlockPool(
                 fileName: fileName,
@@ -2012,26 +2040,14 @@ package final class MediaCacheSession: @unchecked Sendable {
                 return nil
             }
             if !isPromoted && !isPromoting {
+                adoptUpstreamMetadataLocked(
+                    total: newTotal, supportsRange: newSupportsRange, validator: incomingValidator, ignoredRange: ignoredRange
+                )
                 if let nt = newTotal, nt > 0 {
-                    self.totalSize = nt
                     for (id, waiter) in waiters where waiter.offset >= nt {
                         waiters.removeValue(forKey: id)
                         fastWaitersToWake.append(waiter)
                     }
-                }
-                if incomingHasWeakEtag {
-                    // RFC 9110 §15.3.7.3: Weak ETags cannot be combined across partial 206 byte ranges.
-                    // Disable multi-range splicing so subsequent reads stream continuously via sequential fallback
-                    // instead of livelocking on repeated cross-slice epoch resets.
-                    self.supportsRange = false
-                    self.pendingWindowSlices.removeAll()
-                } else if newSupportsRange {
-                    self.supportsRange = true
-                } else if self.supportsRange == nil {
-                    self.supportsRange = false
-                }
-                if let inc = incomingValidator {
-                    self.validator = inc
                 }
             }
             return storageEpoch
@@ -2055,31 +2071,15 @@ package final class MediaCacheSession: @unchecked Sendable {
                 guard !isPromoted && !isPromoting else {
                     return storageEpoch
                 }
-                var resetStorage = false
-                if let existingVal = self.validator, !existingVal.matches(incomingValidator) {
-                    resetStorage = true
-                }
-                if let existingTotal = self.totalSize, existingTotal > 0,
-                   let nt = newTotal, nt > 0,
-                   existingTotal != nt {
-                    resetStorage = true
-                }
-                if let nt = newTotal, nt > 0 {
-                    self.totalSize = nt
-                }
-                if incomingHasWeakEtag {
-                    self.supportsRange = false
-                    self.pendingWindowSlices.removeAll()
-                } else if newSupportsRange {
-                    self.supportsRange = true
-                } else if self.supportsRange == nil {
-                    self.supportsRange = false
-                }
+                let resetStorage = conflictsWithStoredVersionLocked(
+                    total: newTotal, validator: incomingValidator, requiresProof: ignoredRange
+                )
                 if resetStorage {
-                    self.validator = incomingValidator
-                } else if let inc = incomingValidator {
-                    self.validator = inc
+                    self.validator = nil
                 }
+                adoptUpstreamMetadataLocked(
+                    total: newTotal, supportsRange: newSupportsRange, validator: incomingValidator, ignoredRange: ignoredRange
+                )
                 let wantOversized = Self.shouldUseOversizedBlockPool(
                     fileName: fileName,
                     totalSize: self.totalSize,
@@ -3073,8 +3073,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                 }
                 let streamEpoch = try applyUpstreamMetadata(
                     totalSize: opened.totalSize,
-                    supportsRange: ignoredRange ? false : opened.supportsRange,
-                    validator: opened.validator
+                    supportsRange: false,
+                    validator: opened.validator,
+                    ignoredRange: ignoredRange
                 )
                 let expectedFullLen = Self.declaredContentLength(of: opened) ?? opened.totalSize ?? knownTotalSize
                 var seqCursor: UInt64 = 0

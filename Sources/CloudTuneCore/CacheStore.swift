@@ -308,30 +308,17 @@ package actor CacheStore {
         limitBytes: UInt64,
         countsTowardQuota: Bool
     ) -> UInt64 {
-        let dirName = Self.sessionDirName(for: trackId)
-        let now = Self.nowMs()
-        if var existing = sessionLedger[trackId] {
-            if existing.countsTowardQuota {
-                sessionQuotaBytes = sessionQuotaBytes >= existing.allocatedBytes ? (sessionQuotaBytes - existing.allocatedBytes) : 0
-            }
-            existing.allocatedBytes = allocatedBytes
-            existing.countsTowardQuota = countsTowardQuota
-            existing.lastAccessedMs = now
-            sessionLedger[trackId] = existing
-            if countsTowardQuota {
-                sessionQuotaBytes += allocatedBytes
-            }
-        } else {
-            sessionLedger[trackId] = SessionLedgerEntry(
-                dirName: dirName,
-                allocatedBytes: allocatedBytes,
-                lastAccessedMs: now,
-                isActive: true,
-                countsTowardQuota: countsTowardQuota
-            )
-            if countsTowardQuota {
-                sessionQuotaBytes += allocatedBytes
-            }
+        // Reservations arrive unordered; one that lands after promotion or eviction must not resurrect the ledger entry.
+        guard var existing = sessionLedger[trackId] else { return usageBytes() }
+        if existing.countsTowardQuota {
+            sessionQuotaBytes = sessionQuotaBytes >= existing.allocatedBytes ? (sessionQuotaBytes - existing.allocatedBytes) : 0
+        }
+        existing.allocatedBytes = allocatedBytes
+        existing.countsTowardQuota = countsTowardQuota
+        existing.lastAccessedMs = Self.nowMs()
+        sessionLedger[trackId] = existing
+        if countsTowardQuota {
+            sessionQuotaBytes += allocatedBytes
         }
         let outcome = evictIfNeededInternal(limitBytes: limitBytes, extraProtected: [trackId])
         if outcome.didEvictCompletedEntries {

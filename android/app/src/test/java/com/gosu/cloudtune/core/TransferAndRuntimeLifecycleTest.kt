@@ -1624,12 +1624,17 @@ class TransferAndRuntimeLifecycleTest {
         ).apply { retryDelayBaseMs = 1L }
     }
 
-    private fun TransferEngine.enqueueReplaceable(paths: AccountPaths, listedSize: Int, exporter: StagedFileExporter): String =
+    private fun TransferEngine.enqueueReplaceable(
+        paths: AccountPaths,
+        listedSize: Int,
+        parallelThreads: Int = 1,
+        exporter: StagedFileExporter
+    ): String =
         enqueueExportDownload(
             accountId = "replaced@example.invalid",
             track = TrackSummary("replaced", "Replaced.flac", "Q", listedSize.toLong()),
             relativeSubpath = "Q/Replaced.flac",
-            parallelThreads = 1,
+            parallelThreads = parallelThreads,
             stagingRootDir = paths.stagingDir,
             manifestsFile = paths.transfersFile,
             exporter = exporter
@@ -1729,6 +1734,10 @@ class TransferAndRuntimeLifecycleTest {
         assertArrayEquals(oldBytes, same.first)
         assertEquals(resumed, same.second)
 
+        val weak = exportAcrossKill(oldBytes, "W/\"v1\"" to "W/\"v1\"")
+        assertArrayEquals(oldBytes, weak.first)
+        assertEquals("An unchanged weak ETag keeps the progress", resumed, weak.second)
+
         val unversioned = exportAcrossKill(oldBytes, null to null)
         assertArrayEquals(oldBytes, unversioned.first)
         assertEquals("Without versions the length decides", resumed, unversioned.second)
@@ -1738,8 +1747,36 @@ class TransferAndRuntimeLifecycleTest {
         assertEquals("A list saved before versions were recorded keeps its progress", resumed, savedByOldApp.second)
 
         assertArrayEquals(sameLength, exportAcrossKill(sameLength, "\"v1\"" to "\"v2\"").first)
+        assertArrayEquals(sameLength, exportAcrossKill(sameLength, "W/\"v1\"" to "W/\"v2\"").first)
         val longer = ByteArray(340_000) { 2 }
         assertArrayEquals("A length learnt from the first probe survives the kill", longer, exportAcrossKill(longer, null to null, listedSize = 0).first)
+    }
+
+    @Test
+    fun verifyWeakEtagExportStillUsesParallelConnections(): Unit = runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-export-weak").toFile()
+        try {
+            val paths = AccountStore(tempRoot).paths("replaced@example.invalid")
+            val remote = ReplaceableRemote(ByteArray(800_000) { (it % 251).toByte() }, etag = "W/\"v1\"")
+            val open = java.util.concurrent.CountDownLatch(4)
+            val sawAllOpen = AtomicBoolean(true)
+            remote.wrapBody = { body ->
+                open.countDown()
+                if (!open.await(5L, java.util.concurrent.TimeUnit.SECONDS)) sawAllOpen.set(false)
+                body
+            }
+            val engine = remote.engine()
+            val exported = AtomicReference<ByteArray>()
+            val id = engine.enqueueReplaceable(paths, remote.body.size, parallelThreads = 4) { staged, _, _, _ ->
+                exported.set(staged.readBytes())
+                "ok"
+            }
+            awaitUntil(timeoutMs = 15_000L) { engine.snapshot().items.first { it.id == id }.state == "completed" }
+            assertArrayEquals(remote.body, exported.get())
+            assertTrue("Four ranges must be open at the same time", sawAllOpen.get())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
     }
 
     @Test

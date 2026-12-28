@@ -76,13 +76,15 @@ data class StagedDownloadManifest(
 
 /** The remote file as probed before a download; every range spliced into the staging file has to come from it. */
 private class ProbedAsset(val totalSize: Long, val supportsRange: Boolean, val validator: AssetVersionValidator?) {
-    /** Compares by length alone when neither response names a version; without Range nothing is spliced. */
-    fun isServedBy(opened: OpenedUpstreamStream): Boolean {
-        val length = opened.totalSize ?: RangeHeaderValidator.parseContentRange(
-            Cloud189Protocol.headerValue(opened.headers, "content-range")
-        )?.totalLength
-        return (length == null || totalSize <= 0L || length == totalSize) &&
-            (!supportsRange || (validator ?: AssetVersionValidator()).matches(opened.validator))
+    /**
+     * Whether bytes that came with this length and version may be combined with this file.
+     * Unless both sides name a version, the length has to decide.
+     */
+    fun isSameVersion(otherSize: Long?, other: AssetVersionValidator?): Boolean {
+        if (otherSize != null && totalSize > 0L && otherSize != totalSize) return false
+        if (validator == null || other == null) return true
+        // `matches` rejects weak ETags even when unchanged, which would throw the progress away on every resume.
+        return (validator.etag != null && validator.etag == other.etag) || validator.matches(other)
     }
 }
 
@@ -1184,10 +1186,9 @@ class TransferEngine(
             val totalSize = asset.totalSize
 
             var knownIntervals = manifest.completedIntervals
-            // Staged bytes may only be completed from the file they came from. Tasks saved before versions were
-            // recorded are told apart by length alone.
-            val sameFile = totalSize > 0L && manifest.totalSize == totalSize &&
-                (manifest.validator == null || manifest.validator.matches(asset.validator))
+            // Staged bytes may only be completed from the file they came from; without a length nobody can tell.
+            val sameFile = totalSize > 0L && asset.isSameVersion(manifest.totalSize, manifest.validator)
+            val validator = asset.validator ?: manifest.validator.takeIf { sameFile }
             if (!sameFile || (!asset.supportsRange && !DisjointByteIntervals(knownIntervals).isComplete(totalSize))) {
                 knownIntervals = emptyList()
                 stagedFile.delete()
@@ -1201,12 +1202,12 @@ class TransferEngine(
                     manifests.computeIfPresent(id) { _, latest ->
                         latest.copy(
                             totalSize = totalSize,
-                            validator = asset.validator,
+                            validator = validator,
                             completedIntervals = initialIntervals.intervals
                         )
                     }
                     // Must reach the disk before the first byte does, or a restart cannot tell which file that byte is from.
-                    if (manifest.totalSize != totalSize || manifest.validator != asset.validator) {
+                    if (manifest.totalSize != totalSize || manifest.validator != validator) {
                         persistManifestsBestEffort(manifest.accountHash, manifestsFile)
                     }
                     val resumedCompleted = if (totalSize > 0L) {
@@ -1348,9 +1349,7 @@ class TransferEngine(
                             )
                             ?: fallbackSize
                         if (!abortedFlag.get()) url.adoptRedirect(requestUrl, opened.finalUrl)
-                        // RFC 9110 §15.3.7.3: ranges under a weak ETag must not be combined.
-                        val supportsRange = opened.supportsRange && !AssetVersionValidator.isWeakEtag(opened.validator?.etag)
-                        ProbedAsset(total, supportsRange, opened.validator)
+                        ProbedAsset(total, opened.supportsRange, opened.validator)
                     }
                 }
             }
@@ -1455,12 +1454,15 @@ class TransferEngine(
                             opened.statusCode
                         } else {
                             if (!abortedFlag.get()) url.adoptRedirect(requestUrl, opened.finalUrl)
+                            val contentRange = Cloud189Protocol.headerValue(opened.headers, "content-range")
                             RangeHeaderValidator.validateResumeResponse(
                                 expectedStartOffset = requestStart,
                                 statusCode = opened.statusCode,
-                                contentRangeHeader = Cloud189Protocol.headerValue(opened.headers, "content-range")
+                                contentRangeHeader = contentRange
                             )
-                            if (!asset.isServedBy(opened)) {
+                            val servedSize = opened.totalSize ?: RangeHeaderValidator.parseContentRange(contentRange)?.totalLength
+                            // A response that carries the whole file is not combined with anything.
+                            if (!asset.isSameVersion(servedSize, opened.validator.takeIf { coordinator != null })) {
                                 throw CloudTuneException("云端文件在下载途中已更新，请重新下载", reasonCode = "VERSION_CHANGED")
                             }
                             while (!abortedFlag.get()) {

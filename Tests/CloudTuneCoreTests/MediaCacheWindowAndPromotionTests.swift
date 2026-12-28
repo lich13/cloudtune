@@ -718,6 +718,70 @@ struct MediaCacheWindowAndPromotionTests {
         await server.shutdown()
     }
 
+    @Test("A 200-only upstream that declares its length serves cold mid-file, suffix and HEAD requests")
+    func proxyServesColdMidFileRequestsFromFullResponses() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let asset = makePeriodicData(count: 2 * 1_048_576, mul: 97, add: 1)
+        let server = try StreamProxyServer(
+            semaphore: GlobalTransferSemaphore(),
+            fetcher: MockUpstreamFetcher { _, _ in
+                (200, ["content-length": "\(asset.count)", "accept-ranges": "bytes"], AsyncThrowingStream { cont in
+                    cont.yield(asset)
+                    cont.finish()
+                })
+            }
+        )
+        // The library's size is outdated on purpose: only the upstream knows how long the file is now.
+        func coldRequest(_ trackId: String, range: String? = nil, method: String = "GET") async throws -> (Data, HTTPURLResponse) {
+            var request = URLRequest(url: await server.registerSource(
+                await harness.registration(trackId: trackId, fileName: "\(trackId).flac", size: asset.count / 2),
+                cacheStore: harness.store
+            ))
+            request.httpMethod = method
+            if let range { request.setValue(range, forHTTPHeaderField: "Range") }
+            let (body, response) = try await URLSession.shared.data(for: request)
+            return (body, try #require(response as? HTTPURLResponse))
+        }
+        let (tail, tailResponse) = try await coldRequest("full1", range: "bytes=1500000-")
+        #expect(tailResponse.statusCode == 206)
+        #expect(tail == asset.suffix(from: 1_500_000))
+        let (suffix, suffixResponse) = try await coldRequest("full2", range: "bytes=-512")
+        #expect(suffixResponse.statusCode == 206)
+        #expect(suffix == asset.suffix(512))
+        let (_, headResponse) = try await coldRequest("full3", method: "HEAD")
+        #expect(headResponse.value(forHTTPHeaderField: "Content-Length") == "\(asset.count)")
+        await server.shutdown()
+    }
+
+    @Test("A cold mid-file request made while offline is answered once the network is back")
+    func coldMidFileRequestOutlastsOutage() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let origin = RecordingOrigin(asset: makePeriodicData(count: 2 * 1_048_576, mul: 101, add: 1))
+        let failuresLeft = LockedBox(5)
+        let server = try StreamProxyServer(
+            semaphore: GlobalTransferSemaphore(),
+            fetcher: MockUpstreamFetcher { url, rangeHeader in
+                let isOffline = failuresLeft.withValue { left -> Bool in
+                    defer { left -= 1 }
+                    return left > 0
+                }
+                if isOffline { throw URLError(.notConnectedToInternet) }
+                return try await origin.fetcher.handler(url, rangeHeader)
+            }
+        )
+        var request = URLRequest(url: await server.registerSource(
+            await harness.registration(trackId: "off1", fileName: "off1.flac", size: origin.asset.count),
+            cacheStore: harness.store
+        ))
+        request.setValue("bytes=1500000-", forHTTPHeaderField: "Range")
+        let (body, response) = try await URLSession.shared.data(for: request)
+        #expect((response as? HTTPURLResponse)?.statusCode == 206)
+        #expect(body == origin.asset.suffix(from: 1_500_000))
+        await server.shutdown()
+    }
+
     @Test("A 200-only upstream feeding the block pool is paced by the reader instead of stranding it")
     func sequentialStreamDoesNotOutrunBlockPoolReader() async throws {
         let harness = try Harness()

@@ -1855,9 +1855,10 @@ package final class MediaCacheSession: @unchecked Sendable {
                     return
                 } else if opened.statusCode == 200 {
                     _ = try applyUpstreamMetadata(
-                        totalSize: opened.totalSize,
-                        supportsRange: opened.supportsRange,
-                        validator: opened.validator
+                        totalSize: opened.declaredBodyLength,
+                        supportsRange: false,
+                        validator: opened.validator,
+                        ignoredRange: true
                     )
                     await releaseHeldPermit()
                     return
@@ -1891,7 +1892,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                 await releaseHeldPermit()
                 attempt += 1
                 let remMs = Int(EMARateMeter.durationSeconds(ContinuousClock.now.duration(to: deadline)) * 1000.0)
-                if attempt <= 4,
+                // A player stalled on this answer waits out an outage, just like one stalled on a slice.
+                let outlastsOutage = priority == .urgentPlayback && RecoveryRetryPolicy.isConnectivityError(error)
+                if attempt <= 4 || outlastsOutage,
                    let waitMs = RecoveryRetryPolicy.backoffDelayMilliseconds(
                        attempt: attempt,
                        baseMs: 80,
@@ -2609,15 +2612,13 @@ package final class MediaCacheSession: @unchecked Sendable {
                     }
                     throw statusErr
                 }
-                // A 200 always carries the whole asset, so its length is the total even though a range was asked for.
-                let declaredLength = opened.headers["content-length"].flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
                 let streamEpoch = try applyUpstreamMetadata(
-                    totalSize: opened.totalSize ?? declaredLength,
+                    totalSize: opened.totalSize ?? opened.declaredBodyLength,
                     supportsRange: false,
                     validator: opened.validator,
                     ignoredRange: ignoredRange
                 )
-                let expectedFullLen = declaredLength ?? opened.totalSize ?? knownTotalSize
+                let expectedFullLen = opened.declaredBodyLength ?? opened.totalSize ?? knownTotalSize
                 var seqCursor: UInt64 = 0
                 for try await chunk in opened.chunks {
                     try Task.checkCancellation()

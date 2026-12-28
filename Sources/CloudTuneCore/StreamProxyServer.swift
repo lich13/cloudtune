@@ -120,6 +120,12 @@ package struct OpenedUpstreamStream: Sendable {
         self.validator = AssetVersionValidator.from(headers: headers)
         self.chunks = chunks
     }
+
+    /// `Content-Length`. A 200 always carries the whole asset, so there it is the total even if a range was asked for.
+    package var declaredBodyLength: UInt64? {
+        Cloud189Protocol.headerValue(in: headers, name: "content-length")
+            .flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    }
 }
 
 package protocol UpstreamStreamFetcher: Sendable {

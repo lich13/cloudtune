@@ -4188,7 +4188,7 @@ class CloudTuneAppRuntime(
                     video.sizeBytes > (committedSettings.cacheLimitBytes / 2L)
                 val localFile = if (isOversizedForMusicQuota) {
                     val extDir = withContext(ioDispatcher) {
-                        File(cm.cacheDir, ".external-video").apply {
+                        File(cm.cacheDir, CacheManager.EXTERNAL_VIDEO_DIR_NAME).apply {
                             deleteRecursively()
                             mkdirs()
                         }

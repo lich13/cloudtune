@@ -948,26 +948,6 @@ class LocalStreamServer(
         }
     }
 
-    fun resolveInProcessSource(
-        accountHash: String,
-        token: String
-    ): Triple<StreamSourceRegistration, CacheManager, MediaCacheSession>? {
-        val pair = synchronized(stateLock) {
-            if (isClosed) return@synchronized null
-            val found = sources[token] ?: return@synchronized null
-            if (found.first.accountHash != accountHash) return@synchronized null
-            found
-        } ?: return null
-        val mediaSession = acquireOrCreateSessionCore(
-            reg = pair.first,
-            cacheManager = pair.second,
-            attachInitialOffset = null,
-            activeGuard = null,
-            preserveExistingUrl = true
-        ) ?: return null
-        return Triple(pair.first, pair.second, mediaSession)
-    }
-
     fun registerInProcessSource(reg: StreamSourceRegistration, cacheManager: CacheManager): String {
         registerSourceInternal(reg, cacheManager)
         val encoded = URLEncoder.encode(Cloud189Protocol.sanitizeFileName(reg.fileName), "UTF-8")

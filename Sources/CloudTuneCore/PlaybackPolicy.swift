@@ -653,34 +653,6 @@ package enum RangeHeaderValidator {
             throw CloudTuneError.protocolError("上游 Content-Range 起点与续传偏移 \(expectedStartOffset) 不匹配")
         }
     }
-
-    /// Validates an upstream response to a suffix range request `bytes=-N` (`N > 0`).
-    /// Upstream MUST return `206` with `Content-Range: bytes S-E/T` where `E + 1 == T` and `S == (T > N ? T - N : 0)`.
-    @discardableResult
-    package static func validateSuffixResponse(
-        suffixLength: UInt64,
-        statusCode: Int,
-        contentRangeHeader: String?
-    ) throws -> ParsedContentRange {
-        guard suffixLength > 0 else {
-            throw CloudTuneError.invalidRequest("无效的后缀 Range 请求长度")
-        }
-        guard statusCode == 206 else {
-            throw CloudTuneError.protocolError("后缀 Range 请求要求 HTTP 206，但上游返回 \(statusCode)")
-        }
-        guard let cr = parseContentRange(contentRangeHeader),
-              let total = cr.totalLength,
-              total > 0 else {
-            throw CloudTuneError.protocolError("上游后缀 Range 响应缺少有效总长度")
-        }
-        let expectedStart = total > suffixLength ? (total - suffixLength) : 0
-        guard cr.end == total - 1, cr.start == expectedStart else {
-            throw CloudTuneError.protocolError(
-                "上游后缀 Content-Range (\(cr.start)-\(cr.end)/\(total)) 与 bytes=-\(suffixLength) 不匹配"
-            )
-        }
-        return cr
-    }
 }
 
 package enum PlaybackRecoveryState: String, Equatable, Sendable {

@@ -109,8 +109,6 @@ struct CloudTuneCoreTests {
         let suffixTotalLength = UInt64(try #require(rangeBlock["suffixTotalLength"] as? Int))
         let expectedSuffixStart = UInt64(try #require(rangeBlock["expectedSuffixStart"] as? Int))
         let expectedSuffixEnd = UInt64(try #require(rangeBlock["expectedSuffixEnd"] as? Int))
-        let validSuffixCR = try #require(rangeBlock["validSuffixContentRange"] as? String)
-        let mismatchedSuffixCR = try #require(rangeBlock["mismatchedSuffixContentRange"] as? String)
 
         #expect(RangeHeaderValidator.parseRequestRange(probeHeader) == ParsedByteRange(start: 0, end: 1))
         #expect(RangeHeaderValidator.parseRequestRange(midSeekHeader) == ParsedByteRange(start: initialNonZeroOffset, end: nil))
@@ -161,30 +159,6 @@ struct CloudTuneCoreTests {
         let resolvedSuffix = try #require(parsedSuffix.resolve(totalLength: suffixTotalLength))
         #expect(resolvedSuffix.start == expectedSuffixStart)
         #expect(resolvedSuffix.end == expectedSuffixEnd)
-
-        let suffixLen = try #require(parsedSuffix.suffixLength)
-        let validatedSuffix = try RangeHeaderValidator.validateSuffixResponse(
-            suffixLength: suffixLen,
-            statusCode: 206,
-            contentRangeHeader: validSuffixCR
-        )
-        #expect(validatedSuffix.start == expectedSuffixStart)
-        #expect(validatedSuffix.end == expectedSuffixEnd)
-        #expect(validatedSuffix.totalLength == suffixTotalLength)
-        #expect(throws: CloudTuneError.self) {
-            _ = try RangeHeaderValidator.validateSuffixResponse(
-                suffixLength: suffixLen,
-                statusCode: 206,
-                contentRangeHeader: mismatchedSuffixCR
-            )
-        }
-        #expect(throws: CloudTuneError.self) {
-            _ = try RangeHeaderValidator.validateSuffixResponse(
-                suffixLength: suffixLen,
-                statusCode: 200,
-                contentRangeHeader: validSuffixCR
-            )
-        }
 
         // QR poll date format vector check
         let qrDateBlock = try #require(root["qrPollDateFormat"] as? [String: Any])

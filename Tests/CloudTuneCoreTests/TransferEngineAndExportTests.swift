@@ -1028,19 +1028,6 @@ struct TransferEngineAndExportTests {
         #expect(RangeHeaderValidator.parseContentRange("bytes 0-\(UInt64.max)/100") == nil)
         #expect(RangeHeaderValidator.parseContentRange("bytes 0-100/100") == nil)
         #expect(RangeHeaderValidator.parseContentRange("bytes \(UInt64.max)-\(UInt64.max)/\(UInt64.max)") == nil)
-        #expect(throws: CloudTuneError.self) {
-            _ = try RangeHeaderValidator.validateSuffixResponse(
-                suffixLength: 16,
-                statusCode: 206,
-                contentRangeHeader: "bytes 0-\(UInt64.max)/\(UInt64.max)"
-            )
-        }
-        let validSuffix = try RangeHeaderValidator.validateSuffixResponse(
-            suffixLength: 16,
-            statusCode: 206,
-            contentRangeHeader: "bytes 84-99/100"
-        )
-        #expect(validSuffix.start == 84 && validSuffix.end == 99 && validSuffix.totalLength == 100)
 
         // 2) Concurrent URLSessionUpstreamStreamFetcher reads of two distinct loopback streams
         let payloadA = Data((0..<65_536).map { UInt8(($0 &* 7) & 0xFF) })

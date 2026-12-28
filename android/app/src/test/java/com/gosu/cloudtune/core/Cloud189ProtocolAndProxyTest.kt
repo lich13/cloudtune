@@ -1499,9 +1499,6 @@ class Cloud189ProtocolAndProxyTest {
                         runCatching { srv.acquireInProcessLease("acct-race", reg.token)?.close() }
                     },
                     async(Dispatchers.IO) {
-                        runCatching { srv.resolveInProcessSource("acct-race", reg.token) }
-                    },
-                    async(Dispatchers.IO) {
                         srv.close()
                         Result.success(Unit)
                     }
@@ -1521,7 +1518,6 @@ class Cloud189ProtocolAndProxyTest {
                 // Post-close deterministic checks
                 assertTrue(srv.isServerClosed)
                 assertNull(srv.acquireInProcessLease("acct-race", reg.token))
-                assertNull(srv.resolveInProcessSource("acct-race", reg.token))
                 val regAfterClose = runCatching { srv.registerInProcessSource(reg, cm) }.exceptionOrNull()
                 assertTrue(regAfterClose is CloudTuneException && regAfterClose.reasonCode == "SERVER_CLOSED")
                 val sessAfterClose = runCatching { srv.obtainOrCreateSession(reg, cm) }.exceptionOrNull()

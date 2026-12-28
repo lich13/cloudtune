@@ -208,7 +208,7 @@ struct Slice3PlaybackRecoveryUITests {
     }
 
     @MainActor
-    @Test("Playing the track being prefetched reuses its requests, and its MediaCacheSession closes once fully cached")
+    @Test("Playing the track being prefetched reuses its requests, and its MediaCacheSession closes once fully cached", .timeLimit(.minutes(1)))
     func verifyPrefetchHandoverAndRelease() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-prefetch-\(UUID().uuidString)")
         let suiteName = root.appendingPathComponent("Preferences").path
@@ -261,7 +261,7 @@ struct Slice3PlaybackRecoveryUITests {
         openedRanges.withValue { $0.removeAll() }
         startPrefetch(after: tracks[1])
         await bodyGate.waitUntilEntered()
-        let playing = Task { @MainActor in await vm.playTrack(tracks[2]) }
+        let playing = Task { @MainActor in await vm.playTrackFromCloudFolder(tracks[2], folderAudioFiles: tracks) }
         while await server.registeredSourceCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
         await bodyGate.open()
         await playing.value

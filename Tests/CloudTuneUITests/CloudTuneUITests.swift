@@ -22,7 +22,6 @@ private func repoRootURL() -> URL {
 actor AsyncTestGate {
     private var isOpen: Bool
     private var hasEntered = false
-    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
     private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(initiallyOpen: Bool = false) {
@@ -32,9 +31,6 @@ actor AsyncTestGate {
     func reset(open: Bool = false) {
         isOpen = open
         hasEntered = false
-        let pendingEntered = enteredWaiters
-        enteredWaiters.removeAll()
-        for w in pendingEntered { w.resume() }
         if open {
             let pendingRelease = releaseWaiters
             releaseWaiters.removeAll()
@@ -44,9 +40,6 @@ actor AsyncTestGate {
 
     func enterAndWaitIfClosed() async {
         hasEntered = true
-        let pendingEntered = enteredWaiters
-        enteredWaiters.removeAll()
-        for w in pendingEntered { w.resume() }
         if !isOpen {
             await withCheckedContinuation { cont in
                 if isOpen {
@@ -58,14 +51,15 @@ actor AsyncTestGate {
         }
     }
 
+    /// Gives up after a while, so that a request which never comes fails the test instead of hanging the whole run.
     func waitUntilEntered() async {
-        if hasEntered { return }
-        await withCheckedContinuation { cont in
-            if hasEntered {
-                cont.resume()
-            } else {
-                enteredWaiters.append(cont)
+        let deadline = ContinuousClock.now + .seconds(20)
+        while !hasEntered {
+            guard ContinuousClock.now < deadline, !Task.isCancelled else {
+                Issue.record("nothing entered the gate")
+                return
             }
+            try? await Task.sleep(for: .milliseconds(2))
         }
     }
 

@@ -2067,8 +2067,6 @@ public final class CloudTuneViewModel {
 
     package func playTrackFromCloudFolder(_ track: TrackSummary, folderAudioFiles: [TrackSummary]) async {
         if let idx = folderAudioFiles.firstIndex(where: { $0.id == track.id }) {
-            cancelPrefetchTask()
-            prefetchedTrackId = nil
             var seen: Set<String> = [track.id]
             var trailing: [TrackSummary] = []
             trailing.reserveCapacity(max(0, folderAudioFiles.count - idx - 1))

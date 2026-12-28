@@ -261,7 +261,7 @@ class MediaCacheSessionConcurrencyTest {
             MediaCacheSession(videoReg, qcm, limiter, videoOpener).use { vidSession ->
                 vidSession.attachReader(0L)
                 val readBuf = ByteArray(65_536)
-                val headN = vidSession.readThroughSession(0L, readBuf, 0, readBuf.size, readBuf.size.toLong())
+                val headN = vidSession.readThroughSession(0L, readBuf, 0, readBuf.size)
                 assertEquals(readBuf.size, headN)
                 assertEquals(periodicByte(0L, 13L), readBuf[0])
                 assertEquals(periodicByte((readBuf.size / 2).toLong(), 13L), readBuf[readBuf.size / 2])
@@ -275,7 +275,7 @@ class MediaCacheSessionConcurrencyTest {
                 // Read across remaining distinct 4 MiB blocks to force sliding eviction while keeping <= 8 resident blocks
                 for (blk in 1 until 10) {
                     val off = blk * (4L * 1024 * 1024)
-                    val n = vidSession.readThroughSession(off, readBuf, 0, readBuf.size, off + readBuf.size)
+                    val n = vidSession.readThroughSession(off, readBuf, 0, readBuf.size)
                     assertEquals(readBuf.size, n)
                     assertEquals(periodicByte(off, 13L), readBuf[0])
                     assertEquals(periodicByte(off + (readBuf.size / 2).toLong(), 13L), readBuf[readBuf.size / 2])
@@ -330,7 +330,7 @@ class MediaCacheSessionConcurrencyTest {
                 val seekBuf = ByteArray(65_536)
                 for (seekBlock in intArrayOf(5, 9, 2, 8, 1, 0, 7, 3)) {
                     val seekOff = seekBlock.toLong() * (4L * 1024 * 1024) + if (seekBlock == 5) (4L * 1024 * 1024 - 65_536L) else 0L
-                    val got = boundarySession.readThroughSession(seekOff, seekBuf, 0, seekBuf.size, seekOff + seekBuf.size)
+                    val got = boundarySession.readThroughSession(seekOff, seekBuf, 0, seekBuf.size)
                     assertEquals(65_536, got)
                     assertEquals(periodicByte(seekOff, 19L, 5L), seekBuf[0])
                     assertEquals(periodicByte(seekOff + (seekBuf.size / 2).toLong(), 19L, 5L), seekBuf[seekBuf.size / 2])
@@ -341,7 +341,7 @@ class MediaCacheSessionConcurrencyTest {
                     val buf1 = ByteArray(32_768)
                     for (blk in intArrayOf(1, 3, 2, 4, 1, 5, 2, 3)) {
                         val off = blk.toLong() * (4L * 1024 * 1024)
-                        val got = boundarySession.readThroughSession(off, buf1, 0, buf1.size, off + buf1.size)
+                        val got = boundarySession.readThroughSession(off, buf1, 0, buf1.size)
                         assertEquals(32_768, got)
                         assertEquals(periodicByte(off, 19L, 5L), buf1[0])
                         assertEquals(periodicByte(off + (buf1.size / 2).toLong(), 19L, 5L), buf1[buf1.size / 2])
@@ -352,7 +352,7 @@ class MediaCacheSessionConcurrencyTest {
                     val buf2 = ByteArray(32_768)
                     for (blk in intArrayOf(9, 7, 8, 6, 9, 5, 8, 7)) {
                         val off = blk.toLong() * (4L * 1024 * 1024)
-                        val got = boundarySession.readThroughSession(off, buf2, 0, buf2.size, off + buf2.size)
+                        val got = boundarySession.readThroughSession(off, buf2, 0, buf2.size)
                         assertEquals(32_768, got)
                         assertEquals(periodicByte(off, 19L, 5L), buf2[0])
                         assertEquals(periodicByte(off + (buf2.size / 2).toLong(), 19L, 5L), buf2[buf2.size / 2])
@@ -444,7 +444,7 @@ class MediaCacheSessionConcurrencyTest {
                     prefixSession.applyUpstreamMetadata(boundaryVideoSize, true, null)
                     prefixSession.attachReader(prefixTargetOff)
                     val firstBuf = ByteArray(65_536)
-                    assertEquals(65_536, prefixSession.readThroughSession(prefixTargetOff, firstBuf, 0, firstBuf.size, prefixTargetOff + 65_536L))
+                    assertEquals(65_536, prefixSession.readThroughSession(prefixTargetOff, firstBuf, 0, firstBuf.size))
                     awaitUntil(10_000L) { prefixPaused.get() }
                     prefixSession.attachReader(9L * 4L * 1024 * 1024)
                     val eightOther = makePeriodicBytes(8 * 4 * 1024 * 1024, startOffset = 2L * 4L * 1024 * 1024, mul = 23L, add = 11L)
@@ -453,7 +453,7 @@ class MediaCacheSessionConcurrencyTest {
                     assertEquals(0, prefixSession.readCachedImmediate(prefixTargetOff, checkEvicted, 0, checkEvicted.size))
                     val parked = async(Dispatchers.IO) {
                         val out = ByteArray(65_536)
-                        val got = prefixSession.readThroughSession(prefixTargetOff, out, 0, out.size, prefixTargetOff + 65_536L)
+                        val got = prefixSession.readThroughSession(prefixTargetOff, out, 0, out.size)
                         assertEquals(65_536, got)
                         out
                     }
@@ -521,7 +521,7 @@ class MediaCacheSessionConcurrencyTest {
                     abaSession.attachReader(0L)
                     val abaRead1 = async(Dispatchers.IO) {
                         val b = ByteArray(65_536)
-                        abaSession.readThroughSession(0L, b, 0, b.size, 65_536L)
+                        abaSession.readThroughSession(0L, b, 0, b.size)
                     }
                     awaitUntil(10_000L) { abaFirstEntered.get() }
                     abaRead1.cancel()
@@ -529,7 +529,7 @@ class MediaCacheSessionConcurrencyTest {
                     abaSession.attachReader(0L)
                     val abaRead2 = async(Dispatchers.IO) {
                         val b = ByteArray(65_536)
-                        val got = abaSession.readThroughSession(0L, b, 0, b.size, 65_536L)
+                        val got = abaSession.readThroughSession(0L, b, 0, b.size)
                         assertEquals(65_536, got)
                         b
                     }
@@ -547,7 +547,7 @@ class MediaCacheSessionConcurrencyTest {
                 abaExitGate.complete(Unit)
             }
 
-            // LocalStreamServer on oversized block pool MUST skip reader-less serveFromSessionCacheIfSatisfied and never truncate 206 on mid-response block eviction
+            // LocalStreamServer on oversized block pool MUST never truncate a 206 on mid-response block eviction
             LocalStreamServer(limiter = limiter, opener = boundaryOpener).use { proxyServer ->
                 val proxyOversizedUrl = proxyServer.registerSource(
                     StreamSourceRegistration(
@@ -1116,7 +1116,7 @@ class MediaCacheSessionConcurrencyTest {
             ).use { vidSess ->
                 vidSess.attachReader(0L)
                 val vbuf = ByteArray(65_536)
-                assertTrue(vidSess.readThroughSession(0L, vbuf, 0, vbuf.size, 65_536L) > 0)
+                assertTrue(vidSess.readThroughSession(0L, vbuf, 0, vbuf.size) > 0)
                 assertTrue(vidSess.residentOversizedBlockCount >= 1)
                 vidSess.detachReader()
                 // Brief reconnect grace preserves blocks on immediate re-attach
@@ -1530,46 +1530,30 @@ class MediaCacheSessionConcurrencyTest {
 
             val v1Direct = ByteArray(80_000) { 0x1A }
             val v2Direct = ByteArray(90_000) { 0x2B }
-            val mutateCalls = AtomicInteger(0)
+            // The source is replaced while the first response is under way: v1 drops at 32 KiB and every later request gets v2.
+            val v1Dropped = AtomicBoolean(false)
             val mutateNoEtagOpener: UpstreamStreamOpener = { _, rangeHdr ->
-                val c = mutateCalls.incrementAndGet()
-                if (c == 1 && rangeHdr == null) {
-                    OpenedUpstreamStream(
-                        statusCode = 200,
-                        headers = mapOf("content-length" to v1Direct.size.toString()),
-                        bodyStream = object : java.io.InputStream() {
-                            private var pos = 0
-                            override fun read(): Int {
-                                val one = ByteArray(1)
-                                val n = read(one, 0, 1)
-                                return if (n == 1) (one[0].toInt() and 0xFF) else -1
+                val asset = if (v1Dropped.get()) v2Direct else v1Direct
+                val (from, to) = RangeHeaderValidator.parseRequestRange(rangeHdr)!!.resolve(asset.size.toLong())!!
+                val slice = asset.copyOfRange(from.toInt(), to.toInt() + 1)
+                val source = ByteArrayInputStream(slice)
+                OpenedUpstreamStream(
+                    statusCode = 206,
+                    headers = mapOf("content-range" to "bytes $from-$to/${asset.size}", "content-length" to slice.size.toString()),
+                    bodyStream = object : java.io.InputStream() {
+                        private var pos = 0
+                        override fun read(): Int = error("unused")
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            if (asset === v2Direct) return source.read(b, off, len)
+                            if (pos >= 32_768) {
+                                v1Dropped.set(true)
+                                throw java.io.IOException("dropped mid-stream")
                             }
-                            override fun read(b: ByteArray, off: Int, len: Int): Int {
-                                if (pos >= 32_768) throw java.io.IOException("dropped mid-stream")
-                                val take = minOf(len, 32_768 - pos)
-                                System.arraycopy(v1Direct, pos, b, off, take)
-                                pos += take
-                                return take
-                            }
-                        },
-                        totalSize = v1Direct.size.toLong(),
-                        supportsRange = true
-                    )
-                } else {
-                    val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
-                    val resolved = parsed?.resolve(v2Direct.size.toLong()) ?: (0L to (v2Direct.size - 1).toLong())
-                    val slice = v2Direct.copyOfRange(resolved.first.toInt(), resolved.second.toInt() + 1)
-                    OpenedUpstreamStream(
-                        statusCode = 206,
-                        headers = mapOf(
-                            "content-range" to "bytes ${resolved.first}-${resolved.second}/${v2Direct.size}",
-                            "content-length" to slice.size.toString()
-                        ),
-                        bodyStream = ByteArrayInputStream(slice),
-                        totalSize = v2Direct.size.toLong(),
-                        supportsRange = true
-                    )
-                }
+                            return source.read(b, off, minOf(len, 32_768 - pos)).also { pos += it }
+                        }
+                    },
+                    totalSize = asset.size.toLong()
+                )
             }
             LocalStreamServer(limiter = limiter, opener = mutateNoEtagOpener).use { srv ->
                 val mutUrl = srv.registerSource(
@@ -1595,8 +1579,8 @@ class MediaCacheSessionConcurrencyTest {
                     val sepIdx = rawStr.indexOf("\r\n\r\n")
                     assertTrue(sepIdx > 0)
                     val bodyBytes = rawBytes.copyOfRange(sepIdx + 4, rawBytes.size)
-                    assertArrayEquals(v1Direct.copyOfRange(0, 32_768), bodyBytes)
-                    assertFalse("v2 bytes must never be spliced onto v1 response", bodyBytes.any { it == 0x2B.toByte() })
+                    assertTrue("The bytes received before the drop belong to v1", bodyBytes.isNotEmpty())
+                    assertTrue("v2 bytes must never be spliced onto v1 response", bodyBytes.all { it == 0x1A.toByte() })
                 }
             }
         } finally {

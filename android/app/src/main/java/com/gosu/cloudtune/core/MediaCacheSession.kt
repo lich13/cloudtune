@@ -297,7 +297,7 @@ class MediaCacheSession(
     val isSessionRevoked: Boolean get() = synchronized(lock) { isRevoked }
     val isPrefetchingActive: Boolean get() = synchronized(lock) { !isRevoked && isPrefetching }
     val currentStorageEpoch: Long get() = synchronized(lock) { storageEpoch }
-    val usesOversizedBlockPool: Boolean get() = synchronized(lock) { isOversizedBlockPool }
+    internal val usesOversizedBlockPool: Boolean get() = synchronized(lock) { isOversizedBlockPool }
     val isMemoryPassthroughActive: Boolean get() = synchronized(lock) { memoryPassthroughMode }
     val memoryPassthroughCoveredBytes: Long get() = synchronized(lock) { memoryIntervals.totalCoveredBytes }
     /** The move into the cache under way, if any; releasing the session now would throw away a finished download. */
@@ -1663,30 +1663,11 @@ class MediaCacheSession(
         }
     }
 
-    suspend fun flushPendingEarlyMetadata(forceFinal: Boolean) {
-        if (!Cloud189Protocol.isAudioFile(fileName) || onEarlyMetadata == null) return
-        if (forceFinal) {
-            val shouldForce = synchronized(lock) {
-                if (earlyMetadataComplete || isRevoked || intervals.contiguousAvailableFrom(0L) <= 0L) {
-                    false
-                } else {
-                    nextEarlyMetadataThreshold = 1L
-                    true
-                }
-            }
-            if (shouldForce) {
-                scheduleEarlyMetadataEvaluation()
-            }
-        }
-        val job = synchronized(lock) { earlyMetadataJob }
-        job?.join()
-    }
-
     fun hasCachedSpan(start: Long, endExclusive: Long): Boolean = synchronized(lock) {
         if (isPromoted) true else intervals.contains(start, endExclusive)
     }
 
-    fun readCachedImmediate(fileOffset: Long, dest: ByteArray, destOffset: Int, maxLength: Int): Int {
+    internal fun readCachedImmediate(fileOffset: Long, dest: ByteArray, destOffset: Int, maxLength: Int): Int {
         val (avail, epoch) = synchronized(lock) { availableBytesLocked(fileOffset) to storageEpoch }
         if (avail <= 0L) return 0
         val take = minOf(maxLength.toLong(), avail).toInt()
@@ -2027,7 +2008,7 @@ class MediaCacheSession(
                 if (synchronized(lock) { memoryPassthroughMode }) {
                     throw IOException("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
                 }
-                val n = readThroughSession(cursor, buf, 0, buf.size, total)
+                val n = readThroughSession(cursor, buf, 0, buf.size)
                 if (synchronized(lock) { memoryPassthroughMode }) {
                     throw IOException("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
                 }
@@ -2158,7 +2139,8 @@ class MediaCacheSession(
         dest: ByteArray,
         destOffset: Int,
         maxLength: Int,
-        windowCapEnd: Long? = null
+        expectedDeliveredEpoch: Long? = null,
+        onEpochObserved: ((Long) -> Unit)? = null
     ): Int {
         if (maxLength <= 0) return 0
         var zeroReadRecoveries = 0
@@ -2173,6 +2155,9 @@ class MediaCacheSession(
                 if (isRevoked) throw CancellationException("流缓存已撤销")
                 playheadOffset = offset
                 readEpoch = storageEpoch
+                if (expectedDeliveredEpoch != null && readEpoch != expectedDeliveredEpoch) {
+                    throw IOException("媒体资源版本已变更，需重新打开流")
+                }
                 val t = totalSize
                 val curAvail = availableBytesLocked(offset)
                 if ((t != null && t > 0L && offset >= t) || (t == null && eofReachedForUnknownTotal && curAvail <= 0L)) {
@@ -2190,9 +2175,7 @@ class MediaCacheSession(
             }
             if (shouldReturnZero) return -1
             if (immediateAvail > 0L) {
-                val capRem = windowCapEnd?.let { (it - offset).coerceAtLeast(0L) } ?: Long.MAX_VALUE
-                val toRead = minOf(maxLength.toLong(), minOf(immediateAvail, capRem)).toInt()
-                if (toRead <= 0) return -1
+                val toRead = minOf(maxLength.toLong(), immediateAvail).toInt()
                 val actual = readBytesFromStorage(offset, dest, destOffset, toRead, expectedEpoch = readEpoch)
                 if (actual == OVERSIZED_BLOCK_EVICTED_RETRY) continue
                 if (actual == 0) {
@@ -2208,8 +2191,9 @@ class MediaCacheSession(
                     continue
                 }
                 zeroReadRecoveries = 0
-                if (actual > 0 && supports == true) {
-                    scheduleSlidingWindowIfNeeded(offset + actual.toLong(), null)
+                if (actual > 0) {
+                    onEpochObserved?.invoke(readEpoch)
+                    if (supports == true) scheduleSlidingWindowIfNeeded(offset + actual.toLong(), null)
                 }
                 return if (actual > 0) actual else -1
             }
@@ -2219,7 +2203,7 @@ class MediaCacheSession(
             }
 
             if (supports == false) {
-                ensureSequentialFallbackRunning()
+                ensureSequentialFallbackRunning(offset)
             } else {
                 scheduleUrgentSliceIfNeeded(offset)
                 scheduleSlidingWindowIfNeeded(offset, null)
@@ -2342,7 +2326,7 @@ class MediaCacheSession(
                     throw IOException(blockingErr.message ?: "流缓存读取异常", blockingErr)
                 }
                 if (supports == false) {
-                    ensureSequentialFallbackRunning()
+                    ensureSequentialFallbackRunning(offset)
                 } else {
                     scheduleUrgentSliceIfNeeded(offset)
                     scheduleSlidingWindowIfNeeded(offset, null)
@@ -2849,10 +2833,6 @@ class MediaCacheSession(
         }
     }
 
-    fun finalizeDirectStreamAtEof(finalBytes: Long, expectedEpoch: Long?) {
-        finalizeUnknownLengthStreamAtEof(finalBytes, expectedEpoch)
-    }
-
     private fun finalizeUnknownLengthStreamAtEof(finalBytes: Long, expectedEpoch: Long? = null) {
         val waitersToWake = ArrayList<CoroutineWaiter>()
         synchronized(lock) {
@@ -2870,10 +2850,11 @@ class MediaCacheSession(
         }
     }
 
-    private fun ensureSequentialFallbackRunning() {
+    private fun ensureSequentialFallbackRunning(offset: Long) {
         val staleRangeJobs = ArrayList<Job>()
         val jobToStart: Job? = synchronized(lock) {
             if (isRevoked || isPromoted || sequentialFallbackJob != null) return@synchronized null
+            if (availableBytesLocked(offset) > 0L) return@synchronized null
             stopRangeWorkLocked(staleRangeJobs)
             nextWorkerToken += 1L
             val token = nextWorkerToken

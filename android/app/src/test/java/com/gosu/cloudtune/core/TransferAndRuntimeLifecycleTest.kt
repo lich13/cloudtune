@@ -366,7 +366,7 @@ class TransferAndRuntimeLifecycleTest {
                 limiter = limiter,
                 opener = { _, _ ->
                     if (failNextOpen.compareAndSet(true, false)) {
-                        throw IOException("upstream connect failure")
+                        throw CloudTuneException("upstream file is gone", httpStatusCode = 404)
                     }
                     OpenedUpstreamStream(
                         statusCode = 200,
@@ -399,7 +399,7 @@ class TransferAndRuntimeLifecycleTest {
                     ),
                     cacheManager = cm
                 )
-                // First request hits IOException -> 502 without killing accept loop
+                // First request fails for good -> 502 without killing accept loop
                 val errConn = URL(liveUrl).openConnection() as HttpURLConnection
                 assertEquals(502, errConn.responseCode)
 

@@ -31,7 +31,7 @@ class Slice3UninterruptedPlaybackTest {
         val out = ByteArray(length)
         var filled = 0
         while (filled < length) {
-            val n = session.readThroughSession(offset + filled.toLong(), out, filled, length - filled, offset + length.toLong())
+            val n = session.readThroughSession(offset + filled.toLong(), out, filled, length - filled)
             if (n <= 0) break
             filled += n
         }
@@ -586,7 +586,7 @@ class Slice3UninterruptedPlaybackTest {
                 sess2.ensureMetadataProbed()
                 assertEquals(false, sess2.knownSupportsRange)
                 val out = ByteArray(16_384)
-                assertEquals(16_384, sess2.readThroughSession(80_000L, out, 0, out.size, 96_384L))
+                assertEquals(16_384, sess2.readThroughSession(80_000L, out, 0, out.size))
                 assertArrayEquals(seqPayload.copyOfRange(80_000, 96_384), out)
                 sess2.detachReader()
             }

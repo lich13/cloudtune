@@ -547,11 +547,11 @@ public final class CloudTuneViewModel {
         }
         let expectedAuthGen = authGeneration
         let sidecarURL: URL? = if let cid = coverFileId?.trimmedNilIfEmpty {
-            await store.existingCachedFile(trackId: "cov-\(cid)")
+            await store.peekCachedFile(trackId: "cov-\(cid)")
         } else {
             nil
         }
-        let audioURL: URL? = sidecarURL == nil ? await store.existingCachedFile(trackId: trackId) : nil
+        let audioURL: URL? = sidecarURL == nil ? await store.peekCachedFile(trackId: trackId) : nil
         guard sidecarURL != nil || audioURL != nil else {
             return nil
         }
@@ -4427,7 +4427,9 @@ public final class CloudTuneViewModel {
                    abs(itemDur - self.timeline.duration) >= 0.05 {
                     self.timeline.duration = itemDur
                 }
-                // Avoid 6.7 Hz idle prefetch evaluation: only trigger on track change or when crossing <= 30s remaining
+                // Avoid 6.7 Hz idle prefetch evaluation: only trigger on track change or when crossing <= 30s remaining.
+                // While preparation is still running the trigger would be rejected, so do not mark it evaluated yet.
+                guard self.activePlaybackTask == nil else { return }
                 let remaining = self.timeline.duration - self.timeline.currentTime
                 let crossed = (self.committedSettings.playbackMode == .downloadFirst)
                     || (remaining.isFinite && remaining > 0 && remaining <= 30)
@@ -4691,7 +4693,7 @@ public final class CloudTuneViewModel {
             }
         }
         await capturedStore.setProtectedTrackIDs(protectedIds)
-        if await capturedStore.existingCachedFile(trackId: next.id) != nil {
+        if await capturedStore.peekCachedFile(trackId: next.id) != nil {
             guard !Task.isCancelled,
                   self.authGeneration == expectedAuthGen,
                   self.playbackGeneration == expectedPlayGen,
@@ -4737,12 +4739,16 @@ public final class CloudTuneViewModel {
                     cacheThreads: cacheThreads
                 )
                 let session = try await streamServer.obtainOrCreateSession(for: reg, cacheStore: capturedStore)
-                let sessionOk = await session.runNextTrackPrefetch()
-                await session.deactivateIfIdle()
-                if sessionOk {
-                    prefetchSucceeded = true
-                } else {
-                    prefetchSucceeded = await capturedStore.existingCachedFile(trackId: next.id) != nil
+                prefetchSucceeded = await session.runNextTrackPrefetch()
+                // A track that ends up fully cached plays from disk and never registers a source, so nothing
+                // else would ever close this session and its file handle.
+                await streamServer.releaseSharedSessionIfUnreferenced(
+                    accountHash: accountHash,
+                    trackId: next.id,
+                    session: session
+                )
+                if !prefetchSucceeded {
+                    prefetchSucceeded = await capturedStore.peekCachedFile(trackId: next.id) != nil
                 }
             } else {
                 _ = try await self.transferEngine.downloadTrackToCache(

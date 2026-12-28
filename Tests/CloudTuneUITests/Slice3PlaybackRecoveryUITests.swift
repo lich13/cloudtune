@@ -3,6 +3,65 @@ import Testing
 @testable import CloudTuneCore
 @testable import CloudTuneUI
 
+/// Valid 44.1kHz 16-bit mono WAV of silence.
+private func makeSilentWAV(pcmBytes: Int) -> Data {
+    var wav = Data()
+    func append<T: FixedWidthInteger>(_ value: T) {
+        withUnsafeBytes(of: value.littleEndian) { wav.append(contentsOf: $0) }
+    }
+    wav.append(contentsOf: Array("RIFF".utf8))
+    append(UInt32(36 + pcmBytes))
+    wav.append(contentsOf: Array("WAVEfmt ".utf8))
+    append(UInt32(16))
+    append(UInt16(1))
+    append(UInt16(1))
+    append(UInt32(44100))
+    append(UInt32(88200))
+    append(UInt16(2))
+    append(UInt16(16))
+    wav.append(contentsOf: Array("data".utf8))
+    append(UInt32(pcmBytes))
+    wav.append(Data(repeating: 0, count: pcmBytes))
+    return wav
+}
+
+private struct LocalTransport: CloudHTTPTransport {
+    func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
+        let url = request.url!
+        if url.path.contains("getSessionForPC.action") {
+            let b = #"{"res_code":0,"loginName":"dlfirst@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk","sessionSecret":"ss"}"#
+            return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+        }
+        if url.path.contains("getFileDownloadUrl.action") {
+            let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/dlfirst.wav"}"#
+            return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
+        }
+        return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
+    }
+    func importCookies(_ cookies: [HTTPCookie]) async {}
+    func clearCookies() async {}
+}
+
+private struct LocalFetcher: UpstreamStreamFetcher {
+    let payload: Data
+    func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
+        let total = UInt64(payload.count)
+        let parsed = rangeHeader.flatMap { RangeHeaderValidator.parseRequestRange($0) }
+        let resolved = parsed?.resolve(totalLength: total) ?? (start: 0, end: total - 1)
+        let slice = payload.subdata(in: Int(resolved.start)..<Int(resolved.end + 1))
+        return OpenedUpstreamStream(
+            statusCode: 206,
+            headers: [
+                "content-range": "bytes \(resolved.start)-\(resolved.end)/\(total)",
+                "content-length": "\(slice.count)"
+            ],
+            finalURL: url,
+            requestHadRange: true,
+            chunks: AsyncThrowingStream { $0.yield(slice); $0.finish() }
+        )
+    }
+}
+
 @Suite("Slice 3: Apple Recovery State Machine, Network Wakeup & Interruption Obedience")
 struct Slice3PlaybackRecoveryUITests {
 
@@ -99,69 +158,7 @@ struct Slice3PlaybackRecoveryUITests {
             try? FileManager.default.removeItem(at: root)
         }
 
-        // Valid 44.1kHz 16-bit mono WAV header + 8 KiB PCM silence
-        var wav = Data()
-        let pcmCount: UInt32 = 8192
-        let riffSize: UInt32 = 36 + pcmCount
-        wav.append(contentsOf: Array("RIFF".utf8))
-        var rs = riffSize.littleEndian
-        withUnsafeBytes(of: &rs) { wav.append(contentsOf: $0) }
-        wav.append(contentsOf: Array("WAVEfmt ".utf8))
-        var fmtLen: UInt32 = 16
-        withUnsafeBytes(of: &fmtLen) { wav.append(contentsOf: $0) }
-        var audioFmt: UInt16 = 1
-        withUnsafeBytes(of: &audioFmt) { wav.append(contentsOf: $0) }
-        var ch: UInt16 = 1
-        withUnsafeBytes(of: &ch) { wav.append(contentsOf: $0) }
-        var sr: UInt32 = 44100
-        withUnsafeBytes(of: &sr) { wav.append(contentsOf: $0) }
-        var br: UInt32 = 88200
-        withUnsafeBytes(of: &br) { wav.append(contentsOf: $0) }
-        var ba: UInt16 = 2
-        withUnsafeBytes(of: &ba) { wav.append(contentsOf: $0) }
-        var bps: UInt16 = 16
-        withUnsafeBytes(of: &bps) { wav.append(contentsOf: $0) }
-        wav.append(contentsOf: Array("data".utf8))
-        var ds = pcmCount.littleEndian
-        withUnsafeBytes(of: &ds) { wav.append(contentsOf: $0) }
-        wav.append(Data(repeating: 0, count: Int(pcmCount)))
-
-        struct LocalTransport: CloudHTTPTransport {
-            func send(_ request: URLRequest) async throws -> CloudHTTPResponse {
-                let url = request.url!
-                if url.path.contains("getSessionForPC.action") {
-                    let b = #"{"res_code":0,"loginName":"dlfirst@example.invalid","accessToken":"at","refreshToken":"rt","sessionKey":"sk","sessionSecret":"ss"}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
-                }
-                if url.path.contains("getFileDownloadUrl.action") {
-                    let b = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/dlfirst.wav"}"#
-                    return CloudHTTPResponse(statusCode: 200, body: Data(b.utf8), finalURL: url)
-                }
-                return CloudHTTPResponse(statusCode: 200, body: Data("{}".utf8), finalURL: url)
-            }
-            func importCookies(_ cookies: [HTTPCookie]) async {}
-            func clearCookies() async {}
-        }
-        struct LocalFetcher: UpstreamStreamFetcher {
-            let payload: Data
-            func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
-                let total = UInt64(payload.count)
-                let parsed = rangeHeader.flatMap { RangeHeaderValidator.parseRequestRange($0) }
-                let resolved = parsed?.resolve(totalLength: total) ?? (start: 0, end: total - 1)
-                let slice = payload.subdata(in: Int(resolved.start)..<Int(resolved.end + 1))
-                return OpenedUpstreamStream(
-                    statusCode: 206,
-                    headers: [
-                        "content-range": "bytes \(resolved.start)-\(resolved.end)/\(total)",
-                        "content-length": "\(slice.count)"
-                    ],
-                    finalURL: url,
-                    requestHadRange: true,
-                    chunks: AsyncThrowingStream { $0.yield(slice); $0.finish() }
-                )
-            }
-        }
-
+        let wav = makeSilentWAV(pcmBytes: 8192)
         let store = try AccountScopedStore(rootDirectory: root)
         let vm = CloudTuneViewModel(
             cloudClient: Cloud189Client(transport: LocalTransport()),
@@ -189,5 +186,57 @@ struct Slice3PlaybackRecoveryUITests {
         let verifyStore = try CacheStore(cacheDirectory: verifyPaths.cacheDir)
         let cachedURL = await verifyStore.existingCachedFile(trackId: track.id)
         #expect(cachedURL != nil)
+    }
+
+    @MainActor
+    @Test("Next-track prefetch closes its MediaCacheSession once the track is fully cached")
+    func verifyPrefetchReleasesSessionAfterCompletion() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-prefetch-\(UUID().uuidString)")
+        let suiteName = "com.gosu.cloudtune.s3.prefetch.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let wav = makeSilentWAV(pcmBytes: 1_500_000)
+        let vm = CloudTuneViewModel(
+            cloudClient: Cloud189Client(transport: LocalTransport()),
+            accountStore: try AccountScopedStore(rootDirectory: root),
+            keychainBackend: InMemoryKeychainBackend(),
+            upstreamFetcher: LocalFetcher(payload: wav),
+            upstreamSessionPool: UpstreamSessionPool(shardCount: 1),
+            userDefaults: defaults,
+            enableLiveObservers: true
+        )
+        defer { vm.shutdownForTermination() }
+        await vm.completeEmbeddedWebLogin(
+            callbackURL: URL(string: "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html?paras=prefetch")!,
+            cookies: []
+        )
+        await vm.updatePlaybackMode(.streamCache)
+        // Only the queue state matters here; without observers the trigger does not wait for a live player.
+        vm.teardownPlayerAndRemoteCommands()
+        let tracks = (1...2).map {
+            TrackSummary(id: "t-prefetch-\($0)", name: "prefetch\($0).wav", folderPath: "Music", sizeBytes: UInt64(wav.count))
+        }
+        vm.shuffle = false
+        vm.tracks = tracks
+        vm.activeTrack = tracks[0]
+        vm.currentTrackId = tracks[0].id
+        vm.duration = 100
+        vm.currentTime = 90
+        vm.triggerPrefetchIfNeeded()
+
+        let server = try #require(vm.streamServer)
+        let acctHash = Cloud189Protocol.accountBucketHash(for: "dlfirst@example.invalid")
+        let deadline = ContinuousClock.now + .seconds(10)
+        var completed = false
+        while ContinuousClock.now < deadline {
+            completed = vm.cacheUsageBytes >= UInt64(wav.count)
+            if completed, await !server.hasActiveOrWarmSession(accountHash: acctHash, trackId: tracks[1].id) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(completed)
+        #expect(await server.hasActiveOrWarmSession(accountHash: acctHash, trackId: tracks[1].id) == false)
     }
 }

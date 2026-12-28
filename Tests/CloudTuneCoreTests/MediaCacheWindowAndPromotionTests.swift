@@ -897,4 +897,31 @@ struct MediaCacheWindowAndPromotionTests {
         session.detachReader()
         await session.revokeAndCancelAll().value
     }
+
+    @Test("Giving up while a session is being created does not cost the next caller its session")
+    func abandonedSessionCreationLeavesNextSessionIntact() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let store = harness.store
+        let origin = RecordingOrigin(asset: makePeriodicData(count: 24 * 1_048_576, mul: 109, add: 1))
+        let server = try StreamProxyServer(semaphore: GlobalTransferSemaphore(), fetcher: origin.fetcher)
+        // Kept in the block pool, whose directory is deleted together with its session.
+        let registration = await harness.registration(
+            trackId: "quit1", fileName: "quit1.mp4", size: origin.asset.count, limitBytes: 16 * 1_048_576
+        )
+        let release = try await harness.occupyStore()
+        let abandoned = Task { try await server.obtainOrCreateSession(for: registration, cacheStore: store) }
+        try await Task.sleep(for: .milliseconds(20))
+        abandoned.cancel()
+        let next = Task { try await server.obtainOrCreateSession(for: registration, cacheStore: store) }
+        try await Task.sleep(for: .milliseconds(20))
+        release.signal()
+        let session = try await next.value
+        _ = try? await abandoned.value
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!session.isSessionRevoked)
+        #expect(session.hasValidBackingOnDisk)
+        #expect(await store.isSessionActive(trackId: "quit1"))
+        await server.shutdown()
+    }
 }

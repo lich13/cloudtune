@@ -43,6 +43,7 @@ struct MediaCacheWindowAndPromotionTests {
             fileName: String,
             size: Int,
             threads: Int = 6,
+            limitBytes: UInt64 = 512 * 1024 * 1024,
             fetcher: MockUpstreamFetcher
         ) async throws -> MediaCacheSession {
             try await MediaCacheSession(
@@ -53,7 +54,7 @@ struct MediaCacheWindowAndPromotionTests {
                     cacheDestinationURL: await store.cacheFileURL(trackId: trackId, originalFileName: fileName),
                     expectedSize: UInt64(size),
                     fileName: fileName,
-                    cacheLimitBytes: 512 * 1024 * 1024,
+                    cacheLimitBytes: limitBytes,
                     cacheThreads: threads
                 ),
                 cacheStore: store,
@@ -76,7 +77,8 @@ struct MediaCacheWindowAndPromotionTests {
         _ session: MediaCacheSession,
         from start: UInt64,
         to end: UInt64,
-        settlingDownloadsBetweenReads: Bool = false
+        settlingDownloadsBetweenReads: Bool = false,
+        pauseBetweenReads: Duration = .zero
     ) async throws -> Data {
         var out = Data(capacity: Int(end - start))
         var cursor = start
@@ -85,6 +87,9 @@ struct MediaCacheWindowAndPromotionTests {
             if chunk.isEmpty { break }
             out.append(chunk)
             cursor += UInt64(chunk.count)
+            if pauseBetweenReads > .zero {
+                try await Task.sleep(for: pauseBetweenReads)
+            }
             while settlingDownloadsBetweenReads && session.hasInFlightTransferWork {
                 try await Task.sleep(for: .microseconds(200))
             }
@@ -126,5 +131,40 @@ struct MediaCacheWindowAndPromotionTests {
         #expect(await session.runNextTrackPrefetch())
         #expect(session.hasCachedSpan(start: 0, endExclusive: UInt64(origin.asset.count)))
         await session.revokeAndCancelAll().value
+    }
+
+    @Test("A 200-only upstream feeding the block pool is paced by the reader instead of stranding it")
+    func sequentialStreamDoesNotOutrunBlockPoolReader() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let asset = makePeriodicData(count: 48 * 1_048_576, mul: 29, add: 11)
+        let opens = LockedBox<Int>(0)
+        let fetcher = MockUpstreamFetcher { _, _ in
+            opens.withValue { $0 += 1 }
+            let cursor = LockedBox<Int>(0)
+            return (
+                200,
+                ["content-length": "\(asset.count)"],
+                AsyncThrowingStream(unfolding: {
+                    cursor.withValue { start -> Data? in
+                        guard start < asset.count else { return nil }
+                        let end = min(asset.count, start + 262_144)
+                        defer { start = end }
+                        return asset.subdata(in: start..<end)
+                    }
+                })
+            )
+        }
+        let session = try await harness.makeSession(
+            trackId: "vid200", fileName: "vid200.mp4", size: asset.count, limitBytes: 64 * 1024 * 1024, fetcher: fetcher
+        )
+        #expect(session.usesOversizedBlockPool)
+        session.attachReader(initialOffset: 0)
+        let played = try await readThrough(session, from: 0, to: UInt64(asset.count), pauseBetweenReads: .microseconds(300))
+        session.detachReader()
+        await session.revokeAndCancelAll().value
+
+        #expect(played == asset)
+        #expect(opens.withValue { $0 } == 1)
     }
 }

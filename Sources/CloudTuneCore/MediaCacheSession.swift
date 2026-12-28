@@ -177,6 +177,8 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     private var sequentialFallbackTask: Task<Void, Never>?
     private var sequentialFallbackToken: UInt64 = 0
+    private var sequentialCursor: UInt64 = 0
+    private var sequentialPacer: CheckedContinuation<Void, Never>?
     private var tailWarmupScheduled = false
     private var inFlightRefreshEntries: [UUID: InFlightRefreshEntry] = [:]
 
@@ -2458,11 +2460,11 @@ package final class MediaCacheSession: @unchecked Sendable {
         guard maxLength > 0 else { return Data() }
         while true {
             try Task.checkCancellation()
-            let checkState = lock.withLock { () -> (revoked: Bool, total: UInt64?, avail: UInt64, epoch: UInt64, err: Error?, supports: Bool?, eofUnknown: Bool) in
+            let checkState = lock.withLock { () -> (revoked: Bool, total: UInt64?, avail: UInt64, epoch: UInt64, err: Error?, eofUnknown: Bool) in
                 playheadOffset = offset
                 let avail = availableBytesLocked(from: offset)
                 let matchingErr = avail == 0 ? matchingScopedErrorLocked(forOffset: offset) : nil
-                return (isRevoked, totalSize, avail, storageEpoch, matchingErr, supportsRange, eofReachedForUnknownTotal)
+                return (isRevoked, totalSize, avail, storageEpoch, matchingErr, eofReachedForUnknownTotal)
             }
             if checkState.revoked {
                 throw CancellationError()
@@ -2477,10 +2479,12 @@ package final class MediaCacheSession: @unchecked Sendable {
                 guard let chunk = try readBytesFromStorage(at: offset, maxLength: toRead, expectedEpoch: checkState.epoch), !chunk.isEmpty else {
                     continue
                 }
-                lock.withLock {
+                let pacedStream = lock.withLock {
                     playheadOffset = offset + UInt64(chunk.count) - 1
                     scheduleSlidingWindowLocked(around: playheadOffset)
+                    return takeReadySequentialPacerLocked()
                 }
+                pacedStream?.resume()
                 return chunk
             }
             if checkState.eofUnknown {
@@ -2496,19 +2500,14 @@ package final class MediaCacheSession: @unchecked Sendable {
                 throw err
             }
 
-            if checkState.supports == false {
-                ensureSequentialFallbackRunning(from: offset)
-            } else {
-                scheduleUrgentSliceIfNeeded(at: offset)
-                scheduleSlidingWindowIfNeeded(around: offset)
-            }
-
             let waiterID = UUID()
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                     var immediateResume: Result<Void, Error>?
+                    var supersededTasks: [Task<Void, Never>] = []
+                    var pacedStream: CheckedContinuation<Void, Never>?
                     lock.withLock {
-                        if isRevoked {
+                        if isRevoked || Task.isCancelled {
                             immediateResume = .failure(CancellationError())
                             return
                         }
@@ -2525,8 +2524,21 @@ package final class MediaCacheSession: @unchecked Sendable {
                             immediateResume = .failure(err)
                             return
                         }
+                        // One critical section for "start the transfer" and "park": otherwise the transfer could finish
+                        // in between and nobody would be left to wake this reader.
+                        if supportsRange == false {
+                            supersededTasks = startSequentialFallbackLocked(from: offset)
+                        } else {
+                            scheduleUrgentSliceLocked(at: offset)
+                            scheduleSlidingWindowLocked(around: offset)
+                        }
                         waiters[waiterID] = ReaderWaiter(id: waiterID, offset: offset, continuation: cont)
+                        pacedStream = takeReadySequentialPacerLocked()
                     }
+                    for task in supersededTasks {
+                        task.cancel()
+                    }
+                    pacedStream?.resume()
                     if let immediateResume {
                         cont.resume(with: immediateResume)
                     }
@@ -2538,39 +2550,28 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
     }
 
-    private func scheduleUrgentSliceIfNeeded(at offset: UInt64) {
+    private func scheduleUrgentSliceLocked(at offset: UInt64) {
         let ownerKey = "session:\(accountHash):\(trackId)"
-        var promoteCoveredWaiter = false
-        lock.withLock {
-            guard !isRevoked, !isPromoted, supportsRange != false else { return }
-            if availableBytesLocked(from: offset) > 0 { return }
-            let total = totalSize ?? UInt64.max
-            guard offset < total else { return }
-            let rawEnd = min(total, offset + Self.urgentSliceBytes)
-            let coveredRef = memoryPassthroughMode ? memoryIntervals : intervals
-            let missing = coveredRef.missingRanges(in: offset, endExclusive: rawEnd)
-            guard let firstMissing = missing.first else { return }
-            let alreadyCoveredByInFlight = inFlightSlices.keys.contains {
-                $0.start <= firstMissing.start && $0.endExclusive > firstMissing.start
-            }
-            if alreadyCoveredByInFlight {
-                promoteCoveredWaiter = true
-                return
-            }
-            let urgentSpan = DisjointByteIntervals(intervals: [firstMissing])
-            pendingWindowSlices = pendingWindowSlices.flatMap {
-                urgentSpan.missingRanges(in: $0.start, endExclusive: $0.endExclusive)
-            }
-            nextWorkerToken &+= 1
-            let token = nextWorkerToken
-            inFlightSliceTokens[firstMissing] = token
-            inFlightSlices[firstMissing] = Task<Void, Never> { [weak self] in
-                await self?.runRangeSlice(firstMissing, priority: .urgentPlayback, ownerKey: ownerKey, sliceToken: token)
-            }
+        let rawEnd = min(totalSize ?? UInt64.max, offset + Self.urgentSliceBytes)
+        let coveredRef = memoryPassthroughMode ? memoryIntervals : intervals
+        guard let firstMissing = coveredRef.missingRanges(in: offset, endExclusive: rawEnd).first else { return }
+        let alreadyCoveredByInFlight = inFlightSlices.keys.contains {
+            $0.start <= firstMissing.start && $0.endExclusive > firstMissing.start
         }
-        if promoteCoveredWaiter {
+        if alreadyCoveredByInFlight {
             let sem = semaphore
             Task { await sem.promoteSingleWaiter(forOwner: ownerKey, to: .urgentPlayback) }
+            return
+        }
+        let urgentSpan = DisjointByteIntervals(intervals: [firstMissing])
+        pendingWindowSlices = pendingWindowSlices.flatMap {
+            urgentSpan.missingRanges(in: $0.start, endExclusive: $0.endExclusive)
+        }
+        nextWorkerToken &+= 1
+        let token = nextWorkerToken
+        inFlightSliceTokens[firstMissing] = token
+        inFlightSlices[firstMissing] = Task<Void, Never> { [weak self] in
+            await self?.runRangeSlice(firstMissing, priority: .urgentPlayback, ownerKey: ownerKey, sliceToken: token)
         }
     }
 
@@ -2599,24 +2600,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
         }
 
-        var windowEnd: UInt64
-        if isOversizedBlockPool && !memoryPassthroughMode {
-            let cursorBlock = cursor / Self.oversizedBlockBytes
-            windowEnd = min(total, (cursorBlock + Self.oversizedVideoWindowBlocks) * Self.oversizedBlockBytes)
-        } else {
-            let windowBytes: UInt64
-            if memoryPassthroughMode {
-                windowBytes = 2 * Self.windowSliceBytes
-            } else {
-                windowBytes = Cloud189Protocol.isVideoFile(fileName) ? Self.videoWindowBytes : Self.audioWindowBytes
-            }
-            // An unaligned end would open a new sliver-sized gap (= one upstream request) on every 64 KiB read.
-            windowEnd = (cursor + windowBytes) / Self.windowSliceBytes * Self.windowSliceBytes
-            let tailSlack = memoryPassthroughMode ? 0 : Self.tailExtendThresholdBytes
-            if total <= windowEnd + tailSlack {
-                windowEnd = total
-            }
-        }
+        let windowEnd = windowEndLocked(for: cursor)
         guard windowEnd > cursor else { return }
 
         // Re-slice only when the window itself moves. A failed window slice is therefore not retried until
@@ -2631,6 +2615,25 @@ package final class MediaCacheSession: @unchecked Sendable {
             pendingWindowSlices = Self.gridSlices(of: effectiveCovered.missingRanges(in: cursor, endExclusive: windowEnd))
         }
         startWindowWorkersLocked()
+    }
+
+    /// End of the span worth buffering ahead of `cursor` in the current storage mode.
+    private func windowEndLocked(for cursor: UInt64) -> UInt64 {
+        let total = totalSize ?? UInt64.max
+        if isOversizedBlockPool && !memoryPassthroughMode {
+            let cursorBlock = cursor / Self.oversizedBlockBytes
+            return min(total, (cursorBlock + Self.oversizedVideoWindowBlocks) * Self.oversizedBlockBytes)
+        }
+        let windowBytes: UInt64
+        if memoryPassthroughMode {
+            windowBytes = 2 * Self.windowSliceBytes
+        } else {
+            windowBytes = Cloud189Protocol.isVideoFile(fileName) ? Self.videoWindowBytes : Self.audioWindowBytes
+        }
+        // An unaligned end would open a new sliver-sized gap (= one upstream request) on every 64 KiB read.
+        let alignedEnd = (cursor + windowBytes) / Self.windowSliceBytes * Self.windowSliceBytes
+        let tailSlack = memoryPassthroughMode ? 0 : Self.tailExtendThresholdBytes
+        return total <= alignedEnd + tailSlack ? total : alignedEnd
     }
 
     private static func gridSlices(of spans: [ByteInterval]) -> [ByteInterval] {
@@ -2784,7 +2787,7 @@ package final class MediaCacheSession: @unchecked Sendable {
 
         while cursor < targetEndExclusive && !Task.isCancelled {
             let skipAvail = lock.withLock { () -> UInt64? in
-                if isRevoked || isPromoted { return nil }
+                if isRevoked || isPromoted || supportsRange == false { return nil }
                 return availableBytesLocked(from: cursor)
             }
             guard let avail = skipAvail else { return }
@@ -2820,38 +2823,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                         heldPermit: &heldPermit
                     )
                     if opened.statusCode == 200 && cursor == 0 {
-                        let expectedFullLen: UInt64? = {
-                            if let raw = opened.headers["content-length"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                               let parsed = UInt64(raw) {
-                                return parsed
-                            }
-                            return opened.totalSize
-                        }()
-                        let streamEpoch = try applyUpstreamMetadata(
-                            totalSize: opened.totalSize,
-                            supportsRange: false,
-                            validator: opened.validator
-                        )
-                        var seqOffset: UInt64 = 0
-                        var stoppedEarly = false
-                        for try await chunk in opened.chunks {
-                            try Task.checkCancellation()
-                            if lock.withLock({ isRevoked }) {
-                                stoppedEarly = true
-                                break
-                            }
-                            guard !chunk.isEmpty else { continue }
-                            try recordDirectStreamChunk(chunk, at: seqOffset, expectedEpoch: streamEpoch)
-                            seqOffset += UInt64(chunk.count)
-                        }
-                        await releaseHeldPermit()
-                        try Task.checkCancellation()
-                        if !stoppedEarly && !Task.isCancelled && !lock.withLock({ isRevoked }) {
-                            if let expectedFullLen, seqOffset < expectedFullLen {
-                                throw CloudTuneError.protocolError("无 Range 顺序流提前断开 (\(seqOffset)/\(expectedFullLen))")
-                            }
-                            await finalizeUnknownLengthStreamAtEOF(finalBytes: seqOffset, expectedEpoch: streamEpoch)
-                        }
+                        let permit = heldPermit
+                        heldPermit = nil
+                        await continueAsSequentialStream(slice, sliceToken: sliceToken, opened: opened, permit: permit)
                         return
                     }
 
@@ -2973,32 +2947,66 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
     }
 
-    private func ensureSequentialFallbackRunning(from targetOffset: UInt64) {
-        let ownerKey = "session:\(accountHash):\(trackId)"
-        var staleRangeTasks: [Task<Void, Never>] = []
-        lock.withLock {
-            guard !isRevoked, !isPromoted, sequentialFallbackTask == nil else { return }
-            pendingWindowSlices.removeAll()
-            staleRangeTasks.append(contentsOf: inFlightSlices.values)
-            inFlightSlices.removeAll()
-            inFlightSliceTokens.removeAll()
-            staleRangeTasks.append(contentsOf: activeWindowWorkers.values)
-            activeWindowWorkers.removeAll()
-            nextWorkerToken &+= 1
-            let token = nextWorkerToken
-            sequentialFallbackToken = token
-            sequentialFallbackTask = Task<Void, Never> { [weak self] in
-                await self?.runSequentialFallback(targetOffset: targetOffset, ownerKey: ownerKey, fallbackToken: token)
-            }
+    /// Starts the from-zero stream unless a running one will still reach `offset`. Returns the tasks the caller must cancel after unlocking.
+    private func startSequentialFallbackLocked(from offset: UInt64) -> [Task<Void, Never>] {
+        if sequentialFallbackTask != nil {
+            // Evicting storage can drop bytes the stream already passed, and only a fresh stream brings them back.
+            // Readers still waiting further ahead go first; once the stream ends its defer wakes everyone else.
+            let isPastOffset = sequentialCursor > offset
+            if !isPastOffset || waiters.values.contains(where: { $0.offset >= sequentialCursor }) { return [] }
         }
-        for task in staleRangeTasks {
-            task.cancel()
+        var superseded = Array(inFlightSlices.values) + Array(activeWindowWorkers.values)
+        if let sequentialFallbackTask {
+            superseded.append(sequentialFallbackTask)
         }
+        pendingWindowSlices.removeAll()
+        inFlightSlices.removeAll()
+        inFlightSliceTokens.removeAll()
+        activeWindowWorkers.removeAll()
+        let token = beginSequentialStreamLocked()
+        sequentialFallbackTask = Task<Void, Never> { [weak self] in
+            await self?.runSequentialFallback(fallbackToken: token)
+        }
+        return superseded
     }
 
-    private func runSequentialFallback(targetOffset: UInt64, ownerKey: String, fallbackToken: UInt64) async {
+    private func beginSequentialStreamLocked() -> UInt64 {
+        nextWorkerToken &+= 1
+        sequentialFallbackToken = nextWorkerToken
+        sequentialCursor = 0
+        return nextWorkerToken
+    }
+
+    /// The upstream ignored a ranged request and is sending the whole asset, so keep that response as the sequential stream.
+    private func continueAsSequentialStream(
+        _ slice: ByteInterval,
+        sliceToken: UInt64,
+        opened: OpenedUpstreamStream,
+        permit: TransferPriority?
+    ) async {
+        let token: UInt64? = lock.withLock {
+            guard inFlightSliceTokens[slice] == sliceToken, let task = inFlightSlices[slice], sequentialFallbackTask == nil else {
+                return nil
+            }
+            inFlightSliceTokens.removeValue(forKey: slice)
+            inFlightSlices.removeValue(forKey: slice)
+            let token = beginSequentialStreamLocked()
+            sequentialFallbackTask = task
+            return token
+        }
+        guard let token else {
+            if let permit { await semaphore.release(priority: permit) }
+            return
+        }
+        await runSequentialFallback(fallbackToken: token, adopting: (opened, permit))
+    }
+
+    private func runSequentialFallback(
+        fallbackToken: UInt64,
+        adopting adopted: (stream: OpenedUpstreamStream, permit: TransferPriority?)? = nil
+    ) async {
         defer {
-            var waitersToFail: [ReaderWaiter] = []
+            var parkedReaders: [ReaderWaiter] = []
             var failError: Error?
             var idleToWake: [CheckedContinuation<Void, Never>] = []
             lock.withLock {
@@ -3008,22 +3016,28 @@ package final class MediaCacheSession: @unchecked Sendable {
                 idleToWake = drainIdleWaitersLocked()
                 if let err = scopedWorkerError, err.epoch == storageEpoch, err.range == nil {
                     failError = err.error
-                    waitersToFail = Array(waiters.values)
-                    waiters.removeAll()
                 }
+                // Nothing else is feeding these readers anymore, so none may stay parked even when the stream ended cleanly.
+                parkedReaders = Array(waiters.values)
+                waiters.removeAll()
             }
             for c in idleToWake { c.resume() }
-            if let err = failError {
-                for w in waitersToFail {
-                    w.continuation.resume(throwing: err)
+            for w in parkedReaders {
+                if let failError {
+                    w.continuation.resume(throwing: failError)
+                } else {
+                    w.continuation.resume(returning: ())
                 }
             }
         }
 
-        let deadline = ContinuousClock.now + .seconds(RecoveryRetryPolicy.defaultStreamSliceDeadlineSeconds)
+        let ownerKey = "session:\(accountHash):\(trackId)"
+        var deadline = ContinuousClock.now + .seconds(RecoveryRetryPolicy.defaultStreamSliceDeadlineSeconds)
         var attempt = 0
+        var furthestByte: UInt64 = 0
+        var adopted = adopted
         while !Task.isCancelled {
-            var heldPermit: TransferPriority?
+            var heldPermit = adopted?.permit
             func releaseHeldPermit() async {
                 if let p = heldPermit {
                     heldPermit = nil
@@ -3031,12 +3045,19 @@ package final class MediaCacheSession: @unchecked Sendable {
                 }
             }
             do {
-                let opened = try await openUpstreamWithRefresh(
-                    rangeHeader: nil,
-                    priority: .urgentPlayback,
-                    ownerKey: ownerKey,
-                    heldPermit: &heldPermit
-                )
+                let ignoredRange = adopted != nil
+                let opened: OpenedUpstreamStream
+                if let stream = adopted?.stream {
+                    adopted = nil
+                    opened = stream
+                } else {
+                    opened = try await openUpstreamWithRefresh(
+                        rangeHeader: nil,
+                        priority: .urgentPlayback,
+                        ownerKey: ownerKey,
+                        heldPermit: &heldPermit
+                    )
+                }
                 guard (200..<300).contains(opened.statusCode) else {
                     let retryAfter = opened.statusCode == 429
                         ? RecoveryRetryPolicy.parseRetryAfterSeconds(from: opened.headers)
@@ -3060,38 +3081,39 @@ package final class MediaCacheSession: @unchecked Sendable {
                     }
                     throw statusErr
                 }
-                let expectedFullLen: UInt64? = {
-                    if let raw = opened.headers["content-length"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       let parsed = UInt64(raw) {
-                        return parsed
-                    }
-                    return opened.totalSize
-                }()
                 let streamEpoch = try applyUpstreamMetadata(
                     totalSize: opened.totalSize,
-                    supportsRange: opened.supportsRange,
+                    supportsRange: ignoredRange ? false : opened.supportsRange,
                     validator: opened.validator
                 )
+                let expectedFullLen = Self.declaredContentLength(of: opened) ?? opened.totalSize ?? knownTotalSize
                 var seqCursor: UInt64 = 0
-                var stoppedEarly = false
                 for try await chunk in opened.chunks {
                     try Task.checkCancellation()
-                    if lock.withLock({ isRevoked }) {
-                        stoppedEarly = true
-                        break
-                    }
                     guard !chunk.isEmpty else { continue }
                     try recordDirectStreamChunk(chunk, at: seqCursor, expectedEpoch: streamEpoch)
                     seqCursor += UInt64(chunk.count)
+                    if seqCursor > furthestByte {
+                        furthestByte = seqCursor
+                        attempt = 0
+                        deadline = .now + .seconds(RecoveryRetryPolicy.defaultStreamSliceDeadlineSeconds)
+                    }
+                    let mayAdvance: Bool = lock.withLock {
+                        guard sequentialFallbackToken == fallbackToken else { return true }
+                        sequentialCursor = seqCursor
+                        return sequentialStreamMayAdvanceLocked()
+                    }
+                    if !mayAdvance {
+                        await releaseHeldPermit()
+                        await waitUntilSequentialStreamMayAdvance()
+                    }
                 }
                 await releaseHeldPermit()
                 try Task.checkCancellation()
-                if !stoppedEarly && !Task.isCancelled && !lock.withLock({ isRevoked }) {
-                    if let expectedFullLen, seqCursor < expectedFullLen {
-                        throw CloudTuneError.protocolError("无 Range 顺序回退流提前断开 (\(seqCursor)/\(expectedFullLen))")
-                    }
-                    await finalizeUnknownLengthStreamAtEOF(finalBytes: seqCursor, expectedEpoch: streamEpoch)
+                if let expectedFullLen, seqCursor < expectedFullLen {
+                    throw CloudTuneError.protocolError("无 Range 顺序回退流提前断开 (\(seqCursor)/\(expectedFullLen))")
                 }
+                await finalizeUnknownLengthStreamAtEOF(finalBytes: seqCursor, expectedEpoch: streamEpoch)
                 return
             } catch is CancellationError {
                 await releaseHeldPermit()
@@ -3121,6 +3143,42 @@ package final class MediaCacheSession: @unchecked Sendable {
                 ) ?? 100
                 try? await Task.sleep(for: .milliseconds(waitMs))
             }
+        }
+    }
+
+    private static func declaredContentLength(of opened: OpenedUpstreamStream) -> UInt64? {
+        opened.headers["content-length"].flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    }
+
+    /// The block pool and memory passthrough evict what no reader has reached yet, so the stream must not outrun the reader there.
+    private func sequentialStreamMayAdvanceLocked() -> Bool {
+        guard isOversizedBlockPool || memoryPassthroughMode else { return true }
+        return sequentialCursor < windowEndLocked(for: playheadOffset)
+            || waiters.values.contains { $0.offset >= sequentialCursor }
+    }
+
+    private func takeReadySequentialPacerLocked() -> CheckedContinuation<Void, Never>? {
+        guard sequentialPacer != nil, sequentialStreamMayAdvanceLocked() else { return nil }
+        defer { sequentialPacer = nil }
+        return sequentialPacer
+    }
+
+    private func waitUntilSequentialStreamMayAdvance() async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let resumeNow: Bool = lock.withLock {
+                    if Task.isCancelled || isRevoked || sequentialStreamMayAdvanceLocked() { return true }
+                    sequentialPacer = cont
+                    return false
+                }
+                if resumeNow { cont.resume() }
+            }
+        } onCancel: {
+            let pacer = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                defer { sequentialPacer = nil }
+                return sequentialPacer
+            }
+            pacer?.resume()
         }
     }
 

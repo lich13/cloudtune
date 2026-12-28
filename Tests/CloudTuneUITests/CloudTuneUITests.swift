@@ -1220,7 +1220,7 @@ struct CloudTuneUITests {
             _ = vm.isPlaying
             _ = vm.shuffle
             _ = vm.loopMode
-            _ = vm.upcomingTracks
+            _ = vm.upcomingTracks(limit: 200)
             _ = vm.canSkipNext
             _ = vm.canSkipPrevious
         } onChange: {
@@ -1852,7 +1852,7 @@ struct CloudTuneUITests {
         defer { window.close() }
 
         // The table opens in library order; header clicks sort it, and next/previous follow what is on screen.
-        func nextTitles() -> [String] { vm.upcomingTracks.prefix(2).map(\.displayTitle) }
+        func nextTitles() -> [String] { vm.upcomingTracks(limit: 2).map(\.displayTitle) }
         func settle() {
             hosting.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))

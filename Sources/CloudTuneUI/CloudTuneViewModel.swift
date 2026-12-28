@@ -135,10 +135,6 @@ package final class PlaybackTimeline {
         }
     }
 
-    package func hasBoundLyrics(matching document: LyricsDocument) -> Bool {
-        hasBoundLyricsDocument && boundLyrics == document
-    }
-
     package func reset() {
         currentTime = 0
         duration = 0
@@ -515,7 +511,6 @@ public final class CloudTuneViewModel {
     @ObservationIgnored private var lastPrefetchThresholdCrossed: Bool = false
     @ObservationIgnored private let cachedTrackArtworkLRU: NSCache<NSString, CachedArtworkPayload> = {
         let c = NSCache<NSString, CachedArtworkPayload>()
-        c.countLimit = 48
         c.totalCostLimit = 16 * 1024 * 1024
         return c
     }()
@@ -523,31 +518,34 @@ public final class CloudTuneViewModel {
 
     /// Loads a cover thumbnail ONLY from already-cached local disk files (track audio or cached sidecar cover).
     /// Zero network requests are ever made; uncached tracks stay on the mineral placeholder.
-    package func loadCachedArtworkThumbnail(trackId: String, coverFileId: String?) async -> (Data, SHA256Digest)? {
+    package func loadCachedArtworkThumbnail(
+        trackId: String,
+        coverFileId: String?,
+        maxPixelSize: Int = 256
+    ) async -> (Data, SHA256Digest)? {
         guard isAuthenticated, let store = cacheStore else { return nil }
-        let cacheKey = "\(trackId)|\(coverFileId ?? "")"
-        let nsKey = cacheKey as NSString
-        if let hit = cachedTrackArtworkLRU.object(forKey: nsKey) {
-            return (hit.data, hit.digest)
+        // Keyed by the cover's own cache entry, so a folder full of tracks shares one thumbnail.
+        let sidecarKey = coverFileId?.trimmedNilIfEmpty.map { "cov-\($0)" }
+        for key in [sidecarKey, trackId].compactMap({ $0 }) {
+            if let hit = cachedTrackArtworkLRU.object(forKey: "\(key)@\(maxPixelSize)" as NSString) {
+                return (hit.data, hit.digest)
+            }
         }
-        if cachedArtworkNegativeKeys.contains(cacheKey) {
+        let missKey = "\(trackId)|\(coverFileId ?? "")"
+        if cachedArtworkNegativeKeys.contains(missKey) {
             return nil
         }
         let expectedAuthGen = authGeneration
-        let sidecarURL: URL? = if let cid = coverFileId?.trimmedNilIfEmpty {
-            await store.peekCachedFile(trackId: "cov-\(cid)")
-        } else {
-            nil
-        }
+        let sidecarURL: URL? = if let sidecarKey { await store.peekCachedFile(trackId: sidecarKey) } else { nil }
         let audioURL: URL? = sidecarURL == nil ? await store.peekCachedFile(trackId: trackId) : nil
-        guard sidecarURL != nil || audioURL != nil else {
+        guard !Task.isCancelled, sidecarURL != nil || audioURL != nil else {
             return nil
         }
         let extracted: (Data, SHA256Digest)? = await Task.detached(priority: .utility) {
             if let sidecarURL,
                let raw = try? Data(contentsOf: sidecarURL),
                !raw.isEmpty {
-                let compact = AudioMetadataReader.compactArtworkData(raw, maxPixelSize: 256)
+                let compact = AudioMetadataReader.compactArtworkData(raw, maxPixelSize: maxPixelSize)
                 guard !compact.isEmpty else { return nil }
                 return (compact, SHA256.hash(data: compact))
             }
@@ -556,7 +554,7 @@ public final class CloudTuneViewModel {
                     from: audioURL,
                     fallbackTitle: "",
                     fallbackAlbum: "",
-                    maxArtworkPixelSize: 256
+                    maxArtworkPixelSize: maxPixelSize
                 )
                 if let art = rich.parsed.artworkData, !art.isEmpty {
                     return (art, SHA256.hash(data: art))
@@ -567,13 +565,14 @@ public final class CloudTuneViewModel {
         guard authGeneration == expectedAuthGen, isAuthenticated else { return nil }
         if let extracted {
             let payload = CachedArtworkPayload(data: extracted.0, digest: extracted.1)
-            cachedTrackArtworkLRU.setObject(payload, forKey: nsKey, cost: extracted.0.count)
+            let key = sidecarURL == nil ? trackId : sidecarKey ?? trackId
+            cachedTrackArtworkLRU.setObject(payload, forKey: "\(key)@\(maxPixelSize)" as NSString, cost: extracted.0.count)
             return extracted
         } else {
             if cachedArtworkNegativeKeys.count > 512 {
                 cachedArtworkNegativeKeys.removeAll(keepingCapacity: true)
             }
-            cachedArtworkNegativeKeys.insert(cacheKey)
+            cachedArtworkNegativeKeys.insert(missKey)
             return nil
         }
     }
@@ -988,7 +987,7 @@ public final class CloudTuneViewModel {
         return [artist, album].compactMap { $0?.trimmedNilIfEmpty }.joined(separator: " · ")
     }
 
-    /// Same count as `upcomingTracks.count`, without materializing the list.
+    /// How many tracks are still to come, without materializing the list.
     package var upcomingCount: Int {
         _ = tracks.count
         _ = shuffleOrderIds.count
@@ -1002,11 +1001,10 @@ public final class CloudTuneViewModel {
         return upNextQueue.count + max(0, orderedIndexByIdCache.count - firstEligible - overlap)
     }
 
-    package var upcomingTracks: [TrackSummary] {
+    package func upcomingTracks(limit: Int) -> [TrackSummary] {
         _ = tracks.count
         _ = shuffleOrderIds.count
         _ = libraryOrderIds
-        let unboundedLimit = max(64, upNextQueue.count + tracks.count)
         return PlaybackQueueResolver.upcomingPreview(
             currentTrack: currentTrack,
             libraryTracks: tracks,
@@ -1014,7 +1012,7 @@ public final class CloudTuneViewModel {
             shuffle: shuffle,
             shuffleOrderIds: shuffleOrderIds,
             loopMode: loopMode,
-            limit: unboundedLimit,
+            limit: limit,
             orderedTracks: orderedLibraryTracksCache,
             orderedIndexById: orderedIndexByIdCache
         )
@@ -1997,13 +1995,13 @@ public final class CloudTuneViewModel {
         cancelPrefetchTask()
         prefetchedTrackId = nil
         upNextQueue = PlaybackQueueResolver.insertPlayNext(upNext: upNextQueue, track: track)
-        setStatus("已设为下一首播放：《\(track.name)》", kind: .info)
+        setStatus("已设为下一首播放：《\(track.displayTitle)》", kind: .info)
         triggerPrefetchIfNeeded()
     }
 
     package func appendToQueue(_ track: TrackSummary) {
         upNextQueue = PlaybackQueueResolver.appendToQueue(upNext: upNextQueue, track: track)
-        setStatus("已加入待播队列：《\(track.name)》", kind: .info)
+        setStatus("已加入待播队列：《\(track.displayTitle)》", kind: .info)
     }
 
     package func removeFromQueue(trackId: String) {

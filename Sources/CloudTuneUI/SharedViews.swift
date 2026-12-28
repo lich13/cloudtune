@@ -499,7 +499,11 @@ package struct CachedTrackArtworkView: View {
                 loadedThumbnail = nil
                 return
             }
-            let thumbnail = await viewModel.loadCachedArtworkThumbnail(trackId: track.id, coverFileId: track.coverFileId)
+            let thumbnail = await viewModel.loadCachedArtworkThumbnail(
+                trackId: track.id,
+                coverFileId: track.coverFileId,
+                maxPixelSize: size > 96 ? 512 : 256
+            )
             guard !Task.isCancelled else { return }
             loadedThumbnail = thumbnail
         }
@@ -1552,7 +1556,7 @@ package struct UpcomingQueueListView: View {
     }
 
     package var body: some View {
-        let upcoming = Array(viewModel.upcomingTracks.prefix(Self.previewLimit))
+        let upcoming = viewModel.upcomingTracks(limit: Self.previewLimit)
         if upcoming.isEmpty && (!showRecentlyPlayed || viewModel.recentlyPlayedTracks.isEmpty) {
             emptyState
         } else if embedInScrollView {

@@ -2398,13 +2398,13 @@ class CloudTuneAppRuntime(
     fun playNext(track: TrackSummary) {
         upNextQueue = PlaybackQueueResolver.insertPlayNext(upNextQueue, track)
         onQueueChanged()
-        setStatus("已设为下一首播放：《${track.name}》", StatusKind.INFO)
+        setStatus("已设为下一首播放：《${track.displayTitle}》", StatusKind.INFO)
     }
 
     fun appendToQueue(track: TrackSummary) {
         upNextQueue = PlaybackQueueResolver.appendToQueue(upNextQueue, track)
         onQueueChanged()
-        setStatus("已加入待播队列：《${track.name}》", StatusKind.INFO)
+        setStatus("已加入待播队列：《${track.displayTitle}》", StatusKind.INFO)
     }
 
     fun appendAllToQueue(items: List<TrackSummary>) {

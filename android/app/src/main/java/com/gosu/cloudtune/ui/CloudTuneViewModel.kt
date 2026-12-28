@@ -598,6 +598,9 @@ class CloudTuneAppRuntime(
     private var prefetchingTrackId: String? = null
     private var hasSidecarLyricsForCurrentTrack: Boolean = false
     private var fullyTaggedGeneration: Int = -1
+
+    /** Attaches the cover of the current track to its media item; the cover is often ready before the item is. */
+    private var nowPlayingNotificationArtwork: MediaMetadata.Builder.() -> Unit = {}
     internal data class PlaybackEventOrigin(
         val mediaId: String?,
         val generation: Int
@@ -1989,6 +1992,7 @@ class CloudTuneAppRuntime(
         nowPlayingArtist = null
         nowPlayingAlbum = null
         nowPlayingArtwork = null
+        nowPlayingNotificationArtwork = {}
         nowPlayingQualityBadge = null
         artworkPalette = ArtworkPalette.emeraldStudioDefault
         isPlaying = false
@@ -2550,6 +2554,7 @@ class CloudTuneAppRuntime(
             nowPlayingArtist = track.displayArtist
             nowPlayingAlbum = fallbackAlbum
             nowPlayingArtwork = null
+            nowPlayingNotificationArtwork = {}
             artworkPalette = ArtworkPalette.emeraldStudioDefault
             nowPlayingQualityBadge = track.qualityBadge
             lyricsDocument = LyricsDocument.empty
@@ -3046,7 +3051,7 @@ class CloudTuneAppRuntime(
                     artist = nowPlayingArtist,
                     album = nowPlayingAlbum.orEmpty(),
                     generation = generation
-                )
+                ).buildUpon().apply(nowPlayingNotificationArtwork).build()
             )
             .build()
         val start = QueuedStart(item, resumePositionMs, sourceToken, prepMode)
@@ -3170,6 +3175,7 @@ class CloudTuneAppRuntime(
         if (assets.artwork != null && assets.palette != null) {
             nowPlayingArtwork = assets.artwork
             artworkPalette = assets.palette
+            nowPlayingNotificationArtwork = assets.notificationArtwork
         }
         if (assets.lyrics != null && !hasSidecarLyricsForCurrentTrack) {
             lyricsDocument = assets.lyrics
@@ -3179,10 +3185,9 @@ class CloudTuneAppRuntime(
             builder.setTitle(nowPlayingTitle).setArtist(nowPlayingArtist).setAlbumTitle(nowPlayingAlbum)
             assets.notificationArtwork(builder)
         }
-        // Tags parsed from the first bytes can lack what sits further back, and before playback was handed over
-        // there was no media item to attach the cover to. Only a complete set spares the pass over the whole file.
+        // Tags parsed from the first bytes can lack what sits further back: only a complete set spares the pass over
+        // the whole file.
         if (
-            loadingTrackId == null &&
             assets.artwork != null &&
             metadata.durationSeconds != null &&
             (assets.lyrics != null || hasSidecarLyricsForCurrentTrack)
@@ -3325,6 +3330,7 @@ class CloudTuneAppRuntime(
                 if (stale() || artwork == null || palette == null || nowPlayingArtwork != null) return@launch
                 nowPlayingArtwork = artwork
                 artworkPalette = palette
+                nowPlayingNotificationArtwork = notificationArt
                 updateCurrentMediaItemMetadataSafely(expectedGen, track.id, notificationArt)
             } finally {
                 if (playbackGeneration == expectedGen && currentTrackId == track.id) {

@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.core.content.FileProvider
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -264,6 +265,8 @@ class PlaybackRuntimeBehaviorTest {
         rt.streamServer?.close()
         rt.networkMonitor.stop()
         rt.scope.cancel()
+        // FileProvider remembers the cache folder statically, but every test gets a new one.
+        FileProvider::class.java.getDeclaredField("sCache").apply { isAccessible = true }.let { (it.get(null) as MutableMap<*, *>).clear() }
     }
 
     @After
@@ -425,6 +428,20 @@ class PlaybackRuntimeBehaviorTest {
         assertNotNull(rt.nowPlayingArtwork)
         assertEquals("Tagged Title", controller.item?.mediaMetadata?.title?.toString())
         assertNotNull(controller.item?.mediaMetadata?.artworkData)
+    }
+
+    @Test
+    fun coverReadyBeforeTheTrackStartsReachesTheNotification() = runBlocking {
+        restartWithAndroidContext()
+        rt.attachAudioPlayer(controller)
+        seedCache("cov-folder" to coverJpeg)
+        startPlaying(trackA.copy(coverFileId = "folder"))
+        assertNotNull(controller.item?.mediaMetadata?.artworkUri)
+
+        // A retry builds a new item, but the cover is not loaded again.
+        controller.fail(networkDrop())
+        awaitUntil { controller.startedTitles.size == 2 }
+        assertNotNull(controller.item?.mediaMetadata?.artworkUri)
     }
 
     @Test

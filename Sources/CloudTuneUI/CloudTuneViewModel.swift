@@ -344,7 +344,9 @@ public final class CloudTuneViewModel {
     }
     package var isLoadingLyrics: Bool = false
     package var artworkPalette: ArtworkPalette = .emeraldStudioDefault
-    package private(set) var recentlyPlayedTracks: [TrackSummary] = []
+    package private(set) var recentlyPlayedTracks: [TrackSummary] = [] {
+        didSet { syncRemoteCommandAvailability() }
+    }
     package var isPlaying: Bool = false
     package var loadingTrackId: String?
     package var shuffle: Bool = true {
@@ -479,7 +481,8 @@ public final class CloudTuneViewModel {
     private var libraryScanTask: Task<[TrackSummary], Error>?
     private var externalVideoTask: Task<URL, Error>?
     private var hasLoadedExternalLyricsForCurrentTrack: Bool = false
-    private var fullyTaggedStreamTrackId: String?
+    /// What a stream last reported about its tags. A prefetched stream reports them only once, before its track is current.
+    private var lastStreamTags: (trackId: String, parsed: ParsedAudioMetadata)?
     private var activeAudioSourceToken: String?
     private var activeVideoSourceToken: String?
     private var activeExternalVideoSourceToken: String?
@@ -504,7 +507,6 @@ public final class CloudTuneViewModel {
     package var recoveryState: PlaybackRecoveryState = .idle
     package var onlineBackoffEnabled: Bool = false
     package let networkMonitor = NetworkPathMonitor()
-    private var networkMonitorListenerID: UUID?
     private var networkWakeWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     package var retryBaseDelayMs: Int = 1500
     @ObservationIgnored private var lastPrefetchEvaluatedTrackId: String?
@@ -687,7 +689,8 @@ public final class CloudTuneViewModel {
             }
         }
         let effectiveUpstreamPool: UpstreamSessionPool? = upstreamSessionPool ?? (enableLiveObservers ? .shared : nil)
-        self.networkMonitorListenerID = networkMonitor.addListener { [weak self, cloudClient, streamServer = self.streamServer, effectiveUpstreamPool] snap, epochAdvanced in
+        // The proxy reaches this monitor through the transfer engine, so a strong reference would keep all three alive.
+        networkMonitor.addListener { [weak self, cloudClient, weak streamServer = self.streamServer, effectiveUpstreamPool] snap, epochAdvanced in
             if epochAdvanced {
                 if let effectiveUpstreamPool {
                     _ = effectiveUpstreamPool.onNetworkEpochAdvanced(snap.networkEpoch)
@@ -1021,6 +1024,7 @@ public final class CloudTuneViewModel {
     package var canSkipNext: Bool {
         _ = tracks.count
         _ = shuffleOrderIds.count
+        _ = libraryOrderIds
         return PlaybackQueueResolver.canSkipNext(
             currentTrack: currentTrack,
             libraryTracks: tracks,
@@ -1036,6 +1040,11 @@ public final class CloudTuneViewModel {
     package var canSkipPrevious: Bool {
         _ = tracks.count
         _ = shuffleOrderIds.count
+        _ = libraryOrderIds
+        if let currentTrack, orderedIndexByIdCache[currentTrack.id] == nil {
+            // `playAdjacent` leaves such a track through the play history.
+            return timeline.isPastRestartThreshold || recentlyPlayedTracks.count > 1
+        }
         let effectiveTime = timeline.isPastRestartThreshold ? PlaybackQueueResolver.restartThresholdSeconds : 0
         return PlaybackQueueResolver.canSkipPrevious(
             currentTrack: currentTrack,
@@ -1379,10 +1388,15 @@ public final class CloudTuneViewModel {
             await self.performBootstrap(userInitiatedKeychainRetry: userInitiatedKeychainRetry)
         }
         activeBootstrapTask = task
+        let epochBeforeRestore = networkMonitor.networkEpoch
         await task.value
         if activeBootstrapTask == task {
             activeBootstrapTask = nil
             bootstrappingAccountKeyHint = nil
+        }
+        // The network came back while this attempt was still waiting on a dead connection; no further event will follow.
+        if networkMonitor.networkEpoch > epochBeforeRestore {
+            await retrySessionRestoreAfterReconnect()
         }
     }
 
@@ -1550,8 +1564,6 @@ public final class CloudTuneViewModel {
                         if let persisted {
                             self.saveCredentialReportingIssue(persisted.withAccountKey(identity.storageKey))
                         }
-                        self.qrContent = nil
-                        self.qrPNGData = nil
                         await self.activateAuthenticatedAccount(
                             storageKey: identity.storageKey,
                             displayName: identity.displayName
@@ -1619,11 +1631,6 @@ public final class CloudTuneViewModel {
             if let persisted = parsed.persistedCredential {
                 credentialWarning = saveCredentialReportingIssue(persisted.withAccountKey(identity.storageKey))
             }
-            canRetryStoredSessionRestore = false
-            isShowingWebLoginSheet = false
-            qrPollTask?.cancel()
-            qrContent = nil
-            qrPNGData = nil
             await activateAuthenticatedAccount(
                 storageKey: identity.storageKey,
                 displayName: identity.displayName
@@ -1661,6 +1668,10 @@ public final class CloudTuneViewModel {
         self.accountName = displayName
         self.credentialIssue = nil
         self.canRetryStoredSessionRestore = false
+        // Whichever login finishes first closes the others, so none of them can switch accounts underneath this one.
+        self.isShowingWebLoginSheet = false
+        self.qrContent = nil
+        self.qrPNGData = nil
         self.invalidateAccountWork()
 
         do {
@@ -1816,6 +1827,7 @@ public final class CloudTuneViewModel {
         libraryScanTask?.cancel()
         cancelPrefetchTask()
         prefetchedTrackId = nil
+        lastStreamTags = nil
         playbackGeneration += 1
         inAppVideoGeneration += 1
         sidecarGeneration += 1
@@ -2055,8 +2067,6 @@ public final class CloudTuneViewModel {
 
     package func playTrackFromCloudFolder(_ track: TrackSummary, folderAudioFiles: [TrackSummary]) async {
         if let idx = folderAudioFiles.firstIndex(where: { $0.id == track.id }) {
-            cancelPrefetchTask()
-            prefetchedTrackId = nil
             var seen: Set<String> = [track.id]
             var trailing: [TrackSummary] = []
             trailing.reserveCapacity(max(0, folderAudioFiles.count - idx - 1))
@@ -2185,6 +2195,8 @@ public final class CloudTuneViewModel {
                 durationSeconds: track.durationSeconds
             )
             artworkPalette = .emeraldStudioDefault
+            // The outgoing item is already detached, so its pause is not reported; the system would still show it playing.
+            publishNowPlaying()
             if Self.isKnownUndecodable(track) {
                 loadingTrackId = nil
                 isLoadingLyrics = false
@@ -2388,7 +2400,8 @@ public final class CloudTuneViewModel {
         return try result.get()
     }
 
-    /// `localFileURL` is nil when `url` is a stream; its tags then arrive through the early-metadata callback.
+    /// `localFileURL` is nil when `url` is a stream; its tags arrive through the early-metadata callback, which may have
+    /// happened already while the track was being prefetched.
     private func startAVPlayer(
         _ attempt: PlaybackAttempt,
         url: URL,
@@ -2459,16 +2472,24 @@ public final class CloudTuneViewModel {
             isPlaying = true
             recoveryState = .playing
         }
+        // The player has taken over; reading tags below is not loading and must not hold back a resume.
+        loadingTrackId = nil
         setStatus(audioSessionWarning, kind: .error)
         publishNowPlaying()
 
-        guard let localFileURL else { return }
-        let parsed = await AudioMetadataReader.readRichMetadata(
-            from: localFileURL,
-            fallbackTitle: "",
-            fallbackAlbum: ""
-        ).parsed
-        guard generation == playbackGeneration else { return }
+        let parsed: ParsedAudioMetadata
+        if let localFileURL {
+            parsed = await AudioMetadataReader.readRichMetadata(
+                from: localFileURL,
+                fallbackTitle: "",
+                fallbackAlbum: ""
+            ).parsed
+            guard generation == playbackGeneration else { return }
+        } else if let lastStreamTags, lastStreamTags.trackId == track.id {
+            parsed = lastStreamTags.parsed
+        } else {
+            return
+        }
         await mergeParsedMetadata(parsed, trackId: track.id, expectedAccount: attempt.accountId)
     }
 
@@ -2482,7 +2503,12 @@ public final class CloudTuneViewModel {
         let latestUsage = await capturedStore.usageBytes()
         guard cacheStore === capturedStore else { return }
         cacheUsageBytes = latestUsage
-        guard fullyTaggedStreamTrackId != trackId else { return }
+        if let (streamedId, tags) = lastStreamTags, streamedId == trackId,
+           tags.title != nil, tags.artist != nil, tags.album != nil, tags.artworkData != nil,
+           tags.embeddedLyrics != nil, tags.qualityBadge != nil, tags.durationSeconds != nil {
+            // Reading the finished file again could not add anything.
+            return
+        }
 
         let parsed = await AudioMetadataReader.readRichMetadata(
             from: localFileURL,
@@ -2506,11 +2532,7 @@ public final class CloudTuneViewModel {
               Cloud189Protocol.accountBucketHash(for: expectedAccount) == accountHash else {
             return
         }
-        if parsed.title != nil, parsed.artist != nil, parsed.album != nil,
-           parsed.artworkData != nil, parsed.qualityBadge != nil, parsed.durationSeconds != nil {
-            // Reading the finished file again could not add anything.
-            fullyTaggedStreamTrackId = trackId
-        }
+        lastStreamTags = (trackId, parsed)
         await mergeParsedMetadata(parsed, trackId: trackId, expectedAccount: expectedAccount)
     }
 
@@ -2798,16 +2820,16 @@ public final class CloudTuneViewModel {
         if Task.isCancelled || error is CancellationError {
             return
         }
+        isPlaying = false
+        publishNowPlaying()
         let nsError = error as NSError
         let lower = error.localizedDescription.lowercased()
         if case .sessionExpired = error as? CloudTuneError {
-            isPlaying = false
             recoveryState = .failedPermanent
             setStatus("天翼云盘登录会话已失效，请重新登录", kind: .error)
             return
         }
         if case .unauthenticated = error as? CloudTuneError {
-            isPlaying = false
             recoveryState = .failedPermanent
             setStatus("请先登录天翼云盘", kind: .error)
             return
@@ -2877,7 +2899,6 @@ public final class CloudTuneViewModel {
         )
         recoveryAttempts += 1
         lastFailurePosition = currentTime
-        isPlaying = false
         if case let .stopImmediatelyUnsupportedCodec(message) = action {
             recoveryState = .failedPermanent
             setStatus(message, kind: .error)

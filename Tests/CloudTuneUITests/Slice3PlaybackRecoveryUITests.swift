@@ -1,4 +1,6 @@
 import Foundation
+import MediaPlayer
+import Observation
 import Testing
 @testable import CloudTuneCore
 @testable import CloudTuneUI
@@ -206,7 +208,7 @@ struct Slice3PlaybackRecoveryUITests {
     }
 
     @MainActor
-    @Test("Playing the track being prefetched reuses its requests, and its MediaCacheSession closes once fully cached")
+    @Test("Playing the track being prefetched reuses its requests, and its MediaCacheSession closes once fully cached", .timeLimit(.minutes(1)))
     func verifyPrefetchHandoverAndRelease() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-prefetch-\(UUID().uuidString)")
         let suiteName = root.appendingPathComponent("Preferences").path
@@ -259,7 +261,7 @@ struct Slice3PlaybackRecoveryUITests {
         openedRanges.withValue { $0.removeAll() }
         startPrefetch(after: tracks[1])
         await bodyGate.waitUntilEntered()
-        let playing = Task { @MainActor in await vm.playTrack(tracks[2]) }
+        let playing = Task { @MainActor in await vm.playTrackFromCloudFolder(tracks[2], folderAudioFiles: tracks) }
         while await server.registeredSourceCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
         await bodyGate.open()
         await playing.value
@@ -340,6 +342,78 @@ struct Slice3PlaybackRecoveryUITests {
     }
 
     @MainActor
+    @Test("Once started, a track no longer counts as loading, shows the tags its prefetch read, and the media center never keeps showing the previous one", .timeLimit(.minutes(1)))
+    func verifyStartedTrackState() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-started-\(UUID().uuidString)")
+        let suiteName = root.appendingPathComponent("Preferences").path
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let wav = makeSilentWAV(pcmBytes: 1_500_000)
+        let vm = try await makeLoggedInLiveViewModel(root: root, defaults: defaults, payload: wav)
+        defer { vm.shutdownForTermination() }
+        await vm.updatePlaybackMode(.streamCache)
+        let first = TrackSummary(id: "t-started-1", name: "started1.wav", folderPath: "Music", sizeBytes: UInt64(wav.count))
+
+        await vm.playTrack(first)
+        #expect(vm.canSkipPrevious == false)
+        while vm.cacheUsageBytes < UInt64(wav.count) { try await Task.sleep(for: .milliseconds(5)) }
+
+        // The cached file starts at once; an interruption while its tags are still being read must resume it.
+        let streamedItem = vm.player.currentItem
+        let replaying = Task { @MainActor in await vm.playTrack(first) }
+        while !vm.isPlaying || vm.player.currentItem === streamedItem {
+            try Task.checkCancellation()
+            await Task.yield()
+        }
+        #expect(vm.loadingTrackId == nil)
+        vm.handleAudioInterruptionBegan()
+        #expect(vm.isPlaying == false)
+        await vm.handleAudioInterruptionEnded(shouldResume: true)
+        #expect(vm.isPlaying)
+        await replaying.value
+
+        // A prefetch reports the tags once, while the previous track still plays.
+        let second = TrackSummary(id: "t-started-2", name: "started2.wav", folderPath: "Music", sizeBytes: UInt64(wav.count))
+        let accountHash = Cloud189Protocol.accountBucketHash(for: "dlfirst@example.invalid")
+        let tags = ParsedAudioMetadata(
+            title: "Tagged", artist: "Artist", album: "Album", artworkData: Data([1]), durationSeconds: 17, qualityBadge: "WAV"
+        )
+        await vm.handleEarlyStreamMetadata(accountHash: accountHash, trackId: second.id, parsed: tags)
+        #expect(vm.nowPlayingMetadata?.artworkData == nil)
+        await vm.playTrack(second)
+        #expect(vm.nowPlayingMetadata?.title == "Tagged")
+        #expect(vm.nowPlayingMetadata?.artworkData == tags.artworkData)
+        // Neither track is in the (empty) library, so the play history leads back.
+        #expect(vm.canSkipPrevious)
+        // Lyrics may lie beyond the prefix a stream parses; only the finished file has them for sure.
+        await vm.handleEarlyStreamMetadata(accountHash: accountHash, trackId: second.id, parsed: tags)
+        let lyricsText = Data([3]) + Data("eng".utf8) + Data([0]) + Data("[00:01.00]Late line".utf8)
+        let lyricsFrame = Data("USLT".utf8) + Data([0, 0, 0, UInt8(lyricsText.count), 0, 0]) + lyricsText
+        let finishedFile = root.appendingPathComponent("finished.mp3")
+        try (Data("ID3".utf8) + Data([4, 0, 0, 0, 0, 0, UInt8(lyricsFrame.count)]) + lyricsFrame).write(to: finishedFile)
+        await vm.handleWriteThroughCompleted(accountHash: accountHash, trackId: second.id, localFileURL: finishedFile)
+        #expect(vm.lyricsDocument.lines.map(\.primaryText) == ["Late line"])
+
+        // Sorting the library moves the current track away from its end, and the buttons have to notice.
+        vm.shuffle = false
+        vm.loopMode = .off
+        vm.tracks = [first, second]
+        let noticed = MutableTestState(false)
+        withObservationTracking { #expect(vm.canSkipNext == false) } onChange: { noticed.withValue { $0 = true } }
+        vm.setLibraryOrder(ids: [second.id, first.id])
+        #expect(noticed.withValue { $0 })
+        #expect(vm.canSkipNext)
+
+        await vm.playTrack(TrackSummary(id: "t-started-ape", name: "Archive.ape", folderPath: "Music", sizeBytes: 1024))
+        let published = MPNowPlayingInfoCenter.default().nowPlayingInfo
+        #expect(published?[MPMediaItemPropertyTitle] as? String == "Archive")
+        #expect(published?[MPNowPlayingInfoPropertyPlaybackRate] as? Double == 0)
+    }
+
+    @MainActor
     @Test("A reconnect restores the stored session, the newest folder scan wins, and logout aborts an external video download", .timeLimit(.minutes(1)))
     func verifyReconnectRestoreScanOrderAndVideoCancellation() async throws {
         struct PendingFetcher: UpstreamStreamFetcher {
@@ -410,5 +484,57 @@ struct Slice3PlaybackRecoveryUITests {
         }
         await vm.logout()
         #expect(await download.value == nil)
+    }
+
+    @MainActor
+    @Test("A reconnect during a failing restore retries it, and a finished restore closes the other logins", .timeLimit(.minutes(1)))
+    func verifyRestoreRacingReconnectAndOtherLogins() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-restore-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let isOffline = MutableTestState(true)
+        let gate = AsyncTestGate()
+        let transport = ConfigurableMockCloudTransport { request in
+            guard request.url!.path.contains("refreshToken.do") else { return try await LocalTransport().send(request) }
+            let sentOffline = isOffline.withValue { $0 }
+            await gate.enterAndWaitIfClosed()
+            if sentOffline { throw URLError(.notConnectedToInternet) }
+            return CloudHTTPResponse(
+                statusCode: 200,
+                body: Data(#"{"accessToken":"at","refreshToken":"rt"}"#.utf8),
+                finalURL: request.url!
+            )
+        }
+        func makeViewModel() throws -> CloudTuneViewModel {
+            CloudTuneViewModel(
+                cloudClient: Cloud189Client(transport: transport),
+                accountStore: try AccountScopedStore(rootDirectory: root),
+                keychainBackend: InMemoryKeychainBackend(
+                    PersistedRefreshCredential(refreshToken: "rt", accountName: "dlfirst@example.invalid")
+                ),
+                enableLiveObservers: false
+            )
+        }
+
+        let reconnecting = try makeViewModel()
+        reconnecting.networkMonitor.simulatePathChangeForTest(isOnline: false, interfaceKey: "offline")
+        let failing = Task { @MainActor in await reconnecting.bootstrap() }
+        await gate.waitUntilEntered()
+        isOffline.withValue { $0 = false }
+        reconnecting.networkMonitor.simulatePathChangeForTest(isOnline: true, interfaceKey: "wifi")
+        await gate.open()
+        await failing.value
+        #expect(reconnecting.isAuthenticated)
+
+        await gate.reset(open: false)
+        let impatient = try makeViewModel()
+        let restoring = Task { @MainActor in await impatient.bootstrap() }
+        await gate.waitUntilEntered()
+        impatient.isShowingWebLoginSheet = true
+        impatient.qrContent = "https://example.invalid/qr"
+        await gate.open()
+        await restoring.value
+        #expect(impatient.isAuthenticated)
+        #expect(impatient.isShowingWebLoginSheet == false)
+        #expect(impatient.qrContent == nil)
     }
 }

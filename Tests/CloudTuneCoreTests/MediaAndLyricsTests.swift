@@ -596,13 +596,13 @@ struct MediaAndLyricsTests {
             Self.appendSynchsafe32(frame.count, to: &tag)
             return AudioMetadataReader.parsePrefixData(tag + frame, fileName: "legacy.mp3").title
         }
-        for title in ["周杰伦", "李娜", "朱镕基", "鄧麗君", "DJ阿杰", "Love 爱", "黄家驹 - 海阔天空 (Live)"] {
+        for title in ["周杰伦", "李娜", "朱镕基", "鄧麗君", "DJ阿杰", "Love 爱", "張學友 LIVE", "黄家驹 - 海阔天空 (Live)"] {
             #expect(parsedTitle(try #require(title.data(using: gb18030))) == title)
         }
         for title in ["Beyoncé", "周杰伦"] {
             #expect(parsedTitle(Data(title.utf8)) == title)
         }
-        for title in ["Beyoncé", "Björk", "Größe", "Motörhead", "créée", "Sigur Rós", "Ação", "CANÇÃO DO CORAÇÃO", "Nº 1", "Plain"] {
+        for title in ["Beyoncé", "Björk", "Größe", "Motörhead", "créée", "Sigur Rós", "Ação", "CANÇÃO DO CORAÇÃO", "Nº 1", "BÊNÇÃOS", "2ª CANÇÃO", "«CANÇÕES»", "Plain"] {
             #expect(parsedTitle(try #require(title.data(using: .isoLatin1))) == title)
         }
     }

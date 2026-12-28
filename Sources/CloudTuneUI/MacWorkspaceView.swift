@@ -261,6 +261,11 @@ private struct TableContentID: Hashable {
     let searchQuery: String
 }
 
+private struct TableRowsRevision: Equatable {
+    let generation: UInt64
+    let searchQuery: String
+}
+
 package struct MacWorkspaceView: View {
     @Bindable package var viewModel: CloudTuneViewModel
     @Environment(\.colorScheme) private var colorScheme
@@ -1309,8 +1314,9 @@ private struct MacMusicTablePane: View {
                     .allowsHitTesting(false)
                 )
                 .onChange(of: sortOrder, initial: true) { syncLibraryOrder() }
-                .onChange(of: viewModel.visibleTracksGeneration) {
-                    guard rows.count == viewModel.tracks.count else { return }
+                .onChange(of: TableRowsRevision(generation: viewModel.visibleTracksGeneration, searchQuery: viewModel.searchQuery)) { old, new in
+                    // Typing only changes which rows show; tags read while a search is active still move them.
+                    guard old.searchQuery == new.searchQuery else { return }
                     syncLibraryOrder()
                 }
                 .onAppear {
@@ -1345,7 +1351,8 @@ private struct MacTrackTitleCell: View {
 
     var body: some View {
         let isCurrent = track.id == viewModel.currentTrackId
-        let isPlaying = isCurrent && viewModel.isPlaying
+        // Clicking pauses a track that is still loading, too.
+        let isPlaying = isCurrent && (viewModel.isPlaying || viewModel.isPlaybackPending)
         HStack(spacing: 10) {
             Button {
                 Task {
@@ -1710,6 +1717,10 @@ private struct MacBrowserHeaderStrip: View {
                 SecondaryActionButton("上一级", systemImage: "chevron.left", palette: palette) {
                     Task { await viewModel.navigateBackInBrowser(scope: scope) }
                 }
+            } else if pane.payload == nil {
+                SecondaryActionButton("重新加载", systemImage: "arrow.clockwise", palette: palette) {
+                    Task { await viewModel.browseTo(scope: scope, folderId: nil, nextBreadcrumbs: [.root]) }
+                }
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -1731,7 +1742,6 @@ private struct MacBrowserHeaderStrip: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 12))
-                        .disabled(isLast)
                     }
                 }
             }

@@ -207,7 +207,7 @@ private struct MacTransfersPane: View {
                         Text("当前没有传输任务")
                             .font(.system(size: 14.5, weight: .semibold))
                             .foregroundStyle(palette.inkPrimary)
-                        Text("从「曲库」右键导出，或在「云盘」点击整夹下载后在此查看实时分片进度。")
+                        Text("从曲库右键导出，或在云盘下载整个文件夹。")
                             .font(.system(size: 12.5))
                             .foregroundStyle(palette.inkTertiary)
                     }
@@ -239,7 +239,7 @@ private struct MacTransfersPane: View {
                     }
 
                     if !streamCaches.isEmpty {
-                        Text("流式写穿与预取缓存 (\(streamCaches.count))")
+                        Text("播放缓存 (\(streamCaches.count))")
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
                             .foregroundStyle(palette.inkTertiary)
                             .padding(.top, 6)
@@ -595,7 +595,7 @@ private struct MacAuthStage: View {
                             Text("CloudTune")
                                 .font(.system(size: 24, weight: .bold))
                                 .foregroundStyle(palette.inkPrimary)
-                            Text("天翼云盘无损音乐与媒体工作台")
+                            Text("播放天翼云盘里的音乐和视频")
                                 .font(.system(size: 13))
                                 .foregroundStyle(palette.inkSecondary)
                         }
@@ -721,12 +721,6 @@ private struct MacSidebarPane: View {
             .padding(.top, 12)
             .padding(.bottom, 6)
 
-            Text("资料库与云盘")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(palette.inkTertiary)
-                .padding(.horizontal, 12)
-                .padding(.top, 4)
-
             ForEach([ModuleTab.music, .video, .cloud, .transfers]) { tab in
                 let isSelected = (viewModel.activeModule == tab)
                     || (viewModel.activeModule == .settings && tab == .music)
@@ -814,8 +808,7 @@ private struct MacSidebarPane: View {
         }
         .padding(.horizontal, 10)
         .frame(maxHeight: .infinity)
-        .background(.ultraThinMaterial)
-        .background(palette.sidebarBackground.opacity(0.86))
+        .background(palette.sidebarBackground)
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { newWidth in
@@ -1144,6 +1137,7 @@ private struct MacMusicTablePane: View {
     @Binding var selectedTrackIDs: Set<TrackSummary.ID>
     @Binding var expandedAlbumID: String?
     @Binding var sortOrder: [KeyPathComparator<TrackSummary>]
+    @AppStorage("library.tableColumns") private var columnCustomization: TableColumnCustomization<TrackSummary>
 
     private var sortedVisibleTracks: [TrackSummary] {
         sortCache.resolve(
@@ -1204,35 +1198,18 @@ private struct MacMusicTablePane: View {
             MacAlbumsGridPane(viewModel: viewModel, palette: palette, expandedAlbumID: $expandedAlbumID)
         } else {
             ScrollViewReader { tableProxy in
-                Table(rows, selection: $selectedTrackIDs, sortOrder: tableSortOrder) {
+                Table(
+                    rows,
+                    selection: $selectedTrackIDs,
+                    sortOrder: tableSortOrder,
+                    columnCustomization: $columnCustomization
+                ) {
                     TableColumn("曲目", value: \.displayTitle) { track in
-                        let isCurrent = track.id == viewModel.currentTrackId
-                        HStack(spacing: 10) {
-                            CachedTrackArtworkView(
-                                viewModel: viewModel,
-                                track: track,
-                                isCurrent: isCurrent,
-                                size: 28,
-                                cornerRadius: 6,
-                                palette: palette
-                            )
-                            if isCurrent {
-                                Image(systemName: viewModel.isPlaying ? "speaker.wave.2.fill" : "pause.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(palette.accent)
-                            }
-                            Text(track.displayTitle)
-                                .font(.system(size: 13, weight: isCurrent ? .semibold : .regular))
-                                .foregroundStyle(isCurrent ? palette.accent : palette.inkPrimary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            QualitySpecBadge(qualityBadge: track.qualityBadge, track: track, palette: palette)
-                                .fixedSize(horizontal: true, vertical: false)
-                            Spacer(minLength: 4)
-                        }
-                        .padding(.vertical, 2)
+                        MacTrackTitleCell(viewModel: viewModel, track: track, palette: palette)
                     }
                     .width(min: 220, ideal: 340)
+                    .customizationID("title")
+                    .disabledCustomizationBehavior(.visibility)
 
                     TableColumn("歌手", value: \.artistSortKey) { track in
                         let isCurrent = track.id == viewModel.currentTrackId
@@ -1246,6 +1223,7 @@ private struct MacMusicTablePane: View {
                             .truncationMode(.tail)
                     }
                     .width(min: 100, ideal: 150, max: 220)
+                    .customizationID("artist")
 
                     TableColumn("所属目录", value: \.folderPath) { track in
                         Text(track.folderPath)
@@ -1255,43 +1233,27 @@ private struct MacMusicTablePane: View {
                             .truncationMode(.middle)
                     }
                     .width(min: 120, ideal: 190)
+                    .customizationID("folder")
 
-                TableColumn("大小", value: \.sizeBytes) { track in
-                    Text(CloudTuneFormatters.formatBytes(track.sizeBytes))
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundStyle(palette.inkSecondary)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                }
-                .width(min: 76, ideal: 88, max: 110)
+                    TableColumn("大小", value: \.sizeBytes) { track in
+                        Text(CloudTuneFormatters.formatBytes(track.sizeBytes))
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .foregroundStyle(palette.inkSecondary)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                    .width(min: 76, ideal: 88, max: 110)
+                    .customizationID("size")
 
-                TableColumn("更新时间", value: \.modifiedSortKey) { track in
-                    Text(track.modifiedAt ?? "—")
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(palette.inkTertiary)
-                        .lineLimit(1)
-                }
-                .width(min: 132, ideal: 152, max: 175)
+                    TableColumn("更新时间", value: \.modifiedSortKey) { track in
+                        Text(track.modifiedAt ?? "—")
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(palette.inkTertiary)
+                            .lineLimit(1)
+                    }
+                    .width(min: 132, ideal: 152, max: 175)
+                    .customizationID("modified")
 
-                TableColumn("操作") { track in
-                    HStack(spacing: 4) {
-                        Button {
-                            Task {
-                                if track.id == viewModel.currentTrackId {
-                                    await viewModel.togglePlayback()
-                                } else {
-                                    await viewModel.playTrack(track)
-                                }
-                            }
-                        } label: {
-                            Image(systemName: track.id == viewModel.currentTrackId && viewModel.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(palette.accent)
-                                .frame(width: 26, height: 24)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 6))
-                        .help(track.id == viewModel.currentTrackId && viewModel.isPlaying ? "暂停播放" : "播放曲目")
-
+                    TableColumn("操作") { track in
                         MacPopUpMenuButton(
                             systemImage: "ellipsis",
                             accessibilityTitle: "曲目更多操作"
@@ -1313,76 +1275,141 @@ private struct MacMusicTablePane: View {
                             ]
                         }
                     }
+                    .width(36)
+                    .customizationID("actions")
+                    .disabledCustomizationBehavior(.visibility)
                 }
-                .width(68)
-            }
-            // Replaying a re-sort or a widened search as per-row moves and inserts freezes the window
-            // for a minute on large libraries; a fresh table only builds the visible rows.
-            .id(TableContentID(sortOrder: sortOrder, searchQuery: viewModel.searchQuery))
-            .contextMenu(forSelectionType: TrackSummary.ID.self) { selection in
-                let targets = rows.filter { selection.contains($0.id) }
-                if let first = targets.first {
-                    Button("播放《\(first.displayTitle)》") {
-                        Task { await viewModel.playTrack(first) }
-                    }
-                    Button("下一首播放") {
-                        for item in targets.reversed() {
-                            viewModel.playNext(item)
+                .alternatingRowBackgrounds(.disabled)
+                // Replaying a re-sort or a widened search as per-row moves and inserts freezes the window
+                // for a minute on large libraries; a fresh table only builds the visible rows.
+                .id(TableContentID(sortOrder: sortOrder, searchQuery: viewModel.searchQuery))
+                .contextMenu(forSelectionType: TrackSummary.ID.self) { selection in
+                    let targets = rows.filter { selection.contains($0.id) }
+                    if let first = targets.first {
+                        Button("播放《\(first.displayTitle)》") {
+                            Task { await viewModel.playTrack(first) }
+                        }
+                        Button("下一首播放") {
+                            for item in targets.reversed() {
+                                viewModel.playNext(item)
+                            }
+                        }
+                        Button("加入待播队列") {
+                            for item in targets {
+                                viewModel.appendToQueue(item)
+                            }
+                        }
+                        Divider()
+                        Button(targets.count > 1 ? "导出下载选中曲目 (\(targets.count))" : "导出下载") {
+                            Task { await viewModel.exportTracks(targets) }
                         }
                     }
-                    Button("加入待播队列") {
-                        for item in targets {
-                            viewModel.appendToQueue(item)
+                } primaryAction: { selection in
+                    if let firstID = selection.first,
+                       let found = rows.first(where: { $0.id == firstID }) {
+                        Task { await viewModel.playTrack(found) }
+                    }
+                }
+                .background(
+                    MacTableScrollPositionBridge(
+                        store: scrollStore,
+                        shouldRecordScroll: {
+                            viewModel.isAuthenticated
+                                && !viewModel.isShowingFullScreenPlayer
+                                && viewModel.activeModule == .music
+                                && viewModel.libraryViewMode == .list
                         }
-                    }
-                    Divider()
-                    Button(targets.count > 1 ? "导出下载选中曲目 (\(targets.count))" : "导出下载") {
-                        Task { await viewModel.exportTracks(targets) }
-                    }
-                }
-            } primaryAction: { selection in
-                if let firstID = selection.first,
-                   let found = rows.first(where: { $0.id == firstID }) {
-                    Task { await viewModel.playTrack(found) }
-                }
-            }
-            .background(
-                MacTableScrollPositionBridge(
-                    store: scrollStore,
-                    shouldRecordScroll: {
-                        viewModel.isAuthenticated
-                            && !viewModel.isShowingFullScreenPlayer
-                            && viewModel.activeModule == .music
-                            && viewModel.libraryViewMode == .list
-                    }
+                    )
+                    .allowsHitTesting(false)
                 )
-                .allowsHitTesting(false)
-            )
-            .onChange(of: sortOrder, initial: true) { syncLibraryOrder() }
-            .onChange(of: viewModel.visibleTracksGeneration) {
-                guard rows.count == viewModel.tracks.count else { return }
-                syncLibraryOrder()
-            }
-            .onAppear {
-                if let target = pendingScrollTrackId {
-                    scrollStore.cancelPendingRestore()
-                    pendingScrollTrackId = nil
-                    tableProxy.scrollTo(target, anchor: UnitPoint(x: 0, y: 0.5))
-                    scrollStore.scheduleFlushLeftHorizontalOrigin(delayedFollowUp: true)
+                .onChange(of: sortOrder, initial: true) { syncLibraryOrder() }
+                .onChange(of: viewModel.visibleTracksGeneration) {
+                    guard rows.count == viewModel.tracks.count else { return }
+                    syncLibraryOrder()
                 }
-            }
-            .onChange(of: scrollTrigger) { _, _ in
-                if let target = pendingScrollTrackId {
-                    scrollStore.cancelPendingRestore()
-                    pendingScrollTrackId = nil
-                    withAnimation(.easeInOut(duration: 0.22)) {
+                .onAppear {
+                    if let target = pendingScrollTrackId {
+                        scrollStore.cancelPendingRestore()
+                        pendingScrollTrackId = nil
                         tableProxy.scrollTo(target, anchor: UnitPoint(x: 0, y: 0.5))
+                        scrollStore.scheduleFlushLeftHorizontalOrigin(delayedFollowUp: true)
                     }
-                    scrollStore.scheduleFlushLeftHorizontalOrigin(delayedFollowUp: true)
                 }
-            }
+                .onChange(of: scrollTrigger) { _, _ in
+                    if let target = pendingScrollTrackId {
+                        scrollStore.cancelPendingRestore()
+                        pendingScrollTrackId = nil
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            tableProxy.scrollTo(target, anchor: UnitPoint(x: 0, y: 0.5))
+                        }
+                        scrollStore.scheduleFlushLeftHorizontalOrigin(delayedFollowUp: true)
+                    }
+                }
             }
         }
+    }
+}
+
+/// Owns its hover state so the pointer only redraws the row under it.
+private struct MacTrackTitleCell: View {
+    let viewModel: CloudTuneViewModel
+    let track: TrackSummary
+    let palette: CloudTunePalette
+    @State private var isHovered = false
+
+    var body: some View {
+        let isCurrent = track.id == viewModel.currentTrackId
+        let isPlaying = isCurrent && viewModel.isPlaying
+        HStack(spacing: 10) {
+            Button {
+                Task {
+                    if isCurrent {
+                        await viewModel.togglePlayback()
+                    } else {
+                        await viewModel.playTrack(track)
+                    }
+                }
+            } label: {
+                CachedTrackArtworkView(
+                    viewModel: viewModel,
+                    track: track,
+                    isCurrent: isCurrent,
+                    size: 28,
+                    cornerRadius: 6,
+                    palette: palette
+                )
+                .overlay {
+                    if isHovered {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.black.opacity(0.45))
+                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(Color.white)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 6))
+            .help(isPlaying ? "暂停播放" : "播放曲目")
+            .accessibilityLabel(isPlaying ? "暂停播放" : "播放《\(track.displayTitle)》")
+
+            if isCurrent {
+                Image(systemName: isPlaying ? "speaker.wave.2.fill" : "pause.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+            }
+            Text(track.displayTitle)
+                .font(.system(size: 13, weight: isCurrent ? .semibold : .regular))
+                .foregroundStyle(isCurrent ? palette.accent : palette.inkPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            QualitySpecBadge(qualityBadge: track.qualityBadge, track: track, palette: palette)
+                .fixedSize(horizontal: true, vertical: false)
+            Spacer(minLength: 4)
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
     }
 }
 
@@ -1570,65 +1597,24 @@ private struct MacVideoPane: View {
                 } else {
                     LazyVStack(spacing: 8) {
                         ForEach(videos) { video in
-                            HStack(spacing: 12) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(palette.accentSoft)
-                                        .frame(width: 38, height: 38)
-                                    Image(systemName: "film")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(palette.accent)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(video.name)
-                                            .font(.system(size: 13.5, weight: .semibold))
-                                            .foregroundStyle(palette.inkPrimary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                            .layoutPriority(1)
-                                        if !video.fileExtensionUpper.isEmpty {
-                                            Text(video.fileExtensionUpper)
-                                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                                .foregroundStyle(palette.inkSecondary)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Capsule().fill(palette.surfaceSecondary))
-                                                .fixedSize(horizontal: true, vertical: false)
+                            TrackRowButton(track: video, actionLabel: "播放", palette: palette) {
+                                Task { await viewModel.openVideoInApp(video) }
+                            } trailingAccessory: {
+                                MacPopUpMenuButton(systemImage: "ellipsis.circle", accessibilityTitle: "视频操作") {
+                                    [
+                                        .item(title: "应用内播放", systemImage: "play.rectangle") {
+                                            Task { await viewModel.openVideoInApp(video) }
+                                        },
+                                        .item(title: "用外部播放器打开", systemImage: "arrow.up.right.square") {
+                                            Task { await viewModel.openVideoExternally(video) }
+                                        },
+                                        .separator,
+                                        .item(title: "导出下载", systemImage: "arrow.down.circle") {
+                                            Task { await viewModel.exportTracks([video]) }
                                         }
-                                    }
-                                    Text("\(video.folderPath) · \(CloudTuneFormatters.formatBytes(video.sizeBytes))")
-                                        .font(.system(size: 12).monospacedDigit())
-                                        .foregroundStyle(palette.inkTertiary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
+                                    ]
                                 }
-                                .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
-                                .layoutPriority(1)
-
-                                HStack(spacing: 8) {
-                                    SecondaryActionButton("应用内播放", systemImage: "play.rectangle.fill", palette: palette) {
-                                        Task { await viewModel.openVideoInApp(video) }
-                                    }
-                                    SecondaryActionButton("外部播放器", systemImage: "arrow.up.right.square", palette: palette) {
-                                        Task { await viewModel.openVideoExternally(video) }
-                                    }
-                                    SecondaryActionButton("导出", systemImage: "arrow.down.circle", palette: palette) {
-                                        Task { await viewModel.exportTracks([video]) }
-                                    }
-                                }
-                                .fixedSize(horizontal: true, vertical: false)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(palette.surfacePrimary)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(palette.cardBorder, lineWidth: 1)
-                            )
                         }
                     }
                 }
@@ -1766,9 +1752,6 @@ private struct MacBrowserHeaderStrip: View {
 
             Spacer(minLength: 8)
 
-            SecondaryActionButton("根目录", palette: palette) {
-                Task { await viewModel.browseTo(scope: scope, folderId: nil, nextBreadcrumbs: [.root]) }
-            }
             if scope == .cloud {
                 SecondaryActionButton("整夹下载", systemImage: "arrow.down.doc", palette: palette, isDisabled: pane.payload == nil) {
                     Task {
@@ -2143,7 +2126,7 @@ package struct MacNowPlayingBarView: View {
 
                 barIconButton(
                     systemImage: "arrow.up.left.and.arrow.down.right",
-                    help: "进入沉浸式全屏播放器 (⇧⌘F)",
+                    help: "大屏播放 (⇧⌘F)",
                     isActive: viewModel.isShowingFullScreenPlayer
                 ) {
                     viewModel.isShowingFullScreenPlayer = true
@@ -2153,8 +2136,7 @@ package struct MacNowPlayingBarView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
-        .background(.regularMaterial)
-        .background(palette.surfacePrimary.opacity(0.88))
+        .background(palette.surfacePrimary)
     }
 
     @ViewBuilder
@@ -2268,7 +2250,7 @@ package struct MacPreferencesView: View {
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.surfaceSecondary))
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("缓存上限与并发线程")
+                Text("缓存与下载")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(palette.inkSecondary)
 
@@ -2300,7 +2282,7 @@ package struct MacPreferencesView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Text("下载 / 预取线程")
+                    Text("下载线程")
                         .font(.system(size: 13))
                         .foregroundStyle(palette.inkPrimary)
                         .frame(width: 96, alignment: .leading)
@@ -2309,6 +2291,9 @@ package struct MacPreferencesView: View {
                         .font(.system(size: 13).monospacedDigit())
                         .frame(width: 64)
                         .onChange(of: viewModel.downloadThreadsDraft) { _, _ in viewModel.noteDraftEdited() }
+                    Text("预取线程")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.inkPrimary)
                     TextField("6", text: $viewModel.cacheThreadsDraft)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 13).monospacedDigit())
@@ -2463,7 +2448,7 @@ struct MacExternalVideoChoiceSheet: View {
             Text("选择本地视频打开方式")
                 .font(.system(size: 16, weight: .bold))
                 .foregroundStyle(palette.inkPrimary)
-            Text("《\(choice.video.name)》尚未缓存到本地。为避免远程链接被交给浏览器，您可以先缓存后打开，或直接指定本机已安装的视频播放器读取本地代理流。")
+            Text("《\(choice.video.name)》尚未缓存。可以先缓存再打开，或用其他播放器在线播放。")
                 .font(.system(size: 13))
                 .foregroundStyle(palette.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2825,7 +2810,7 @@ private final class MacTableScrollAnchorNSView: NSView {
             while let v = stack.popLast() {
                 if let sv = v as? NSScrollView,
                    let table = sv.documentView as? NSTableView,
-                   table.numberOfColumns >= 4 {
+                   table.numberOfColumns >= 2 {
                     let svInWindow = sv.convert(sv.bounds, to: nil)
                     if svInWindow.intersects(anchorInWindow) {
                         return sv

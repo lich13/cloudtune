@@ -1810,6 +1810,12 @@ struct CloudTuneUITests {
         await vm.playTrackFromCloudFolder(folderAudios[1], folderAudioFiles: folderAudios)
         #expect(vm.currentTrackId == folderAudios[1].id)
         #expect(vm.upNextQueue.map(\.id) == [folderAudios[2].id, folderAudios[3].id])
+
+        // A folder track has no place in the library order: Previous returns to what was playing before it, Next comes back
+        vm.timeline.currentTime = 1.4
+        await vm.playAdjacent(direction: -1)
+        #expect(vm.currentTrackId == lib[0].id)
+        #expect(vm.upNextQueue.map(\.id) == folderAudios.dropFirst().map(\.id))
     }
 
     @Test("Slice 5: MacWorkspaceView 0 table re-sorts across 30 transfer ticks, ImageIO bucket downsampling, and activeLyricLineIndex stability")

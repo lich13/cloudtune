@@ -269,7 +269,7 @@ struct Slice3PlaybackRecoveryUITests {
     }
 
     @MainActor
-    @Test("A pause during loading keeps the track silent, and Previous during loading leaves the loading track")
+    @Test("A pause during loading keeps the track silent, and Previous during loading leaves the loading track", .timeLimit(.minutes(1)))
     func verifyPauseAndPreviousWhileLoading() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-loading-\(UUID().uuidString)")
         let suiteName = "com.gosu.cloudtune.s3.loading.\(UUID().uuidString)"
@@ -324,6 +324,17 @@ struct Slice3PlaybackRecoveryUITests {
         await vm.playAdjacent(direction: -1)
         await reloading.value
         #expect(vm.currentTrackId == first.id)
+
+        // Repeat-one replays the loaded item instead of preparing the track again
+        vm.loopMode = .one
+        while vm.player.currentItem?.status != .readyToPlay { try await Task.sleep(for: .milliseconds(5)) }
+        let loadedItem = vm.player.currentItem
+        await vm.seekPlayback(to: 6)
+        #expect(vm.timeline.displaySecond == 6)
+        await vm.playAdjacent(direction: 1, autoAdvanceAtEnd: true)
+        #expect(vm.player.currentItem === loadedItem)
+        #expect(vm.timeline.displaySecond == 0)
+        #expect(vm.isPlaying)
     }
 
     @MainActor

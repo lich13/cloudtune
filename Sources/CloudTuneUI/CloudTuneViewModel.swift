@@ -3,6 +3,9 @@ import CloudTuneCore
 import CryptoKit
 import Foundation
 import Observation
+#if os(iOS)
+import UIKit
+#endif
 
 private final class CachedArtworkPayload: NSObject, @unchecked Sendable {
     let data: Data
@@ -95,6 +98,10 @@ package final class PlaybackTimeline {
                 isPastRestartThreshold = crossed
                 onRestartThresholdCrossed?()
             }
+            let second = Int(currentTime)
+            if displaySecond != second {
+                displaySecond = second
+            }
             if hasBoundLyricsDocument {
                 let nextIdx = boundLyrics.activeLineIndex(at: currentTime)
                 if nextIdx != activeLyricLineIndex {
@@ -104,6 +111,8 @@ package final class PlaybackTimeline {
         }
     }
     package var duration: Double = 0
+    /// `currentTime` in whole seconds, for clock labels that need no redraw between two seconds.
+    package private(set) var displaySecond: Int = 0
     package private(set) var isPastRestartThreshold: Bool = false
     package private(set) var activeLyricLineIndex: Int?
     @ObservationIgnored private var boundLyrics: LyricsDocument = .empty
@@ -113,6 +122,7 @@ package final class PlaybackTimeline {
     package init(currentTime: Double = 0, duration: Double = 0) {
         self.currentTime = currentTime
         self.duration = duration
+        self.displaySecond = Int(currentTime)
         self.isPastRestartThreshold = currentTime >= PlaybackQueueResolver.restartThresholdSeconds
     }
 
@@ -453,6 +463,7 @@ public final class CloudTuneViewModel {
     }
     @ObservationIgnored private weak var currentPlayerItem: AVPlayerItem?
     @ObservationIgnored private var timeObserverToken: Any?
+    @ObservationIgnored private var appStateObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var endObserver: NSObjectProtocol?
     @ObservationIgnored private var failObserver: NSObjectProtocol?
     @ObservationIgnored private var itemStatusObservation: NSKeyValueObservation?
@@ -3127,6 +3138,17 @@ public final class CloudTuneViewModel {
             await seekPlayback(to: 0)
             return
         }
+        if direction < 0, let currentTrack, orderedIndexByIdCache[currentTrack.id] == nil {
+            // The library order says nothing about a track played from a cloud folder; walk the play history instead.
+            guard recentlyPlayedTracks.count > 1 else {
+                await seekPlayback(to: 0)
+                return
+            }
+            recentlyPlayedTracks.removeFirst()
+            upNextQueue = PlaybackQueueResolver.insertPlayNext(upNext: upNextQueue, track: currentTrack)
+            await playTrack(recentlyPlayedTracks[0])
+            return
+        }
         let step: QueueStepResult
         if direction >= 0 {
             step = PlaybackQueueResolver.resolveNext(
@@ -3154,6 +3176,15 @@ public final class CloudTuneViewModel {
         }
         upNextQueue = step.remainingUpNext
         if let target = step.track {
+            if autoAdvanceAtEnd, target.id == currentTrackId, let currentPlayerItem, currentPlayerItem.status == .readyToPlay {
+                // Repeating the loaded track needs no new source, tags or artwork.
+                await seekPlayback(to: 0)
+                guard self.currentPlayerItem === currentPlayerItem, !userPausedOrInterrupted else { return }
+                player.play()
+                isPlaying = true
+                publishNowPlaying()
+                return
+            }
             await playTrack(target)
         } else if autoAdvanceAtEnd {
             // Rewind so the next Play starts over; a player parked at the end ignores play().
@@ -3535,6 +3566,17 @@ public final class CloudTuneViewModel {
         hasActivePlayerObservers = true
 
         startTimelineUpdates(every: 0.15)
+        #if os(iOS)
+        // Nobody watches the progress bar in the background; playback only needs a coarse position there.
+        appStateObservers = [
+            (UIApplication.didEnterBackgroundNotification, 1.0),
+            (UIApplication.willEnterForegroundNotification, 0.15)
+        ].map { name, interval in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.startTimelineUpdates(every: interval) }
+            }
+        }
+        #endif
 
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
             let status = observedPlayer.timeControlStatus
@@ -3710,6 +3752,8 @@ public final class CloudTuneViewModel {
             _player?.removeTimeObserver(token)
             timeObserverToken = nil
         }
+        appStateObservers.forEach(NotificationCenter.default.removeObserver)
+        appStateObservers = []
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
             self.endObserver = nil

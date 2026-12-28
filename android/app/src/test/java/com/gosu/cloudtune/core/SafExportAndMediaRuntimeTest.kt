@@ -233,6 +233,20 @@ class SafExportAndMediaRuntimeTest {
         }
     }
 
+    private fun exportToSafTreeBlocking(
+        context: android.content.Context,
+        treeUriString: String?,
+        stagedFile: File,
+        relativeSubpath: String,
+        mimeType: String,
+        expectedTotalBytes: Long = stagedFile.length(),
+        openOutputStreamOverride: ((android.net.Uri) -> OutputStream?)? = null
+    ): String = kotlinx.coroutines.runBlocking {
+        SafExporter.exportToSafTree(
+            context, treeUriString, stagedFile, relativeSubpath, mimeType, expectedTotalBytes, openOutputStreamOverride
+        )
+    }
+
     @Test
     fun verifySafExporterTargetSafety() {
         val tempRoot = Files.createTempDirectory("cloudtune-saf-export").toFile()
@@ -273,7 +287,7 @@ class SafExportAndMediaRuntimeTest {
             val collidingDir = File(exportRoot, "Collision.flac").apply { mkdirs() }
             val childInside = File(collidingDir, "keep.txt").apply { writeText("precious") }
             assertThrows(CloudTuneException::class.java) {
-                SafExporter.exportToSafTree(
+                exportToSafTreeBlocking(
                     context = activity,
                     treeUriString = treeUriStr,
                     stagedFile = stagedFull,
@@ -286,7 +300,7 @@ class SafExportAndMediaRuntimeTest {
 
             // 1b) Truncated staged file vs expectedTotalBytes MUST reject before touching SAF
             assertThrows(CloudTuneException::class.java) {
-                SafExporter.exportToSafTree(
+                exportToSafTreeBlocking(
                     context = activity,
                     treeUriString = treeUriStr,
                     stagedFile = part0,
@@ -303,7 +317,7 @@ class SafExportAndMediaRuntimeTest {
             existingFile.writeBytes(oldBytes)
 
             assertThrows(CloudTuneException::class.java) {
-                SafExporter.exportToSafTree(
+                exportToSafTreeBlocking(
                     context = activity,
                     treeUriString = treeUriStr,
                     stagedFile = stagedFull,
@@ -346,7 +360,7 @@ class SafExportAndMediaRuntimeTest {
             MockSafDocumentsProvider.failRenames = true
             try {
                 assertThrows(CloudTuneException::class.java) {
-                    SafExporter.exportToSafTree(
+                    exportToSafTreeBlocking(
                         context = activity,
                         treeUriString = treeUriStr,
                         stagedFile = stagedFull,
@@ -372,8 +386,30 @@ class SafExportAndMediaRuntimeTest {
                 MockSafDocumentsProvider.failRenames = false
             }
 
+            // 2c) Cancelling (pause / remove / logout) mid-copy stops before the target is replaced
+            kotlinx.coroutines.runBlocking {
+                lateinit var exportJob: kotlinx.coroutines.Job
+                exportJob = launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    SafExporter.exportToSafTree(
+                        context = activity,
+                        treeUriString = treeUriStr,
+                        stagedFile = stagedFull,
+                        relativeSubpath = "CD 1/Existing.flac",
+                        mimeType = "audio/flac",
+                        openOutputStreamOverride = { docUri ->
+                            exportJob.cancel()
+                            FileOutputStream(MockSafDocumentsProvider.resolveFile(DocumentsContract.getDocumentId(docUri)))
+                        }
+                    )
+                }
+                exportJob.join()
+                assertTrue(exportJob.isCancelled)
+            }
+            assertArrayEquals("Cancelled export must not replace the existing file", oldBytes, existingFile.readBytes())
+            assertEquals(listOf("Existing.flac"), albumDir.list().orEmpty().sorted())
+
             // 3) Valid staged file replacement writes via sibling temp document, verifies byte count, and replaces cleanly
-            SafExporter.exportToSafTree(
+            exportToSafTreeBlocking(
                 context = activity,
                 treeUriString = treeUriStr,
                 stagedFile = stagedFull,
@@ -385,7 +421,7 @@ class SafExportAndMediaRuntimeTest {
             assertEquals(listOf("Existing.flac"), albumDir.list().orEmpty().sorted())
 
             // 4) Nested subpath creation via DocumentsContract single-projection child queries
-            SafExporter.exportToSafTree(
+            exportToSafTreeBlocking(
                 context = activity,
                 treeUriString = treeUriStr,
                 stagedFile = part0,

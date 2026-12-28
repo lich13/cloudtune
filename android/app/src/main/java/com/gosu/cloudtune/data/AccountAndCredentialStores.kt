@@ -33,6 +33,9 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -453,7 +456,7 @@ object SafExporter {
             ?: "已选文件夹"
     }
 
-    fun exportToSafTree(
+    suspend fun exportToSafTree(
         context: Context,
         treeUriString: String?,
         stagedFile: File,
@@ -543,7 +546,8 @@ object SafExporter {
             stagedFile = stagedFile,
             expectedBytes = expectedBytes,
             mimeType = mimeType,
-            openOutputStream = openStream
+            openOutputStream = openStream,
+            checkActive = currentCoroutineContext()::ensureActive
         )
     }
 
@@ -585,7 +589,8 @@ object SafExporter {
         stagedFile: File,
         expectedBytes: Long,
         mimeType: String,
-        openOutputStream: (Uri) -> OutputStream?
+        openOutputStream: (Uri) -> OutputStream?,
+        checkActive: () -> Unit
     ): String {
         val initialExisting = findChildByName(resolver, treeUri, parentDirDocId, targetName)
         if (initialExisting != null && initialExisting.isDirectory) {
@@ -605,7 +610,7 @@ object SafExporter {
 
         var tempPromoted = false
         try {
-            val writtenBytes = streamFileToUri(stagedFile, tempDocUri, openOutputStream)
+            val writtenBytes = streamFileToUri(stagedFile, tempDocUri, openOutputStream, checkActive)
             if (writtenBytes != expectedBytes) {
                 throw CloudTuneException("导出文件写入长度不完整：$writtenBytes != $expectedBytes")
             }
@@ -625,6 +630,7 @@ object SafExporter {
                     stagedFile = stagedFile,
                     expectedBytes = expectedBytes,
                     openOutputStream = openOutputStream,
+                    checkActive = checkActive,
                     onTempPromoted = { tempPromoted = true }
                 )
             }
@@ -657,6 +663,7 @@ object SafExporter {
                         stagedFile = stagedFile,
                         expectedBytes = expectedBytes,
                         openOutputStream = openOutputStream,
+                        checkActive = checkActive,
                         onTempPromoted = { tempPromoted = true }
                     )
                     runCatching { DocumentsContract.deleteDocument(resolver, backupDocUri) }
@@ -685,7 +692,7 @@ object SafExporter {
             }
 
             try {
-                val overwrittenBytes = streamFileToUri(stagedFile, existingDocUri, openOutputStream)
+                val overwrittenBytes = streamFileToUri(stagedFile, existingDocUri, openOutputStream, checkActive)
                 if (overwrittenBytes != expectedBytes) {
                     throw CloudTuneException("导出文件写入长度不完整：$overwrittenBytes != $expectedBytes")
                 }
@@ -714,6 +721,7 @@ object SafExporter {
         stagedFile: File,
         expectedBytes: Long,
         openOutputStream: (Uri) -> OutputStream?,
+        checkActive: () -> Unit,
         onTempPromoted: () -> Unit
     ): String {
         val renamedUri = runCatching {
@@ -733,7 +741,7 @@ object SafExporter {
             DocumentsContract.getDocumentId(rawFallbackUri)
         )
         try {
-            val fallbackWritten = streamFileToUri(stagedFile, fallbackDocUri, openOutputStream)
+            val fallbackWritten = streamFileToUri(stagedFile, fallbackDocUri, openOutputStream, checkActive)
             if (fallbackWritten != expectedBytes) {
                 throw CloudTuneException("导出文件写入长度不完整：$fallbackWritten != $expectedBytes")
             }
@@ -770,7 +778,8 @@ object SafExporter {
     private fun streamFileToUri(
         stagedFile: File,
         targetUri: Uri,
-        openOutputStream: (Uri) -> OutputStream?
+        openOutputStream: (Uri) -> OutputStream?,
+        checkActive: () -> Unit
     ): Long {
         val stream = try {
             openOutputStream(targetUri)
@@ -784,6 +793,7 @@ object SafExporter {
                 val buf = ByteArray(262_144)
                 FileInputStream(stagedFile).use { input ->
                     while (true) {
+                        checkActive()
                         val n = input.read(buf)
                         if (n < 0) break
                         if (n > 0) {
@@ -795,7 +805,7 @@ object SafExporter {
                 out.flush()
             }
             written
-        } catch (ce: CloudTuneException) {
+        } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
             throw CloudTuneException("导出文件写入中断：${e.message ?: "IO 错误"}")

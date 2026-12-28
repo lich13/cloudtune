@@ -98,7 +98,6 @@ import com.gosu.cloudtune.core.TrackSummary
 import kotlinx.coroutines.delay
 
 internal val ShapeRounded6 = RoundedCornerShape(6.dp)
-internal val ShapeRounded8 = RoundedCornerShape(8.dp)
 internal val ShapeRounded9 = RoundedCornerShape(9.dp)
 internal val ShapeRounded10 = RoundedCornerShape(10.dp)
 internal val ShapeRounded12 = RoundedCornerShape(12.dp)

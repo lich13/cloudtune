@@ -662,7 +662,7 @@ class Slice3UninterruptedPlaybackTest {
                     opener.open("http://127.0.0.1:${server.localPort}/hang.flac", null)
                 }
                 delay(150L)
-                // Switch Wi-Fi -> 5G: advances networkEpoch -> CloudTuneHttp.onNetworkEpochAdvanced cancels old Call immediately!
+                // Switch Wi-Fi -> 5G: advances networkEpoch -> CloudTuneHttp.advanceNetworkEpoch cancels old Call immediately!
                 monitor.simulateNetworkTransitionForTest(online = true, transportKey = "cellular", networkHandle = 202L)
 
                 try {

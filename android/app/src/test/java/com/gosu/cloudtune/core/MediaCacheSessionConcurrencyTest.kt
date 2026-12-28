@@ -790,7 +790,7 @@ class MediaCacheSessionConcurrencyTest {
                 }.apply { isDaemon = true; start() }
                 val kaPool = okhttp3.ConnectionPool(4, 30L, java.util.concurrent.TimeUnit.SECONDS)
                 val kaClient = CloudTuneHttp.mediaClient.newBuilder().connectionPool(kaPool).build()
-                val kaOpener = OkHttpUpstreamStreamOpener(client = kaClient, evictPoolOnClose = true)
+                val kaOpener = OkHttpUpstreamStreamOpener(client = kaClient)
                 try {
                     val targetUrl = "http://127.0.0.1:${kaServer.localPort}/keepalive.bin"
                     val firstOpen = kaOpener.open(targetUrl, null)
@@ -811,7 +811,7 @@ class MediaCacheSessionConcurrencyTest {
                     assertArrayEquals(kaPayload, fullSecond)
                     assertEquals("<= 32 KiB early close must drain and reuse single Keep-Alive TCP socket", 1, acceptedSockets.get())
                 } finally {
-                    kaOpener.close()
+                    kaPool.evictAll()
                     kaServer.close()
                     kaThread.join(1000L)
                 }
@@ -2018,7 +2018,7 @@ class MediaCacheSessionConcurrencyTest {
                     .hostnameVerifier { _, _ -> true }
                     .build()
                 try {
-                    val httpsOpener = OkHttpUpstreamStreamOpener(client = tlsTestClient, evictPoolOnClose = true)
+                    val httpsOpener = OkHttpUpstreamStreamOpener(client = tlsTestClient)
                     val tlsJob = async(Dispatchers.IO) {
                         val opened = httpsOpener.openWithCancelAbort("https://127.0.0.1:${sslServer.localPort}/stall.m4a", null)
                         opened.useWithCancelAbort { flag ->
@@ -2038,7 +2038,7 @@ class MediaCacheSessionConcurrencyTest {
                     runCatching { tlsJob.await() }
                     val tlsAbortMs = (System.nanoTime() - tAbort0) / 1_000_000L
                     assertTrue("HTTPS mid-body cancel must abort in < 3000ms, got ${tlsAbortMs}ms", tlsAbortMs < 3000L)
-                    httpsOpener.close()
+                    tlsTestClient.connectionPool.evictAll()
                 } finally {
                     runCatching { sslServer.close() }
                     tlsSrvThread.interrupt()
@@ -2385,8 +2385,7 @@ class MediaCacheSessionConcurrencyTest {
             assertFalse("Failed probe must return false from startNextTrackPrefetch()", failPrefetchSess.startNextTrackPrefetch())
             failPrefetchSess.revokeAndCancelAll()
 
-            // 6) Item 8: HTTPS Keep-Alive reuses 1 TLS handshake across 2 Range slices AND aborts reused stalled TLS stream in < 3000ms,
-            //            plus HttpUrlConnectionStreamOpener.close() cleans idlePlainPool
+            // 6) Item 8: HTTPS Keep-Alive reuses 1 TLS handshake across 2 Range slices AND aborts reused stalled TLS stream in < 3000ms
             val p12 = File(tempDir, "r2-ka-tls.p12")
             val keytool = File(System.getProperty("java.home"), "bin/keytool")
             if (keytool.canExecute()) {
@@ -2468,7 +2467,7 @@ class MediaCacheSessionConcurrencyTest {
                     .sslSocketFactory(sslCtx.socketFactory, kaTrustManager)
                     .hostnameVerifier { _, _ -> true }
                     .build()
-                val kaOpener = OkHttpUpstreamStreamOpener(client = kaTlsClient, evictPoolOnClose = true)
+                val kaOpener = OkHttpUpstreamStreamOpener(client = kaTlsClient)
                 try {
                     val httpsUrl = "https://127.0.0.1:${sslSrv.localPort}/ka.m4a"
 
@@ -2502,7 +2501,7 @@ class MediaCacheSessionConcurrencyTest {
                     val abortElapsedMs = (System.nanoTime() - tCancel) / 1_000_000L
                     assertTrue("Mid-body cancel on Keep-Alive reused HTTPS socket must abort in < 3000ms (got ${abortElapsedMs}ms)", abortElapsedMs < 3000L)
                 } finally {
-                    kaOpener.close()
+                    kaTlsClient.connectionPool.evictAll()
                     runCatching { sslSrv.close() }
                     srvThread.interrupt()
                 }
@@ -2526,16 +2525,14 @@ class MediaCacheSessionConcurrencyTest {
             }.apply { isDaemon = true; start() }
             val isolatedPool = okhttp3.ConnectionPool(4, 30L, java.util.concurrent.TimeUnit.SECONDS)
             val plainClient = CloudTuneHttp.mediaClient.newBuilder().connectionPool(isolatedPool).build()
-            val plainOpener = OkHttpUpstreamStreamOpener(client = plainClient, evictPoolOnClose = true)
+            val plainOpener = OkHttpUpstreamStreamOpener(client = plainClient)
             try {
                 val po = plainOpener.openWithCancelAbort("http://127.0.0.1:${plainSrv.localPort}/p.bin", null)
                 val b = po.useWithCancelAbort { po.bodyStream.readBytes() }
                 assertEquals(4, b.size)
                 assertTrue("OkHttp ConnectionPool should retain idle keep-alive socket", isolatedPool.idleConnectionCount() >= 1)
-                plainOpener.close()
-                assertEquals("OkHttpUpstreamStreamOpener.close() must evict idle connections when configured", 0, isolatedPool.idleConnectionCount())
             } finally {
-                plainOpener.close()
+                isolatedPool.evictAll()
                 runCatching { plainSrv.close() }
                 plainThread.interrupt()
             }

@@ -111,7 +111,6 @@ data class OpenedUpstreamStream(
 
 fun interface UpstreamStreamOpener {
     suspend fun open(url: String, rangeHeader: String?): OpenedUpstreamStream
-    fun close() {}
 }
 
 internal fun OpenedUpstreamStream.closeGracefully() {
@@ -165,13 +164,8 @@ internal suspend fun UpstreamStreamOpener.openWithCancelAbort(
     rangeHeader: String?
 ): OpenedUpstreamStream {
     val openedRef = AtomicReference<OpenedUpstreamStream?>(null)
-    val handedOff = AtomicBoolean(false)
     return runWithImmediateCancelAbort(
-        onCancelAbort = {
-            if (!handedOff.get()) {
-                openedRef.getAndSet(null)?.abortImmediately()
-            }
-        }
+        onCancelAbort = { openedRef.getAndSet(null)?.abortImmediately() }
     ) { abortedFlag ->
         val opened = open(url, rangeHeader)
         openedRef.set(opened)
@@ -179,34 +173,23 @@ internal suspend fun UpstreamStreamOpener.openWithCancelAbort(
             openedRef.getAndSet(null)?.abortImmediately()
             currentCoroutineContext().ensureActive()
         }
-        handedOff.set(true)
         opened
     }
 }
 
 class OkHttpUpstreamStreamOpener(
-    private val client: OkHttpClient = CloudTuneHttp.mediaClient,
-    private val evictPoolOnClose: Boolean = false
+    private val client: OkHttpClient = CloudTuneHttp.mediaClient
 ) : UpstreamStreamOpener {
-    override fun close() {
-        if (evictPoolOnClose) {
-            runCatching { client.connectionPool.evictAll() }
-        }
-    }
-
     override suspend fun open(url: String, rangeHeader: String?): OpenedUpstreamStream {
         val activeCall = AtomicReference<Call?>(null)
         val createdStream = AtomicReference<OpenedUpstreamStream?>(null)
-        val returnedToCaller = AtomicBoolean(false)
         return runWithImmediateCancelAbort(
             onCancelAbort = {
                 activeCall.getAndSet(null)?.let { call ->
                     CloudTuneHttp.unregisterActiveCall(call)
                     runCatching { call.cancel() }
                 }
-                if (!returnedToCaller.get()) {
-                    createdStream.getAndSet(null)?.abortImmediately()
-                }
+                createdStream.getAndSet(null)?.abortImmediately()
             }
         ) { abortedFlag ->
             withContext(Dispatchers.IO) {
@@ -329,7 +312,6 @@ class OkHttpUpstreamStreamOpener(
                             createdStream.getAndSet(null)?.abortImmediately()
                             ensureActive()
                         }
-                        returnedToCaller.set(true)
                         return@withContext opened
                     } catch (t: Throwable) {
                         if (!handoffToStream) {
@@ -873,7 +855,7 @@ class LocalStreamServer(
         sess?.promoteToActivePlayback()
     }
 
-    fun hasActiveOrWarmSession(accountHash: String, trackId: String): Boolean {
+    internal fun hasActiveOrWarmSession(accountHash: String, trackId: String): Boolean {
         val sess = synchronized(stateLock) { cacheSessionsByKey[sessionKey(accountHash, trackId)] }
         return sess != null && !sess.isSessionRevoked
     }
@@ -1226,7 +1208,6 @@ class LocalStreamServer(
             ms.revokeAndCancelAll()
         }
         sessionFinalizerExecutor.shutdown()
-        runCatching { opener.close() }
         val sockToClose = synchronized(stateLock) {
             val s = lazyServerSocket
             lazyServerSocket = null

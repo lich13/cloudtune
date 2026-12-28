@@ -1055,7 +1055,7 @@ class Cloud189ProtocolAndProxyTest {
 
             val isolatedPool = okhttp3.ConnectionPool(4, 25L, java.util.concurrent.TimeUnit.SECONDS)
             val testMediaClient = CloudTuneHttp.mediaClient.newBuilder().connectionPool(isolatedPool).build()
-            val mediaOpener = OkHttpUpstreamStreamOpener(client = testMediaClient, evictPoolOnClose = true)
+            val mediaOpener = OkHttpUpstreamStreamOpener(client = testMediaClient)
             val kaUrl = "http://127.0.0.1:${kaSrv.localPort}/stale-ka-get"
             val r1 = mediaOpener.open(kaUrl, null)
             assertEquals("ok", r1.useWithCancelAbort { r1.bodyStream.readBytes().toString(Charsets.US_ASCII) })
@@ -1063,7 +1063,7 @@ class Cloud189ProtocolAndProxyTest {
             val r2 = mediaOpener.open(kaUrl, null)
             assertEquals("ok", r2.useWithCancelAbort { r2.bodyStream.readBytes().toString(Charsets.US_ASCII) })
             assertEquals(2, getCount.get())
-            mediaOpener.close()
+            isolatedPool.evictAll()
 
             val transport = OkHttpCloudTransport()
             // POST failure after bytes transmitted MUST NOT retry / duplicate POST

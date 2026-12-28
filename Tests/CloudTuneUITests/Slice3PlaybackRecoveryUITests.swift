@@ -44,7 +44,9 @@ private struct LocalTransport: CloudHTTPTransport {
 
 private struct LocalFetcher: UpstreamStreamFetcher {
     let payload: Data
+    var onOpen: (@Sendable (String) async -> Void)?
     func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
+        await onOpen?(rangeHeader ?? "")
         let total = UInt64(payload.count)
         let parsed = rangeHeader.flatMap { RangeHeaderValidator.parseRequestRange($0) }
         let resolved = parsed?.resolve(totalLength: total) ?? (start: 0, end: total - 1)
@@ -67,13 +69,14 @@ private func makeLoggedInLiveViewModel(
     root: URL,
     defaults: UserDefaults,
     transport: any CloudHTTPTransport = LocalTransport(),
-    payload: Data
+    payload: Data,
+    onUpstreamOpen: (@Sendable (String) async -> Void)? = nil
 ) async throws -> CloudTuneViewModel {
     let vm = CloudTuneViewModel(
         cloudClient: Cloud189Client(transport: transport),
         accountStore: try AccountScopedStore(rootDirectory: root),
         keychainBackend: InMemoryKeychainBackend(),
-        upstreamFetcher: LocalFetcher(payload: payload),
+        upstreamFetcher: LocalFetcher(payload: payload, onOpen: onUpstreamOpen),
         upstreamSessionPool: UpstreamSessionPool(shardCount: 1),
         userDefaults: defaults,
         enableLiveObservers: true
@@ -126,6 +129,11 @@ struct Slice3PlaybackRecoveryUITests {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(vm.recoveryState == .waitingForNetwork)
+        #expect(vm.isPlaybackPending)
+        #expect(vm.timeline.currentTime == 42.5)
+        // A remote Play while recovering must not cancel the recovery it asks for
+        await vm.playIfPaused()
+        #expect(vm.recoveryState == .waitingForNetwork)
 
         // 2) Headphone unplug while waiting for network MUST immediately cancel recovery and NEVER auto-resume on network regain!
         vm.handleOldAudioDeviceUnavailable()
@@ -155,7 +163,7 @@ struct Slice3PlaybackRecoveryUITests {
 
         // 4) Bounded ONLINE_BACKOFF_RETRY transitions to .failedPermanent once maxOnlineBackoffAttempts is exceeded!
         vm.networkMonitor.simulatePathChangeForTest(isOnline: true, interfaceKey: "wifi")
-        vm.allowIndefiniteOnlineBackoff = true
+        vm.onlineBackoffEnabled = true
         vm.retryBaseDelayMs = 0
         await vm.playTrack(track)
         let totalAttemptsToExceedBound = PlaybackDecisionPolicy.maxRecoveryAttempts + RecoveryRetryPolicy.maxOnlineBackoffAttempts + 2
@@ -198,8 +206,8 @@ struct Slice3PlaybackRecoveryUITests {
     }
 
     @MainActor
-    @Test("Next-track prefetch closes its MediaCacheSession once the track is fully cached")
-    func verifyPrefetchReleasesSessionAfterCompletion() async throws {
+    @Test("Playing the track being prefetched reuses its requests, and its MediaCacheSession closes once fully cached")
+    func verifyPrefetchHandoverAndRelease() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-prefetch-\(UUID().uuidString)")
         let suiteName = "com.gosu.cloudtune.s3.prefetch.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -208,22 +216,31 @@ struct Slice3PlaybackRecoveryUITests {
             try? FileManager.default.removeItem(at: root)
         }
         let wav = makeSilentWAV(pcmBytes: 1_500_000)
-        let vm = try await makeLoggedInLiveViewModel(root: root, defaults: defaults, payload: wav)
+        let bodyGate = AsyncTestGate(initiallyOpen: true)
+        let openedRanges = MutableTestState<[String]>([])
+        let vm = try await makeLoggedInLiveViewModel(root: root, defaults: defaults, payload: wav) { range in
+            guard range != "bytes=0-0" else { return }
+            openedRanges.withValue { $0.append(range) }
+            await bodyGate.enterAndWaitIfClosed()
+        }
         defer { vm.shutdownForTermination() }
         await vm.updatePlaybackMode(.streamCache)
         // Only the queue state matters here; without observers the trigger does not wait for a live player.
         vm.teardownPlayerAndRemoteCommands()
-        let tracks = (1...2).map {
+        let tracks = (1...3).map {
             TrackSummary(id: "t-prefetch-\($0)", name: "prefetch\($0).wav", folderPath: "Music", sizeBytes: UInt64(wav.count))
         }
         vm.shuffle = false
         vm.tracks = tracks
-        vm.activeTrack = tracks[0]
-        vm.currentTrackId = tracks[0].id
-        vm.duration = 100
-        vm.currentTime = 90
-        vm.triggerPrefetchIfNeeded()
+        @MainActor func startPrefetch(after track: TrackSummary) {
+            vm.activeTrack = track
+            vm.currentTrackId = track.id
+            vm.duration = 100
+            vm.currentTime = 90
+            vm.triggerPrefetchIfNeeded()
+        }
 
+        startPrefetch(after: tracks[0])
         let server = try #require(vm.streamServer)
         let acctHash = Cloud189Protocol.accountBucketHash(for: "dlfirst@example.invalid")
         let deadline = ContinuousClock.now + .seconds(10)
@@ -235,6 +252,20 @@ struct Slice3PlaybackRecoveryUITests {
         }
         #expect(completed)
         #expect(await server.hasActiveOrWarmSession(accountHash: acctHash, trackId: tracks[1].id) == false)
+
+        await bodyGate.reset(open: false)
+        openedRanges.withValue { $0.removeAll() }
+        startPrefetch(after: tracks[1])
+        await bodyGate.waitUntilEntered()
+        let playing = Task { @MainActor in await vm.playTrack(tracks[2]) }
+        while await server.registeredSourceCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        await bodyGate.open()
+        await playing.value
+        while vm.cacheUsageBytes < UInt64(wav.count) * 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let ranges = openedRanges.withValue { $0 }
+        #expect(Set(ranges).count == ranges.count, "a range was fetched twice: \(ranges)")
     }
 
     @MainActor
@@ -269,13 +300,21 @@ struct Slice3PlaybackRecoveryUITests {
         await gate.waitUntilEntered()
         #expect(vm.timeline.currentTime == 0)
         #expect(vm.timeline.duration == 10)
+        #expect(vm.isPlaybackPending)
         vm.pauseIfPlaying()
+        #expect(vm.isPlaybackPending == false)
         await gate.open()
         await loading.value
         #expect(vm.player.currentItem != nil)
         #expect(vm.player.rate == 0)
         #expect(vm.isPlaying == false)
         await vm.togglePlayback()
+        #expect(vm.isPlaying == true)
+        // The system pauses the player before the interruption notification arrives; the call must still resume
+        vm.player.pause()
+        #expect(vm.isPlaying == false)
+        vm.handleAudioInterruptionBegan()
+        await vm.handleAudioInterruptionEnded(shouldResume: true)
         #expect(vm.isPlaying == true)
 
         await vm.playTrack(first)

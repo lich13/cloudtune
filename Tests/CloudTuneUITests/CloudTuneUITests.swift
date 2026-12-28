@@ -374,16 +374,13 @@ struct CloudTuneUITests {
         await videoInterruptTask.value
         #expect(dynState.withValue { $0.downloadUrlCallCount } == 1)
 
-        // Network DNS failure on .ape track MUST NOT misclassify as unsupported local codec
-        dynState.withValue {
-            $0.failDownloadUrlCalls = true
-            $0.downloadUrlCallCount = 0
-        }
-        vm.retryBaseDelayMs = 2
-        let apeNetworkTrack = TrackSummary(id: "f-transient", name: "Concert.ape", folderPath: "CD 2", sizeBytes: 1024)
-        await vm.playTrack(apeNetworkTrack)
-        #expect(dynState.withValue { $0.downloadUrlCallCount } == 1 + PlaybackDecisionPolicy.maxRecoveryAttempts)
-        #expect(vm.statusMessage?.contains("已停止自动重试") == true)
+        // Formats AVFoundation can never decode are refused up front, without a single request
+        dynState.withValue { $0.downloadUrlCallCount = 0 }
+        await vm.playTrack(TrackSummary(id: "f-transient", name: "Concert.ape", folderPath: "CD 2", sizeBytes: 1024))
+        #expect(dynState.withValue { $0.downloadUrlCallCount } == 0)
+        #expect(vm.recoveryState == .failedPermanent)
+        #expect(vm.statusKind == .error)
+        #expect(vm.statusMessage?.contains(".ape") == true)
 
         vm.retryBaseDelayMs = 60_000
         dynState.withValue {

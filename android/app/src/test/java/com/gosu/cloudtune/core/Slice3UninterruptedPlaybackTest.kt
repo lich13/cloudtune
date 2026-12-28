@@ -38,7 +38,7 @@ class Slice3UninterruptedPlaybackTest {
         return if (filled == length) out else out.copyOf(filled)
     }
 
-    private fun rangeAssetStream(rangeHeader: String?, total: Long): OpenedUpstreamStream {
+    private fun rangeAssetStream(rangeHeader: String?, total: Long, mul: Long = 17L): OpenedUpstreamStream {
         val resolved = RangeHeaderValidator.parseRequestRange(rangeHeader)?.resolve(total) ?: (0L to (total - 1L))
         val len = (resolved.second - resolved.first + 1L).toInt()
         return OpenedUpstreamStream(
@@ -47,7 +47,7 @@ class Slice3UninterruptedPlaybackTest {
                 "content-range" to "bytes ${resolved.first}-${resolved.second}/$total",
                 "content-length" to len.toString()
             ),
-            bodyStream = ByteArrayInputStream(makePeriodicBytes(len, startOffset = resolved.first, mul = 17L)),
+            bodyStream = ByteArrayInputStream(makePeriodicBytes(len, startOffset = resolved.first, mul = mul)),
             totalSize = total,
             supportsRange = true
         )
@@ -182,6 +182,28 @@ class Slice3UninterruptedPlaybackTest {
             playFromMiddle("hole-video", "hole.mkv", total, seekTo) { sess ->
                 awaitUntil { sess.hasCachedSpan(seekTo, total) && !sess.hasInFlightTransferWork }
                 assertFalse("Video must not download the part the user skipped", sess.hasCachedSpan(0L, 1_048_576L))
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyReplacedCloudFileNeverServesOldBytesHeldInMemory(): Unit = runBlocking {
+        val root = Files.createTempDirectory("cloudtune-memory-reset").toFile()
+        try {
+            val cm = CacheManager(root)
+            val oldReg = trackRegistration(cm, "mem-reset", "old.flac", 200_000L)
+            MediaCacheSession(oldReg, cm, GlobalTransferLimiter(4), opener = { url, rangeHeader ->
+                if (url.endsWith("old.flac")) rangeAssetStream(rangeHeader, 200_000L) else rangeAssetStream(rangeHeader, 180_000L, mul = 29L)
+            }).use { sess ->
+                sess.simulateDiskFullOnWriteForTest = true
+                sess.attachReader(0L)
+                assertArrayEquals(makePeriodicBytes(4096, mul = 17L), readExact(sess, 0L, 4096))
+                assertTrue(sess.isMemoryPassthroughActive)
+                sess.updateRegistration(oldReg.copy(remoteUrl = "https://cdn.example.invalid/new.flac", expectedSize = 180_000L))
+                assertArrayEquals(makePeriodicBytes(4096, mul = 29L), readExact(sess, 0L, 4096))
+                sess.detachReader()
             }
         } finally {
             root.deleteRecursively()

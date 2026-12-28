@@ -340,193 +340,169 @@ class MediaCacheSession(
         registration: StreamSourceRegistration,
         preserveRefreshedUrl: Boolean = false
     ) {
-        val clampedThreads = registration.cacheThreads.coerceIn(1, AccountSettings.MAX_CACHE_THREADS)
-        val fastHandled = synchronized(lock) {
-            if (isRevoked || promotion != null) {
-                if (!preserveRefreshedUrl) {
-                    val urlChanged = remoteUrl != registration.remoteUrl
-                    remoteUrl = registration.remoteUrl
-                    if (urlChanged) {
-                        scopedWorkerErrors.clear()
-                    }
-                    if (lastFailedUpstreamUrlValue != null && lastFailedUpstreamUrlValue != registration.remoteUrl) {
-                        lastFailedUpstreamUrlValue = null
-                    }
-                }
-                cacheThreads = clampedThreads
-                registeredExpectedSize = registration.expectedSize
-                return@synchronized true
+        fun adoptLocked() {
+            if (!preserveRefreshedUrl) {
+                if (remoteUrl != registration.remoteUrl) scopedWorkerErrors.clear()
+                remoteUrl = registration.remoteUrl
+                if (lastFailedUpstreamUrlValue != registration.remoteUrl) lastFailedUpstreamUrlValue = null
             }
-            val incomingExp = registration.expectedSize
-            val curTotal = totalSize
-            val wantOversized = shouldUseOversizedBlockPool(
-                fileName,
-                incomingExp.takeIf { it > 0L },
-                cacheLimitBytes
-            )
-            val sizeConflict = incomingExp > 0L && (
-                (curTotal != null && curTotal > 0L && curTotal != incomingExp) ||
-                    (registeredExpectedSize > 0L && registeredExpectedSize != incomingExp) ||
-                    (intervals.upperBoundExclusive > incomingExp) ||
-                    (curTotal == null && wantOversized != isOversizedBlockPool)
-                )
-            if (!sizeConflict) {
-                if (!preserveRefreshedUrl) {
-                    val urlChanged = remoteUrl != registration.remoteUrl
-                    remoteUrl = registration.remoteUrl
-                    if (urlChanged) {
-                        scopedWorkerErrors.clear()
-                    }
-                    if (lastFailedUpstreamUrlValue != null && lastFailedUpstreamUrlValue != registration.remoteUrl) {
-                        lastFailedUpstreamUrlValue = null
-                    }
-                }
-                cacheThreads = clampedThreads
-                registeredExpectedSize = incomingExp
-                true
-            } else {
-                false
+            cacheThreads = registration.cacheThreads.coerceIn(1, AccountSettings.MAX_CACHE_THREADS)
+            registeredExpectedSize = registration.expectedSize
+        }
+        synchronized(lock) {
+            // Only a size conflict touches the files; a plain link update must not wait for readers.
+            if (!conflictsWithExpectedSizeLocked(registration.expectedSize)) {
+                adoptLocked()
+                return
             }
         }
-        if (fastHandled) return
 
         val jobsToCancel = ArrayList<Job>()
         val waitersToWake = ArrayList<CoroutineWaiter>()
-        var newCountsTowardQuota = true
-        var resetTransitionSeq = 0L
-        var didReset = false
-
+        val counts: Boolean
+        val seq: Long
         val wl = storageRwLock.writeLock()
         wl.lock()
         try {
-            var oldCh: FileChannel? = null
-            var oldRaf: RandomAccessFile? = null
-            var reopenPayload = false
-            var truncateExisting = false
             synchronized(lock) {
-                if (!preserveRefreshedUrl) {
-                    val urlChanged = remoteUrl != registration.remoteUrl
-                    remoteUrl = registration.remoteUrl
-                    if (urlChanged) {
-                        scopedWorkerErrors.clear()
-                    }
-                    if (lastFailedUpstreamUrlValue != null && lastFailedUpstreamUrlValue != registration.remoteUrl) {
-                        lastFailedUpstreamUrlValue = null
-                    }
-                }
-                cacheThreads = clampedThreads
-                val incomingExp = registration.expectedSize
-                val curTotal = totalSize
-                val wantOversized = shouldUseOversizedBlockPool(
-                    fileName,
-                    incomingExp.takeIf { it > 0L },
-                    cacheLimitBytes
-                )
-                val sizeConflict = !isRevoked && promotion == null && incomingExp > 0L && (
-                    (curTotal != null && curTotal > 0L && curTotal != incomingExp) ||
-                        (registeredExpectedSize > 0L && registeredExpectedSize != incomingExp) ||
-                        (intervals.upperBoundExclusive > incomingExp) ||
-                        (curTotal == null && wantOversized != isOversizedBlockPool)
-                    )
-                registeredExpectedSize = incomingExp
-                if (!sizeConflict) return@synchronized
-
-                didReset = true
-                storageEpoch += 1L
-                resetTransitionSeq = nextTransitionSeq()
-                activityTransitionSeq = resetTransitionSeq
+                val conflict = conflictsWithExpectedSizeLocked(registration.expectedSize)
+                adoptLocked()
+                if (!conflict) return
                 totalSize = null
                 supportsRange = null
                 validator = null
-                intervals = DisjointByteIntervals()
-                scopedWorkerErrors.clear()
-                residentBlockAccessSeq.clear()
-                eofReachedForUnknownTotal = false
-                tailWarmupScheduled = false
-                lastReservedQuotaBytes = 0L
-                dirtySidecarBytes = 0L
-                mutationSeq += 1L
-                didAttemptInitialHeaderPass = false
-                nextEarlyMetadataThreshold = EARLY_METADATA_INITIAL_BYTES
-                lastEmittedMeta = null
-                lastEmittedHadArtwork = false
-                earlyMetadataComplete = !Cloud189Protocol.isAudioFile(fileName) || onEarlyMetadata == null
-
-                pendingWindowSlices.clear()
-                jobsToCancel.addAll(inFlightSlices.values)
-                inFlightSlices.clear()
-                inFlightSliceTokens.clear()
-                jobsToCancel.addAll(activeWindowWorkers.values)
-                activeWindowWorkers.clear()
-                sequentialFallbackJob?.let { jobsToCancel.add(it) }
-                sequentialFallbackJob = null
-                sequentialFallbackToken = 0L
-                sequentialIdleGraceJob?.let { jobsToCancel.add(it) }
-                sequentialIdleGraceJob = null
-                sequentialGraceResumeSignal?.complete(Unit)
-                sequentialGraceResumeSignal = null
-                waitersToWake.addAll(coroutineWaiters.values)
-                coroutineWaiters.clear()
-
-                if (wantOversized && !isOversizedBlockPool) {
-                    isOversizedBlockPool = true
-                    countsTowardQuota = false
-                    oldCh = payloadChannel
-                    oldRaf = payloadRaf
-                    payloadChannel = null
-                    payloadRaf = null
-                } else if (!wantOversized && isOversizedBlockPool) {
-                    isOversizedBlockPool = false
-                    countsTowardQuota = true
-                    reopenPayload = true
-                } else if (!isOversizedBlockPool) {
-                    truncateExisting = true
-                }
-                newCountsTowardQuota = countsTowardQuota
+                isOversizedBlockPool = shouldUseOversizedBlockPool(fileName, registeredExpectedSize, cacheLimitBytes)
+                countsTowardQuota = !isOversizedBlockPool
+                stopWorkLocked(jobsToCancel)
+                resetStorageLocked(waitersToWake)
+                resetEarlyMetadataLocked()
+                counts = countsTowardQuota
+                seq = nextTransitionSeq()
+                activityTransitionSeq = seq
                 lock.notifyAll()
             }
-            if (didReset) {
-                if (oldCh != null || oldRaf != null) {
-                    runCatching { oldCh?.close() }
-                    runCatching { oldRaf?.close() }
-                    payloadFile.delete()
-                }
-                closeAllOversizedBlockChannels()
-                removeOversizedBlockFiles(sessionDir)
-                metadataFile.delete()
-                if (reopenPayload) {
-                    sessionDir.mkdirs()
-                    val freshRaf = runCatching { RandomAccessFile(payloadFile, "rw") }.getOrNull()
-                    if (freshRaf != null) {
-                        runCatching { freshRaf.setLength(0L) }
-                        var closeDup = false
-                        synchronized(lock) {
-                            if (!isRevoked && payloadChannel == null && !isOversizedBlockPool) {
-                                payloadRaf = freshRaf
-                                payloadChannel = freshRaf.channel
-                            } else {
-                                closeDup = true
-                            }
-                        }
-                        if (closeDup) runCatching { freshRaf.close() }
-                    }
-                } else if (truncateExisting) {
-                    val ch = synchronized(lock) { payloadChannel }
-                    runCatching { ch?.truncate(0L) }
-                }
-            }
+            clearStorageFiles()
         } finally {
             wl.unlock()
         }
+        for (j in jobsToCancel) j.cancel()
+        for (w in waitersToWake) w.cont.resume(Unit)
+        cacheManager.syncSessionQuotaReset(trackId, counts, cacheLimitBytes, seq, sessionId = sessionId)
+    }
 
-        for (j in jobsToCancel) {
-            j.cancel()
+    private fun conflictsWithExpectedSizeLocked(expected: Long): Boolean {
+        if (isRevoked || promotion != null || expected <= 0L) return false
+        val total = totalSize
+        return (total != null && total != expected) ||
+            (registeredExpectedSize > 0L && registeredExpectedSize != expected) ||
+            intervals.upperBoundExclusive > expected ||
+            (total == null && shouldUseOversizedBlockPool(fileName, expected, cacheLimitBytes) != isOversizedBlockPool)
+    }
+
+    /** Forgets every stored byte, so two versions are never spliced; [clearStorageFiles] follows under the storage write lock. */
+    private fun resetStorageLocked(waitersToWake: ArrayList<CoroutineWaiter>) {
+        storageEpoch += 1L
+        intervals = DisjointByteIntervals()
+        memoryIntervals = DisjointByteIntervals()
+        memoryChunks.clear()
+        memoryChunkAccessSeq.clear()
+        residentBlockAccessSeq.clear()
+        scopedWorkerErrors.clear()
+        plannedWindow = null
+        eofReachedForUnknownTotal = false
+        tailWarmupScheduled = false
+        lastReservedQuotaBytes = 0L
+        dirtySidecarBytes = 0L
+        mutationSeq += 1L
+        waitersToWake.addAll(coroutineWaiters.values)
+        coroutineWaiters.clear()
+    }
+
+    private fun resetEarlyMetadataLocked() {
+        didAttemptInitialHeaderPass = false
+        nextEarlyMetadataThreshold = EARLY_METADATA_INITIAL_BYTES
+        lastEmittedMeta = null
+        lastEmittedHadArtwork = false
+        earlyMetadataComplete = !Cloud189Protocol.isAudioFile(fileName) || onEarlyMetadata == null
+    }
+
+    /** Leaves an empty block pool or an empty payload file, whichever the session now uses. Needs the storage write lock. */
+    private fun clearStorageFiles() {
+        closeAllOversizedBlockChannels()
+        removeOversizedBlockFiles(sessionDir)
+        metadataFile.delete()
+        val pooled = synchronized(lock) { isOversizedBlockPool }
+        if (pooled) {
+            closePayload()
+            payloadFile.delete()
+            return
         }
-        for (w in waitersToWake) {
-            w.cont.resume(Unit)
+        val existing = synchronized(lock) { payloadChannel }
+        if (existing != null) {
+            runCatching { existing.truncate(0L) }
+            return
         }
-        if (didReset) {
-            cacheManager.syncSessionQuotaReset(trackId, newCountsTowardQuota, cacheLimitBytes, resetTransitionSeq, sessionId = sessionId)
+        sessionDir.mkdirs()
+        val fresh = runCatching { RandomAccessFile(payloadFile, "rw").apply { setLength(0L) } }.getOrNull() ?: return
+        val adopted = synchronized(lock) {
+            if (!isRevoked) {
+                payloadRaf = fresh
+                payloadChannel = fresh.channel
+            }
+            !isRevoked
+        }
+        if (!adopted) runCatching { fresh.close() }
+    }
+
+    private fun closePayload() {
+        val ch: FileChannel?
+        val raf: RandomAccessFile?
+        synchronized(lock) {
+            ch = payloadChannel
+            raf = payloadRaf
+            payloadChannel = null
+            payloadRaf = null
+        }
+        runCatching { ch?.close() }
+        runCatching { raf?.close() }
+    }
+
+    /** Drops read-ahead and slice downloads; the caller cancels the collected jobs outside the lock. */
+    private fun stopRangeWorkLocked(jobsToCancel: ArrayList<Job>, keepSlices: Boolean = false) {
+        pendingWindowSlices.clear()
+        plannedWindow = null
+        jobsToCancel.addAll(activeWindowWorkers.values)
+        activeWindowWorkers.clear()
+        if (keepSlices) return
+        jobsToCancel.addAll(inFlightSlices.values)
+        inFlightSlices.clear()
+        inFlightSliceTokens.clear()
+    }
+
+    private fun stopWorkLocked(jobsToCancel: ArrayList<Job>, keepSlices: Boolean = false) {
+        stopRangeWorkLocked(jobsToCancel, keepSlices)
+        sequentialFallbackJob?.let { jobsToCancel.add(it) }
+        sequentialFallbackJob = null
+        sequentialFallbackToken = 0L
+        sequentialIdleGraceJob?.let { jobsToCancel.add(it) }
+        sequentialIdleGraceJob = null
+        sequentialGraceResumeSignal?.complete(Unit)
+        sequentialGraceResumeSignal = null
+        oversizedIdlePurgeJob?.let { jobsToCancel.add(it) }
+        oversizedIdlePurgeJob = null
+    }
+
+    /** Collects parked readers that can go on now: bytes arrived at their offset, or the end of the file became known. */
+    private fun takeReadyWaitersLocked(into: ArrayList<CoroutineWaiter>) {
+        val total = totalSize
+        val iter = coroutineWaiters.values.iterator()
+        while (iter.hasNext()) {
+            val w = iter.next()
+            val atEnd = if (total != null) w.offset >= total else eofReachedForUnknownTotal
+            if (atEnd || availableBytesLocked(w.offset) > 0L) {
+                into.add(w)
+                iter.remove()
+            }
         }
     }
 
@@ -613,44 +589,21 @@ class MediaCacheSession(
         }
     }
 
-    private fun purgeOversizedPoolIfIdleOrRevoked(): List<Job> {
-        val cancelled = ArrayList<Job>()
-        val idleToWake = ArrayList<CompletableDeferred<Unit>>()
+    private fun purgeOversizedPoolIfIdleOrRevoked() {
+        val waitersToWake = ArrayList<CoroutineWaiter>()
         val wl = storageRwLock.writeLock()
         wl.lock()
         try {
-            val shouldPurge = synchronized(lock) {
-                if (!isOversizedBlockPool || (!isRevoked && (activeReaderCount > 0 || isPrefetching))) {
-                    return@synchronized false
-                }
-                storageEpoch += 1L
-                intervals = DisjointByteIntervals()
-                residentBlockAccessSeq.clear()
-                pendingWindowSlices.clear()
-                plannedWindow = null
-                cancelled.addAll(inFlightSlices.values)
-                inFlightSlices.clear()
-                inFlightSliceTokens.clear()
-                cancelled.addAll(activeWindowWorkers.values)
-                activeWindowWorkers.clear()
-                sequentialFallbackJob?.let { cancelled.add(it) }
-                sequentialFallbackJob = null
-                sequentialFallbackToken = 0L
-                mutationSeq += 1L
-                idleToWake.addAll(drainIdleWaitersLocked())
+            synchronized(lock) {
+                if (!isOversizedBlockPool || (!isRevoked && (activeReaderCount > 0 || isPrefetching))) return
+                resetStorageLocked(waitersToWake)
                 lock.notifyAll()
-                true
             }
-            if (shouldPurge) {
-                closeAllOversizedBlockChannels()
-                removeOversizedBlockFiles(sessionDir)
-                metadataFile.delete()
-            }
+            clearStorageFiles()
         } finally {
             wl.unlock()
         }
-        for (w in idleToWake) w.complete(Unit)
-        return cancelled
+        for (w in waitersToWake) w.cont.resume(Unit)
     }
 
     internal fun markRevokedAndAbortInFlight(): RevokeFinalizationHandle? {
@@ -658,7 +611,6 @@ class MediaCacheSession(
         val idleToWake: List<CompletableDeferred<Unit>>
         val probeLatchesToWake: List<CountDownLatch>
         val jobsToCancel = ArrayList<Job>()
-        val earlyJob: Job?
         val clearStatus: Boolean
         val allocatedSnapshot: Long
         val seqSnapshot: Long
@@ -681,23 +633,8 @@ class MediaCacheSession(
             idleWaiters.clear()
             probeLatchesToWake = blockingProbeLatches.toList()
             blockingProbeLatches.clear()
-            jobsToCancel.addAll(inFlightSlices.values)
-            inFlightSlices.clear()
-            inFlightSliceTokens.clear()
-            jobsToCancel.addAll(activeWindowWorkers.values)
-            activeWindowWorkers.clear()
-            pendingWindowSlices.clear()
-            plannedWindow = null
-            sequentialFallbackJob?.let { jobsToCancel.add(it) }
-            sequentialFallbackJob = null
-            sequentialFallbackToken = 0L
-            sequentialIdleGraceJob?.let { jobsToCancel.add(it) }
-            sequentialIdleGraceJob = null
-            sequentialGraceResumeSignal?.complete(Unit)
-            sequentialGraceResumeSignal = null
-            oversizedIdlePurgeJob?.let { jobsToCancel.add(it) }
-            oversizedIdlePurgeJob = null
-            earlyJob = earlyMetadataJob
+            stopWorkLocked(jobsToCancel)
+            earlyMetadataJob?.let { jobsToCancel.add(it) }
             earlyMetadataJob = null
             urlRefresh?.let { jobsToCancel.add(it.result) }
             urlRefresh = null
@@ -722,7 +659,6 @@ class MediaCacheSession(
         for (j in jobsToCancel) {
             j.cancel()
         }
-        earlyJob?.cancel()
         if (clearStatus) {
             onStatusUpdate?.invoke("stream:$trackId", accountHash, null)
         }
@@ -742,11 +678,9 @@ class MediaCacheSession(
     internal fun completeRevokeDiskFinalization(handle: RevokeFinalizationHandle) {
         val hasPayloadOnDisk = !handle.wasOversized && payloadFile.isFile
         if (handle.wasOversized) {
-            for (j in purgeOversizedPoolIfIdleOrRevoked()) {
-                j.cancel()
-            }
+            purgeOversizedPoolIfIdleOrRevoked()
         } else if (hasPayloadOnDisk) {
-            persistMetadataIfNeeded(force = true, allowWhenRevoked = true)
+            persistMetadataIfNeeded(allowWhenRevoked = true)
         }
         closeChannels()
         cacheManager.markSessionInactive(
@@ -767,16 +701,7 @@ class MediaCacheSession(
         val wl = storageRwLock.writeLock()
         wl.lock()
         try {
-            val pCh: FileChannel?
-            val pRaf: RandomAccessFile?
-            synchronized(lock) {
-                pCh = payloadChannel
-                pRaf = payloadRaf
-                payloadChannel = null
-                payloadRaf = null
-            }
-            runCatching { pCh?.close() }
-            runCatching { pRaf?.close() }
+            closePayload()
             closeAllOversizedBlockChannels()
         } finally {
             wl.unlock()
@@ -844,236 +769,69 @@ class MediaCacheSession(
     }
 
     fun detachReader() {
-        val idleWorkers: List<Job>
-        val idleToWake: List<CompletableDeferred<Unit>>
-        var clearStatus = false
-        var allocated: Long? = null
-        var seqSnapshot: Long? = null
-        var becameIdleOversized = false
-        var keepingSequentialGrace = false
-        var wasRevoked = false
-        var graceToStart: Job? = null
-        var oldGraceToCancel: Job? = null
-        var seqGraceToStart: Job? = null
-        var oldSeqGraceToCancel: Job? = null
+        val jobsToCancel = ArrayList<Job>()
+        var graceJob: Job? = null
         synchronized(lock) {
             activeReaderCount = (activeReaderCount - 1).coerceAtLeast(0)
-            if (isRevoked) {
-                wasRevoked = true
-                idleWorkers = emptyList()
-                idleToWake = emptyList()
-            } else if (activeReaderCount == 0 && !isPrefetching) {
-                pendingWindowSlices.clear()
-                plannedWindow = null
-                val collected = ArrayList<Job>(activeWindowWorkers.size + inFlightSlices.size + 1)
-                collected.addAll(activeWindowWorkers.values)
-                activeWindowWorkers.clear()
-                if (supportsRange == false || isOversizedBlockPool) {
-                    collected.addAll(inFlightSlices.values)
-                    inFlightSlices.clear()
-                    inFlightSliceTokens.clear()
-                }
-                val hasLiveSequential = sequentialFallbackJob != null
-                if (hasLiveSequential && sequentialIdleGraceMs > 0L) {
-                    // Keep sequential fallback alive briefly (~2s) so immediate extractor close/reopen
-                    // (e.g. weak-ETag or 200-only stream probe->play) reuses the exact same live GET stream.
-                    keepingSequentialGrace = true
-                } else {
-                    sequentialFallbackJob?.let { collected.add(it) }
-                    sequentialFallbackJob = null
-                    sequentialFallbackToken = 0L
-                }
-                idleWorkers = collected
-                if (inFlightSlices.isEmpty() && sequentialFallbackJob == null && lastPublishedStatus != null) {
-                    lastPublishedStatus = null
-                    clearStatus = true
-                }
-                idleToWake = drainIdleWaitersLocked()
-                val seq = nextTransitionSeq()
-                activityTransitionSeq = seq
-                seqSnapshot = seq
-                becameIdleOversized = isOversizedBlockPool
-                if (promotion == null) {
-                    allocated = intervals.totalCoveredBytes
-                }
-                if (keepingSequentialGrace) {
-                    oldSeqGraceToCancel = sequentialIdleGraceJob
-                    val graceSeq = seq
-                    val graceMs = sequentialIdleGraceMs
-                    val job = scope.launch(start = CoroutineStart.LAZY) {
-                        delay(graceMs)
-                        var seqJobToCancel: Job? = null
-                        var clearStatusAfterGrace = false
-                        var purgeSeq: Long? = null
-                        var allocAfterGrace: Long? = null
-                        var oversizedAfterGrace = false
-                        val graceIdleWake = ArrayList<CompletableDeferred<Unit>>()
-                        synchronized(lock) {
-                            if (isRevoked || activeReaderCount > 0 || isPrefetching || activityTransitionSeq != graceSeq) {
-                                return@synchronized
-                            }
-                            sequentialIdleGraceJob = null
-                            sequentialGraceResumeSignal?.complete(Unit)
-                            sequentialGraceResumeSignal = null
-                            seqJobToCancel = sequentialFallbackJob
-                            sequentialFallbackJob = null
-                            sequentialFallbackToken = 0L
-                            if (inFlightSlices.isEmpty() && activeWindowWorkers.isEmpty() && lastPublishedStatus != null) {
-                                lastPublishedStatus = null
-                                clearStatusAfterGrace = true
-                            }
-                            val nextSeq = nextTransitionSeq()
-                            activityTransitionSeq = nextSeq
-                            purgeSeq = nextSeq
-                            oversizedAfterGrace = isOversizedBlockPool
-                            if (promotion == null) {
-                                allocAfterGrace = intervals.totalCoveredBytes
-                            }
-                            graceIdleWake.addAll(drainIdleWaitersLocked())
-                            lock.notifyAll()
-                        }
-                        seqJobToCancel?.cancel()
-                        for (w in graceIdleWake) w.complete(Unit)
-                        val finalSeq = purgeSeq ?: return@launch
-                        limiter.clearPromotedOwner(ownerKey(), finalSeq)
-                        limiter.clearPromotedOwner(tailOwnerKey(), finalSeq)
-                        if (oversizedAfterGrace) {
-                            for (j in purgeOversizedPoolIfIdleOrRevoked()) {
-                                j.cancel()
-                            }
-                            cacheManager.markSessionInactive(trackId, 0L, finalSeq, sessionId = sessionId)
-                        } else {
-                            persistMetadataIfNeeded(force = true)
-                            if (allocAfterGrace != null) {
-                                cacheManager.markSessionInactive(trackId, allocAfterGrace, finalSeq, sessionId = sessionId)
-                            }
-                        }
-                        if (clearStatusAfterGrace) {
-                            onStatusUpdate?.invoke("stream:$trackId", accountHash, null)
-                        }
-                    }
-                    sequentialIdleGraceJob = job
-                    seqGraceToStart = job
-                } else if (isOversizedBlockPool && oversizedIdleGraceMs > 0L) {
-                    oldGraceToCancel = oversizedIdlePurgeJob
-                    val graceSeq = seq
-                    val graceMs = oversizedIdleGraceMs
-                    val job = scope.launch(start = CoroutineStart.LAZY) {
-                        delay(graceMs)
-                        val purgeSeq = synchronized(lock) {
-                            if (isRevoked || activeReaderCount > 0 || isPrefetching || activityTransitionSeq != graceSeq) {
-                                return@synchronized null
-                            }
-                            oversizedIdlePurgeJob = null
-                            val nextSeq = nextTransitionSeq()
-                            activityTransitionSeq = nextSeq
-                            nextSeq
-                        } ?: return@launch
-                        for (j in purgeOversizedPoolIfIdleOrRevoked()) {
-                            j.cancel()
-                        }
-                        cacheManager.markSessionInactive(trackId, 0L, purgeSeq, sessionId = sessionId)
-                    }
-                    oversizedIdlePurgeJob = job
-                    graceToStart = job
-                }
-            } else {
-                idleWorkers = emptyList()
-                idleToWake = emptyList()
+            if (isRevoked || activeReaderCount > 0 || isPrefetching) return
+            // Extractors close and reopen right after probing: a live sequential GET cannot be resumed and a block pool
+            // would have to be fetched again, so both survive for a moment.
+            val keepSequential = sequentialFallbackJob != null && sequentialIdleGraceMs > 0L
+            if (!keepSequential && (!isOversizedBlockPool || oversizedIdleGraceMs <= 0L)) return@synchronized
+            if (keepSequential) stopRangeWorkLocked(jobsToCancel) else stopWorkLocked(jobsToCancel)
+            val graceMs = if (keepSequential) sequentialIdleGraceMs else oversizedIdleGraceMs
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                delay(graceMs)
+                settleIfIdle()
             }
+            if (keepSequential) sequentialIdleGraceJob = job else oversizedIdlePurgeJob = job
+            graceJob = job
         }
-        oldGraceToCancel?.cancel()
-        oldSeqGraceToCancel?.cancel()
-        graceToStart?.start()
-        seqGraceToStart?.start()
-        for (w in idleToWake) w.complete(Unit)
-        if (wasRevoked) return
-        for (j in idleWorkers) {
-            j.cancel()
-        }
-        if (seqSnapshot != null) {
-            if (!keepingSequentialGrace) {
-                limiter.clearPromotedOwner(ownerKey(), seqSnapshot)
-                limiter.clearPromotedOwner(tailOwnerKey(), seqSnapshot)
-                if (becameIdleOversized) {
-                    if (oversizedIdleGraceMs <= 0L) {
-                        for (j in purgeOversizedPoolIfIdleOrRevoked()) {
-                            j.cancel()
-                        }
-                        cacheManager.markSessionInactive(trackId, 0L, seqSnapshot, sessionId = sessionId)
-                    }
-                } else {
-                    persistMetadataIfNeeded(force = true)
-                    if (allocated != null) {
-                        cacheManager.markSessionInactive(trackId, allocated, seqSnapshot, sessionId = sessionId)
-                    }
-                }
-            } else {
-                persistMetadataIfNeeded(force = true)
-            }
+        for (j in jobsToCancel) j.cancel()
+        val grace = graceJob
+        if (grace == null) {
+            settleIfIdle(keepSlices = true)
         } else {
-            persistMetadataIfNeeded(force = true)
-        }
-        if (clearStatus) {
-            onStatusUpdate?.invoke("stream:$trackId", accountHash, null)
+            grace.start()
+            wakeIdleWaiters()
+            publishStatusIfDrained()
         }
     }
 
-    fun deactivateIfIdle() {
+    fun deactivateIfIdle() = settleIfIdle()
+
+    /**
+     * Ends the last activity: stops the work nobody waits for, saves the sidecar and lets the cache evict this session.
+     * [keepSlices] lets range slices under way finish, for a reader that may come right back.
+     */
+    private fun settleIfIdle(keepSlices: Boolean = false) {
         val jobsToCancel = ArrayList<Job>()
-        val idleToWake = ArrayList<CompletableDeferred<Unit>>()
-        var clearStatus = false
-        var allocated: Long? = null
-        var seqSnapshot: Long? = null
-        var oversized = false
+        val seq: Long
+        val oversized: Boolean
+        val allocated: Long?
         synchronized(lock) {
-            if (isRevoked || promotion != null || activeReaderCount > 0 || isPrefetching) return@synchronized
-            pendingWindowSlices.clear()
-            plannedWindow = null
-            jobsToCancel.addAll(activeWindowWorkers.values)
-            activeWindowWorkers.clear()
-            jobsToCancel.addAll(inFlightSlices.values)
-            inFlightSlices.clear()
-            inFlightSliceTokens.clear()
-            sequentialFallbackJob?.let { jobsToCancel.add(it) }
-            sequentialFallbackJob = null
-            sequentialFallbackToken = 0L
-            sequentialIdleGraceJob?.let { jobsToCancel.add(it) }
-            sequentialIdleGraceJob = null
-            sequentialGraceResumeSignal?.complete(Unit)
-            sequentialGraceResumeSignal = null
-            oversizedIdlePurgeJob?.let { jobsToCancel.add(it) }
-            oversizedIdlePurgeJob = null
-            if (lastPublishedStatus != null) {
-                lastPublishedStatus = null
-                clearStatus = true
-            }
-            val seq = nextTransitionSeq()
+            if (isRevoked || activeReaderCount > 0 || isPrefetching) return
+            stopWorkLocked(jobsToCancel, keepSlices = keepSlices && supportsRange != false && !isOversizedBlockPool)
+            seq = nextTransitionSeq()
             activityTransitionSeq = seq
-            seqSnapshot = seq
-            allocated = intervals.totalCoveredBytes
             oversized = isOversizedBlockPool
-            idleToWake.addAll(drainIdleWaitersLocked())
+            // A payload on its way into the cache is accounted for there.
+            allocated = if (promotion == null) intervals.totalCoveredBytes else null
             lock.notifyAll()
         }
-        for (w in idleToWake) w.complete(Unit)
-        for (j in jobsToCancel) {
-            j.cancel()
-        }
-        val seq = seqSnapshot ?: return
+        for (j in jobsToCancel) j.cancel()
+        wakeIdleWaiters()
         limiter.clearPromotedOwner(ownerKey(), seq)
         limiter.clearPromotedOwner(tailOwnerKey(), seq)
-        if (oversized) {
-            for (j in purgeOversizedPoolIfIdleOrRevoked()) {
-                j.cancel()
-            }
-        } else {
-            persistMetadataIfNeeded(force = true)
+        if (oversized) purgeOversizedPoolIfIdleOrRevoked() else persistMetadataIfNeeded()
+        if (allocated != null) {
+            cacheManager.markSessionInactive(trackId, if (oversized) 0L else allocated, seq, sessionId = sessionId)
         }
-        cacheManager.markSessionInactive(trackId, allocated, seq, sessionId = sessionId)
-        if (clearStatus) {
-            onStatusUpdate?.invoke("stream:$trackId", accountHash, null)
-        }
+        publishStatusIfDrained()
+    }
+
+    private fun wakeIdleWaiters() {
+        for (w in synchronized(lock) { drainIdleWaitersLocked() }) w.complete(Unit)
     }
 
     suspend fun startNextTrackPrefetch(): Boolean {
@@ -1130,69 +888,8 @@ class MediaCacheSession(
         } catch (_: Throwable) {
             // Best-effort prefetch
         } finally {
-            val jobsToCancel = ArrayList<Job>()
-            val idleToWake = ArrayList<CompletableDeferred<Unit>>()
-            var clearStatus = false
-            var allocated: Long? = null
-            var seqSnapshot: Long? = null
-            var becameIdleOversized = false
-            var wasRevoked = false
-            synchronized(lock) {
-                isPrefetching = false
-                wasRevoked = isRevoked
-                if (activeReaderCount == 0 && !isRevoked) {
-                    pendingWindowSlices.clear()
-                    plannedWindow = null
-                    jobsToCancel.addAll(activeWindowWorkers.values)
-                    activeWindowWorkers.clear()
-                    jobsToCancel.addAll(inFlightSlices.values)
-                    inFlightSlices.clear()
-                    inFlightSliceTokens.clear()
-                    sequentialFallbackJob?.let { jobsToCancel.add(it) }
-                    sequentialFallbackJob = null
-                    sequentialFallbackToken = 0L
-                    sequentialIdleGraceJob?.let { jobsToCancel.add(it) }
-                    sequentialIdleGraceJob = null
-                    sequentialGraceResumeSignal?.complete(Unit)
-                    sequentialGraceResumeSignal = null
-                    if (lastPublishedStatus != null) {
-                        lastPublishedStatus = null
-                        clearStatus = true
-                    }
-                    if (promotion == null) {
-                        val seq = nextTransitionSeq()
-                        activityTransitionSeq = seq
-                        seqSnapshot = seq
-                        allocated = intervals.totalCoveredBytes
-                        becameIdleOversized = isOversizedBlockPool
-                    }
-                    idleToWake.addAll(drainIdleWaitersLocked())
-                    lock.notifyAll()
-                }
-            }
-            for (w in idleToWake) w.complete(Unit)
-            for (j in jobsToCancel) {
-                j.cancel()
-            }
-            if (!wasRevoked) {
-                if (seqSnapshot != null) {
-                    limiter.clearPromotedOwner(ownerKey(), seqSnapshot)
-                    limiter.clearPromotedOwner(tailOwnerKey(), seqSnapshot)
-                    if (becameIdleOversized) {
-                        for (j in purgeOversizedPoolIfIdleOrRevoked()) {
-                            j.cancel()
-                        }
-                    } else {
-                        persistMetadataIfNeeded(force = true)
-                    }
-                    cacheManager.markSessionInactive(trackId, allocated, seqSnapshot, sessionId = sessionId)
-                } else {
-                    persistMetadataIfNeeded(force = true)
-                }
-            }
-            if (clearStatus) {
-                onStatusUpdate?.invoke("stream:$trackId", accountHash, null)
-            }
+            synchronized(lock) { isPrefetching = false }
+            settleIfIdle()
         }
         return synchronized(lock) {
             !isRevoked && (
@@ -1407,6 +1104,16 @@ class MediaCacheSession(
         var reserveRequest: QuotaReserveSnapshot? = null
         var triggerEarlyMeta = false
 
+        fun writeToMemory() {
+            synchronized(lock) {
+                if (isRevoked || promotion != null) return
+                if (expectedEpoch != null && storageEpoch != expectedEpoch) throw StaleStorageEpochException()
+                writeBytesToMemoryPassthroughLocked(bytes, offsetInBuf, length, fileOffset)
+                takeReadyWaitersLocked(waitersToWake)
+                lock.notifyAll()
+            }
+        }
+
         val rl = storageRwLock.readLock()
         rl.lock()
         try {
@@ -1435,22 +1142,7 @@ class MediaCacheSession(
             if (aborted) return
 
             if (useMemoryOnly) {
-                synchronized(lock) {
-                    if (isRevoked || promotion != null) return
-                    if (expectedEpoch != null && storageEpoch != expectedEpoch) {
-                        throw StaleStorageEpochException()
-                    }
-                    writeBytesToMemoryPassthroughLocked(bytes, offsetInBuf, length, fileOffset)
-                    val iter = coroutineWaiters.entries.iterator()
-                    while (iter.hasNext()) {
-                        val entry = iter.next()
-                        if (availableBytesLocked(entry.value.offset) > 0L) {
-                            waitersToWake.add(entry.value)
-                            iter.remove()
-                        }
-                    }
-                    lock.notifyAll()
-                }
+                writeToMemory()
             } else if (useBlockPool) {
                 try {
                     writeBytesToOversizedPoolLockedStorage(
@@ -1464,22 +1156,7 @@ class MediaCacheSession(
                 } catch (err: Throwable) {
                     if (!isDiskFullError(err)) throw err
                     logIoWarning("MediaCacheSession.oversizedENOSPCFallback", err)
-                    synchronized(lock) {
-                        if (isRevoked || promotion != null) return
-                        if (expectedEpoch != null && storageEpoch != expectedEpoch) {
-                            throw StaleStorageEpochException()
-                        }
-                        writeBytesToMemoryPassthroughLocked(bytes, offsetInBuf, length, fileOffset)
-                        val iter = coroutineWaiters.entries.iterator()
-                        while (iter.hasNext()) {
-                            val entry = iter.next()
-                            if (availableBytesLocked(entry.value.offset) > 0L) {
-                                waitersToWake.add(entry.value)
-                                iter.remove()
-                            }
-                        }
-                        lock.notifyAll()
-                    }
+                    writeToMemory()
                 }
             } else {
                 val activeCh = ch ?: throw IOException("流缓存会话文件已关闭")
@@ -1499,22 +1176,7 @@ class MediaCacheSession(
 
                 if (diskWriteErr != null) {
                     logIoWarning("MediaCacheSession.diskFullFallbackToMemory", diskWriteErr)
-                    synchronized(lock) {
-                        if (isRevoked || promotion != null) return
-                        if (expectedEpoch != null && storageEpoch != expectedEpoch) {
-                            throw StaleStorageEpochException()
-                        }
-                        writeBytesToMemoryPassthroughLocked(bytes, offsetInBuf, length, fileOffset)
-                        val iter = coroutineWaiters.entries.iterator()
-                        while (iter.hasNext()) {
-                            val entry = iter.next()
-                            if (availableBytesLocked(entry.value.offset) > 0L) {
-                                waitersToWake.add(entry.value)
-                                iter.remove()
-                            }
-                        }
-                        lock.notifyAll()
-                    }
+                    writeToMemory()
                 } else {
                     synchronized(lock) {
                         if (isRevoked || promotion != null ||
@@ -1552,14 +1214,7 @@ class MediaCacheSession(
                                 triggerEarlyMeta = true
                             }
                         }
-                        val iter = coroutineWaiters.entries.iterator()
-                        while (iter.hasNext()) {
-                            val entry = iter.next()
-                            if (availableBytesLocked(entry.value.offset) > 0L) {
-                                waitersToWake.add(entry.value)
-                                iter.remove()
-                            }
-                        }
+                        takeReadyWaitersLocked(waitersToWake)
                         lock.notifyAll()
                     }
                 }
@@ -1572,7 +1227,7 @@ class MediaCacheSession(
             w.cont.resume(Unit)
         }
         if (shouldFlushMeta) {
-            persistMetadataIfNeeded(force = false)
+            persistMetadataIfNeeded()
         }
         reserveRequest?.let { snap ->
             cacheManager.reserveSessionBytes(
@@ -1686,17 +1341,8 @@ class MediaCacheSession(
                 rem -= take
             }
             synchronized(lock) {
-                if (!isRevoked) {
-                    val iter = coroutineWaiters.entries.iterator()
-                    while (iter.hasNext()) {
-                        val entry = iter.next()
-                        if (intervals.contiguousAvailableFrom(entry.value.offset) > 0L) {
-                            waitersToWake.add(entry.value)
-                            iter.remove()
-                        }
-                    }
-                    lock.notifyAll()
-                }
+                takeReadyWaitersLocked(waitersToWake)
+                lock.notifyAll()
             }
         }
     }
@@ -1809,14 +1455,14 @@ class MediaCacheSession(
         }
     }
 
-    private fun persistMetadataIfNeeded(force: Boolean, allowWhenRevoked: Boolean = false) {
+    private fun persistMetadataIfNeeded(allowWhenRevoked: Boolean = false) {
         synchronized(sidecarLock) {
             val seq: Long
             val jsonText: String
             synchronized(lock) {
                 // An abandoned promotion still records its complete payload, so the next session can finish the move.
                 if (isPromoted || isOversizedBlockPool || ((isRevoked || promotion != null) && !allowWhenRevoked)) return
-                if (!force && mutationSeq <= persistedSeq) return
+                if (mutationSeq <= persistedSeq) return
                 if (intervals.isEmpty && totalSize == null) return
                 dirtySidecarBytes = 0L
                 seq = mutationSeq
@@ -1900,11 +1546,11 @@ class MediaCacheSession(
         for (w in idleToWake) w.complete(Unit)
         if (!moved) {
             if (failure !is CancellationException) {
-                logIoWarning("MediaCacheSession.promote", failure!!)
+                logIoWarning("MediaCacheSession.promote", failure)
             }
             // Readers that left during the attempt skipped the idle bookkeeping.
             deactivateIfIdle()
-            throw failure!!
+            throw failure
         }
         if (!revoked) {
             onWriteThroughCompleted?.invoke(accountHash, trackId, cacheDestination)
@@ -2053,223 +1699,74 @@ class MediaCacheSession(
         forceDisableRange: Boolean = false,
         requireConfirmedSameVersion: Boolean = false
     ): Long {
-        val incomingHasWeakEtag = AssetVersionValidator.isWeakEtag(incomingValidator?.etag)
-        val fastWaitersToWake = ArrayList<CoroutineWaiter>()
-        val fastEpoch: Long? = synchronized(lock) {
-            var needsReset = false
-            val existingVal = validator
-            val hasCachedBytes = intervals.totalCoveredBytes > 0L || memoryIntervals.totalCoveredBytes > 0L
-            // RFC 9110 §15.3.7.3: if a strong validator existed previously and incoming omits or mismatches it,
-            // or if cached intervals cannot be proven to belong to the same version as a new sequential/weak-ETag
-            // response, NEVER blind-splice — reset storage conservatively!
-            if (existingVal != null && !existingVal.matches(incomingValidator)) {
-                needsReset = true
-            } else if (hasCachedBytes && (incomingHasWeakEtag || requireConfirmedSameVersion)) {
-                val confirmedSame = existingVal != null &&
-                    (existingVal.etag != null || existingVal.lastModified != null) &&
-                    existingVal.matches(incomingValidator)
-                if (!confirmedSame) {
-                    needsReset = true
-                }
+        val waitersToWake = ArrayList<CoroutineWaiter>()
+        fun adoptLocked() {
+            if (newTotal != null && newTotal > 0L) totalSize = newTotal
+            if (forceDisableRange || AssetVersionValidator.isWeakEtag(incomingValidator?.etag)) {
+                // RFC 9110 §15.3.7.3 forbids combining ranges here, so later reads stream one continuous response.
+                supportsRange = false
+                pendingWindowSlices.clear()
+                plannedWindow = null
+            } else if (newSupportsRange == true) {
+                supportsRange = true
+            } else if (newSupportsRange == false && supportsRange == null) {
+                supportsRange = false
             }
-            val existingTotal = totalSize
-            if (existingTotal != null && existingTotal > 0L &&
-                newTotal != null && newTotal > 0L &&
-                existingTotal != newTotal
-            ) {
-                needsReset = true
-            }
-            val resolvedTotal = if (newTotal != null && newTotal > 0L) newTotal else totalSize
-            val wantOversized = shouldUseOversizedBlockPool(fileName, resolvedTotal, cacheLimitBytes)
-            if (promotion == null && (needsReset || (wantOversized && !isOversizedBlockPool))) {
-                return@synchronized null
-            }
+            if (incomingValidator != null) validator = incomingValidator
+        }
+        fun needsPoolLocked() = !isOversizedBlockPool &&
+            shouldUseOversizedBlockPool(fileName, newTotal?.takeIf { it > 0L } ?: totalSize, cacheLimitBytes)
+
+        /** Enough when nothing stored has to go; null asks for a reset under the storage write lock. */
+        fun settleLocked(): Long? {
             if (promotion == null) {
-                if (newTotal != null && newTotal > 0L) {
-                    totalSize = newTotal
-                    val iter = coroutineWaiters.entries.iterator()
-                    while (iter.hasNext()) {
-                        val entry = iter.next()
-                        if (entry.value.offset >= newTotal) {
-                            fastWaitersToWake.add(entry.value)
-                            iter.remove()
-                        }
-                    }
-                }
-                if (incomingHasWeakEtag || forceDisableRange) {
-                    // RFC 9110 §15.3.7.3 & 200-only probe downgrade: disable multi-range splicing so
-                    // subsequent reads stream continuously via sequential fallback.
-                    supportsRange = false
-                    pendingWindowSlices.clear()
-                    plannedWindow = null
-                } else if (newSupportsRange == true) {
-                    supportsRange = true
-                } else if (newSupportsRange == false && supportsRange == null) {
-                    supportsRange = false
-                }
-                if (incomingValidator != null) {
-                    validator = incomingValidator
-                }
+                if (isOtherVersionLocked(newTotal, incomingValidator, requireConfirmedSameVersion) || needsPoolLocked()) return null
+                adoptLocked()
+                takeReadyWaitersLocked(waitersToWake)
             }
             lock.notifyAll()
-            storageEpoch
-        }
-        if (fastEpoch != null) {
-            for (w in fastWaitersToWake) {
-                w.cont.resume(Unit)
-            }
-            return fastEpoch
+            return storageEpoch
         }
 
-        var didSyncQuota = false
-        var didVersionReset = false
-        var syncedCountsTowardQuota = true
-        var syncTransitionSeq = 0L
-        var cancelledSeqGraceJob: Job? = null
-        val waitersToWake = ArrayList<CoroutineWaiter>()
-        val updatedEpoch: Long
-        val wl = storageRwLock.writeLock()
-        wl.lock()
-        try {
-            var oldCh: FileChannel? = null
-            var oldRaf: RandomAccessFile? = null
-            var shouldTruncate = false
-            var shouldDeleteBlocksAndMeta = false
-            synchronized(lock) {
-                if (promotion != null) {
-                    updatedEpoch = storageEpoch
-                    return@synchronized
-                }
-                var resetStorage = false
-                val existingVal = validator
-                val hasCachedBytes = intervals.totalCoveredBytes > 0L || memoryIntervals.totalCoveredBytes > 0L
-                if (existingVal != null && !existingVal.matches(incomingValidator)) {
-                    resetStorage = true
-                } else if (hasCachedBytes && (incomingHasWeakEtag || requireConfirmedSameVersion)) {
-                    val confirmedSame = existingVal != null &&
-                        (existingVal.etag != null || existingVal.lastModified != null) &&
-                        existingVal.matches(incomingValidator)
-                    if (!confirmedSame) {
-                        resetStorage = true
-                    }
-                }
-                val existingTotal = totalSize
-                if (existingTotal != null && existingTotal > 0L &&
-                    newTotal != null && newTotal > 0L &&
-                    existingTotal != newTotal
-                ) {
-                    resetStorage = true
-                }
-                if (newTotal != null && newTotal > 0L) {
-                    totalSize = newTotal
-                }
-                if (incomingHasWeakEtag || forceDisableRange) {
-                    supportsRange = false
-                    pendingWindowSlices.clear()
-                    plannedWindow = null
-                } else if (newSupportsRange == true) {
-                    supportsRange = true
-                } else if (newSupportsRange == false && supportsRange == null) {
-                    supportsRange = false
-                }
-                if (resetStorage) {
-                    validator = incomingValidator
-                } else if (incomingValidator != null) {
-                    validator = incomingValidator
-                }
-                val wantOversized = shouldUseOversizedBlockPool(fileName, totalSize, cacheLimitBytes)
-                var switchToOversized = false
-                if (wantOversized && !isOversizedBlockPool) {
-                    isOversizedBlockPool = true
-                    countsTowardQuota = false
-                    switchToOversized = true
-                    oldCh = payloadChannel
-                    oldRaf = payloadRaf
-                    payloadChannel = null
-                    payloadRaf = null
-                }
-                if (resetStorage || switchToOversized) {
-                    storageEpoch += 1L
-                    intervals = DisjointByteIntervals()
-                    memoryIntervals = DisjointByteIntervals()
-                    memoryChunks.clear()
-                    memoryChunkAccessSeq.clear()
-                    scopedWorkerErrors.clear()
-                    residentBlockAccessSeq.clear()
-                    plannedWindow = null
-                    eofReachedForUnknownTotal = false
-                    tailWarmupScheduled = false
-                    lastReservedQuotaBytes = 0L
-                    dirtySidecarBytes = 0L
-                    mutationSeq += 1L
-                    sequentialIdleGraceJob?.let {
-                        cancelledSeqGraceJob = it
-                        sequentialIdleGraceJob = null
-                    }
-                    sequentialGraceResumeSignal?.complete(Unit)
-                    sequentialGraceResumeSignal = null
-                    waitersToWake.addAll(coroutineWaiters.values)
-                    coroutineWaiters.clear()
-                    if (resetStorage) {
-                        didVersionReset = true
-                        didAttemptInitialHeaderPass = false
-                        nextEarlyMetadataThreshold = EARLY_METADATA_INITIAL_BYTES
-                        lastEmittedMeta = null
-                        lastEmittedHadArtwork = false
-                        earlyMetadataComplete = !Cloud189Protocol.isAudioFile(fileName) || onEarlyMetadata == null
-                    }
-                    shouldDeleteBlocksAndMeta = true
-                    if (!isOversizedBlockPool) {
-                        shouldTruncate = true
-                    }
-                    if (switchToOversized || countsTowardQuota) {
-                        didSyncQuota = true
-                        syncedCountsTowardQuota = countsTowardQuota
-                        syncTransitionSeq = nextTransitionSeq()
-                        activityTransitionSeq = syncTransitionSeq
-                    }
-                } else {
-                    val curTotal = totalSize
-                    if (curTotal != null && curTotal > 0L) {
-                        val iter = coroutineWaiters.entries.iterator()
-                        while (iter.hasNext()) {
-                            val entry = iter.next()
-                            if (entry.value.offset >= curTotal) {
-                                waitersToWake.add(entry.value)
-                                iter.remove()
-                            }
+        var epoch = synchronized(lock) { settleLocked() }
+        var otherVersion = false
+        if (epoch == null) {
+            var counts = false
+            var resetSeq: Long? = null
+            val wl = storageRwLock.writeLock()
+            wl.lock()
+            try {
+                epoch = synchronized(lock) {
+                    // A sibling slice may have done the reset while this one waited for the lock.
+                    settleLocked() ?: run {
+                        otherVersion = isOtherVersionLocked(newTotal, incomingValidator, requireConfirmedSameVersion)
+                        if (needsPoolLocked()) {
+                            isOversizedBlockPool = true
+                            countsTowardQuota = false
                         }
+                        adoptLocked()
+                        resetStorageLocked(waitersToWake)
+                        if (otherVersion) {
+                            validator = incomingValidator
+                            resetEarlyMetadataLocked()
+                        }
+                        counts = countsTowardQuota
+                        activityTransitionSeq = nextTransitionSeq()
+                        resetSeq = activityTransitionSeq
+                        lock.notifyAll()
+                        storageEpoch
                     }
                 }
-                updatedEpoch = storageEpoch
-                lock.notifyAll()
+                if (resetSeq != null) clearStorageFiles()
+            } finally {
+                wl.unlock()
             }
-            if (oldCh != null || oldRaf != null) {
-                runCatching { oldCh?.close() }
-                runCatching { oldRaf?.close() }
-                runCatching { payloadFile.delete() }
-            }
-            if (shouldDeleteBlocksAndMeta) {
-                runCatching { closeAllOversizedBlockChannels() }
-                runCatching { removeOversizedBlockFiles(sessionDir) }
-                runCatching { metadataFile.delete() }
-            }
-            if (shouldTruncate) {
-                val ch = synchronized(lock) { payloadChannel }
-                runCatching { ch?.truncate(0L) }
-            }
-        } finally {
-            wl.unlock()
-            for (w in waitersToWake) {
-                w.cont.resume(Unit)
+            resetSeq?.let {
+                cacheManager.syncSessionQuotaReset(trackId, counts, cacheLimitBytes, it, sessionId = sessionId)
             }
         }
-
-        cancelledSeqGraceJob?.cancel()
-        if (didSyncQuota) {
-            cacheManager.syncSessionQuotaReset(trackId, syncedCountsTowardQuota, cacheLimitBytes, syncTransitionSeq, sessionId = sessionId)
-        }
-        if (didVersionReset) {
+        for (w in waitersToWake) w.cont.resume(Unit)
+        if (otherVersion) {
             CloudTuneDiagLog.record(
                 level = CloudTuneDiagLog.Level.WARN,
                 stage = "cache",
@@ -2278,7 +1775,21 @@ class MediaCacheSession(
                 fileExt = CloudTuneDiagLog.safeFileExt(fileName)
             )
         }
-        return updatedEpoch
+        return epoch
+    }
+
+    /**
+     * RFC 9110 §15.3.7.3: a response that omits or mismatches the known validator may carry another version, and so may
+     * a sequential or weak-ETag response that nothing ties to the cached bytes. Such responses are never spliced.
+     */
+    private fun isOtherVersionLocked(newTotal: Long?, incoming: AssetVersionValidator?, requireConfirmedSameVersion: Boolean): Boolean {
+        val known = validator
+        val total = totalSize
+        if (total != null && newTotal != null && newTotal > 0L && newTotal != total) return true
+        if (known != null && !known.matches(incoming)) return true
+        val mustConfirm = requireConfirmedSameVersion || AssetVersionValidator.isWeakEtag(incoming?.etag)
+        if (!mustConfirm || (intervals.isEmpty && memoryIntervals.isEmpty)) return false
+        return known == null || (known.etag == null && known.lastModified == null)
     }
 
     fun recordDirectStreamChunk(
@@ -3162,14 +2673,7 @@ class MediaCacheSession(
                                         if (alreadyAtSameSizeNoValidator) {
                                             val waitersToWake = ArrayList<CoroutineWaiter>()
                                             synchronized(lock) {
-                                                val iter = coroutineWaiters.entries.iterator()
-                                                while (iter.hasNext()) {
-                                                    val entry = iter.next()
-                                                    if (entry.value.offset >= completeLen) {
-                                                        waitersToWake.add(entry.value)
-                                                        iter.remove()
-                                                    }
-                                                }
+                                                takeReadyWaitersLocked(waitersToWake)
                                                 lock.notifyAll()
                                             }
                                             for (w in waitersToWake) {
@@ -3379,19 +2883,7 @@ class MediaCacheSession(
                 if (finalBytes > 0L) totalSize = finalBytes else eofReachedForUnknownTotal = true
             }
             promoteIfCompleteLocked()
-            val effectiveTotal = totalSize
-            val iter = coroutineWaiters.entries.iterator()
-            while (iter.hasNext()) {
-                val entry = iter.next()
-                val wOff = entry.value.offset
-                if (eofReachedForUnknownTotal ||
-                    (effectiveTotal != null && wOff >= effectiveTotal) ||
-                    availableBytesLocked(wOff) > 0L
-                ) {
-                    waitersToWake.add(entry.value)
-                    iter.remove()
-                }
-            }
+            takeReadyWaitersLocked(waitersToWake)
             lock.notifyAll()
         }
         for (w in waitersToWake) {
@@ -3403,13 +2895,7 @@ class MediaCacheSession(
         val staleRangeJobs = ArrayList<Job>()
         val jobToStart: Job? = synchronized(lock) {
             if (isRevoked || isPromoted || sequentialFallbackJob != null) return@synchronized null
-            pendingWindowSlices.clear()
-            plannedWindow = null
-            staleRangeJobs.addAll(inFlightSlices.values)
-            inFlightSlices.clear()
-            inFlightSliceTokens.clear()
-            staleRangeJobs.addAll(activeWindowWorkers.values)
-            activeWindowWorkers.clear()
+            stopRangeWorkLocked(staleRangeJobs)
             nextWorkerToken += 1L
             val token = nextWorkerToken
             val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -3580,12 +3066,10 @@ class MediaCacheSession(
             var waitersToWake: List<CoroutineWaiter> = emptyList()
             val idleToWake = ArrayList<CompletableDeferred<Unit>>()
             var failErr: Throwable? = null
-            var graceJobToCancel: Job? = null
-            var idleDeactivateSeq: Long? = null
-            var idleAllocated: Long? = null
-            var idleOversized = false
+            var ended = false
             synchronized(lock) {
                 if (sequentialFallbackToken == fallbackToken) {
+                    ended = true
                     sequentialFallbackToken = 0L
                     sequentialFallbackJob = null
                     sequentialGraceResumeSignal?.complete(Unit)
@@ -3600,23 +3084,9 @@ class MediaCacheSession(
                         waitersToWake = coroutineWaiters.values.toList()
                         coroutineWaiters.clear()
                     }
-                    if (!isRevoked && activeReaderCount == 0 && !isPrefetching && inFlightSlices.isEmpty() && activeWindowWorkers.isEmpty()) {
-                        sequentialIdleGraceJob?.let {
-                            graceJobToCancel = it
-                            sequentialIdleGraceJob = null
-                        }
-                        if (promotion == null) {
-                            val seq = nextTransitionSeq()
-                            activityTransitionSeq = seq
-                            idleDeactivateSeq = seq
-                            idleAllocated = intervals.totalCoveredBytes
-                            idleOversized = isOversizedBlockPool
-                        }
-                    }
                     lock.notifyAll()
                 }
             }
-            graceJobToCancel?.cancel()
             for (w in idleToWake) w.complete(Unit)
             val errObj = failErr
             if (errObj != null) {
@@ -3629,20 +3099,7 @@ class MediaCacheSession(
                     w.cont.resume(Unit)
                 }
             }
-            val deactSeq = idleDeactivateSeq
-            if (deactSeq != null) {
-                limiter.clearPromotedOwner(ownerKey(), deactSeq)
-                limiter.clearPromotedOwner(tailOwnerKey(), deactSeq)
-                if (idleOversized) {
-                    for (j in purgeOversizedPoolIfIdleOrRevoked()) {
-                        j.cancel()
-                    }
-                    cacheManager.markSessionInactive(trackId, 0L, deactSeq, sessionId = sessionId)
-                } else {
-                    persistMetadataIfNeeded(force = true)
-                    cacheManager.markSessionInactive(trackId, idleAllocated, deactSeq, sessionId = sessionId)
-                }
-            }
+            if (ended) settleIfIdle()
             publishStatusIfDrained()
         }
     }

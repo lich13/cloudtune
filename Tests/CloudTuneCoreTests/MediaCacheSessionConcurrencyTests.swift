@@ -1152,8 +1152,11 @@ struct MediaCacheSessionConcurrencyTests {
                 [:], // Missing Content-Length!
                 AsyncThrowingStream { cont in
                     cont.yield(actualBody.prefix(30_000))
-                    cont.yield(actualBody.dropFirst(30_000))
-                    cont.finish()
+                    // The end, and with it the length, is still unknown when the response headers go out.
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(300)) {
+                        cont.yield(actualBody.dropFirst(30_000))
+                        cont.finish()
+                    }
                 }
             )
         }
@@ -1454,7 +1457,7 @@ struct MediaCacheSessionConcurrencyTests {
                 val += 1
                 return val
             }
-            if callNum == 1 && rangeHdr == nil {
+            if callNum == 1 {
                 return (
                     200,
                     ["content-length": "\(v1Direct.count)"], // No ETag!

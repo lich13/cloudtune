@@ -759,7 +759,6 @@ package actor StreamProxyServer {
     private var cacheStoresByAccount: [String: CacheStore] = [:]
     private var sessionsByKey: [String: MediaCacheSession] = [:]
     private nonisolated let sessionCreations = SingleFlightCoalescer<String, MediaCacheSession>()
-    private var activeDirectStreamCounts: [String: Int] = [:]
 
     package init(
         semaphore: GlobalTransferSemaphore,
@@ -1201,15 +1200,6 @@ package actor StreamProxyServer {
         connectionRegistry.remove(id: id)
     }
 
-    private func updateSourceURL(token: String, registrationID: UUID, newURL: URL) -> Bool {
-        if var reg = sourcesByToken[token], reg.registrationID == registrationID {
-            reg.remoteURL = newURL
-            sourcesByToken[token] = reg
-            return true
-        }
-        return false
-    }
-
     private nonisolated func awaitSocketReady(
         fd: Int32,
         isWrite: Bool,
@@ -1318,32 +1308,6 @@ package actor StreamProxyServer {
         return true
     }
 
-    private nonisolated func publishStreamStatus(
-        id: String,
-        accountHash: String,
-        status: TransferStatus?
-    ) async {
-        if let onAccountStreamStatusUpdate {
-            await onAccountStreamStatusUpdate(id, accountHash, status)
-        }
-    }
-
-    private func beginDirectStreamStatus(accountHash: String, trackId: String) {
-        let key = Self.sessionKey(accountHash: accountHash, trackId: trackId)
-        activeDirectStreamCounts[key, default: 0] += 1
-    }
-
-    private func endDirectStreamStatus(accountHash: String, trackId: String) async {
-        let key = Self.sessionKey(accountHash: accountHash, trackId: trackId)
-        let remaining = (activeDirectStreamCounts[key] ?? 1) - 1
-        if remaining <= 0 {
-            activeDirectStreamCounts.removeValue(forKey: key)
-            await publishStreamStatus(id: "stream:\(trackId)", accountHash: accountHash, status: nil)
-        } else {
-            activeDirectStreamCounts[key] = remaining
-        }
-    }
-
     private nonisolated func runClientKeepAliveLoop(_ clientFD: Int32) async {
         var carryover = Data()
         while !Task.isCancelled {
@@ -1354,13 +1318,13 @@ package actor StreamProxyServer {
 
             let parts = req.path.split(separator: "/")
             guard parts.count >= 2, parts[0] == "stream" else {
-                _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                _ = await writeSocketAsync(clientFD, Self.responseHead("404 Not Found"))
                 Darwin.close(clientFD)
                 return
             }
             let token = String(parts[1])
             guard let (foundSource, cacheStore, conn) = await acquireConnection(token: token, clientFD: clientFD) else {
-                _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                _ = await writeSocketAsync(clientFD, Self.responseHead("404 Not Found"))
                 Darwin.close(clientFD)
                 return
             }
@@ -1370,7 +1334,7 @@ package actor StreamProxyServer {
                 return await self.serveSingleClientRequest(
                     clientFD: clientFD,
                     conn: conn,
-                    initialSource: foundSource,
+                    source: foundSource,
                     cacheStore: cacheStore,
                     req: req
                 )
@@ -1447,773 +1411,245 @@ package actor StreamProxyServer {
         return parsed
     }
 
-    private nonisolated func serveFromLocalCacheIfAvailable(
+    /// Without a `contentLength` the body ends when the connection closes, and seeking is not offered.
+    private static func responseHead(
+        _ status: String,
+        mime: String? = nil,
+        contentLength: UInt64? = 0,
+        contentRange: String? = nil,
+        keepAlive: Bool = false
+    ) -> Data {
+        var head = "HTTP/1.1 \(status)\r\n"
+        if let mime {
+            head += "Content-Type: \(mime)\r\n"
+        }
+        if let contentRange {
+            head += "Content-Range: \(contentRange)\r\n"
+        }
+        if let contentLength {
+            head += "Accept-Ranges: bytes\r\nContent-Length: \(contentLength)\r\n"
+        }
+        head += keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15\r\n\r\n" : "Connection: close\r\n\r\n"
+        return Data(head.utf8)
+    }
+
+    /// The headers answering `range` on an asset of known length, and the inclusive span they promise (none: 416).
+    private static func mediaResponse(
+        for range: ParsedByteRange?,
+        total: UInt64,
+        fileName: String,
+        keepAlive: Bool
+    ) -> (head: Data, span: (start: UInt64, end: UInt64)?) {
+        let mime = Cloud189Protocol.guessMimeType(for: fileName)
+        guard let range else {
+            return (responseHead("200 OK", mime: mime, contentLength: total, keepAlive: keepAlive), (0, total - 1))
+        }
+        guard let span = range.resolve(totalLength: total) else {
+            return (responseHead("416 Range Not Satisfiable", contentRange: "bytes */\(total)", keepAlive: keepAlive), nil)
+        }
+        let head = responseHead(
+            "206 Partial Content",
+            mime: mime,
+            contentLength: span.end - span.start + 1,
+            contentRange: "bytes \(span.start)-\(span.end)/\(total)",
+            keepAlive: keepAlive
+        )
+        return (head, span)
+    }
+
+    /// Returns nil when the track is not completely cached, otherwise whether the connection can be kept alive.
+    private nonisolated func serveFromLocalCache(
         clientFD: Int32,
         conn: ActiveStreamConnection,
         source: StreamSourceRegistration,
         cacheStore: CacheStore,
+        range: ParsedByteRange?,
         isHead: Bool,
-        clientRangeRaw: String?,
-        wantsClose: Bool
-    ) async -> (handled: Bool, keepAlive: Bool) {
+        keepAlive: Bool
+    ) async -> Bool? {
         guard let cachedURL = await cacheStore.existingCachedFile(trackId: source.trackId),
               let fh = try? FileHandle(forReadingFrom: cachedURL) else {
-            return (false, false)
+            return nil
         }
         defer { try? fh.close() }
         guard let fileSize = try? fh.seekToEnd(), fileSize > 0 else {
-            return (false, false)
+            return nil
         }
+        let (head, span) = Self.mediaResponse(for: range, total: fileSize, fileName: source.fileName, keepAlive: keepAlive)
+        guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, head) else { return false }
+        guard let span, !isHead else { return keepAlive }
 
-        let mime = Cloud189Protocol.guessMimeType(for: source.fileName)
-        let trimmedRange = clientRangeRaw?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let connHdr = wantsClose ? "Connection: close" : "Connection: keep-alive\r\nKeep-Alive: timeout=15"
-
-        let sliceStart: UInt64
-        let sliceLength: UInt64
-        let headerText: String
-
-        if let trimmedRange, !trimmedRange.isEmpty {
-            guard let parsed = RangeHeaderValidator.parseRequestRange(trimmedRange),
-                  let resolved = parsed.resolve(totalLength: fileSize) else {
-                let notSatisfiable = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(fileSize)\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\n\(connHdr)\r\n\r\n"
-                let ok = await writeSocketAsync(clientFD, Data(notSatisfiable.utf8))
-                return (true, ok && !wantsClose)
-            }
-            sliceStart = resolved.start
-            sliceLength = resolved.end - resolved.start + 1
-            headerText = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(resolved.start)-\(resolved.end)/\(fileSize)\r\nContent-Length: \(sliceLength)\r\n\(connHdr)\r\n\r\n"
-        } else {
-            sliceStart = 0
-            sliceLength = fileSize
-            headerText = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(fileSize)\r\n\(connHdr)\r\n\r\n"
-        }
-
-        guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, Data(headerText.utf8)) else {
-            return (true, false)
-        }
-        if isHead {
-            return (true, !wantsClose)
-        }
-        var remaining = sliceLength
+        var remaining = span.end - span.start + 1
         do {
-            try fh.seek(toOffset: sliceStart)
+            try fh.seek(toOffset: span.start)
             while remaining > 0 {
-                if conn.isRevoked || Task.isCancelled { break }
+                if conn.isRevoked || Task.isCancelled { return false }
                 let toRead = Int(min(UInt64(Self.localCacheSliceBytes), remaining))
-                guard let data = try fh.read(upToCount: toRead), !data.isEmpty else {
-                    break
-                }
-                if !(await writeSocketAsync(clientFD, data)) {
-                    break
+                guard let data = try fh.read(upToCount: toRead), !data.isEmpty,
+                      await writeSocketAsync(clientFD, data) else {
+                    return false
                 }
                 remaining -= UInt64(data.count)
             }
         } catch {
-            return (true, false)
+            return false
         }
-        return (true, remaining == 0 && !wantsClose && !conn.isRevoked)
+        return keepAlive && !conn.isRevoked
     }
 
-    private nonisolated func serveFromSessionCacheIfSatisfied(
+    private nonisolated func serveHead(
+        clientFD: Int32,
+        source: StreamSourceRegistration,
+        session: MediaCacheSession,
+        range: ParsedByteRange?,
+        keepAlive: Bool
+    ) async throws -> Bool {
+        try await session.ensureMetadataProbed(priority: .urgentPlayback)
+        let head: Data
+        if let total = session.knownTotalSize, total > 0 {
+            head = Self.mediaResponse(for: range, total: total, fileName: source.fileName, keepAlive: keepAlive).head
+        } else {
+            head = Self.responseHead(
+                "200 OK",
+                mime: Cloud189Protocol.guessMimeType(for: source.fileName),
+                contentLength: source.expectedSize > 0 ? source.expectedSize : nil,
+                keepAlive: keepAlive
+            )
+        }
+        return await writeSocketAsync(clientFD, head) && keepAlive
+    }
+
+    /// Streams the requested span out of the shared session, whatever mix of stored bytes and upstream transfers that takes.
+    /// Throws only while nothing has been sent, so the caller can still answer 502.
+    private nonisolated func serveThroughSession(
         clientFD: Int32,
         conn: ActiveStreamConnection,
         source: StreamSourceRegistration,
         session: MediaCacheSession,
-        isHead: Bool,
-        hasRangeHeader: Bool,
-        requestedRange: ParsedByteRange?,
-        wantsClose: Bool
-    ) async -> (handled: Bool, keepAlive: Bool) {
-        guard let totalSize = session.knownTotalSize,
-              totalSize > 0,
-              session.knownSupportsRange != nil || session.hasCachedSpan(start: 0, endExclusive: totalSize) else {
-            return (false, false)
-        }
-        let mime = Cloud189Protocol.guessMimeType(for: source.fileName)
-        let connHdr = wantsClose ? "Connection: close" : "Connection: keep-alive\r\nKeep-Alive: timeout=15"
-
-        if isHead && !hasRangeHeader {
-            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(totalSize)\r\n\(connHdr)\r\n\r\n"
-            let ok = await writeSocketAsync(clientFD, Data(hdr.utf8))
-            return (true, ok && !wantsClose)
+        range: ParsedByteRange?,
+        keepAlive: Bool
+    ) async throws -> Bool {
+        session.attachReader(initialOffset: range?.start ?? 0)
+        defer { session.detachReader() }
+        if let range, range.isSuffix || range.start > 0 {
+            // From offset 0 the first slice reports the length itself, which saves a round trip before playback starts.
+            try await session.ensureMetadataProbed(priority: .urgentPlayback)
         }
 
-        let sliceStart: UInt64
-        let sliceEnd: UInt64
-        let isPartial: Bool
-        if hasRangeHeader {
-            guard let reqRange = requestedRange,
-                  let resolved = reqRange.resolve(totalLength: totalSize) else {
-                let hdr416 = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\n\(connHdr)\r\n\r\n"
-                let ok = await writeSocketAsync(clientFD, Data(hdr416.utf8))
-                return (true, ok && !wantsClose)
+        let head: Data
+        let start: UInt64
+        let endExclusive: UInt64?
+        let epoch: UInt64
+        var chunk: Data
+        while true {
+            let openingEpoch = session.currentStorageEpoch
+            var opening: (start: UInt64, end: UInt64)?
+            if let total = session.knownTotalSize, total > 0 {
+                let response = Self.mediaResponse(for: range, total: total, fileName: source.fileName, keepAlive: keepAlive)
+                guard let span = response.span else {
+                    return await writeSocketAsync(clientFD, response.head) && keepAlive
+                }
+                opening = span
+            } else if let range, range.isSuffix || range.start > 0 {
+                throw CloudTuneError.protocolError("上游未提供总长度，无法按 Range 续传")
             }
-            sliceStart = resolved.start
-            sliceEnd = resolved.end
-            isPartial = true
-        } else {
-            sliceStart = 0
-            sliceEnd = totalSize - 1
-            isPartial = false
-        }
-
-        guard isHead || (!session.usesOversizedBlockPool && session.hasCachedSpan(start: sliceStart, endExclusive: sliceEnd + 1)) else {
-            return (false, false)
-        }
-
-        let sliceLen = sliceEnd - sliceStart + 1
-        let headerText: String
-        if isPartial {
-            headerText = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(sliceStart)-\(sliceEnd)/\(totalSize)\r\nContent-Length: \(sliceLen)\r\n\(connHdr)\r\n\r\n"
-        } else {
-            headerText = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(sliceLen)\r\n\(connHdr)\r\n\r\n"
-        }
-        guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, Data(headerText.utf8)) else {
-            return (true, false)
-        }
-        if isHead {
-            return (true, !wantsClose)
-        }
-
-        var cursor = sliceStart
-        while cursor <= sliceEnd && !conn.isRevoked && !Task.isCancelled {
-            let maxTake = Int(min(UInt64(Self.localCacheSliceBytes), sliceEnd - cursor + 1))
-            guard let chunk = try? session.readCachedImmediate(at: cursor, maxLength: maxTake),
-                  !chunk.isEmpty else {
-                return (true, false)
+            let openingStart = opening?.start ?? 0
+            let openingEnd = (opening?.end ?? range?.end).map { min($0, .max - 1) + 1 }
+            let first = try await session.readThroughSession(
+                at: openingStart,
+                maxLength: Int(min(UInt64(Self.localCacheSliceBytes), (openingEnd ?? .max) - openingStart)),
+                windowCapEnd: openingEnd
+            )
+            let total = session.knownTotalSize
+            // Everything the headers promise must describe the version these first bytes belong to.
+            guard session.currentStorageEpoch == openingEpoch else { continue }
+            if let total, total > 0 {
+                let response = Self.mediaResponse(for: range, total: total, fileName: source.fileName, keepAlive: keepAlive)
+                head = response.head
+                endExclusive = response.span.map { $0.end + 1 }
+            } else {
+                head = Self.responseHead("200 OK", mime: Cloud189Protocol.guessMimeType(for: source.fileName), contentLength: nil)
+                endExclusive = nil
             }
-            if !(await writeSocketAsync(clientFD, chunk)) {
-                return (true, false)
-            }
-            cursor += UInt64(chunk.count)
+            start = openingStart
+            epoch = openingEpoch
+            chunk = first
+            break
         }
-        return (true, cursor > sliceEnd && !wantsClose && !conn.isRevoked)
-    }
+        guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, head) else { return false }
 
-    private nonisolated func respondBadGateway(_ clientFD: Int32, reason: String, error: Error) async {
-        CoreDiagLog.ioWarning("StreamProxyServer.badGateway.\(reason)", error: error)
-        _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+        let servesWholeAsset = start == 0 && (endExclusive == nil || endExclusive == session.knownTotalSize)
+        var cursor = start
+        while !chunk.isEmpty {
+            let next = cursor + UInt64(chunk.count)
+            if servesWholeAsset && next == endExclusive {
+                await session.flushPendingEarlyMetadata(forceFinal: true)
+            }
+            guard await writeSocketAsync(clientFD, chunk), !conn.isRevoked, !Task.isCancelled else { return false }
+            cursor = next
+            if cursor == endExclusive { return keepAlive }
+            guard let following = try? await session.readThroughSession(
+                at: cursor,
+                maxLength: Int(min(UInt64(Self.localCacheSliceBytes), (endExclusive ?? .max) - cursor)),
+                windowCapEnd: endExclusive
+            ), session.currentStorageEpoch == epoch else {
+                // Either the transfer failed or the upstream asset was replaced; bytes of two versions must never share a response.
+                return false
+            }
+            chunk = following
+        }
+        if servesWholeAsset && endExclusive == nil {
+            await session.flushPendingEarlyMetadata(forceFinal: true)
+        }
+        return false
     }
 
     private nonisolated func serveSingleClientRequest(
         clientFD: Int32,
         conn: ActiveStreamConnection,
-        initialSource: StreamSourceRegistration,
+        source: StreamSourceRegistration,
         cacheStore: CacheStore,
         req: (method: String, path: String, headers: [String: String])
     ) async -> Bool {
-        guard !conn.isRevoked, !Task.isCancelled else { return false }
-        var source = initialSource
-
         let isHead = req.method.uppercased() == "HEAD"
-        let wantsClose = req.headers["connection"]?.lowercased().contains("close") == true
-        let connHdr = wantsClose ? "Connection: close" : "Connection: keep-alive\r\nKeep-Alive: timeout=15"
-        let rawRangeHeader = req.headers["range"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let clientRangeRaw = (rawRangeHeader?.isEmpty == false) ? rawRangeHeader : nil
+        let keepAlive = req.headers["connection"]?.lowercased().contains("close") != true
+        var range: ParsedByteRange?
+        if let rawRange = req.headers["range"], !rawRange.isEmpty {
+            range = RangeHeaderValidator.parseRequestRange(rawRange)
+            guard range != nil else {
+                return await writeSocketAsync(clientFD, Self.responseHead("416 Range Not Satisfiable", keepAlive: keepAlive)) && keepAlive
+            }
+        }
 
-        // 1) Serve completed local cache directly with 0 remote permits
-        let localCacheResult = await serveFromLocalCacheIfAvailable(
+        // A completely cached track needs neither a session nor any transfer permit.
+        if let servedFromCache = await serveFromLocalCache(
             clientFD: clientFD,
             conn: conn,
             source: source,
             cacheStore: cacheStore,
+            range: range,
             isHead: isHead,
-            clientRangeRaw: clientRangeRaw,
-            wantsClose: wantsClose
-        )
-        if localCacheResult.handled {
-            return localCacheResult.keepAlive
-        }
-        guard !conn.isRevoked, !Task.isCancelled else { return false }
-
-        let requestedRange: ParsedByteRange?
-        if let clientRangeRaw {
-            guard let parsed = RangeHeaderValidator.parseRequestRange(clientRangeRaw) else {
-                let hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\n\(connHdr)\r\n\r\n"
-                let ok = await writeSocketAsync(clientFD, Data(hdr.utf8))
-                return ok && !wantsClose
-            }
-            requestedRange = parsed
-        } else {
-            requestedRange = nil
+            keepAlive: keepAlive
+        ) {
+            return servedFromCache
         }
 
-        let session: MediaCacheSession
         do {
-            session = try await obtainSession(for: source, cacheStore: cacheStore) { [source] server in
+            let session = try await obtainSession(for: source, cacheStore: cacheStore) { server in
                 server.isClientRegistrationActive(conn: conn, registration: source)
             }
-        } catch is CancellationError {
-            return false
-        } catch {
-            await respondBadGateway(clientFD, reason: "createSession", error: error)
-            return false
-        }
-
-        // 2) Serve already-cached session intervals directly with 0 remote permits
-        let sessionHit = await serveFromSessionCacheIfSatisfied(
-            clientFD: clientFD,
-            conn: conn,
-            source: source,
-            session: session,
-            isHead: isHead,
-            hasRangeHeader: clientRangeRaw != nil,
-            requestedRange: requestedRange,
-            wantsClose: wantsClose
-        )
-        if sessionHit.handled {
-            return sessionHit.keepAlive
-        }
-        guard !conn.isRevoked, !Task.isCancelled else { return false }
-
-        let estimatedTotal = session.knownTotalSize ?? source.expectedSize
-        let isTinyProbe = (requestedRange != nil && !requestedRange!.isSuffix && requestedRange!.start == 0 && (requestedRange!.end ?? UInt64.max) <= 1)
-
-        // 3) Multi-connection MediaCacheSession path for >= 1 MiB assets (P0 urgent + P1 sliding window, 0 permits while paused),
-        // including seamless skip-from-0 sequential resume for 200-only upstreams.
-        if !isHead,
-           requestedRange?.isSuffix != true,
-           !isTinyProbe,
-           (estimatedTotal >= MediaCacheSession.multiConnectionThresholdBytes || session.usesOversizedBlockPool) {
-            let initialOffset = requestedRange?.start ?? 0
-            session.attachReader(initialOffset: initialOffset)
-            defer { session.detachReader() }
-
-            var headersSent = false
-            do {
-                if session.knownTotalSize == nil || session.knownSupportsRange == nil {
-                    try await session.ensureMetadataProbed(priority: .urgentPlayback)
-                }
-                guard !conn.isRevoked, !Task.isCancelled else { return false }
-
-                let mime = Cloud189Protocol.guessMimeType(for: source.fileName)
-                var streamEpoch = session.currentStorageEpoch
-                if let totalLength = session.knownTotalSize, totalLength > 0 {
-                    let sliceStart: UInt64
-                    let sliceEnd: UInt64
-                    let isPartial: Bool
-                    if let requestedRange {
-                        guard let resolved = requestedRange.resolve(totalLength: totalLength) else {
-                            let hdr416 = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalLength)\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\n\(connHdr)\r\n\r\n"
-                            let ok = await writeSocketAsync(clientFD, Data(hdr416.utf8))
-                            return ok && !wantsClose
-                        }
-                        sliceStart = resolved.start
-                        sliceEnd = resolved.end
-                        isPartial = true
-                    } else {
-                        sliceStart = 0
-                        sliceEnd = totalLength - 1
-                        isPartial = false
-                    }
-
-                    let sliceLen = sliceEnd - sliceStart + 1
-                    let respHeader: String
-                    if isPartial {
-                        respHeader = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(sliceStart)-\(sliceEnd)/\(totalLength)\r\nContent-Length: \(sliceLen)\r\n\(connHdr)\r\n\r\n"
-                    } else {
-                        respHeader = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(sliceLen)\r\n\(connHdr)\r\n\r\n"
-                    }
-                    guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, Data(respHeader.utf8)) else {
-                        return false
-                    }
-                    headersSent = true
-
-                    var cursor = sliceStart
-                    while cursor <= sliceEnd && !conn.isRevoked && !Task.isCancelled {
-                        let maxTake = Int(min(UInt64(Self.localCacheSliceBytes), sliceEnd - cursor + 1))
-                        let chunk = try await session.readThroughSession(
-                            at: cursor,
-                            maxLength: maxTake,
-                            windowCapEnd: sliceEnd + 1
-                        )
-                        let epoch = session.currentStorageEpoch
-                        if epoch != streamEpoch {
-                            // The upstream asset changed. Bytes of two versions must never share one response, so carry on
-                            // only while nothing but matching headers has been sent.
-                            guard cursor == sliceStart, session.knownTotalSize == totalLength else { return false }
-                            streamEpoch = epoch
-                            continue
-                        }
-                        if chunk.isEmpty { break }
-                        let nextCursor = cursor + UInt64(chunk.count)
-                        if sliceStart == 0 && nextCursor > sliceEnd {
-                            await session.flushPendingEarlyMetadata(forceFinal: true)
-                        }
-                        if !(await writeSocketAsync(clientFD, chunk)) {
-                            return false
-                        }
-                        cursor = nextCursor
-                    }
-                    if sliceStart == 0 && !conn.isRevoked && !Task.isCancelled {
-                        await session.flushPendingEarlyMetadata(forceFinal: cursor > sliceEnd)
-                    }
-                    return cursor > sliceEnd && !wantsClose && !conn.isRevoked
-                } else {
-                    // Unknown total length (200-only without Content-Length): stream sequentially through session
-                    guard initialOffset == 0 else {
-                        throw CloudTuneError.protocolError("上游未提供总长度，无法按 Range 续传")
-                    }
-                    let respHeader = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nConnection: close\r\n\r\n"
-                    guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, Data(respHeader.utf8)) else {
-                        return false
-                    }
-                    headersSent = true
-                    var cursor: UInt64 = 0
-                    while !conn.isRevoked && !Task.isCancelled {
-                        let chunk = try await session.readThroughSession(
-                            at: cursor,
-                            maxLength: Self.localCacheSliceBytes,
-                            windowCapEnd: nil
-                        )
-                        let epoch = session.currentStorageEpoch
-                        if epoch != streamEpoch {
-                            guard cursor == 0 else { return false }
-                            streamEpoch = epoch
-                            continue
-                        }
-                        if chunk.isEmpty { break }
-                        if !(await writeSocketAsync(clientFD, chunk)) {
-                            return false
-                        }
-                        cursor += UInt64(chunk.count)
-                    }
-                    return false
-                }
-            } catch is CancellationError {
-                return false
-            } catch {
-                if !headersSent && !conn.isRevoked {
-                    await respondBadGateway(clientFD, reason: "session", error: error)
-                }
-                return false
-            }
-        }
-
-        // 4) Direct P0 path for small (< 1 MiB) assets, suffix ranges, HEAD, and 2-byte probes (still writing into isolated MediaCacheSession)
-        let upstreamInitialRange: String?
-        if let requestedRange {
-            upstreamInitialRange = requestedRange.headerValue
-        } else if isHead {
-            upstreamInitialRange = "bytes=0-0"
-        } else {
-            upstreamInitialRange = nil
-        }
-
-        var heldPermit: TransferPriority?
-        do {
-            heldPermit = try await semaphore.acquire(priority: .urgentPlayback, ownerKey: "session:\(source.accountHash):\(source.trackId)")
-        } catch {
-            return false
-        }
-        defer {
-            if let p = heldPermit {
-                Task { await semaphore.release(priority: p) }
-            }
-        }
-        guard !conn.isRevoked, !Task.isCancelled else { return false }
-
-        var directHeadersSent = false
-        do {
-            let maxRetries = 4
-            var resumeAttempt = 0
-            var opened: OpenedUpstreamStream
-            while true {
-                do {
-                    let candidate = try await openWithRefreshIfNeeded(
-                        source: &source,
-                        rangeHeader: upstreamInitialRange,
-                        heldPermit: &heldPermit
-                    )
-                    if candidate.statusCode >= 500 && resumeAttempt < maxRetries && !conn.isRevoked && !Task.isCancelled {
-                        resumeAttempt += 1
-                        if let waitMs = RecoveryRetryPolicy.backoffDelayMilliseconds(
-                            attempt: resumeAttempt,
-                            baseMs: 100,
-                            maxMs: 1_500,
-                            remainingDeadlineMs: 4_000
-                        ) {
-                            try? await Task.sleep(for: .milliseconds(waitMs))
-                        }
-                        continue
-                    }
-                    opened = candidate
-                    break
-                } catch {
-                    if conn.isRevoked || Task.isCancelled { return false }
-                    resumeAttempt += 1
-                    if resumeAttempt > maxRetries {
-                        throw error
-                    }
-                }
-            }
-            guard !conn.isRevoked, !Task.isCancelled else { return false }
-
-            if opened.statusCode == 416 {
-                var header416 = "HTTP/1.1 416 Range Not Satisfiable\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\n"
-                if let cr = opened.headers["content-range"] {
-                    header416 += "Content-Range: \(cr)\r\n"
-                }
-                header416 += "\(connHdr)\r\n\r\n"
-                let ok = await writeSocketAsync(clientFD, Data(header416.utf8))
-                return ok && !wantsClose
-            }
-
-            let upstreamContentLength = opened.headers["content-length"]
-                .flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-
-            let resolvedStart: UInt64
-            var resolvedEnd: UInt64?
-            var expectedResponseBytes: UInt64?
-
-            if let suffixLen = requestedRange?.suffixLength {
-                let cr = try RangeHeaderValidator.validateSuffixResponse(
-                    suffixLength: suffixLen,
-                    statusCode: opened.statusCode,
-                    contentRangeHeader: opened.headers["content-range"]
-                )
-                resolvedStart = cr.start
-                resolvedEnd = cr.end
-                expectedResponseBytes = cr.end - cr.start + 1
-            } else if let requestedRange, requestedRange.start > 0 {
-                try RangeHeaderValidator.validateResumeResponse(
-                    expectedStartOffset: requestedRange.start,
-                    statusCode: opened.statusCode,
-                    contentRangeHeader: opened.headers["content-range"]
-                )
-                resolvedStart = requestedRange.start
-                if let cr = RangeHeaderValidator.parseContentRange(opened.headers["content-range"]) {
-                    let clampedEnd = requestedRange.end.map { min(cr.end, $0) } ?? cr.end
-                    resolvedEnd = clampedEnd
-                    expectedResponseBytes = clampedEnd - cr.start + 1
-                } else {
-                    resolvedEnd = requestedRange.end
-                    expectedResponseBytes = upstreamContentLength
-                }
-            } else {
-                guard opened.statusCode == 200 || opened.statusCode == 206 else {
-                    _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
-                    return false
-                }
-                resolvedStart = 0
-                if opened.statusCode == 206 {
-                    if let cr = RangeHeaderValidator.parseContentRange(opened.headers["content-range"]) {
-                        guard cr.start == 0 else {
-                            _ = await writeSocketAsync(clientFD, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
-                            return false
-                        }
-                        let clampedEnd = requestedRange?.end.map { min(cr.end, $0) } ?? cr.end
-                        resolvedEnd = clampedEnd
-                        expectedResponseBytes = isHead && requestedRange == nil ? nil : (clampedEnd - cr.start + 1)
-                    } else {
-                        let clampedLen: UInt64? = {
-                            guard let cl = upstreamContentLength else { return nil }
-                            if let reqEnd = requestedRange?.end {
-                                return min(cl, reqEnd + 1)
-                            }
-                            return cl
-                        }()
-                        expectedResponseBytes = isHead && requestedRange == nil ? nil : clampedLen
-                        resolvedEnd = clampedLen.flatMap { $0 > 0 ? ($0 - 1) : nil }
-                    }
-                } else {
-                    expectedResponseBytes = upstreamContentLength
-                    resolvedEnd = upstreamContentLength.flatMap { $0 > 0 ? ($0 - 1) : nil }
-                }
-            }
-
-            let mime = Cloud189Protocol.guessMimeType(for: source.fileName)
-            let upstreamFullLength = RangeHeaderValidator.extractFullAssetLength(
-                statusCode: opened.statusCode,
-                requestHadRange: upstreamInitialRange != nil,
-                contentRangeHeader: opened.headers["content-range"],
-                contentLengthHeader: opened.headers["content-length"]
-            )
-            let initialStatusCode = opened.statusCode
-            let initialValidator = opened.validator
-            var establishedFullLength = upstreamFullLength
-            var directEpoch = try? session.applyUpstreamMetadata(
-                totalSize: upstreamFullLength,
-                supportsRange: opened.supportsRange,
-                validator: opened.validator
-            )
-
-            let formattedContentRange: String?
-            if opened.statusCode == 206 {
-                if let end = resolvedEnd {
-                    let totalText = upstreamFullLength.map(String.init) ?? "*"
-                    formattedContentRange = "bytes \(resolvedStart)-\(end)/\(totalText)"
-                } else {
-                    formattedContentRange = opened.headers["content-range"]
-                }
-            } else {
-                formattedContentRange = nil
-            }
-
             if isHead {
-                if requestedRange == nil {
-                    let headLength = upstreamFullLength ?? (source.expectedSize > 0 ? source.expectedSize : nil)
-                    var headResp = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\n\(connHdr)\r\n"
-                    if let headLength {
-                        headResp += "Content-Length: \(headLength)\r\n"
-                    }
-                    headResp += "\r\n"
-                    let ok = await writeSocketAsync(clientFD, Data(headResp.utf8))
-                    return ok && !wantsClose
-                }
-                let headStatus = opened.statusCode == 206 ? "HTTP/1.1 206 Partial Content" : "HTTP/1.1 200 OK"
-                var headResp = "\(headStatus)\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\n\(connHdr)\r\n"
-                if let expectedResponseBytes {
-                    headResp += "Content-Length: \(expectedResponseBytes)\r\n"
-                }
-                if let formattedContentRange {
-                    headResp += "Content-Range: \(formattedContentRange)\r\n"
-                }
-                headResp += "\r\n"
-                let ok = await writeSocketAsync(clientFD, Data(headResp.utf8))
-                return ok && !wantsClose
+                return try await serveHead(clientFD: clientFD, source: source, session: session, range: range, keepAlive: keepAlive)
             }
-
-            let canKeepAliveAfterBody = !wantsClose && expectedResponseBytes != nil
-            let effectiveConnHdr = canKeepAliveAfterBody ? connHdr : "Connection: close"
-            let statusLine = opened.statusCode == 206 ? "HTTP/1.1 206 Partial Content" : "HTTP/1.1 200 OK"
-            var respHeader = "\(statusLine)\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\n\(effectiveConnHdr)\r\n"
-            if let expectedResponseBytes {
-                respHeader += "Content-Length: \(expectedResponseBytes)\r\n"
-            }
-            if let formattedContentRange {
-                respHeader += "Content-Range: \(formattedContentRange)\r\n"
-            }
-            respHeader += "\r\n"
-            guard !conn.isRevoked, !Task.isCancelled, await writeSocketAsync(clientFD, Data(respHeader.utf8)) else { return false }
-            directHeadersSent = true
-
-            let trackStatusTracked = !isTinyProbe && onAccountStreamStatusUpdate != nil
-            if trackStatusTracked {
-                await beginDirectStreamStatus(accountHash: source.accountHash, trackId: source.trackId)
-            }
-            defer {
-                if trackStatusTracked {
-                    let acct = source.accountHash
-                    let tid = source.trackId
-                    Task { await self.endDirectStreamStatus(accountHash: acct, trackId: tid) }
-                }
-            }
-
-            var delivered: UInt64 = 0
-            var streamCompletedCleanly = false
-            resumeAttempt = 0
-
-            streamLoop: while true {
-                var bytesThisAttempt: UInt64 = 0
-                do {
-                    for try await chunk in opened.chunks {
-                        if conn.isRevoked || Task.isCancelled {
-                            streamCompletedCleanly = false
-                            break streamLoop
-                        }
-                        guard !chunk.isEmpty else { continue }
-                        let slice: Data
-                        if let expectedResponseBytes {
-                            if delivered >= expectedResponseBytes { break }
-                            let remaining = Int(min(UInt64(Int.max), expectedResponseBytes - delivered))
-                            slice = chunk.count > remaining ? chunk.prefix(remaining) : chunk
-                        } else {
-                            slice = chunk
-                        }
-                        let chunkLen = UInt64(slice.count)
-                        let isFinalChunk = expectedResponseBytes.map { delivered + chunkLen >= $0 } ?? false
-                        if !conn.isRevoked {
-                            if isTinyProbe {
-                                // Tiny 2-byte probe records metadata without triggering early audio parse
-                                directEpoch = try? session.applyUpstreamMetadata(
-                                    totalSize: upstreamFullLength,
-                                    supportsRange: opened.supportsRange,
-                                    validator: opened.validator
-                                )
-                            } else if let directEpoch {
-                                do {
-                                    try session.recordDirectStreamChunk(slice, at: resolvedStart + delivered, expectedEpoch: directEpoch)
-                                } catch {
-                                    CoreDiagLog.ioWarning("StreamProxyServer.recordDirectStreamChunk", error: error)
-                                }
-                                if isFinalChunk && resolvedStart == 0 {
-                                    await session.flushPendingEarlyMetadata(forceFinal: true)
-                                }
-                            }
-                        }
-                        if !(await writeSocketAsync(clientFD, slice)) || conn.isRevoked || Task.isCancelled {
-                            streamCompletedCleanly = false
-                            break streamLoop
-                        }
-                        delivered += chunkLen
-                        bytesThisAttempt += chunkLen
-                        resumeAttempt = 0
-                        if let expectedResponseBytes, delivered >= expectedResponseBytes {
-                            break
-                        }
-                    }
-
-                    if conn.isRevoked || Task.isCancelled {
-                        streamCompletedCleanly = false
-                        break streamLoop
-                    }
-                    if let expectedResponseBytes, delivered < expectedResponseBytes {
-                        if bytesThisAttempt > 0 {
-                            resumeAttempt = 0
-                        }
-                        throw CloudTuneError.protocolError("上游媒体流提前结束 (已传输 \(delivered)/\(expectedResponseBytes))")
-                    }
-                    streamCompletedCleanly = true
-                    break streamLoop
-                } catch {
-                    if conn.isRevoked || Task.isCancelled {
-                        streamCompletedCleanly = false
-                        break streamLoop
-                    }
-                    resumeAttempt += 1
-                    if resumeAttempt > maxRetries {
-                        streamCompletedCleanly = false
-                        break streamLoop
-                    }
-                    let resumeStart = resolvedStart + delivered
-                    let targetEnd = resolvedEnd ?? requestedRange?.end
-                    if let targetEnd, resumeStart > targetEnd {
-                        streamCompletedCleanly = !conn.isRevoked && !Task.isCancelled
-                        break streamLoop
-                    }
-                    let resumeRange = ParsedByteRange(start: resumeStart, end: targetEnd).headerValue
-                    guard let nextOpened = try? await openWithRefreshIfNeeded(
-                        source: &source,
-                        rangeHeader: resumeRange,
-                        heldPermit: &heldPermit
-                    ) else {
-                        streamCompletedCleanly = false
-                        break streamLoop
-                    }
-                    do {
-                        try RangeHeaderValidator.validateResumeResponse(
-                            expectedStartOffset: resumeStart,
-                            statusCode: nextOpened.statusCode,
-                            contentRangeHeader: nextOpened.headers["content-range"]
-                        )
-                        let nextUpstreamFull = RangeHeaderValidator.extractFullAssetLength(
-                            statusCode: nextOpened.statusCode,
-                            requestHadRange: true,
-                            contentRangeHeader: nextOpened.headers["content-range"],
-                            contentLengthHeader: nextOpened.headers["content-length"]
-                        )
-                        if delivered > 0 {
-                            if (initialValidator != nil) != (nextOpened.validator != nil) {
-                                streamCompletedCleanly = false
-                                break streamLoop
-                            }
-                            if let initVal = initialValidator,
-                               let nextVal = nextOpened.validator,
-                               !initVal.matches(nextVal) {
-                                streamCompletedCleanly = false
-                                break streamLoop
-                            }
-                            if let prevFull = establishedFullLength,
-                               let nextFull = nextUpstreamFull,
-                               prevFull != nextFull {
-                                streamCompletedCleanly = false
-                                break streamLoop
-                            }
-                            if let nextFull = nextUpstreamFull, resumeStart >= nextFull {
-                                streamCompletedCleanly = false
-                                break streamLoop
-                            }
-                        }
-                        let nextEpoch = try? session.applyUpstreamMetadata(
-                            totalSize: nextUpstreamFull,
-                            supportsRange: nextOpened.supportsRange,
-                            validator: nextOpened.validator
-                        )
-                        if delivered > 0, nextEpoch != directEpoch {
-                            streamCompletedCleanly = false
-                            break streamLoop
-                        }
-                        directEpoch = nextEpoch
-                        if establishedFullLength == nil, let nextFull = nextUpstreamFull, nextFull > 0 {
-                            establishedFullLength = nextFull
-                            if expectedResponseBytes == nil && requestedRange?.end == nil && nextFull >= resolvedStart {
-                                expectedResponseBytes = nextFull - resolvedStart
-                                resolvedEnd = nextFull - 1
-                            }
-                        }
-                        opened = nextOpened
-                    } catch {
-                        streamCompletedCleanly = false
-                        break streamLoop
-                    }
-                }
-            }
-
-            if streamCompletedCleanly && !conn.isRevoked && !Task.isCancelled && initialStatusCode == 200 && expectedResponseBytes == nil && resolvedStart == 0 && !isTinyProbe {
-                await session.finalizeDirectStreamAtEOF(finalBytes: delivered, expectedEpoch: directEpoch)
-            }
-            if resolvedStart == 0 && !isTinyProbe && !conn.isRevoked && !Task.isCancelled {
-                await session.flushPendingEarlyMetadata(forceFinal: streamCompletedCleanly)
-            }
-            return streamCompletedCleanly && canKeepAliveAfterBody && !conn.isRevoked
+            return try await serveThroughSession(
+                clientFD: clientFD, conn: conn, source: source, session: session, range: range, keepAlive: keepAlive
+            )
         } catch {
-            if !directHeadersSent && !conn.isRevoked {
-                await respondBadGateway(clientFD, reason: "direct", error: error)
-            }
+            guard !(error is CancellationError), !conn.isRevoked else { return false }
+            CoreDiagLog.ioWarning("StreamProxyServer.badGateway", error: error)
+            _ = await writeSocketAsync(clientFD, Self.responseHead("502 Bad Gateway"))
             return false
         }
-    }
-
-    private nonisolated func openWithRefreshIfNeeded(
-        source: inout StreamSourceRegistration,
-        rangeHeader: String?,
-        heldPermit: inout TransferPriority?
-    ) async throws -> OpenedUpstreamStream {
-        let ownerKey = "session:\(source.accountHash):\(source.trackId)"
-        if let refresher = urlRefresher, Cloud189Protocol.isLinkNearExpiry(source.remoteURL) {
-            let expiredURL = source.remoteURL
-            if let p = heldPermit {
-                heldPermit = nil
-                await semaphore.release(priority: p)
-            }
-            if let newURL = try? await refresher(source.trackId, expiredURL) {
-                source.remoteURL = newURL
-                _ = await updateSourceURL(token: source.token, registrationID: source.registrationID, newURL: newURL)
-            }
-        }
-        if heldPermit == nil {
-            heldPermit = try await semaphore.acquire(priority: .urgentPlayback, ownerKey: ownerKey)
-        }
-        let initial = try await fetcher.openUpstream(url: source.remoteURL, rangeHeader: rangeHeader)
-        if RecoveryRetryPolicy.shouldTriggerURLRefresh(statusCode: initial.statusCode), let refresher = urlRefresher {
-            let failedURL = source.remoteURL
-            // Always release transfer permit BEFORE awaiting URL refresh to prevent multi-stream deadlock.
-            if let p = heldPermit {
-                heldPermit = nil
-                await semaphore.release(priority: p)
-            }
-            let newURL = try await refresher(source.trackId, failedURL)
-            heldPermit = try await semaphore.acquire(priority: .urgentPlayback, ownerKey: ownerKey)
-            source.remoteURL = newURL
-            _ = await updateSourceURL(token: source.token, registrationID: source.registrationID, newURL: newURL)
-            let reopened = try await fetcher.openUpstream(url: newURL, rangeHeader: rangeHeader)
-            if (200..<300).contains(reopened.statusCode), reopened.finalURL != source.remoteURL {
-                source.remoteURL = reopened.finalURL
-                if await updateSourceURL(token: source.token, registrationID: source.registrationID, newURL: reopened.finalURL) {
-                    await onEdgeURLResolved?(source.trackId, reopened.finalURL)
-                }
-            }
-            return reopened
-        }
-        if (200..<300).contains(initial.statusCode), initial.finalURL != source.remoteURL {
-            source.remoteURL = initial.finalURL
-            if await updateSourceURL(token: source.token, registrationID: source.registrationID, newURL: initial.finalURL) {
-                await onEdgeURLResolved?(source.trackId, initial.finalURL)
-            }
-        }
-        return initial
     }
 
     private nonisolated static func parseHTTPRequestBuffer(

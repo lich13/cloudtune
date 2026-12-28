@@ -495,6 +495,71 @@ struct MediaCacheWindowAndPromotionTests {
         await server.shutdown()
     }
 
+    @Test("AVPlayer's two-byte probe already starts the first slice, and playback continues from it")
+    func probeAndPlaybackShareTheFirstUpstreamRequest() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let origin = RecordingOrigin(asset: makePeriodicData(count: 3 * 1_048_576, mul: 73, add: 1))
+        let server = try StreamProxyServer(semaphore: GlobalTransferSemaphore(), fetcher: origin.fetcher)
+        let url = await server.registerSource(
+            await harness.registration(trackId: "cold1", fileName: "cold1.flac", size: origin.asset.count),
+            cacheStore: harness.store
+        )
+        var probe = URLRequest(url: url)
+        probe.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+        let (probeBody, probeResponse) = try await URLSession.shared.data(for: probe)
+        let probeHTTP = try #require(probeResponse as? HTTPURLResponse)
+        #expect(probeHTTP.statusCode == 206)
+        #expect(probeHTTP.value(forHTTPHeaderField: "Content-Range") == "bytes 0-1/\(origin.asset.count)")
+        #expect(probeBody == origin.asset.prefix(2))
+        #expect(origin.ranges.withValue { $0 } == ["bytes=0-524287"])
+
+        let (body, response) = try await URLSession.shared.data(from: url)
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        #expect(body == origin.asset)
+        let ranges = origin.ranges.withValue { $0 }
+        #expect(Set(ranges).count == ranges.count, "a range was fetched twice: \(ranges)")
+        #expect(!ranges.contains("bytes=0-0"))
+        await server.shutdown()
+    }
+
+    @Test("A weakly tagged asset reaches the player as one uninterrupted response after the probe")
+    func weaklyTaggedAssetIsServedFromOneUpstreamResponse() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let asset = makePeriodicData(count: 2 * 1_048_576, mul: 79, add: 1)
+        let server = try StreamProxyServer(
+            semaphore: GlobalTransferSemaphore(),
+            fetcher: MockUpstreamFetcher { _, rangeHeader in
+                let total = UInt64(asset.count)
+                let span = RangeHeaderValidator.parseRequestRange(rangeHeader)?.resolve(totalLength: total)
+                let cursor = LockedBox(Int(span?.start ?? 0))
+                let end = Int(span?.end ?? total - 1) + 1
+                var headers = ["etag": "W/\"v1\"", "content-length": "\(end - Int(span?.start ?? 0))"]
+                if let span { headers["content-range"] = "bytes \(span.start)-\(span.end)/\(total)" }
+                return (span == nil ? 200 : 206, headers, AsyncThrowingStream(unfolding: {
+                    try await Task.sleep(for: .milliseconds(1))
+                    return cursor.withValue { start in
+                        guard start < end else { return nil }
+                        defer { start = min(end, start + 65_536) }
+                        return asset.subdata(in: start..<min(end, start + 65_536))
+                    }
+                }))
+            }
+        )
+        let url = await server.registerSource(
+            await harness.registration(trackId: "weak1", fileName: "weak1.flac", size: asset.count),
+            cacheStore: harness.store
+        )
+        var probe = URLRequest(url: url)
+        probe.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+        let (probeBody, _) = try await URLSession.shared.data(for: probe)
+        #expect(probeBody == asset.prefix(2))
+        let (body, _) = try await URLSession.shared.data(from: url)
+        #expect(body == asset)
+        await server.shutdown()
+    }
+
     @Test("A client that disconnects while its reader waits for upstream releases the session at once")
     func proxyNoticesDisconnectWhileWaitingForUpstream() async throws {
         let harness = try Harness()
@@ -506,7 +571,8 @@ struct MediaCacheWindowAndPromotionTests {
         )
         let registration = await harness.registration(trackId: "gone1", fileName: "gone1.flac", size: asset.count)
         let url = await server.registerSource(registration, cacheStore: harness.store)
-        let client = try await openPausedRangeSocket(url: url, rangeSpec: "bytes=2097152-", initialBodyBytesToRead: 0)
+        // Everything up to the slices the origin holds back is read, so the proxy is waiting for upstream and not for this socket.
+        let client = try await openPausedRangeSocket(url: url, rangeSpec: "bytes=1048000-", initialBodyBytesToRead: 524_288)
         let session = try await server.obtainOrCreateSession(for: registration, cacheStore: harness.store)
         #expect(session.hasActiveActivity)
         Darwin.close(client.fd)

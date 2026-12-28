@@ -658,6 +658,12 @@ package final class MediaCacheSession: @unchecked Sendable {
     /// Stops feeding a session that nobody reads or prefetches; nil while it is still in use.
     private func goIdleLocked(keepingInFlightSlices: Bool = false) -> IdleTransition? {
         guard !isRevoked, activeReaderCount == 0, !isPrefetching else { return nil }
+        if sequentialFallbackTask != nil, promotionTask == nil, AssetVersionValidator.isWeakEtag(validator?.etag) {
+            // No other response may continue the bytes of the stream being cancelled, so the next reader must not start with them.
+            storageEpoch &+= 1
+            intervals = DisjointByteIntervals()
+            mutationSeq &+= 1
+        }
         let transfers = detachTransfersLocked(keepingInFlightSlices: keepingInFlightSlices)
         activityTransitionSeq = Self.nextTransitionSeq()
         return IdleTransition(
@@ -1980,15 +1986,18 @@ package final class MediaCacheSession: @unchecked Sendable {
             guard let chunk = try readBytesFromStorage(at: offset, maxLength: toRead, expectedEpoch: epoch), !chunk.isEmpty else {
                 continue
             }
-            advancePlayhead(pastBytesUpTo: offset + UInt64(chunk.count))
+            advancePlayhead(pastBytesUpTo: offset + UInt64(chunk.count), readEnd: windowCapEnd)
             return chunk
         }
     }
 
-    private func advancePlayhead(pastBytesUpTo end: UInt64) {
+    private func advancePlayhead(pastBytesUpTo end: UInt64, readEnd: UInt64? = nil) {
         let pacedStream = lock.withLock {
             playheadOffset = end - 1
-            scheduleSlidingWindowLocked(around: playheadOffset)
+            // A request that ends mid-file (AVPlayer's two byte probe) is no reason to open connections for what follows.
+            if readEnd.map({ end < $0 || $0 >= totalSize ?? 0 }) ?? true {
+                scheduleSlidingWindowLocked(around: playheadOffset)
+            }
             return takeReadySequentialPacerLocked()
         }
         pacedStream?.resume()
@@ -2377,6 +2386,11 @@ package final class MediaCacheSession: @unchecked Sendable {
                         supportsRange: true,
                         validator: opened.validator
                     )
+                    if knownSupportsRange == false {
+                        // Weakly tagged: only safe as one response. Leave it to the sequential stream before storing anything.
+                        await releaseHeldPermit()
+                        return
+                    }
 
                     let clampedStopExclusive: UInt64
                     if let cr = parsedCR {
@@ -2597,13 +2611,15 @@ package final class MediaCacheSession: @unchecked Sendable {
                     }
                     throw statusErr
                 }
+                // A 200 always carries the whole asset, so its length is the total even though a range was asked for.
+                let declaredLength = opened.headers["content-length"].flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
                 let streamEpoch = try applyUpstreamMetadata(
-                    totalSize: opened.totalSize,
+                    totalSize: opened.totalSize ?? declaredLength,
                     supportsRange: false,
                     validator: opened.validator,
                     ignoredRange: ignoredRange
                 )
-                let expectedFullLen = Self.declaredContentLength(of: opened) ?? opened.totalSize ?? knownTotalSize
+                let expectedFullLen = declaredLength ?? opened.totalSize ?? knownTotalSize
                 var seqCursor: UInt64 = 0
                 for try await chunk in opened.chunks {
                     try Task.checkCancellation()
@@ -2664,10 +2680,6 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
     }
 
-    private static func declaredContentLength(of opened: OpenedUpstreamStream) -> UInt64? {
-        opened.headers["content-length"].flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-    }
-
     /// The block pool and memory passthrough evict what no reader has reached yet, so the stream must not outrun the reader there.
     private func sequentialStreamMayAdvanceLocked() -> Bool {
         guard isOversizedBlockPool || memoryPassthroughMode else { return true }
@@ -2698,10 +2710,6 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
             pacer?.resume()
         }
-    }
-
-    package func finalizeDirectStreamAtEOF(finalBytes: UInt64, expectedEpoch: UInt64?) async {
-        await finalizeUnknownLengthStreamAtEOF(finalBytes: finalBytes, expectedEpoch: expectedEpoch)
     }
 
     private func finalizeUnknownLengthStreamAtEOF(finalBytes: UInt64, expectedEpoch: UInt64? = nil) async {

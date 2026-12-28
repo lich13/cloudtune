@@ -1379,12 +1379,14 @@ class MediaCacheSessionConcurrencyTest {
             // 7c) 416 Content-Range: bytes */<smallerTotal> with NO ETag header MUST NOT fabricate the old validator:
             //     both unknown-total (cached with ETag "v1") and shrunk-total (500KB -> 300KB) MUST bump storageEpoch
             //     and discard stale cached bytes so mixed-version data can never be served.
-            val unkResetPhase = AtomicBoolean(false)
+            val unkReset = CompletableDeferred<Unit>()
             val unknownTotal416Opener = UpstreamStreamOpener { _, rangeHdr ->
                 val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
                 val reqStart = parsed?.start ?: 0L
-                if (!unkResetPhase.get() && reqStart < 300_000L) {
-                    val end = minOf(reqStart + 65_535L, 299_999L)
+                // This mock answers instantly, so read-ahead would reach the 416 before the reader detaches.
+                if (reqStart > 0L) unkReset.await()
+                if (!unkReset.isCompleted) {
+                    val end = reqStart + 65_535L
                     val len = (end - reqStart + 1L).toInt()
                     OpenedUpstreamStream(
                         statusCode = 206,
@@ -1431,7 +1433,7 @@ class MediaCacheSessionConcurrencyTest {
                 assertNull("Initial 206 bytes 0-65535/* must keep totalSize unknown", unk416Sess.knownTotalSize)
                 assertTrue(unk416Sess.currentCoveredIntervals().totalCoveredBytes > 0L)
                 val epochBefore416 = unk416Sess.currentStorageEpoch
-                unkResetPhase.set(true)
+                unkReset.complete(Unit)
                 unk416Sess.attachReader(450_000L)
                 val eofRes = withTimeout(10_000L) { unk416Sess.readThroughSession(450_000L, ByteArray(4096), 0, 4096) }
                 assertEquals(-1, eofRes)
@@ -1448,12 +1450,13 @@ class MediaCacheSessionConcurrencyTest {
                 unk416Sess.detachReader()
             }
 
-            val shrunkResetPhase = AtomicBoolean(false)
+            val shrunkReset = CompletableDeferred<Unit>()
             val shrunk416Opener = UpstreamStreamOpener { _, rangeHdr ->
                 val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
                 val reqStart = parsed?.start ?: 0L
-                if (!shrunkResetPhase.get() && reqStart < 300_000L) {
-                    val end = minOf(reqStart + 65_535L, 299_999L)
+                if (reqStart > 0L) shrunkReset.await()
+                if (!shrunkReset.isCompleted) {
+                    val end = reqStart + 65_535L
                     val len = (end - reqStart + 1L).toInt()
                     OpenedUpstreamStream(
                         statusCode = 206,
@@ -1506,7 +1509,7 @@ class MediaCacheSessionConcurrencyTest {
                 shrunkSess.deactivateIfIdle()
                 assertNotNull(deliveredEpoch)
                 assertEquals(500_000L, shrunkSess.knownTotalSize)
-                shrunkResetPhase.set(true)
+                shrunkReset.complete(Unit)
                 shrunkSess.attachReader(450_000L)
                 // Epoch-bound reader seeking to 450KB receives version-changed IOException after 416 reveals shrink to 300KB
                 val epochErr = runCatching {
@@ -2995,9 +2998,9 @@ class MediaCacheSessionConcurrencyTest {
                         accountHash = "acctS8",
                         trackId = "s8-trunc",
                         remoteUrl = "https://cdn.example.invalid/s8.flac",
-                        cacheDestination = cm.cacheFile("s8-trunc", "s8.flac"),
+                        cacheDestination = cm.cacheFile("s8-trunc", "s8.mkv"),
                         expectedSize = fullData.size.toLong(),
-                        fileName = "s8.flac",
+                        fileName = "s8.mkv",
                         cacheLimitBytes = 32L * 1024 * 1024,
                         cacheThreads = 1
                     ),

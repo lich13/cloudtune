@@ -1,10 +1,12 @@
 package com.gosu.cloudtune.ui
 
+import android.graphics.Bitmap
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import com.gosu.cloudtune.core.CacheManager
 import com.gosu.cloudtune.core.Cloud189Client
 import com.gosu.cloudtune.core.Cloud189Protocol
 import com.gosu.cloudtune.core.CloudHttpResponse
@@ -17,11 +19,13 @@ import com.gosu.cloudtune.core.ScriptedHttpTransport
 import com.gosu.cloudtune.core.TrackSummary
 import com.gosu.cloudtune.core.awaitUntil
 import com.gosu.cloudtune.data.AccountStore
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -34,6 +38,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -57,6 +62,7 @@ class PlaybackRuntimeBehaviorTest {
         var error: PlaybackException? = null
         var lastStartPositionMs = -1L
         var playCalls = 0
+        val startedTitles = CopyOnWriteArrayList<String>()
 
         private fun mutate(change: () -> Unit) {
             val (oldState, oldPlaying, oldWants) = Triple(state, isPlaying, wantsPlay)
@@ -81,6 +87,7 @@ class PlaybackRuntimeBehaviorTest {
         override fun setMediaItem(mediaItem: MediaItem) = setMediaItem(mediaItem, 0L)
         override fun setMediaItem(mediaItem: MediaItem, startPositionMs: Long) {
             item = mediaItem
+            startedTitles += mediaItem.mediaMetadata.title.toString()
             positionMs = startPositionMs
             lastStartPositionMs = startPositionMs
             error = null
@@ -242,6 +249,16 @@ class PlaybackRuntimeBehaviorTest {
         assertTrue(rt.isPlaying)
     }
 
+    private fun taggedMp3(title: String, coverJpeg: ByteArray): ByteArray {
+        fun frame(id: String, payload: ByteArray) =
+            id.toByteArray() + ByteBuffer.allocate(6).putInt(payload.size).putShort(0).array() + payload
+        val frames = frame("TIT2", byteArrayOf(3) + title.toByteArray()) +
+            frame("APIC", byteArrayOf(0) + "image/jpeg".toByteArray() + byteArrayOf(0, 3, 0) + coverJpeg)
+        val size = frames.size
+        val syncsafe = byteArrayOf((size shr 21 and 127).toByte(), (size shr 14 and 127).toByte(), (size shr 7 and 127).toByte(), (size and 127).toByte())
+        return "ID3".toByteArray() + byteArrayOf(3, 0, 0) + syncsafe + frames + ByteArray(512)
+    }
+
     private fun networkDrop() = PlaybackException("socket closed", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)
 
     @Test
@@ -282,6 +299,27 @@ class PlaybackRuntimeBehaviorTest {
         assertFalse(rt.isBuffering)
         rt.togglePlayback()
         assertTrue(rt.isPlaying)
+    }
+
+    @Test
+    fun cachedTrackStartsBeforeItsTagsAreRead() = runBlocking {
+        val cover = ByteArrayOutputStream().also {
+            Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.JPEG, 80, it)
+        }.toByteArray()
+        val body = taggedMp3("Tagged Title", cover)
+        val track = TrackSummary("trk-cached", "Raw Name.mp3", "Music", body.size.toLong())
+        val cache = CacheManager(AccountStore(root).paths("beh@example.invalid").cacheDir)
+        val file = cache.cacheFile(track.id, track.name).apply { writeBytes(body) }
+        cache.recordCompletedFile(track.id, file, body.size.toLong(), limitBytes = Long.MAX_VALUE)
+        rt.activateAccount("beh@example.invalid", "Behaviour")
+
+        rt.playTrack(track)
+        rt.lastPlaybackJob?.join()
+        assertEquals(listOf("Raw Name.mp3"), controller.startedTitles)
+        assertEquals("Tagged Title", rt.nowPlayingTitle)
+        assertNotNull(rt.nowPlayingArtwork)
+        assertEquals("Tagged Title", controller.item?.mediaMetadata?.title?.toString())
+        assertNotNull(controller.item?.mediaMetadata?.artworkData)
     }
 
     @Test

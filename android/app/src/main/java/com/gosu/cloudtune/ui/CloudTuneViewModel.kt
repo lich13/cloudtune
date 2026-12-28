@@ -562,6 +562,7 @@ class CloudTuneAppRuntime(
     private var prefetchingTrackId: String? = null
     private var hasSidecarLyricsForCurrentTrack: Boolean = false
     private var hasEmbeddedArtworkForCurrentTrack: Boolean = false
+    private var fullyTaggedGeneration: Int = -1
     internal data class PlaybackEventOrigin(
         val mediaId: String?,
         val generation: Int
@@ -1195,7 +1196,6 @@ class CloudTuneAppRuntime(
             title = resolvedTitle,
             artist = resolvedArtist,
             album = resolvedAlbum,
-            artworkBytes = null,
             generation = playbackGeneration
         )
         val item = MediaItem.Builder()
@@ -2611,6 +2611,7 @@ class CloudTuneAppRuntime(
                 effectiveMode == PlaybackMode.DOWNLOAD_FIRST -> if (isRecoveryRetry && modeOverride == PlaybackMode.DOWNLOAD_FIRST) "download_fallback" else "download_first"
                 else -> "stream"
             }
+            var startedFile: File? = null
             CloudTuneDiagLog.record(
                 level = CloudTuneDiagLog.Level.INFO,
                 stage = "prep",
@@ -2646,47 +2647,13 @@ class CloudTuneAppRuntime(
                     }
                     existing to inFlight
                 }
-                if (cached != null) {
+                val localFile: File? = if (cached != null) {
                     prepMode = "cached"
-                    prepOp = "metadata_extract"
-                    val prepared = withContext(ioDispatcher) {
-                        val u = cm.usageBytes()
-                        val m = AudioMetadataHelper.extract(
-                            localFile = cached,
-                            fallbackTitle = track.name,
-                            fallbackArtist = null,
-                            fallbackAlbum = fallbackAlbum
-                        )
-                        val bmp = decodeUiArtworkBitmap(m.hiResArtworkBytes ?: m.artworkBytes)
-                        val pal = bmp?.let { ArtworkPaletteExtractor.extractFromBitmap(it) }
-                        val lrc = m.embeddedLyrics?.takeIf { it.isNotBlank() }?.let { LyricsParser.parse(it) }
-                        PreparedPlaybackAssets(u, m, bmp, pal, lrc)
-                    }
-                    if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != acctKey || cacheManager !== cm) return@launch
-                    cacheUsageBytes = prepared.usageBytes
-                    val fileUri = Uri.fromFile(cached)?.toString() ?: cached.toURI().toString()
-                    if (selfPlaybackJob != null && activePlaybackJob === selfPlaybackJob) activePlaybackJob = null
-                    loadingTrackId = null
-                    prepOp = "controller_start"
-                    startControllerPlayback(
-                        track = track,
-                        uriString = fileUri,
-                        isLoopback = false,
-                        metadata = prepared.metadata,
-                        generation = gen,
-                        resumePositionMs = effectiveResumeMs,
-                        precomputedArtwork = prepared.artworkBitmap,
-                        precomputedPalette = prepared.palette,
-                        precomputedEmbeddedLyrics = prepared.embeddedLyrics,
-                        prepStartNs = prepStartNs,
-                        prepMode = prepMode
-                    )
-                    return@launch
-                }
-                if (downloadsBeforePlayback) {
+                    cached
+                } else if (downloadsBeforePlayback) {
                     prepMode = if (isRecoveryRetry && modeOverride == PlaybackMode.DOWNLOAD_FIRST) "download_fallback" else "download_first"
                     val server = streamServer
-                    val file: File = if (server != null && !inFlightNow) {
+                    if (server != null && !inFlightNow) {
                         // Share MediaCacheSession between DOWNLOAD_FIRST and STREAM_CACHE so partial progress
                         // survives restarts and hot-fallback to streaming reuses 100% of downloaded bytes!
                         prepOp = if (isRecoveryRetry) "url_refresh" else "url_resolve"
@@ -2734,41 +2701,24 @@ class CloudTuneAppRuntime(
                             accountHash = accountHash
                         )
                     }
-                    if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != acctKey || cacheManager !== cm) return@launch
-                    prepOp = "metadata_extract"
-                    val prepared = withContext(ioDispatcher) {
-                        val u = cm.usageBytes()
-                        val m = AudioMetadataHelper.extract(
-                            localFile = file,
-                            fallbackTitle = track.name,
-                            fallbackArtist = null,
-                            fallbackAlbum = fallbackAlbum
-                        )
-                        val bmp = decodeUiArtworkBitmap(m.hiResArtworkBytes ?: m.artworkBytes)
-                        val pal = bmp?.let { ArtworkPaletteExtractor.extractFromBitmap(it) }
-                        val lrc = m.embeddedLyrics?.takeIf { it.isNotBlank() }?.let { LyricsParser.parse(it) }
-                        PreparedPlaybackAssets(u, m, bmp, pal, lrc)
-                    }
-                    if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != acctKey || cacheManager !== cm) return@launch
-                    cacheUsageBytes = prepared.usageBytes
-                    invalidateCachedArtworkMiss(track.id)
-                    val fileUri = Uri.fromFile(file)?.toString() ?: file.toURI().toString()
+                } else {
+                    null
+                }
+                if (!isActive || gen != playbackGeneration || !isAuthenticated || activeAccountKey != acctKey || cacheManager !== cm) return@launch
+                if (localFile != null) {
                     if (selfPlaybackJob != null && activePlaybackJob === selfPlaybackJob) activePlaybackJob = null
                     loadingTrackId = null
                     prepOp = "controller_start"
                     startControllerPlayback(
                         track = track,
-                        uriString = fileUri,
+                        uriString = Uri.fromFile(localFile)?.toString() ?: localFile.toURI().toString(),
                         isLoopback = false,
-                        metadata = prepared.metadata,
                         generation = gen,
                         resumePositionMs = effectiveResumeMs,
-                        precomputedArtwork = prepared.artworkBitmap,
-                        precomputedPalette = prepared.palette,
-                        precomputedEmbeddedLyrics = prepared.embeddedLyrics,
                         prepStartNs = prepStartNs,
                         prepMode = prepMode
                     )
+                    startedFile = localFile
                 } else {
                     prepMode = if (forceStreamProxy) "stream_fallback" else "stream"
                     streamServer?.promoteSessionIfPresent(accountHash, track.id)
@@ -2810,7 +2760,6 @@ class CloudTuneAppRuntime(
                         track = track,
                         uriString = playUrl,
                         isLoopback = true,
-                        metadata = null,
                         sourceToken = registeredToken,
                         generation = gen,
                         resumePositionMs = effectiveResumeMs,
@@ -2879,6 +2828,7 @@ class CloudTuneAppRuntime(
                     loadingTrackId = null
                 }
             }
+            startedFile?.let { applyCompletedFile(acctKey, track.id, gen, it) }
         }
         if (forceStreamProxy) {
             // Runs even if launchedJob is cancelled before entering its try/finally block (CoroutineStart.DEFAULT),
@@ -2918,29 +2868,32 @@ class CloudTuneAppRuntime(
         title: String,
         artist: String?,
         album: String,
-        artworkBytes: ByteArray?,
         generation: Int = playbackGeneration
-    ): MediaMetadata {
-        val extras = Bundle().apply {
-            putInt(EXTRA_PLAYBACK_GENERATION, generation)
-        }
-        val builder = MediaMetadata.Builder()
-            .setTitle(title)
-            .setAlbumTitle(album.ifBlank { track.folderPath })
-            .setExtras(extras)
-        if (!artist.isNullOrBlank()) {
-            builder.setArtist(artist)
-        }
-        if (artworkBytes != null && artworkBytes.isNotEmpty()) {
-            // Avoid large 131-262 KiB Binder IPC artwork transactions: prefer FileProvider URI or bounded <= 48 KiB inline bytes.
-            val artUri = writeNotificationArtworkUri(artworkBytes, track.id, generation)
-            if (artUri != null) {
-                builder.setArtworkUri(artUri)
-            } else if (artworkBytes.size <= MAX_BINDER_INLINE_ARTWORK_BYTES) {
-                builder.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+    ): MediaMetadata = MediaMetadata.Builder()
+        .setTitle(title)
+        .setArtist(artist?.takeIf { it.isNotBlank() })
+        .setAlbumTitle(album.ifBlank { track.folderPath })
+        .setExtras(Bundle().apply { putInt(EXTRA_PLAYBACK_GENERATION, generation) })
+        .build()
+
+    /**
+     * Writes the notification cover (so call it off the main thread) and returns how to attach it. Large inline bytes
+     * would travel through Binder on every metadata update, hence the content Uri and the cap on the inline fallback.
+     */
+    private fun notificationArtwork(
+        bytes: ByteArray?,
+        trackId: String,
+        generation: Int
+    ): MediaMetadata.Builder.() -> Unit {
+        if (bytes == null || bytes.isEmpty() || generation != playbackGeneration) return {}
+        val uri = writeNotificationArtworkUri(bytes, trackId, generation)
+        return {
+            if (uri != null) {
+                setArtworkUri(uri)
+            } else if (bytes.size <= MAX_BINDER_INLINE_ARTWORK_BYTES) {
+                setArtworkData(bytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
             }
         }
-        return builder.build()
     }
 
     private fun writeNotificationArtworkUri(artworkBytes: ByteArray, trackId: String, generation: Int): Uri? {
@@ -2962,58 +2915,45 @@ class CloudTuneAppRuntime(
         expectedTrackId: String,
         mutateMetadata: (MediaMetadata.Builder) -> Unit
     ) {
-        val targetRawPlayer = boundRawServicePlayer
-        if (targetRawPlayer != null) {
-            val applyOnRawPlayer = Runnable {
-                if (boundRawServicePlayer !== targetRawPlayer) return@Runnable
-                if (playbackGeneration != expectedGen || currentTrackId != expectedTrackId) return@Runnable
-                val curItem = runCatching { targetRawPlayer.currentMediaItem }.getOrNull() ?: return@Runnable
-                if (!isCurrentPlaybackMediaItem(curItem, expectedGen = expectedGen, expectedTrackId = expectedTrackId)) {
-                    return@Runnable
-                }
-                if (curItem.localConfiguration == null) return@Runnable
-                val idx = runCatching { targetRawPlayer.currentMediaItemIndex }.getOrDefault(-1)
-                val count = runCatching { targetRawPlayer.mediaItemCount }.getOrDefault(0)
-                if (idx < 0 || idx >= count) return@Runnable
-                val metaBuilder = curItem.mediaMetadata.buildUpon()
-                mutateMetadata(metaBuilder)
-                val updatedItem = curItem.buildUpon()
-                    .setMediaMetadata(metaBuilder.build())
-                    .build()
-                runCatching { targetRawPlayer.replaceMediaItem(idx, updatedItem) }
+        fun retagged(item: MediaItem?): MediaItem? = item
+            ?.takeIf {
+                it.localConfiguration != null &&
+                    isCurrentPlaybackMediaItem(it, expectedGen = expectedGen, expectedTrackId = expectedTrackId)
             }
-            val looper = runCatching { targetRawPlayer.applicationLooper }.getOrNull()
-            if (looper == null || Looper.myLooper() === looper) {
-                applyOnRawPlayer.run()
-            } else {
-                Handler(looper).post(applyOnRawPlayer)
-            }
-            return
-        }
-        val mc = mediaController ?: return
-        val curItem = runCatching { mc.currentMediaItem }.getOrNull() ?: return
-        if (curItem.localConfiguration == null) return
-        if (!isCurrentPlaybackMediaItem(curItem, expectedGen = expectedGen, expectedTrackId = expectedTrackId)) {
-            return
-        }
-        val idx = runCatching { mc.currentMediaItemIndex }.getOrDefault(-1)
-        val count = runCatching { mc.mediaItemCount }.getOrDefault(0)
-        if (idx < 0 || idx >= count) return
-        val metaBuilder = curItem.mediaMetadata.buildUpon()
-        mutateMetadata(metaBuilder)
-        val updatedItem = curItem.buildUpon()
-            .setMediaMetadata(metaBuilder.build())
-            .build()
-        runCatching { mc.replaceMediaItem(idx, updatedItem) }
-    }
+            ?.let { it.buildUpon().setMediaMetadata(it.mediaMetadata.buildUpon().also(mutateMetadata).build()).build() }
 
-    private data class PreparedPlaybackAssets(
-        val usageBytes: Long,
-        val metadata: ExtractedAudioMetadata,
-        val artworkBitmap: Bitmap?,
-        val palette: ArtworkPalette?,
-        val embeddedLyrics: LyricsDocument?
-    )
+        fun retagCurrentItem(player: Player) {
+            runCatching {
+                retagged(player.currentMediaItem)?.let { player.replaceMediaItem(player.currentMediaItemIndex, it) }
+            }
+        }
+
+        // Still waiting for the controller to connect: the item goes out with the tags already on it.
+        retagged(pendingMediaItem)?.let {
+            pendingMediaItem = it
+            return
+        }
+        val rawPlayer = boundRawServicePlayer
+        if (rawPlayer == null) {
+            mediaController?.let(::retagCurrentItem)
+            return
+        }
+        val applyOnRawPlayer = Runnable {
+            if (
+                boundRawServicePlayer === rawPlayer &&
+                playbackGeneration == expectedGen &&
+                currentTrackId == expectedTrackId
+            ) {
+                retagCurrentItem(rawPlayer)
+            }
+        }
+        val looper = runCatching { rawPlayer.applicationLooper }.getOrNull()
+        if (looper == null || Looper.myLooper() === looper) {
+            applyOnRawPlayer.run()
+        } else {
+            Handler(looper).post(applyOnRawPlayer)
+        }
+    }
 
     private fun dispatchControllerMediaItem(
         controller: Player,
@@ -3059,13 +2999,9 @@ class CloudTuneAppRuntime(
         track: TrackSummary,
         uriString: String,
         isLoopback: Boolean,
-        metadata: ExtractedAudioMetadata?,
         sourceToken: String? = null,
         generation: Int = playbackGeneration,
         resumePositionMs: Long = 0L,
-        precomputedArtwork: Bitmap? = null,
-        precomputedPalette: ArtworkPalette? = null,
-        precomputedEmbeddedLyrics: LyricsDocument? = null,
         prepStartNs: Long? = null,
         prepMode: String? = null
     ) {
@@ -3074,40 +3010,6 @@ class CloudTuneAppRuntime(
         activeTrack = track
         currentTrackId = track.id
         lastPreparedPlaybackUrl = uriString
-        val resolvedTitle = metadata?.title ?: track.title?.takeIf { it.isNotBlank() } ?: track.name
-        val resolvedArtist = metadata?.artist ?: track.displayArtist
-        val resolvedAlbum = metadata?.album
-            ?: track.album?.takeIf { it.isNotBlank() }
-            ?: track.folderPath.ifBlank { committedSettings.musicFolder?.name ?: "CloudTune" }
-        nowPlayingTitle = resolvedTitle
-        nowPlayingArtist = resolvedArtist
-        nowPlayingAlbum = resolvedAlbum
-        nowPlayingQualityBadge = metadata?.qualityBadge ?: track.qualityBadge
-        val decodedBmp = precomputedArtwork ?: if (metadata != null && precomputedPalette == null) {
-            decodeUiArtworkBitmap(metadata.hiResArtworkBytes ?: metadata.artworkBytes)
-        } else null
-        if (decodedBmp != null) {
-            hasEmbeddedArtworkForCurrentTrack = true
-            nowPlayingArtwork = decodedBmp
-            artworkPalette = precomputedPalette ?: ArtworkPaletteExtractor.extractFromBitmap(decodedBmp)
-        } else if (nowPlayingArtwork == null) {
-            artworkPalette = ArtworkPalette.emeraldStudioDefault
-        }
-        if (metadata?.durationSeconds != null && metadata.durationSeconds > 0.0) {
-            duration = metadata.durationSeconds
-        }
-        if (!hasSidecarLyricsForCurrentTrack) {
-            val parsedLyrics = precomputedEmbeddedLyrics
-                ?: metadata?.embeddedLyrics?.takeIf { it.isNotBlank() }?.let { LyricsParser.parse(it) }
-            if (parsedLyrics != null && parsedLyrics.lines.isNotEmpty()) {
-                lyricsDocument = parsedLyrics
-            }
-        }
-        if (metadata != null) {
-            activeAccountKey?.let { acct ->
-                applyExtractedMetadataToTrackCache(acct, track.id, metadata)
-            }
-        }
         val clampedResumeMs = resumePositionMs.coerceAtLeast(0L)
         updateCurrentTimeAndSyncThreshold(clampedResumeMs / 1000.0)
 
@@ -3117,10 +3019,9 @@ class CloudTuneAppRuntime(
             try {
                 val mediaMeta = buildMediaMetadata(
                     track = track,
-                    title = resolvedTitle,
-                    artist = resolvedArtist,
-                    album = resolvedAlbum,
-                    artworkBytes = metadata?.artworkBytes,
+                    title = nowPlayingTitle ?: track.name,
+                    artist = nowPlayingArtist,
+                    album = nowPlayingAlbum.orEmpty(),
                     generation = generation
                 )
                 val item = MediaItem.Builder()
@@ -3284,77 +3185,9 @@ class CloudTuneAppRuntime(
         expectedGen: Int,
         extracted: ExtractedAudioMetadata
     ) {
-        val expectedAccount = activeAccountKey ?: return
-        if (
-            !isAuthenticated ||
-            Cloud189Protocol.accountBucketHash(expectedAccount) != accountHash ||
-            playbackGeneration != expectedGen ||
-            currentTrackId != trackId
-        ) {
-            return
-        }
-        val uiArtBytes = extracted.hiResArtworkBytes ?: extracted.artworkBytes
-        val (bmp, palette, parsedEmbeddedLyrics) = withContext(ioDispatcher) {
-            val decodedBmp = decodeUiArtworkBitmap(uiArtBytes)
-            val pal = if (decodedBmp != null) ArtworkPaletteExtractor.extractFromBitmap(decodedBmp) else null
-            val embDoc = extracted.embeddedLyrics?.takeIf { it.isNotBlank() }?.let { LyricsParser.parse(it) }
-            Triple(decodedBmp, pal, embDoc)
-        }
-        if (
-            !isAuthenticated ||
-            activeAccountKey != expectedAccount ||
-            Cloud189Protocol.accountBucketHash(expectedAccount) != accountHash ||
-            playbackGeneration != expectedGen ||
-            currentTrackId != trackId
-        ) {
-            return
-        }
-        val track = currentTrack ?: return
-        if (extracted.title.isNotBlank()) {
-            nowPlayingTitle = extracted.title
-        }
-        if (!extracted.artist.isNullOrBlank()) {
-            nowPlayingArtist = extracted.artist
-        }
-        if (extracted.album.isNotBlank() && extracted.album != "CloudTune") {
-            nowPlayingAlbum = extracted.album
-        } else if (nowPlayingAlbum.isNullOrBlank()) {
-            nowPlayingAlbum = extracted.album
-        }
-        if (!extracted.qualityBadge.isNullOrBlank()) {
-            nowPlayingQualityBadge = extracted.qualityBadge
-        }
-        if (extracted.durationSeconds != null && extracted.durationSeconds > 0.0 && duration <= 0.0) {
-            duration = extracted.durationSeconds
-        }
-        if (bmp != null) {
-            hasEmbeddedArtworkForCurrentTrack = true
-            nowPlayingArtwork = bmp
-            artworkPalette = palette ?: ArtworkPalette.emeraldStudioDefault
-        }
-        if (parsedEmbeddedLyrics != null && parsedEmbeddedLyrics.lines.isNotEmpty() && !hasSidecarLyricsForCurrentTrack) {
-            lyricsDocument = parsedEmbeddedLyrics
-        }
-        applyExtractedMetadataToTrackCache(expectedAccount, trackId, extracted)
-
-        updateCurrentMediaItemMetadataSafely(expectedGen = expectedGen, expectedTrackId = trackId) { metaBuilder ->
-            metaBuilder
-                .setTitle(nowPlayingTitle ?: extracted.title)
-                .setAlbumTitle((nowPlayingAlbum ?: extracted.album).ifBlank { track.folderPath })
-            val effectiveArtist = nowPlayingArtist ?: extracted.artist
-            if (!effectiveArtist.isNullOrBlank()) {
-                metaBuilder.setArtist(effectiveArtist)
-            }
-            val artBytes = extracted.artworkBytes
-            if (artBytes != null && artBytes.isNotEmpty()) {
-                val artUri = writeNotificationArtworkUri(artBytes, trackId, expectedGen)
-                if (artUri != null) {
-                    metaBuilder.setArtworkUri(artUri)
-                } else if (artBytes.size <= MAX_BINDER_INLINE_ARTWORK_BYTES) {
-                    metaBuilder.setArtworkData(artBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                }
-            }
-        }
+        val account = activeAccountKey ?: return
+        if (Cloud189Protocol.accountBucketHash(account) != accountHash) return
+        applyTrackMetadata(account, trackId, expectedGen) { extracted }
     }
 
     internal suspend fun handleWriteThroughCompleted(
@@ -3362,96 +3195,92 @@ class CloudTuneAppRuntime(
         trackId: String,
         localFile: File
     ) {
-        val expectedAccount = activeAccountKey ?: return
-        if (!isAuthenticated || Cloud189Protocol.accountBucketHash(expectedAccount) != accountHash) return
-        val capturedManager = cacheManager
-        val gen = playbackGeneration
-        val capturedTrack = if (currentTrackId == trackId) currentTrack else null
-        val fallbackAlbum = capturedTrack?.let {
-            it.album?.takeIf { a -> a.isNotBlank() }
-                ?: it.folderPath.ifBlank { committedSettings.musicFolder?.name ?: "CloudTune" }
-        }
+        val account = activeAccountKey ?: return
+        if (!isAuthenticated || Cloud189Protocol.accountBucketHash(account) != accountHash) return
+        applyCompletedFile(account, trackId, playbackGeneration, localFile)
+    }
 
-        if (capturedManager != null) {
-            val latestUsage = withContext(ioDispatcher) { capturedManager.usageBytes() }
-            if (!isAuthenticated || activeAccountKey != expectedAccount || cacheManager !== capturedManager) return
-            cacheUsageBytes = latestUsage
-        }
-
-        if (
-            !isAuthenticated ||
-            activeAccountKey != expectedAccount ||
-            cacheManager !== capturedManager ||
-            gen != playbackGeneration ||
-            currentTrackId != trackId
-        ) {
-            return
-        }
-        val track = capturedTrack ?: currentTrack ?: return
-        val resolvedAlbum = fallbackAlbum ?: track.folderPath.ifBlank { committedSettings.musicFolder?.name ?: "CloudTune" }
-        val fileExists = withContext(ioDispatcher) { localFile.isFile && localFile.length() > 0L }
-        val (enriched, bmp, palette) = withContext(ioDispatcher) {
-            val m = AudioMetadataHelper.extract(
-                localFile = localFile,
+    /** The whole file is on disk: refresh the cache usage and, for the track being played, whatever tags are missing. */
+    private suspend fun applyCompletedFile(account: String, trackId: String, gen: Int, file: File) {
+        val cm = cacheManager ?: return
+        val usage = withContext(ioDispatcher) { cm.usageBytes() }
+        if (!isAuthenticated || activeAccountKey != account || cacheManager !== cm) return
+        cacheUsageBytes = usage
+        invalidateCachedArtworkMiss(trackId)
+        if (fullyTaggedGeneration == gen) return
+        val track = currentTrack?.takeIf { it.id == trackId } ?: return
+        applyTrackMetadata(account, trackId, gen) {
+            if (!file.isFile || file.length() <= 0L) return@applyTrackMetadata null
+            AudioMetadataHelper.extract(
+                localFile = file,
                 fallbackTitle = track.title?.takeIf { it.isNotBlank() } ?: track.name,
                 fallbackArtist = track.displayArtist,
-                fallbackAlbum = resolvedAlbum
+                fallbackAlbum = track.album?.takeIf { it.isNotBlank() }
+                    ?: track.folderPath.ifBlank { committedSettings.musicFolder?.name ?: "CloudTune" }
             )
-            val uiArt = decodeUiArtworkBitmap(m.hiResArtworkBytes ?: m.artworkBytes)
-            val pal = if (uiArt != null) ArtworkPaletteExtractor.extractFromBitmap(uiArt) else null
-            Triple(m, uiArt, pal)
-        }
-        val parsedEmbeddedLyrics = enriched.embeddedLyrics?.takeIf { it.isNotBlank() }?.let { raw ->
-            withContext(ioDispatcher) { LyricsParser.parse(raw) }
-        }
-        if (
-            !isAuthenticated ||
-            activeAccountKey != expectedAccount ||
-            cacheManager !== capturedManager ||
-            gen != playbackGeneration ||
-            currentTrackId != trackId
-        ) {
-            return
-        }
-        nowPlayingTitle = enriched.title
-        nowPlayingArtist = enriched.artist
-        nowPlayingAlbum = enriched.album
-        if (!enriched.qualityBadge.isNullOrBlank()) {
-            nowPlayingQualityBadge = enriched.qualityBadge
-        }
-        if (enriched.durationSeconds != null && enriched.durationSeconds > 0.0 && duration <= 0.0) {
-            duration = enriched.durationSeconds
-        }
-        if (bmp != null) {
-            hasEmbeddedArtworkForCurrentTrack = true
-            nowPlayingArtwork = bmp
-            artworkPalette = palette ?: ArtworkPalette.emeraldStudioDefault
-        }
-        if (parsedEmbeddedLyrics != null && parsedEmbeddedLyrics.lines.isNotEmpty() && !hasSidecarLyricsForCurrentTrack) {
-            lyricsDocument = parsedEmbeddedLyrics
-        }
-        if (fileExists) {
-            invalidateCachedArtworkMiss(trackId)
-            applyExtractedMetadataToTrackCache(expectedAccount, trackId, enriched)
-        }
-        updateCurrentMediaItemMetadataSafely(expectedGen = gen, expectedTrackId = trackId) { metaBuilder ->
-            metaBuilder
-                .setTitle(enriched.title)
-                .setAlbumTitle(enriched.album.ifBlank { track.folderPath })
-            if (!enriched.artist.isNullOrBlank()) {
-                metaBuilder.setArtist(enriched.artist)
-            }
-            val artBytes = enriched.artworkBytes
-            if (artBytes != null && artBytes.isNotEmpty()) {
-                val artUri = writeNotificationArtworkUri(artBytes, trackId, gen)
-                if (artUri != null) {
-                    metaBuilder.setArtworkUri(artUri)
-                } else if (artBytes.size <= MAX_BINDER_INLINE_ARTWORK_BYTES) {
-                    metaBuilder.setArtworkData(artBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                }
-            }
         }
     }
+
+    /** Fills in tags, cover and lyrics of the track being played, without touching the transport. */
+    private suspend fun applyTrackMetadata(
+        account: String,
+        trackId: String,
+        gen: Int,
+        load: () -> ExtractedAudioMetadata?
+    ) {
+        fun stale() = !isAuthenticated || activeAccountKey != account || gen != playbackGeneration || currentTrackId != trackId
+        if (stale()) return
+        val assets = withContext(ioDispatcher) {
+            val metadata = load() ?: return@withContext null
+            val artwork = decodeUiArtworkBitmap(metadata.hiResArtworkBytes ?: metadata.artworkBytes)
+            PreparedTrackAssets(
+                metadata = metadata,
+                artwork = artwork,
+                palette = artwork?.let { ArtworkPaletteExtractor.extractFromBitmap(it) },
+                lyrics = metadata.embeddedLyrics?.takeIf { it.isNotBlank() }?.let { LyricsParser.parse(it) }
+                    ?.takeIf { it.lines.isNotEmpty() },
+                notificationArtwork = notificationArtwork(metadata.artworkBytes, trackId, gen)
+            )
+        } ?: return
+        if (stale()) return
+        val metadata = assets.metadata
+        metadata.title.takeIf { it.isNotBlank() }?.let { nowPlayingTitle = it }
+        metadata.artist?.takeIf { it.isNotBlank() }?.let { nowPlayingArtist = it }
+        metadata.album.takeIf { it.isNotBlank() && it != "CloudTune" }?.let { nowPlayingAlbum = it }
+        metadata.qualityBadge?.takeIf { it.isNotBlank() }?.let { nowPlayingQualityBadge = it }
+        metadata.durationSeconds?.takeIf { it > 0.0 && duration <= 0.0 }?.let { duration = it }
+        if (assets.artwork != null && assets.palette != null) {
+            hasEmbeddedArtworkForCurrentTrack = true
+            nowPlayingArtwork = assets.artwork
+            artworkPalette = assets.palette
+        }
+        if (assets.lyrics != null && !hasSidecarLyricsForCurrentTrack) {
+            lyricsDocument = assets.lyrics
+        }
+        applyExtractedMetadataToTrackCache(account, trackId, metadata)
+        updateCurrentMediaItemMetadataSafely(expectedGen = gen, expectedTrackId = trackId) { builder ->
+            builder.setTitle(nowPlayingTitle).setArtist(nowPlayingArtist).setAlbumTitle(nowPlayingAlbum)
+            assets.notificationArtwork(builder)
+        }
+        // Tags parsed from the first bytes can lack what sits further back, and before playback was handed over
+        // there was no media item to attach the cover to. Only a complete set spares the pass over the whole file.
+        if (
+            loadingTrackId == null &&
+            assets.artwork != null &&
+            metadata.durationSeconds != null &&
+            (assets.lyrics != null || hasSidecarLyricsForCurrentTrack)
+        ) {
+            fullyTaggedGeneration = gen
+        }
+    }
+
+    private class PreparedTrackAssets(
+        val metadata: ExtractedAudioMetadata,
+        val artwork: Bitmap?,
+        val palette: ArtworkPalette?,
+        val lyrics: LyricsDocument?,
+        val notificationArtwork: MediaMetadata.Builder.() -> Unit
+    )
 
     private fun applyExtractedMetadataToTrackCache(
         expectedAccount: String,
@@ -3621,11 +3450,11 @@ class CloudTuneAppRuntime(
                     }.getOrNull()
                     if (covBytes != null && covBytes.isNotEmpty()) {
                         invalidateCachedArtworkMiss(track.id)
-                        val (bmp, palette, compactThumb) = withContext(ioDispatcher) {
+                        val (bmp, palette, notificationArt) = withContext(ioDispatcher) {
                             val decoded = decodeUiArtworkBitmap(covBytes)
                             val pal = if (decoded != null) ArtworkPaletteExtractor.extractFromBitmap(decoded) else null
                             val thumb = AudioMetadataHelper.compactArtworkBytes(covBytes)
-                            Triple(decoded, pal, thumb)
+                            Triple(decoded, pal, notificationArtwork(thumb, track.id, expectedGen))
                         }
                         if (
                             isActive &&
@@ -3640,16 +3469,11 @@ class CloudTuneAppRuntime(
                         ) {
                             nowPlayingArtwork = bmp
                             artworkPalette = palette ?: ArtworkPalette.emeraldStudioDefault
-                            if (compactThumb != null && compactThumb.isNotEmpty()) {
-                                updateCurrentMediaItemMetadataSafely(expectedGen = expectedGen, expectedTrackId = track.id) { metaBuilder ->
-                                    val artUri = writeNotificationArtworkUri(compactThumb, track.id, expectedGen)
-                                    if (artUri != null) {
-                                        metaBuilder.setArtworkUri(artUri)
-                                    } else if (compactThumb.size <= MAX_BINDER_INLINE_ARTWORK_BYTES) {
-                                        metaBuilder.setArtworkData(compactThumb, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                                    }
-                                }
-                            }
+                            updateCurrentMediaItemMetadataSafely(
+                                expectedGen = expectedGen,
+                                expectedTrackId = track.id,
+                                mutateMetadata = notificationArt
+                            )
                         }
                     }
                 }

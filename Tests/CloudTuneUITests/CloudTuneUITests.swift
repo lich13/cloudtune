@@ -1455,11 +1455,11 @@ struct CloudTuneUITests {
             let squareVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
             squareVM.appearancePreference = mode
             squareVM.isShowingMiniPlayer = true
+            squareVM.isPlaying = false // paused keeps the overlay controls visible without a pointer
             let squarePNG = try SnapshotRenderer.renderMacCustomViewPNG(
                 MacMiniPlayerView(
                     viewModel: squareVM,
-                    initialStyle: .artworkSquare,
-                    alwaysShowOverlayControls: true
+                    initialStyle: .artworkSquare
                 ),
                 isDark: isDark,
                 size: CGSize(width: 300, height: 300)
@@ -2405,7 +2405,6 @@ struct CloudTuneUITests {
             let popVM = CloudTuneViewModel.fixture(scene: .authIdle, fixture: fixture)
             popVM.appearancePreference = isDark ? .dark : .light
             let (popover, hosting) = MacWindowChrome.makeMenuBarPopover(viewModel: popVM, animates: false)
-            #expect(hosting.rootView.usesOpaqueBackground == false)
             #expect(popover.appearance?.name == expectedName)
             #expect(hosting.view.appearance?.name == expectedName)
 
@@ -3156,10 +3155,10 @@ struct CloudTuneUITests {
         for (isDark, folder) in [(false, "light"), (true, "dark")] {
             let miniVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
             miniVM.appearancePreference = isDark ? .dark : .light
+            miniVM.isPlaying = false // paused keeps the overlay controls visible without a pointer
             let miniWin = MacWindowChrome.makeMiniPlayerWindow(
                 viewModel: miniVM,
-                initialStyle: .artworkSquare,
-                alwaysShowOverlayControls: true
+                initialStyle: .artworkSquare
             )
             miniWin.setFrameOrigin(NSPoint(x: 200, y: 300))
             miniWin.makeKeyAndOrderFront(nil)

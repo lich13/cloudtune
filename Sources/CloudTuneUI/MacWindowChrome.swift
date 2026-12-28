@@ -90,11 +90,7 @@ package enum MacWindowChrome {
     package static func makeMenuBarPopover(
         viewModel: CloudTuneViewModel,
         animates: Bool = true,
-        onToggleMiniPlayer: @escaping () -> Void = {},
-        onOpenFullScreenPlayer: @escaping () -> Void = {},
-        onShowMainWindow: @escaping () -> Void = {},
-        onShowPreferences: @escaping () -> Void = {},
-        onQuitApp: @escaping () -> Void = {},
+        actions: MacShellActions = MacShellActions(),
         delegate: NSPopoverDelegate? = nil
     ) -> (popover: NSPopover, hostingController: NSHostingController<MacMenuBarPopoverView>) {
         let popover = NSPopover()
@@ -104,12 +100,8 @@ package enum MacWindowChrome {
 
         let rootView = MacMenuBarPopoverView(
             viewModel: viewModel,
-            usesOpaqueBackground: false,
-            onToggleMiniPlayer: onToggleMiniPlayer,
-            onOpenFullScreenPlayer: onOpenFullScreenPlayer,
-            onShowMainWindow: onShowMainWindow,
-            onShowPreferences: onShowPreferences,
-            onQuitApp: onQuitApp
+            actions: actions,
+            onDismiss: { [weak popover] in popover?.performClose(nil) }
         )
         let hostingController = NSHostingController(rootView: rootView)
         hostingController.sizingOptions = [.preferredContentSize]
@@ -160,7 +152,6 @@ package enum MacWindowChrome {
         initialStyle: MacMiniPlayerStyle = .artworkSquare,
         initialDrawerExpanded: Bool = false,
         initialDrawerTab: InspectorTab = .lyrics,
-        alwaysShowOverlayControls: Bool = false,
         onExpandMainWindow: @escaping () -> Void = {},
         onPreferredSizeChange: ((CGSize) -> Void)? = nil,
         delegate: NSWindowDelegate? = nil
@@ -170,7 +161,6 @@ package enum MacWindowChrome {
             initialStyle: initialStyle,
             initialDrawerExpanded: initialDrawerExpanded,
             initialDrawerTab: initialDrawerTab,
-            alwaysShowOverlayControls: alwaysShowOverlayControls,
             onExpandMainWindow: onExpandMainWindow,
             onPreferredSizeChange: onPreferredSizeChange
         )

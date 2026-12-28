@@ -29,7 +29,6 @@ package struct MacMiniPlayerView: View {
     @Bindable package var viewModel: CloudTuneViewModel
     package let onExpandMainWindow: () -> Void
     package let onPreferredSizeChange: ((CGSize) -> Void)?
-    private let alwaysShowOverlayControls: Bool
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var style: MacMiniPlayerStyle
@@ -42,12 +41,10 @@ package struct MacMiniPlayerView: View {
         initialStyle: MacMiniPlayerStyle = .artworkSquare,
         initialDrawerExpanded: Bool = false,
         initialDrawerTab: InspectorTab = .lyrics,
-        alwaysShowOverlayControls: Bool = false,
         onExpandMainWindow: @escaping () -> Void = {},
         onPreferredSizeChange: ((CGSize) -> Void)? = nil
     ) {
         self.viewModel = viewModel
-        self.alwaysShowOverlayControls = alwaysShowOverlayControls
         self.onExpandMainWindow = onExpandMainWindow
         self.onPreferredSizeChange = onPreferredSizeChange
         _style = State(initialValue: initialStyle)
@@ -100,7 +97,7 @@ package struct MacMiniPlayerView: View {
         let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
         let subtitle = viewModel.nowPlayingSubtitle
         let controls = PlayerControlStyle.desktop(palette)
-        let showControls = alwaysShowOverlayControls || isHoveringSquare || !viewModel.isPlaying
+        let showControls = isHoveringSquare || !viewModel.isPlaying
         let outerShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
 
         ZStack {
@@ -429,33 +426,44 @@ package struct MacMiniPlayerView: View {
 
 }
 
+/// Window-level actions offered by the menu bar popover and the status menu.
+package struct MacShellActions {
+    package let toggleMiniPlayer: () -> Void
+    package let toggleFullScreenPlayer: () -> Void
+    package let showMainWindow: () -> Void
+    package let showPreferences: () -> Void
+    package let quit: () -> Void
+
+    package init(
+        toggleMiniPlayer: @escaping () -> Void = {},
+        toggleFullScreenPlayer: @escaping () -> Void = {},
+        showMainWindow: @escaping () -> Void = {},
+        showPreferences: @escaping () -> Void = {},
+        quit: @escaping () -> Void = {}
+    ) {
+        self.toggleMiniPlayer = toggleMiniPlayer
+        self.toggleFullScreenPlayer = toggleFullScreenPlayer
+        self.showMainWindow = showMainWindow
+        self.showPreferences = showPreferences
+        self.quit = quit
+    }
+}
+
 package struct MacMenuBarPopoverView: View {
     @Bindable package var viewModel: CloudTuneViewModel
-    package let usesOpaqueBackground: Bool
-    package let onToggleMiniPlayer: () -> Void
-    package let onOpenFullScreenPlayer: () -> Void
-    package let onShowMainWindow: () -> Void
-    package let onShowPreferences: () -> Void
-    package let onQuitApp: () -> Void
+    package let actions: MacShellActions
+    package let onDismiss: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
     package init(
         viewModel: CloudTuneViewModel,
-        usesOpaqueBackground: Bool = false,
-        onToggleMiniPlayer: @escaping () -> Void = {},
-        onOpenFullScreenPlayer: @escaping () -> Void = {},
-        onShowMainWindow: @escaping () -> Void = {},
-        onShowPreferences: @escaping () -> Void = {},
-        onQuitApp: @escaping () -> Void = {}
+        actions: MacShellActions = MacShellActions(),
+        onDismiss: @escaping () -> Void = {}
     ) {
         self.viewModel = viewModel
-        self.usesOpaqueBackground = usesOpaqueBackground
-        self.onToggleMiniPlayer = onToggleMiniPlayer
-        self.onOpenFullScreenPlayer = onOpenFullScreenPlayer
-        self.onShowMainWindow = onShowMainWindow
-        self.onShowPreferences = onShowPreferences
-        self.onQuitApp = onQuitApp
+        self.actions = actions
+        self.onDismiss = onDismiss
     }
 
     private var isDark: Bool {
@@ -538,7 +546,7 @@ package struct MacMenuBarPopoverView: View {
                     help: "迷你播放器 (⇧⌘M)",
                     isActive: viewModel.isShowingMiniPlayer,
                     palette: palette,
-                    action: onToggleMiniPlayer
+                    action: actions.toggleMiniPlayer
                 )
                 popoverFooterItem(
                     title: "大屏",
@@ -546,38 +554,33 @@ package struct MacMenuBarPopoverView: View {
                     help: "大屏播放 (⇧⌘F)",
                     isActive: viewModel.isShowingFullScreenPlayer,
                     palette: palette,
-                    action: onOpenFullScreenPlayer
+                    action: actions.toggleFullScreenPlayer
                 )
                 popoverFooterItem(
                     title: "主窗口",
                     systemImage: "macwindow",
                     help: "打开主窗口 (⌘0)",
                     palette: palette,
-                    action: onShowMainWindow
+                    action: actions.showMainWindow
                 )
                 popoverFooterItem(
                     title: "设置",
                     systemImage: "gearshape",
                     help: "偏好设置 (⌘,)",
                     palette: palette,
-                    action: onShowPreferences
+                    action: actions.showPreferences
                 )
                 popoverFooterItem(
                     title: "退出",
                     systemImage: "power",
                     help: "退出 CloudTune (⌘Q)",
                     palette: palette,
-                    action: onQuitApp
+                    action: actions.quit
                 )
             }
         }
         .padding(12)
         .frame(width: MacWindowChrome.menuBarPopoverWidth)
-        .background {
-            if usesOpaqueBackground {
-                palette.surfacePrimary
-            }
-        }
         .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
     }
 
@@ -590,7 +593,10 @@ package struct MacMenuBarPopoverView: View {
         palette: CloudTunePalette,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        Button {
+            onDismiss()
+            action()
+        } label: {
             VStack(spacing: 2) {
                 Image(systemName: systemImage)
                     .font(.system(size: 11.5, weight: .semibold))

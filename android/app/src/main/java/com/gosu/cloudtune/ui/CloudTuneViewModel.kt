@@ -367,6 +367,9 @@ class CloudTuneAppRuntime(
         internal set
     var isVideoBuffering by mutableStateOf(false)
         internal set
+
+    /** Playing or about to: while buffering the player is not "playing" yet, but it already counts as playback. */
+    val isVideoActive: Boolean get() = isVideoPlaying || (videoPlayWhenReady && isVideoBuffering)
     var videoError by mutableStateOf<String?>(null)
         internal set
     var videoWidth by mutableStateOf(0)
@@ -4015,7 +4018,6 @@ class CloudTuneAppRuntime(
         player.setMediaItem(MediaItem.fromUri(playUrl))
         player.prepare()
         player.playWhenReady = true
-        isVideoPlaying = true
     }
 
     private fun clearInAppVideoBusyLabelIfOwned() {

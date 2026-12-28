@@ -1,5 +1,6 @@
 package com.gosu.cloudtune.ui
 
+import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
 import androidx.media3.common.ForwardingPlayer
@@ -18,8 +19,10 @@ import com.gosu.cloudtune.core.PlaybackMode
 import com.gosu.cloudtune.core.PlaybackRecoveryState
 import com.gosu.cloudtune.core.ScriptedHttpTransport
 import com.gosu.cloudtune.core.TrackSummary
+import com.gosu.cloudtune.core.advancePlayer
 import com.gosu.cloudtune.core.awaitUntil
 import com.gosu.cloudtune.data.AccountStore
+import com.gosu.cloudtune.media.PlaybackService
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -34,10 +37,13 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -51,6 +57,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /** Runtime behaviour against a scripted player that reports events the way MediaController does. */
@@ -226,13 +233,13 @@ class PlaybackRuntimeBehaviorTest {
         rt.attachAudioPlayer(controller)
     }
 
-    private suspend fun newRuntime(appContext: Context?) = CloudTuneAppRuntime(
+    private suspend fun newRuntime(appContext: Context?, dispatcher: CoroutineDispatcher = Dispatchers.Unconfined) = CloudTuneAppRuntime(
         appContext = appContext,
         cloudClient = client,
         accountStore = AccountStore(root),
         credentialStore = null,
         enableLiveLoops = true,
-        dispatcher = Dispatchers.Unconfined,
+        dispatcher = dispatcher,
         ioDispatcher = Dispatchers.Unconfined
     ).apply {
         networkMonitor.simulateNetworkTransitionForTest(online = true, transportKey = "wifi", networkHandle = 1L)
@@ -242,9 +249,11 @@ class PlaybackRuntimeBehaviorTest {
     }
 
     /** Starts over as the app does: with an Android context, and with no controller until a test attaches it. */
-    private suspend fun restartWithAndroidContext() {
+    private suspend fun restartWithAndroidContext(dispatcher: CoroutineDispatcher = Dispatchers.Unconfined) {
         closeRuntime()
-        rt = newRuntime(RuntimeEnvironment.getApplication())
+        val app = RuntimeEnvironment.getApplication()
+        shadowOf(app).declareComponentUnbindable(ComponentName(app, PlaybackService::class.java))
+        rt = newRuntime(app, dispatcher)
     }
 
     private fun closeRuntime() {
@@ -349,6 +358,26 @@ class PlaybackRuntimeBehaviorTest {
         rt.attachAudioPlayer(controller)
         assertEquals(held.id, controller.item?.mediaId)
         assertTrue(controller.wantsPlay)
+    }
+
+    @Test
+    fun videoPausedBeforeItsFirstFrameIsNotShownAsPlaying() = runBlocking {
+        // The player insists on the main thread.
+        restartWithAndroidContext(Dispatchers.Main.immediate)
+        upstream = HeldUpstream(ByteArray(2_000_000))
+        rt.openVideoInApp(TrackSummary("vid", "Clip.mp4", "Videos", 2_000_000L))
+        withTimeout(10_000L) {
+            while (rt.videoPlayer == null) {
+                advancePlayer()
+                yield()
+            }
+        }
+        assertTrue(rt.isVideoActive)
+        assertFalse(rt.isVideoPlaying)
+
+        rt.toggleVideoPlayback()
+        assertFalse(rt.isVideoActive)
+        rt.closeVideoPlayer()
     }
 
     private val coverJpeg by lazy {

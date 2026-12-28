@@ -1660,10 +1660,10 @@ struct MediaCacheSessionConcurrencyTests {
                     let s = #"{"res_code":0,"loginName":"sf@example.invalid","sessionKey":"sk","sessionSecret":"ss","refreshToken":"rt"}"#
                     return CloudHTTPResponse(statusCode: 200, body: Data(s.utf8), finalURL: url)
                 }
-                apiCallCount.withValue { $0 += 1 }
+                let serial = apiCallCount.withValue { $0 += 1; return $0 }
                 await resolveGate.enterAndWaitIfClosed()
                 let exp = Int(Date().timeIntervalSince1970) + 600
-                let body = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/shared.m4a?expired=\#(exp)"}"#
+                let body = #"{"res_code":0,"fileDownloadUrl":"https://media.example.invalid/shared.m4a?expired=\#(exp)&n=\#(serial)"}"#
                 return CloudHTTPResponse(statusCode: 200, body: Data(body.utf8), finalURL: url)
             }
             func importCookies(_ cookies: [HTTPCookie]) async {}
@@ -1690,6 +1690,18 @@ struct MediaCacheSessionConcurrencyTests {
         let exportedURL = try await exportWaiter.value
         #expect(exportedURL.absoluteString.hasPrefix("https://media.example.invalid/shared.m4a"))
         #expect(apiCallCount.withValue { $0 } == 1)
+
+        // Playback and export workers hitting 403 on the same link together must cost one refresh request
+        let refreshedURLs = try await withThrowingTaskGroup(of: URL.self, returning: [URL].self) { group in
+            for _ in 0..<6 {
+                group.addTask { try await sfClient.refreshDownloadURL(fileId: "shared-track", failedURL: exportedURL) }
+            }
+            return try await group.reduce(into: []) { $0.append($1) }
+        }
+        #expect(refreshedURLs.count == 6)
+        #expect(Set(refreshedURLs).count == 1)
+        #expect(refreshedURLs.first != exportedURL)
+        #expect(apiCallCount.withValue { $0 } == 2)
 
         // 3) StreamProxyServer.revokeSource immediately revokes active-reader MediaCacheSession when no other token references it
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-v141-core-\(UUID().uuidString)", isDirectory: true)

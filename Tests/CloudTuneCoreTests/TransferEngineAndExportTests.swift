@@ -1392,4 +1392,84 @@ struct TransferEngineAndExportTests {
             await t.value
         }
     }
+
+    private static func rangeResponse(_ data: Data, _ rangeHeader: String?) throws -> (Int, [String: String], AsyncThrowingStream<Data, Error>) {
+        let parsed = try #require(RangeHeaderValidator.parseRequestRange(rangeHeader))
+        let start = Int(parsed.start)
+        let end = Int(parsed.end ?? UInt64(data.count - 1))
+        let sub = data.subdata(in: start..<(end + 1))
+        return (
+            206,
+            ["content-range": "bytes \(start)-\(end)/\(data.count)", "content-length": "\(sub.count)"],
+            AsyncThrowingStream { $0.yield(sub); $0.finish() }
+        )
+    }
+
+    private static func waitUntilIdle(_ engine: TransferEngine) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while await engine.snapshot().hasActiveItems && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    @Test("Export completes when another worker finishes a range one worker gave up on, and a failed export folder resumes without re-downloading")
+    func verifyExportSurvivesWorkerExhaustionAndExportFailureKeepsBytes() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-worker-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let blockedDir = root.appendingPathComponent("blocked")
+        let exportDir = root.appendingPathComponent("exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        try Data("not a folder".utf8).write(to: blockedDir)
+        let store = try AccountScopedStore(rootDirectory: root.appendingPathComponent("store", isDirectory: true))
+
+        let payload = makePeriodicData(count: 1_048_576, mul: 7)
+        let secondHalfFailures = LockedBox(0)
+        let bodyRequests = LockedBox(0)
+        let engine = TransferEngine(
+            semaphore: GlobalTransferSemaphore(maxPermits: 4),
+            fetcher: MockUpstreamFetcher { _, rangeHeader in
+                if rangeHeader != "bytes=0-0" {
+                    bodyRequests.withValue { $0 += 1 }
+                }
+                if rangeHeader == "bytes=524288-1048575", secondHalfFailures.withValue({ $0 += 1; return $0 <= 5 }) {
+                    throw CloudTuneError.httpStatus(500, "flaky range")
+                }
+                if rangeHeader == "bytes=0-524287" {
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    while secondHalfFailures.withValue({ $0 }) < 5 && ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+                    try await Task.sleep(for: .milliseconds(150))
+                }
+                return try Self.rangeResponse(payload, rangeHeader)
+            },
+            retryBaseDelayMs: 1,
+            urlResolver: { _ in URL(string: "https://media.example.invalid/flaky.flac")! }
+        )
+
+        let taskId = try await engine.enqueueExportDownload(
+            accountId: "worker@example.invalid",
+            track: TrackSummary(id: "t-flaky", name: "Flaky.flac", folderPath: "M", sizeBytes: UInt64(payload.count)),
+            relativeExportSubpath: "sub/Flaky.flac",
+            parallelThreads: 2,
+            explicitDirectoryURL: blockedDir,
+            accountStore: store
+        )
+        try await Self.waitUntilIdle(engine)
+        #expect(secondHalfFailures.withValue { $0 } == 6)
+        let failed = try #require(await engine.snapshot().items.first { $0.id == taskId })
+        #expect(failed.state.hasPrefix("failed"))
+        #expect(failed.canResume)
+
+        // Every byte arrived before the export folder was rejected, so only the length probe may go out again.
+        let requestsBeforeResume = bodyRequests.withValue { $0 }
+        await engine.resumeTransfer(id: taskId, explicitDirectoryURL: exportDir, accountStore: store)
+        try await Self.waitUntilIdle(engine)
+        #expect(await engine.snapshot().items.first { $0.id == taskId }?.state == "completed")
+        #expect(bodyRequests.withValue { $0 } == requestsBeforeResume)
+        let exported = exportDir.appendingPathComponent("sub/Flaky.flac")
+        #expect(try Data(contentsOf: exported) == payload)
+        let mode = try FileManager.default.attributesOfItem(atPath: exported.path)[.posixPermissions] as? NSNumber
+        #expect(mode?.intValue == 0o644)
+    }
 }

@@ -144,7 +144,8 @@ private final class PositionedStagingFile: @unchecked Sendable {
     ) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let openedFD = Darwin.open(fileURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        // Same-volume exports hard-link this file, so its mode becomes the mode of the exported file.
+        let openedFD = Darwin.open(fileURL.path, O_CREAT | O_RDWR, 0o644)
         guard openedFD >= 0 else {
             throw CloudTuneError.storageError("无法创建或打开暂存文件：\(fileURL.lastPathComponent)")
         }
@@ -563,9 +564,8 @@ package actor TransferEngine {
     private var aggregateLastSampleInstant: ContinuousClock.Instant = .now
     private var aggregateEmaBytesPerSecond: Double = 0
     private var aggregateBytesPerSecond: UInt64 = 0
-    private var lastThrottledPushInstant: ContinuousClock.Instant = .now
+    private var lastPushInstant: ContinuousClock.Instant = .now
     private var onActivityChange: (@Sendable (TransferSnapshotPayload, Bool) -> Void)?
-    private var lastNotifiedHasActive: Bool = false
     private let fm = FileManager.default
 
     package init(
@@ -590,9 +590,6 @@ package actor TransferEngine {
 
     package func setOnActivityChange(_ callback: (@Sendable (TransferSnapshotPayload, Bool) -> Void)?) {
         self.onActivityChange = callback
-        let snap = snapshot()
-        let active = snap.hasActiveItems
-        self.lastNotifiedHasActive = active
     }
 
     package func hasInFlightCacheDownload(for cacheFileURL: URL) -> Bool {
@@ -611,14 +608,10 @@ package actor TransferEngine {
     private func notifyActivityChanged(force: Bool = false) {
         guard let onActivityChange else { return }
         let now = ContinuousClock.now
+        guard force || lastPushInstant.duration(to: now) >= Self.minSampleWindow else { return }
+        lastPushInstant = now
         let snap = snapshot()
-        let active = snap.hasActiveItems
-        let transitioned = (active != lastNotifiedHasActive)
-        lastNotifiedHasActive = active
-        if force || transitioned || (active && lastThrottledPushInstant.duration(to: now) >= Self.minSampleWindow) {
-            lastThrottledPushInstant = now
-            onActivityChange(snap, active)
-        }
+        onActivityChange(snap, snap.hasActiveItems)
     }
 
     package func restorePersistedDownloads(for accountId: String, accountStore: AccountScopedStore) async {
@@ -628,11 +621,12 @@ package actor TransferEngine {
         let targetHash = paths.bucketHash
         let saved: [StagedDownloadManifest]
         if fm.fileExists(atPath: paths.transfersURL.path) {
-            guard let data = try? Data(contentsOf: paths.transfersURL),
-                  let decoded = try? JSONDecoder().decode([StagedDownloadManifest].self, from: data) else {
+            do {
+                saved = try JSONDecoder().decode([StagedDownloadManifest].self, from: Data(contentsOf: paths.transfersURL))
+            } catch {
+                CoreDiagLog.ioWarning("TransferEngine.restorePersistedDownloads", error: error)
                 return
             }
-            saved = decoded
         } else {
             saved = []
         }
@@ -1359,7 +1353,8 @@ package actor TransferEngine {
     }
 
     package func resumeTransfer(id: String, explicitDirectoryURL: URL? = nil, accountStore: AccountScopedStore) async {
-        guard let initialManifest = manifests[id], let accountKey = manifestAccountKeys[id] else { return }
+        guard let initialManifest = manifests[id], initialManifest.state != "running",
+              let accountKey = manifestAccountKeys[id] else { return }
         let startEpoch = cancelEpochs[initialManifest.accountHash, default: 0]
         var refreshedBookmark: Data?
         if let explicitDirectoryURL {
@@ -1370,7 +1365,7 @@ package actor TransferEngine {
         }
         let paths = try? await accountStore.paths(for: accountKey)
         guard cancelEpochs[initialManifest.accountHash, default: 0] == startEpoch,
-              var m = manifests[id] else {
+              var m = manifests[id], m.state != "running" else {
             return
         }
         if let refreshedBookmark {
@@ -1549,7 +1544,7 @@ package actor TransferEngine {
                 priority: .userExportDownload,
                 ownerKey: id
             )
-            let totalSize = max(probe.totalSize, manifest.totalSize)
+            let totalSize = probe.totalSize
             let effectiveParts = (probe.supportsRange && totalSize >= 524_288)
                 ? min(max(1, manifest.partCount), AccountSettings.maxDownloadThreads)
                 : 1
@@ -1560,9 +1555,13 @@ package actor TransferEngine {
             }
             var updatedManifest = manifests[id] ?? manifest
             updatedManifest.schemaVersion = StagedDownloadManifest.currentSchemaVersion
+            let targetChanged = updatedManifest.totalSize != totalSize || updatedManifest.partCount != effectiveParts
+            // A different remote length means a different file; bytes staged from the old one must not be spliced in.
+            let mustRestart = (updatedManifest.totalSize > 0 && updatedManifest.totalSize != totalSize)
+                || (!probe.supportsRange && !updatedManifest.completedIntervals.isComplete(totalSize: totalSize))
             updatedManifest.totalSize = totalSize
             updatedManifest.partCount = effectiveParts
-            if !probe.supportsRange, !updatedManifest.completedIntervals.isComplete(totalSize: totalSize) {
+            if mustRestart {
                 updatedManifest.completedIntervals = DisjointByteIntervals()
                 try? fm.removeItem(at: stagedFileURL)
                 try? fm.removeItem(at: sidecarURL)
@@ -1580,7 +1579,9 @@ package actor TransferEngine {
             }
             updatedManifest.completedIntervals = stagingFile.currentIntervals
             manifests[id] = updatedManifest
-            writePersistedManifestsBestEffort(accountHash: manifest.accountHash, to: paths.transfersURL, context: "TransferEngine.manifestTransition")
+            if targetChanged || mustRestart {
+                writePersistedManifestsBestEffort(accountHash: manifest.accountHash, to: paths.transfersURL, context: "TransferEngine.manifestTransition")
+            }
 
             let resumedCompleted = totalSize > 0
                 ? min(updatedManifest.completedIntervals.totalCoveredBytes, totalSize)
@@ -1614,6 +1615,8 @@ package actor TransferEngine {
                 clearSpeedTracking(for: id)
                 return
             }
+            // If the export below fails, resuming must find the whole file already downloaded.
+            manifests[id]?.completedIntervals = stagingFile.currentIntervals
 
             let exportedURL = try await accountStore.exportStagedParts(
                 partURLs: [stagedFileURL],
@@ -1727,7 +1730,7 @@ package actor TransferEngine {
             if !Task.isCancelled, resolvedFinal != candidateURL {
                 await edgeURLRecorder?(trackId, resolvedFinal)
             }
-            return (resolvedFinal, max(total, fallbackSize), opened.supportsRange)
+            return (resolvedFinal, total, opened.supportsRange)
         }
         throw CloudTuneError.protocolError("探测媒体长度失败")
     }
@@ -1768,7 +1771,7 @@ package actor TransferEngine {
         let coordinator = DynamicLeaseCoordinator(missingRanges: missing, leaseSize: leaseSize)
         let sharedURL = TaskScopedURLBox(initialURL)
 
-        try await withThrowingTaskGroup(of: Void.self) { group in
+        let firstWorkerError: Error? = try await withThrowingTaskGroup(of: Void.self) { group in
             for workerIdx in 0..<clampedWorkers {
                 group.addTask {
                     while true {
@@ -1811,12 +1814,18 @@ package actor TransferEngine {
                     }
                 }
             }
-            try await group.waitForAll()
+            do {
+                try await group.waitForAll()
+                return nil
+            } catch let error where !(error is CancellationError) {
+                return error
+            }
         }
 
+        // A worker that gave up hands its range back, so the others may still have finished the file.
         let remainingAfterGroup = stagingFile.currentIntervals.missingRanges(in: 0, endExclusive: totalSize)
         if !remainingAfterGroup.isEmpty {
-            throw CloudTuneError.storageError("动态分片未完整覆盖目标区间（剩余 \(remainingAfterGroup.count) 段缺口）")
+            throw firstWorkerError ?? CloudTuneError.storageError("动态分片未完整覆盖目标区间（剩余 \(remainingAfterGroup.count) 段缺口）")
         }
     }
 

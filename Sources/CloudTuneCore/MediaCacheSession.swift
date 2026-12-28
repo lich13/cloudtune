@@ -121,6 +121,7 @@ package final class MediaCacheSession: @unchecked Sendable {
     private var promotedURL: URL?
     private var isPromoted = false
     private var isPromoting = false
+    private var promotionTask: Task<Void, Never>?
     private var isRevoked = false
     private var eofReachedForUnknownTotal = false
 
@@ -308,6 +309,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             self.earlyMetadataComplete = true
         }
         pthread_rwlock_init(&self.storageRWLock, nil)
+        lock.withLock { schedulePromotionIfCompleteLocked() }
     }
 
     deinit {
@@ -348,7 +350,12 @@ package final class MediaCacheSession: @unchecked Sendable {
     }
 
     package var hasActiveActivity: Bool {
-        lock.withLock { !isRevoked && (activeReaderCount > 0 || isPrefetching) }
+        lock.withLock { !isRevoked && (activeReaderCount > 0 || isPrefetching || promotionTask != nil) }
+    }
+
+    /// Non-nil from the moment the last byte is on disk until the file is (or failed to be) a complete cache entry.
+    package var pendingPromotion: Task<Void, Never>? {
+        lock.withLock { promotionTask }
     }
 
     package var isPrefetchingActive: Bool {
@@ -1335,9 +1342,6 @@ package final class MediaCacheSession: @unchecked Sendable {
         var waitersToWake: [ReaderWaiter] = []
         var shouldFlushMeta = false
         var reserveRequest: (UInt64, Bool)?
-        var shouldPromote = false
-        var promoteSize: UInt64 = 0
-        var promoteEpoch: UInt64 = 0
         var triggerEarlyMeta = false
 
         try withStorageReadLock {
@@ -1438,11 +1442,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                         lastReservedQuotaBytes = covered
                         reserveRequest = (covered, countsTowardQuota)
                     }
-                    if !isOversizedBlockPool, !memoryPassthroughMode, !isPromoted, !isPromoting, let total = totalSize, total > 0, intervals.isComplete(totalSize: total) {
-                        shouldPromote = true
-                        promoteSize = total
-                        promoteEpoch = storageEpoch
-                    }
+                    schedulePromotionIfCompleteLocked()
                     if !earlyMetadataComplete {
                         let prefixAvail = intervals.contiguousAvailable(from: 0)
                         let targetCap = min(totalSize ?? Self.earlyMetadataMaxBytes, Self.earlyMetadataMaxBytes)
@@ -1474,10 +1474,6 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
         if triggerEarlyMeta {
             scheduleEarlyMetadataEvaluation()
-        }
-        if shouldPromote {
-            let epochForPromote = promoteEpoch
-            Task { await self.promoteCompletedPayloadIfReady(expectedSize: promoteSize, expectedEpoch: epochForPromote) }
         }
     }
 
@@ -1725,7 +1721,7 @@ package final class MediaCacheSession: @unchecked Sendable {
     private func persistMetadataIfNeeded(force: Bool, allowWhenRevoked: Bool = false) {
         sidecarLock.withLock {
             let snapshot: (UInt64, MediaCacheSessionMetadata)? = lock.withLock {
-                if (isRevoked && !allowWhenRevoked) || isPromoted || isPromoting || isOversizedBlockPool { return nil }
+                if (isRevoked && !allowWhenRevoked) || isPromoted || isOversizedBlockPool { return nil }
                 if !force && mutationSeq <= persistedSeq { return nil }
                 if intervals.isEmpty && totalSize == nil { return nil }
                 dirtySidecarBytes = 0
@@ -1761,57 +1757,58 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
     }
 
-    private func promoteCompletedPayloadIfReady(expectedSize: UInt64, expectedEpoch: UInt64) async {
-        let stagedPromoteURL = sessionDirURL.appendingPathComponent(
-            ".promote-\(expectedEpoch)-\(UUID().uuidString.lowercased()).tmp",
-            isDirectory: false
-        )
-        let stagedReady: Bool = withStorageWriteLock {
-            let fd: Int32 = lock.withLock {
-                guard !isRevoked, !isPromoted, !isPromoting, !isOversizedBlockPool,
-                      storageEpoch == expectedEpoch,
-                      expectedSize > 0,
-                      intervals.isComplete(totalSize: expectedSize),
-                      payloadFD >= 0 else {
-                    return -1
-                }
+    /// Called in the critical section that completed the payload, so a release racing with the last byte already sees it.
+    private func schedulePromotionIfCompleteLocked() {
+        guard promotionTask == nil, !isRevoked, !isPromoted, !isOversizedBlockPool, !memoryPassthroughMode,
+              let total = totalSize, intervals.isComplete(totalSize: total) else {
+            return
+        }
+        let epoch = storageEpoch
+        promotionTask = Task<Void, Never> {
+            await self.promoteCompletedPayload(expectedSize: total, expectedEpoch: epoch)
+            self.lock.withLock { self.promotionTask = nil }
+        }
+    }
+
+    private func promoteCompletedPayload(expectedSize: UInt64, expectedEpoch: UInt64) async {
+        // The write lock only drains writers; the slow fsync runs on a duplicate so readers and revocation never wait for it.
+        let syncFD: Int32 = withStorageWriteLock {
+            lock.withLock {
+                guard !isRevoked, !isPromoted, storageEpoch == expectedEpoch, payloadFD >= 0 else { return -1 }
                 isPromoting = true
-                return payloadFD
-            }
-            guard fd >= 0 else { return false }
-            _ = Darwin.ftruncate(fd, off_t(expectedSize))
-            _ = Darwin.fsync(fd)
-            do {
-                try FileManager.default.moveItem(at: payloadURL, to: stagedPromoteURL)
-                return true
-            } catch {
-                lock.withLock { isPromoting = false }
-                return false
+                return Darwin.dup(payloadFD)
             }
         }
-        guard stagedReady else { return }
+        guard syncFD >= 0 else {
+            lock.withLock { isPromoting = false }
+            return
+        }
+        _ = Darwin.ftruncate(syncFD, off_t(expectedSize))
+        _ = Darwin.fsync(syncFD)
+        _ = Darwin.close(syncFD)
 
         do {
             _ = try await cacheStore.promoteSessionPayloadToCache(
                 trackId: trackId,
-                stagedPayloadURL: stagedPromoteURL,
+                payloadURL: payloadURL,
                 destinationURL: cacheDestinationURL,
                 sizeBytes: expectedSize,
                 limitBytes: cacheLimitBytes,
-                shouldCommit: { [weak self] in
-                    guard let self else { return false }
-                    return self.lock.withLock {
-                        !self.isRevoked && self.storageEpoch == expectedEpoch
-                    }
+                shouldCommit: {
+                    // Revocation while promoting means logout or an incompatible rebuild; the payload is no longer ours to move.
+                    self.lock.withLock { !self.isRevoked && self.storageEpoch == expectedEpoch }
                 }
             )
             let readFD = Darwin.open(cacheDestinationURL.path, O_RDONLY)
             var waitersToWake: [ReaderWaiter] = []
             var idleToWake: [CheckedContinuation<Void, Never>] = []
+            var shouldNotify = false
             withStorageWriteLock {
                 let (oldFD, closeExtra) = lock.withLock { () -> (Int32, Bool) in
                     isPromoting = false
                     isPromoted = true
+                    promotionTask = nil
+                    shouldNotify = !isRevoked
                     if totalSize == nil {
                         totalSize = expectedSize
                     }
@@ -1842,24 +1839,13 @@ package final class MediaCacheSession: @unchecked Sendable {
             for c in idleToWake {
                 c.resume()
             }
-            if let onWriteThroughCompleted, !lock.withLock({ isRevoked }) {
+            if let onWriteThroughCompleted, shouldNotify {
                 await onWriteThroughCompleted(accountHash, trackId, cacheDestinationURL)
             }
         } catch {
-            CoreDiagLog.ioWarning("MediaCacheSession.promoteCompletedPayload", error: error)
-            withStorageWriteLock {
-                let shouldRestore: Bool = lock.withLock {
-                    isPromoting = false
-                    return !isRevoked && !isPromoted && storageEpoch == expectedEpoch
-                }
-                let fm = FileManager.default
-                if shouldRestore,
-                   fm.fileExists(atPath: stagedPromoteURL.path),
-                   !fm.fileExists(atPath: payloadURL.path) {
-                    try? fm.moveItem(at: stagedPromoteURL, to: payloadURL)
-                } else {
-                    try? fm.removeItem(at: stagedPromoteURL)
-                }
+            lock.withLock { isPromoting = false }
+            if !(error is CancellationError) {
+                CoreDiagLog.ioWarning("MediaCacheSession.promoteCompletedPayload", error: error)
             }
         }
     }
@@ -2434,12 +2420,15 @@ package final class MediaCacheSession: @unchecked Sendable {
                 if lock.withLock({ isRevoked }) {
                     throw CancellationError()
                 }
-                let (complete, targetSize, epoch): (Bool, UInt64, UInt64) = lock.withLock {
+                let complete: Bool = lock.withLock {
                     let target = totalSize ?? cursor
-                    return (target > 0 && intervals.isComplete(totalSize: target), target, storageEpoch)
+                    return target > 0 && intervals.isComplete(totalSize: target)
                 }
                 if complete {
-                    await promoteCompletedPayloadIfReady(expectedSize: targetSize, expectedEpoch: epoch)
+                    await lock.withLock { () -> Task<Void, Never>? in
+                        schedulePromotionIfCompleteLocked()
+                        return promotionTask
+                    }?.value
                     if let promoted = lock.withLock({ isPromoted ? (promotedURL ?? cacheDestinationURL) : nil }) {
                         return promoted
                     }
@@ -3205,34 +3194,27 @@ package final class MediaCacheSession: @unchecked Sendable {
 
     private func finalizeUnknownLengthStreamAtEOF(finalBytes: UInt64, expectedEpoch: UInt64? = nil) async {
         var eofWaiters: [ReaderWaiter] = []
-        var promoteTarget: (size: UInt64, epoch: UInt64)?
-        lock.withLock {
-            guard !isRevoked else { return }
-            if let expectedEpoch, storageEpoch != expectedEpoch { return }
+        let promotion: Task<Void, Never>? = lock.withLock {
+            guard !isRevoked else { return nil }
+            if let expectedEpoch, storageEpoch != expectedEpoch { return nil }
             if totalSize == nil {
                 if finalBytes > 0 {
                     totalSize = finalBytes
-                    if !isOversizedBlockPool && !memoryPassthroughMode && intervals.isComplete(totalSize: finalBytes) {
-                        promoteTarget = (finalBytes, storageEpoch)
-                    }
                 } else {
                     eofReachedForUnknownTotal = true
                 }
-            } else if let known = totalSize, known > 0, finalBytes >= known,
-                      !isOversizedBlockPool && !memoryPassthroughMode && intervals.isComplete(totalSize: known) {
-                promoteTarget = (known, storageEpoch)
             }
+            schedulePromotionIfCompleteLocked()
             for (id, waiter) in waiters where waiter.offset >= finalBytes || availableBytesLocked(from: waiter.offset) > 0 {
                 waiters.removeValue(forKey: id)
                 eofWaiters.append(waiter)
             }
+            return promotionTask
         }
         for w in eofWaiters {
             w.continuation.resume(returning: ())
         }
-        if let promoteTarget, promoteTarget.size > 0 {
-            await promoteCompletedPayloadIfReady(expectedSize: promoteTarget.size, expectedEpoch: promoteTarget.epoch)
-        }
+        await promotion?.value
     }
 
     package func openUpstreamWithRefresh(

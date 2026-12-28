@@ -1190,6 +1190,14 @@ package actor StreamProxyServer {
         if let expectedSession, sess !== expectedSession {
             return false
         }
+        if let promotion = sess.pendingPromotion {
+            // A finished download is allowed to land in the cache first; closing the session now would throw it away.
+            Task {
+                await promotion.value
+                self.releaseSharedSessionIfUnreferenced(accountHash: accountHash, trackId: trackId, session: sess)
+            }
+            return false
+        }
         if sess.hasActiveActivity {
             return false
         }
@@ -1253,16 +1261,27 @@ package actor StreamProxyServer {
         }
     }
 
-    private func revokeOrphanedSessionIfNoOtherTokens(accountHash: String, trackId: String) {
+    private func revokeOrphanedSessionIfNoOtherTokens(
+        accountHash: String,
+        trackId: String,
+        session expectedSession: MediaCacheSession? = nil
+    ) {
         let stillReferenced = sourcesByToken.values.contains {
             $0.accountHash == accountHash && $0.trackId == trackId
         }
         guard !stillReferenced else { return }
         let key = Self.sessionKey(accountHash: accountHash, trackId: trackId)
-        if let sess = sessionsByKey[key], !sess.isPrefetchingActive {
-            sessionsByKey.removeValue(forKey: key)
-            sess.revokeAndCancelAll()
+        guard let sess = sessionsByKey[key], !sess.isPrefetchingActive,
+              expectedSession == nil || expectedSession === sess else { return }
+        if let promotion = sess.pendingPromotion {
+            Task {
+                await promotion.value
+                self.revokeOrphanedSessionIfNoOtherTokens(accountHash: accountHash, trackId: trackId, session: sess)
+            }
+            return
         }
+        sessionsByKey.removeValue(forKey: key)
+        sess.revokeAndCancelAll()
     }
 
     package func revokeSource(token: String) {

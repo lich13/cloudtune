@@ -128,7 +128,8 @@ package actor CacheStore {
     package func peekCachedFile(trackId: String) -> URL? {
         guard let entry = entries[trackId] else { return nil }
         let path = cacheDirectory.appendingPathComponent(entry.fileName)
-        return fm.fileExists(atPath: path.path) ? path : nil
+        let diskSize = (try? fm.attributesOfItem(atPath: path.path))?[.size] as? NSNumber
+        return entry.sizeBytes > 0 && diskSize?.uint64Value == entry.sizeBytes ? path : nil
     }
 
     package func existingCachedFile(trackId: String) -> URL? {
@@ -377,20 +378,19 @@ package actor CacheStore {
 
     package func promoteSessionPayloadToCache(
         trackId: String,
-        stagedPayloadURL: URL,
+        payloadURL: URL,
         destinationURL: URL,
         sizeBytes: UInt64,
         limitBytes: UInt64,
-        shouldCommit: (@Sendable () -> Bool)? = nil
+        shouldCommit: @Sendable () -> Bool
     ) throws -> UInt64 {
-        if let shouldCommit, !shouldCommit() {
-            try? fm.removeItem(at: stagedPayloadURL)
-            throw CancellationError()
-        }
+        // Checked and committed without suspension: a session that replaces a revoked one can only register before
+        // or after this call, so its directory is never the one removed below.
+        guard shouldCommit() else { throw CancellationError() }
         if fm.fileExists(atPath: destinationURL.path) {
-            _ = try fm.replaceItemAt(destinationURL, withItemAt: stagedPayloadURL)
+            _ = try fm.replaceItemAt(destinationURL, withItemAt: payloadURL)
         } else {
-            try fm.moveItem(at: stagedPayloadURL, to: destinationURL)
+            try fm.moveItem(at: payloadURL, to: destinationURL)
         }
         return try recordCompletedFile(
             trackId: trackId,

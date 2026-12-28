@@ -2,6 +2,13 @@ import Foundation
 import Testing
 @testable import CloudTuneCore
 
+private extension CacheStore {
+    func occupy(isOccupied: LockedBox<Bool>, until release: DispatchSemaphore) {
+        isOccupied.withValue { $0 = true }
+        release.wait()
+    }
+}
+
 @Suite("MediaCacheSession sliding window, seek backfill & promotion lifecycle", .timeLimit(.minutes(1)))
 struct MediaCacheWindowAndPromotionTests {
 
@@ -38,6 +45,36 @@ struct MediaCacheWindowAndPromotionTests {
             store = try CacheStore(cacheDirectory: root)
         }
 
+        func registration(
+            trackId: String,
+            fileName: String,
+            size: Int,
+            threads: Int = 6,
+            limitBytes: UInt64 = 512 * 1024 * 1024
+        ) async -> StreamSourceRegistration {
+            StreamSourceRegistration(
+                accountHash: "acctWindow",
+                trackId: trackId,
+                remoteURL: URL(string: "https://cdn.example.invalid/\(fileName)")!,
+                cacheDestinationURL: await store.cacheFileURL(trackId: trackId, originalFileName: fileName),
+                expectedSize: UInt64(size),
+                fileName: fileName,
+                cacheLimitBytes: limitBytes,
+                cacheThreads: threads
+            )
+        }
+
+        /// Blocks the store actor, so a finished download is parked right before its commit until the result is signalled.
+        func occupyStore() async throws -> DispatchSemaphore {
+            let release = DispatchSemaphore(value: 0)
+            let isOccupied = LockedBox(false)
+            Task { [store] in await store.occupy(isOccupied: isOccupied, until: release) }
+            while !isOccupied.withValue({ $0 }) {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            return release
+        }
+
         func makeSession(
             trackId: String,
             fileName: String,
@@ -47,15 +84,8 @@ struct MediaCacheWindowAndPromotionTests {
             fetcher: MockUpstreamFetcher
         ) async throws -> MediaCacheSession {
             try await MediaCacheSession(
-                registration: StreamSourceRegistration(
-                    accountHash: "acctWindow",
-                    trackId: trackId,
-                    remoteURL: URL(string: "https://cdn.example.invalid/\(fileName)")!,
-                    cacheDestinationURL: await store.cacheFileURL(trackId: trackId, originalFileName: fileName),
-                    expectedSize: UInt64(size),
-                    fileName: fileName,
-                    cacheLimitBytes: limitBytes,
-                    cacheThreads: threads
+                registration: await registration(
+                    trackId: trackId, fileName: fileName, size: size, threads: threads, limitBytes: limitBytes
                 ),
                 cacheStore: store,
                 semaphore: GlobalTransferSemaphore(maxPermits: 36),
@@ -160,6 +190,130 @@ struct MediaCacheWindowAndPromotionTests {
         #expect(try Data(contentsOf: cached) == origin.asset)
         session.detachReader()
         await session.revokeAndCancelAll().value
+    }
+
+    @Test("A complete payload left over from an earlier launch is promoted when its session is reopened")
+    func completePersistedSessionIsPromotedOnReopen() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let asset = makePeriodicData(count: 1_572_864, mul: 31, add: 9)
+        let dir = await harness.store.sessionDirectoryURL(for: "left1")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try asset.write(to: dir.appendingPathComponent("payload.part"))
+        let sidecar = MediaCacheSessionMetadata(
+            trackId: "left1", fileName: "left1.flac", totalSize: UInt64(asset.count), supportsRange: true,
+            validator: nil, lastAccessedMs: 1, countsTowardQuota: true, isOversizedBlockPool: false,
+            intervals: DisjointByteIntervals(intervals: [ByteInterval(start: 0, endExclusive: UInt64(asset.count))])
+        )
+        try JSONEncoder().encode(sidecar).write(to: dir.appendingPathComponent("session.json"))
+
+        let origin = RecordingOrigin(asset: asset)
+        let session = try await harness.makeSession(
+            trackId: "left1", fileName: "left1.flac", size: asset.count, fetcher: origin.fetcher
+        )
+        let cached = try await waitForCachedFile(harness, trackId: "left1")
+        #expect(try Data(contentsOf: cached) == asset)
+        #expect(origin.ranges.withValue { $0.isEmpty })
+        await session.revokeAndCancelAll().value
+    }
+
+    @Test("Logging out while a finished download is being promoted leaves the cache untouched")
+    func revocationDuringPromotionNeverCommits() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let origin = RecordingOrigin(asset: makePeriodicData(count: 3 * 1_048_576, mul: 37, add: 1))
+        let total = UInt64(origin.asset.count)
+        let session = try await harness.makeSession(
+            trackId: "out1", fileName: "out1.flac", size: origin.asset.count, fetcher: origin.fetcher
+        )
+        let release = try await harness.occupyStore()
+        session.attachReader(initialOffset: 0)
+        _ = try await readThrough(session, from: 0, to: total)
+        let promotion = try #require(session.pendingPromotion)
+        let ledger = session.revokeAndCancelAll()
+        release.signal()
+        await promotion.value
+        await ledger.value
+        #expect(await harness.store.peekCachedFile(trackId: "out1") == nil)
+        #expect(!FileManager.default.fileExists(atPath: session.cacheDestinationURL.path))
+
+        // The download itself is not lost: the next session for this track finishes the promotion without the network.
+        let requestsBefore = origin.ranges.withValue { $0.count }
+        let reopened = try await harness.makeSession(
+            trackId: "out1", fileName: "out1.flac", size: origin.asset.count, fetcher: origin.fetcher
+        )
+        let cached = try await waitForCachedFile(harness, trackId: "out1")
+        #expect(try Data(contentsOf: cached) == origin.asset)
+        #expect(origin.ranges.withValue { $0.count } == requestsBefore)
+        await reopened.revokeAndCancelAll().value
+    }
+
+    @Test("A session rebuilt for a new file size is not damaged by the old session's late promotion")
+    func incompatibleRebuildDuringPromotionKeepsNewSession() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let old = RecordingOrigin(asset: makePeriodicData(count: 2 * 1_048_576, mul: 41, add: 1))
+        let new = RecordingOrigin(asset: makePeriodicData(count: 3 * 1_048_576, mul: 43, add: 2))
+        let server = try StreamProxyServer(
+            semaphore: GlobalTransferSemaphore(),
+            fetcher: MockUpstreamFetcher { url, range in
+                try await (url.lastPathComponent == "old.flac" ? old : new).fetcher.handler(url, range)
+            }
+        )
+        let first = try await server.obtainOrCreateSession(
+            for: await harness.registration(trackId: "size1", fileName: "old.flac", size: old.asset.count),
+            cacheStore: harness.store
+        )
+        let newRegistration = await harness.registration(trackId: "size1", fileName: "new.flac", size: new.asset.count)
+        let release = try await harness.occupyStore()
+        first.attachReader(initialOffset: 0)
+        _ = try await readThrough(first, from: 0, to: UInt64(old.asset.count))
+        let promotion = try #require(first.pendingPromotion)
+        let rebuild = Task { try await server.obtainOrCreateSession(for: newRegistration, cacheStore: harness.store) }
+        while !first.isSessionRevoked {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        release.signal()
+        let second = try await rebuild.value
+        await promotion.value
+        #expect(second !== first)
+        #expect(await harness.store.peekCachedFile(trackId: "size1") == nil)
+
+        second.attachReader(initialOffset: 0)
+        let played = try await readThrough(second, from: 0, to: UInt64(new.asset.count))
+        #expect(played == new.asset)
+        let cached = try await waitForCachedFile(harness, trackId: "size1")
+        #expect(try Data(contentsOf: cached) == new.asset)
+        second.detachReader()
+        await server.shutdown()
+    }
+
+    @Test("Releasing a session whose download just finished still caches the track, then closes the session")
+    func releaseDuringPromotionCachesThenCloses() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let origin = RecordingOrigin(asset: makePeriodicData(count: 2 * 1_048_576, mul: 47, add: 3))
+        let server = try StreamProxyServer(semaphore: GlobalTransferSemaphore(), fetcher: origin.fetcher)
+        let session = try await server.obtainOrCreateSession(
+            for: await harness.registration(trackId: "rel1", fileName: "rel1.flac", size: origin.asset.count),
+            cacheStore: harness.store
+        )
+        let release = try await harness.occupyStore()
+        session.attachReader(initialOffset: 0)
+        _ = try await readThrough(session, from: 0, to: UInt64(origin.asset.count))
+        session.detachReader()
+        #expect(await server.releaseSharedSessionIfUnreferenced(accountHash: "acctWindow", trackId: "rel1", session: session) == false)
+        release.signal()
+
+        let cached = try await waitForCachedFile(harness, trackId: "rel1")
+        #expect(try Data(contentsOf: cached) == origin.asset)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !session.isSessionRevoked && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(session.isSessionRevoked)
+        #expect(await server.hasActiveOrWarmSession(accountHash: "acctWindow", trackId: "rel1") == false)
+        await server.shutdown()
     }
 
     @Test("A 200-only upstream feeding the block pool is paced by the reader instead of stranding it")

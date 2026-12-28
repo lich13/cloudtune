@@ -3874,6 +3874,7 @@ class MediaCacheSessionConcurrencyTest {
             tempDir.deleteRecursively()
         }
     }
+
     @Test
     fun verifyOpeningAtTheStartNeedsNoProbeAndNeverSplicesUncombinableRanges() {
         val tempDir = Files.createTempDirectory("cloudtune-first-slice").toFile()
@@ -3931,6 +3932,73 @@ class MediaCacheSessionConcurrencyTest {
                     if (trackId != "strong") assertEquals(2, requested.size)
                     sess.detachReader()
                 }
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyReopeningTheSourceKeepsWindowSlicesInFlight() {
+        val tempDir = Files.createTempDirectory("cloudtune-reopen-gap").toFile()
+        try {
+            val cm = CacheManager(tempDir)
+            val asset = makePeriodicBytes(6 * 1_048_576, mul = 61L, add = 7L)
+            val requested = Collections.synchronizedList(mutableListOf<String?>())
+            val lookaheadIsOpen = java.util.concurrent.CountDownLatch(1)
+            MediaCacheSession(
+                registration = StreamSourceRegistration(
+                    accountHash = "acct-reopen",
+                    trackId = "gap",
+                    remoteUrl = "https://cdn.example.invalid/gap.flac",
+                    cacheDestination = cm.cacheFile("gap", "gap.flac"),
+                    expectedSize = asset.size.toLong(),
+                    fileName = "gap.flac",
+                    cacheLimitBytes = 64L * 1024L * 1024L,
+                    cacheThreads = 4
+                ),
+                cacheManager = cm,
+                limiter = GlobalTransferLimiter(maxPermits = 8),
+                opener = UpstreamStreamOpener { _, range ->
+                    requested.add(range)
+                    val (from, to) = requireNotNull(RangeHeaderValidator.parseRequestRange(range)?.resolve(asset.size.toLong()))
+                    if (from >= 1_048_576L) lookaheadIsOpen.await(10L, java.util.concurrent.TimeUnit.SECONDS)
+                    OpenedUpstreamStream(
+                        206,
+                        mapOf(
+                            "content-length" to "${to - from + 1L}",
+                            "etag" to "\"v1\"",
+                            "content-range" to "bytes $from-$to/${asset.size}"
+                        ),
+                        ByteArrayInputStream(asset, from.toInt(), (to - from + 1L).toInt()),
+                        totalSize = asset.size.toLong()
+                    )
+                }
+            ).use { sess ->
+                val out = ByteArray(asset.size)
+                fun readUntil(end: Int, start: Int) {
+                    var read = start
+                    while (read < end) {
+                        val n = sess.readThroughSessionBlocking(
+                            read.toLong(), out, read, minOf(65_536, end - read), expectedDeliveredEpoch = sess.currentStorageEpoch
+                        )
+                        assertTrue(n > 0)
+                        read += n
+                    }
+                }
+                sess.attachReader(0L)
+                readUntil(65_536, 0)
+                val deadline = System.nanoTime() + 5_000_000_000L
+                while (requested.size < 4 && System.nanoTime() < deadline) Thread.sleep(1L)
+                sess.detachReader()
+                Thread.sleep(20L)
+                sess.attachReader(65_536L)
+                lookaheadIsOpen.countDown()
+                readUntil(asset.size, 65_536)
+                sess.detachReader()
+                org.junit.Assert.assertArrayEquals(asset, out)
+                val ranges = synchronized(requested) { requested.toList() }
+                assertEquals("fetched twice: $ranges", ranges.size, ranges.toSet().size)
             }
         } finally {
             tempDir.deleteRecursively()

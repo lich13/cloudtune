@@ -473,9 +473,11 @@ class MediaCacheSession(
     private fun stopRangeWorkLocked(jobsToCancel: ArrayList<Job>, keepSlices: Boolean = false) {
         pendingWindowSlices.clear()
         plannedWindow = null
+        // Window workers stop by themselves after their current slice. A player that seeks closes its source and
+        // opens it again moments later; cancelling in that gap would throw away half-transferred slices.
+        if (keepSlices) return
         jobsToCancel.addAll(activeWindowWorkers.values)
         activeWindowWorkers.clear()
-        if (keepSlices) return
         jobsToCancel.addAll(inFlightSlices.values)
         inFlightSlices.clear()
         inFlightSliceTokens.clear()

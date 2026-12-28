@@ -523,9 +523,12 @@ package final class MediaCacheSession: @unchecked Sendable {
     private func detachTransfersLocked(keepingInFlightSlices: Bool = false) -> [Task<Void, Never>] {
         pendingWindowSlices.removeAll()
         lastWindowPlan = nil
-        var detached = Array(activeWindowWorkers.values)
-        activeWindowWorkers.removeAll()
+        var detached: [Task<Void, Never>] = []
+        // Window workers stop by themselves after their current slice. AVPlayer drops its connection and opens the
+        // next one moments later; cancelling in that gap would throw away half-transferred slices and fetch them again.
         if !keepingInFlightSlices {
+            detached.append(contentsOf: activeWindowWorkers.values)
+            activeWindowWorkers.removeAll()
             detached.append(contentsOf: inFlightSlices.values)
             inFlightSlices.removeAll()
             inFlightSliceTokens.removeAll()

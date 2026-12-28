@@ -165,6 +165,42 @@ struct MediaCacheWindowAndPromotionTests {
         #expect(requests <= mib * 3 / 2, "60 MiB took \(requests) upstream requests")
     }
 
+    @Test("A player that drops its connection and opens the next one does not make the window download twice")
+    func reconnectingReaderKeepsWindowSlicesInFlight() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let asset = makePeriodicData(count: 6 * 1_048_576, mul: 61, add: 7)
+        let origin = RecordingOrigin(asset: asset)
+        let lookaheadIsOpen = LockedBox(false)
+        let session = try await harness.makeSession(
+            trackId: "gap1", fileName: "gap1.flac", size: asset.count, threads: 4,
+            fetcher: MockUpstreamFetcher { url, rangeHeader in
+                let start = rangeHeader.flatMap { RangeHeaderValidator.parseRequestRange($0) }?.start ?? 0
+                let response = try await origin.fetcher.handler(url, rangeHeader)
+                while start >= 1_048_576, !lookaheadIsOpen.withValue({ $0 }) {
+                    try await Task.sleep(for: .milliseconds(1))
+                }
+                return response
+            }
+        )
+        session.attachReader(initialOffset: 0)
+        _ = try await readThrough(session, from: 0, to: 65_536)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while origin.ranges.withValue({ $0.count }) < 4 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        session.detachReader()
+        try await Task.sleep(for: .milliseconds(20))
+        session.attachReader(initialOffset: 65_536)
+        lookaheadIsOpen.withValue { $0 = true }
+        #expect(try await readThrough(session, from: 0, to: UInt64(asset.count)) == asset)
+        session.detachReader()
+        await session.revokeAndCancelAll().value
+
+        let ranges = origin.ranges.withValue { $0 }
+        #expect(Set(ranges).count == ranges.count, "fetched twice: \(ranges)")
+    }
+
     @Test("Single-connection M4A prefetch still loads the head after the seek-table tail")
     func singleThreadPrefetchLoadsHeadAfterTailWarmup() async throws {
         let harness = try Harness()

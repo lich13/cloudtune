@@ -988,6 +988,9 @@ class CloudTuneAppRuntime(
                         }
                     }
                 }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                recordCredentialSaveFailure()
             }
         }
         transferEngine.setOnActivityChange { snapshot, hasActive ->
@@ -1742,13 +1745,7 @@ class CloudTuneAppRuntime(
                 }
             }.onFailure { err ->
                 if (authEpoch == qrAuthEpoch) {
-                    CloudTuneDiagLog.record(
-                        level = CloudTuneDiagLog.Level.WARN,
-                        stage = "auth",
-                        reasonCode = "CREDENTIAL_SAVE_FAILED",
-                        networkEpoch = networkMonitor.networkEpoch,
-                        transport = networkMonitor.snapshot.transportKey
-                    )
+                    recordCredentialSaveFailure()
                     setStatus("登录凭据保存异常：${err.message}", StatusKind.ERROR)
                 }
             }
@@ -1768,6 +1765,14 @@ class CloudTuneAppRuntime(
         if (authEpoch != qrAuthEpoch || !isAuthenticated) return
         browseToSuspend(BrowserScope.CLOUD, null, listOf(BreadcrumbItem.ROOT), showBusy = false)
     }
+
+    private fun recordCredentialSaveFailure() = CloudTuneDiagLog.record(
+        level = CloudTuneDiagLog.Level.WARN,
+        stage = "auth",
+        reasonCode = "CREDENTIAL_SAVE_FAILED",
+        networkEpoch = networkMonitor.networkEpoch,
+        transport = networkMonitor.snapshot.transportKey
+    )
 
     private fun recordAuthFailure(e: Exception, fallbackReason: String) {
         CloudTuneDiagLog.record(

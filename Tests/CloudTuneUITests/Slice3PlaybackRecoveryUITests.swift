@@ -341,7 +341,7 @@ struct Slice3PlaybackRecoveryUITests {
     }
 
     @MainActor
-    @Test("Once started, a track no longer counts as loading, and the media center never keeps showing the previous one", .timeLimit(.minutes(1)))
+    @Test("Once started, a track no longer counts as loading, shows the tags its prefetch read, and the media center never keeps showing the previous one", .timeLimit(.minutes(1)))
     func verifyStartedTrackState() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-started-\(UUID().uuidString)")
         let suiteName = root.appendingPathComponent("Preferences").path
@@ -372,6 +372,26 @@ struct Slice3PlaybackRecoveryUITests {
         await vm.handleAudioInterruptionEnded(shouldResume: true)
         #expect(vm.isPlaying)
         await replaying.value
+
+        // A prefetch reports the tags once, while the previous track still plays.
+        let second = TrackSummary(id: "t-started-2", name: "started2.wav", folderPath: "Music", sizeBytes: UInt64(wav.count))
+        let accountHash = Cloud189Protocol.accountBucketHash(for: "dlfirst@example.invalid")
+        let tags = ParsedAudioMetadata(
+            title: "Tagged", artist: "Artist", album: "Album", artworkData: Data([1]), durationSeconds: 17, qualityBadge: "WAV"
+        )
+        await vm.handleEarlyStreamMetadata(accountHash: accountHash, trackId: second.id, parsed: tags)
+        #expect(vm.nowPlayingMetadata?.artworkData == nil)
+        await vm.playTrack(second)
+        #expect(vm.nowPlayingMetadata?.title == "Tagged")
+        #expect(vm.nowPlayingMetadata?.artworkData == tags.artworkData)
+        // Lyrics may lie beyond the prefix a stream parses; only the finished file has them for sure.
+        await vm.handleEarlyStreamMetadata(accountHash: accountHash, trackId: second.id, parsed: tags)
+        let lyricsText = Data([3]) + Data("eng".utf8) + Data([0]) + Data("[00:01.00]Late line".utf8)
+        let lyricsFrame = Data("USLT".utf8) + Data([0, 0, 0, UInt8(lyricsText.count), 0, 0]) + lyricsText
+        let finishedFile = root.appendingPathComponent("finished.mp3")
+        try (Data("ID3".utf8) + Data([4, 0, 0, 0, 0, 0, UInt8(lyricsFrame.count)]) + lyricsFrame).write(to: finishedFile)
+        await vm.handleWriteThroughCompleted(accountHash: accountHash, trackId: second.id, localFileURL: finishedFile)
+        #expect(vm.lyricsDocument.lines.map(\.primaryText) == ["Late line"])
 
         await vm.playTrack(TrackSummary(id: "t-started-ape", name: "Archive.ape", folderPath: "Music", sizeBytes: 1024))
         let published = MPNowPlayingInfoCenter.default().nowPlayingInfo

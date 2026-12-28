@@ -479,7 +479,8 @@ public final class CloudTuneViewModel {
     private var libraryScanTask: Task<[TrackSummary], Error>?
     private var externalVideoTask: Task<URL, Error>?
     private var hasLoadedExternalLyricsForCurrentTrack: Bool = false
-    private var fullyTaggedStreamTrackId: String?
+    /// What a stream last reported about its tags. A prefetched stream reports them only once, before its track is current.
+    private var lastStreamTags: (trackId: String, parsed: ParsedAudioMetadata)?
     private var activeAudioSourceToken: String?
     private var activeVideoSourceToken: String?
     private var activeExternalVideoSourceToken: String?
@@ -1818,6 +1819,7 @@ public final class CloudTuneViewModel {
         libraryScanTask?.cancel()
         cancelPrefetchTask()
         prefetchedTrackId = nil
+        lastStreamTags = nil
         playbackGeneration += 1
         inAppVideoGeneration += 1
         sidecarGeneration += 1
@@ -2392,7 +2394,8 @@ public final class CloudTuneViewModel {
         return try result.get()
     }
 
-    /// `localFileURL` is nil when `url` is a stream; its tags then arrive through the early-metadata callback.
+    /// `localFileURL` is nil when `url` is a stream; its tags arrive through the early-metadata callback, which may have
+    /// happened already while the track was being prefetched.
     private func startAVPlayer(
         _ attempt: PlaybackAttempt,
         url: URL,
@@ -2468,13 +2471,19 @@ public final class CloudTuneViewModel {
         setStatus(audioSessionWarning, kind: .error)
         publishNowPlaying()
 
-        guard let localFileURL else { return }
-        let parsed = await AudioMetadataReader.readRichMetadata(
-            from: localFileURL,
-            fallbackTitle: "",
-            fallbackAlbum: ""
-        ).parsed
-        guard generation == playbackGeneration else { return }
+        let parsed: ParsedAudioMetadata
+        if let localFileURL {
+            parsed = await AudioMetadataReader.readRichMetadata(
+                from: localFileURL,
+                fallbackTitle: "",
+                fallbackAlbum: ""
+            ).parsed
+            guard generation == playbackGeneration else { return }
+        } else if let lastStreamTags, lastStreamTags.trackId == track.id {
+            parsed = lastStreamTags.parsed
+        } else {
+            return
+        }
         await mergeParsedMetadata(parsed, trackId: track.id, expectedAccount: attempt.accountId)
     }
 
@@ -2488,7 +2497,12 @@ public final class CloudTuneViewModel {
         let latestUsage = await capturedStore.usageBytes()
         guard cacheStore === capturedStore else { return }
         cacheUsageBytes = latestUsage
-        guard fullyTaggedStreamTrackId != trackId else { return }
+        if let (streamedId, tags) = lastStreamTags, streamedId == trackId,
+           tags.title != nil, tags.artist != nil, tags.album != nil, tags.artworkData != nil,
+           tags.embeddedLyrics != nil, tags.qualityBadge != nil, tags.durationSeconds != nil {
+            // Reading the finished file again could not add anything.
+            return
+        }
 
         let parsed = await AudioMetadataReader.readRichMetadata(
             from: localFileURL,
@@ -2512,11 +2526,7 @@ public final class CloudTuneViewModel {
               Cloud189Protocol.accountBucketHash(for: expectedAccount) == accountHash else {
             return
         }
-        if parsed.title != nil, parsed.artist != nil, parsed.album != nil,
-           parsed.artworkData != nil, parsed.qualityBadge != nil, parsed.durationSeconds != nil {
-            // Reading the finished file again could not add anything.
-            fullyTaggedStreamTrackId = trackId
-        }
+        lastStreamTags = (trackId, parsed)
         await mergeParsedMetadata(parsed, trackId: trackId, expectedAccount: expectedAccount)
     }
 

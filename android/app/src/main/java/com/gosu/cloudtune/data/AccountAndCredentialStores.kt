@@ -385,25 +385,20 @@ class AccountStore(val rootDir: File) {
         val f = paths(accountId).libraryFile
         val arr = JSONArray()
         for (t in tracks) {
-            val durationVal: Any = if (t.durationSeconds != null && t.durationSeconds.isFinite()) {
-                t.durationSeconds
-            } else {
-                JSONObject.NULL
-            }
             arr.put(
                 JSONObject()
                     .put("id", t.id)
                     .put("name", t.name)
                     .put("folderPath", t.folderPath)
                     .put("sizeBytes", t.sizeBytes)
-                    .put("modifiedAt", t.modifiedAt ?: JSONObject.NULL)
-                    .put("title", t.title ?: JSONObject.NULL)
-                    .put("artist", t.artist ?: JSONObject.NULL)
-                    .put("album", t.album ?: JSONObject.NULL)
-                    .put("durationSeconds", durationVal)
-                    .put("qualityBadge", t.qualityBadge ?: JSONObject.NULL)
-                    .put("coverFileId", t.coverFileId ?: JSONObject.NULL)
-                    .put("lyricsFileId", t.lyricsFileId ?: JSONObject.NULL)
+                    .putOpt("modifiedAt", t.modifiedAt)
+                    .putOpt("title", t.title)
+                    .putOpt("artist", t.artist)
+                    .putOpt("album", t.album)
+                    .putOpt("durationSeconds", t.durationSeconds?.takeIf { it.isFinite() })
+                    .putOpt("qualityBadge", t.qualityBadge)
+                    .putOpt("coverFileId", t.coverFileId)
+                    .putOpt("lyricsFileId", t.lyricsFileId)
             )
         }
         writeAtomicText(f, arr.toString())

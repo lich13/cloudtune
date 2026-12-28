@@ -2095,6 +2095,11 @@ class MediaCacheSession(
         isLeaseRevoked: (() -> Boolean)? = null,
         registerCancelHook: ((() -> Unit) -> (() -> Unit))? = null
     ) {
+        if (synchronized(lock) { playheadOffset } == 0L) {
+            // The first slice brings the same headers as a probe, so playback from the start saves that round trip.
+            readThroughSessionBlocking(0L, ByteArray(1), 0, 1, isLeaseRevoked = isLeaseRevoked, registerCancelHook = registerCancelHook)
+            if (knownSupportsRange != null) return
+        }
         val done = CountDownLatch(1)
         val skipProbe = synchronized(lock) {
             if (isRevoked || isLeaseRevoked?.invoke() == true) throw InterruptedIOException("媒体流已取消")
@@ -2626,26 +2631,13 @@ class MediaCacheSession(
                         )
                         val finishedSlice = opened.useWithCancelAbort(isExternallyRevoked = { isSessionRevoked }) { abortedFlag ->
                             if (opened.statusCode == 200 && cursor == 0L) {
-                                val expectedFullLen = opened.headers["content-length"]?.trim()?.toLongOrNull()?.takeIf { it >= 0L }
-                                    ?: opened.totalSize
-                                val streamEpoch = applyUpstreamMetadata(
-                                    newTotal = expectedFullLen,
+                                // Ranges are ignored here: the waiting reader opens one continuous response instead.
+                                applyUpstreamMetadata(
+                                    newTotal = opened.headers["content-length"]?.trim()?.toLongOrNull() ?: opened.totalSize,
                                     newSupportsRange = false,
                                     incomingValidator = opened.validator,
-                                    forceDisableRange = true,
-                                    requireConfirmedSameVersion = true
+                                    forceDisableRange = true
                                 )
-                                var seqOff = 0L
-                                val reachedEnd = copyToStorage(opened.bodyStream, buf, 0L, Long.MAX_VALUE, streamEpoch, abortedFlag) {
-                                    seqOff = it
-                                    sliceDeadlineMs = System.currentTimeMillis() + RecoveryRetryPolicy.DEFAULT_STREAM_SLICE_DEADLINE_MS
-                                }
-                                if (reachedEnd) {
-                                    if (expectedFullLen != null && seqOff < expectedFullLen) {
-                                        throw IOException("无 Range 顺序流提前 EOF ($seqOff / $expectedFullLen)")
-                                    }
-                                    finalizeUnknownLengthStreamAtEof(seqOff, streamEpoch)
-                                }
                                 return@useWithCancelAbort true
                             }
 
@@ -2703,6 +2695,8 @@ class MediaCacheSession(
                                 newSupportsRange = true,
                                 incomingValidator = opened.validator
                             )
+                            // RFC 9110 §15.3.7.3: weak-ETag ranges must not be combined, so this one is dropped the same way.
+                            if (AssetVersionValidator.isWeakEtag(opened.validator?.etag)) return@useWithCancelAbort true
                             val clampedStopExclusive = if (cr != null) {
                                 minOf(targetEndExclusive, cr.end + 1L)
                             } else {

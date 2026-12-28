@@ -1847,7 +1847,7 @@ class MediaCacheSessionConcurrencyTest {
             val chunkDelivered = CompletableDeferred<Unit>()
             val holdHttp200 = CompletableDeferred<Unit>()
             val http200Aborted = AtomicBoolean(false)
-            val unknown200Opener: UpstreamStreamOpener = { _, _ ->
+            val unknown200Opener: UpstreamStreamOpener = { _, range ->
                 OpenedUpstreamStream(
                     statusCode = 200,
                     headers = emptyMap(),
@@ -1876,7 +1876,7 @@ class MediaCacheSessionConcurrencyTest {
                     },
                     totalSize = null,
                     supportsRange = false,
-                    onClose = { http200Aborted.set(true) }
+                    onClose = { if (range == null) http200Aborted.set(true) }
                 )
             }
             val seqSession = MediaCacheSession(
@@ -3890,6 +3890,68 @@ class MediaCacheSessionConcurrencyTest {
         } finally {
             callerDispatcher.close()
             callerExecutor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+    @Test
+    fun verifyOpeningAtTheStartNeedsNoProbeAndNeverSplicesUncombinableRanges() {
+        val tempDir = Files.createTempDirectory("cloudtune-first-slice").toFile()
+        try {
+            val cm = CacheManager(tempDir)
+            val size = 700_000
+            for ((trackId, etag) in listOf("strong" to "\"v1\"", "weak" to "W/\"v1\"", "ignores-range" to null)) {
+                val requested = Collections.synchronizedList(mutableListOf<String?>())
+                MediaCacheSession(
+                    registration = StreamSourceRegistration(
+                        accountHash = "acct-first-slice",
+                        trackId = trackId,
+                        remoteUrl = "https://cdn.example.invalid/$trackId.mkv",
+                        cacheDestination = cm.cacheFile(trackId, "$trackId.mkv"),
+                        expectedSize = 0L,
+                        fileName = "$trackId.mkv",
+                        cacheLimitBytes = 16L * 1024L * 1024L
+                    ),
+                    cacheManager = cm,
+                    limiter = GlobalTransferLimiter(maxPermits = 4),
+                    opener = UpstreamStreamOpener { _, range ->
+                        requested.add(range)
+                        val span = RangeHeaderValidator.parseRequestRange(range)?.resolve(size.toLong())?.takeIf { etag != null }
+                        val (from, to) = span ?: (0L to size - 1L)
+                        val length = (to - from + 1L).toInt()
+                        // The ranged answers of the weak source belong to another version than its full answer.
+                        val body = ByteArray(length) { if (trackId == "weak" && span != null) 0x11 else 0x22 }
+                        OpenedUpstreamStream(
+                            if (span == null) 200 else 206,
+                            buildMap {
+                                put("content-length", "$length")
+                                if (etag != null) put("etag", etag)
+                                if (span != null) put("content-range", "bytes $from-$to/$size")
+                            },
+                            ByteArrayInputStream(body),
+                            totalSize = size.toLong()
+                        )
+                    }
+                ).use { sess ->
+                    sess.attachReader(0L)
+                    sess.ensureMetadataProbedBlocking()
+                    assertEquals(size.toLong(), sess.knownTotalSize)
+                    assertEquals(trackId == "strong", sess.knownSupportsRange)
+                    assertEquals("bytes=0-${MediaCacheSession.URGENT_SLICE_BYTES - 1}", requested.first())
+                    val epoch = sess.currentStorageEpoch
+                    val out = ByteArray(size)
+                    var read = 0
+                    while (read < size) {
+                        val n = sess.readThroughSessionBlocking(read.toLong(), out, read, size - read, expectedDeliveredEpoch = epoch)
+                        assertTrue(n > 0)
+                        read += n
+                    }
+                    assertTrue(out.all { it == 0x22.toByte() })
+                    assertFalse("bytes=0-0" in requested)
+                    if (trackId != "strong") assertEquals(2, requested.size)
+                    sess.detachReader()
+                }
+            }
+        } finally {
             tempDir.deleteRecursively()
         }
     }

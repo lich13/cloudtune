@@ -552,6 +552,59 @@ struct MediaAndLyricsTests {
         #expect(rich.nowPlaying.artist == "Glenn Gould")
         #expect(rich.parsed.qualityBadge == "24-bit / 48 kHz · ALAC")
         #expect(rich.parsed.artworkData != nil)
+
+        // 6) A FLAC cover larger than 4 MiB is still read from local files
+        let hugeCoverURL = tempDir.appendingPathComponent("04. HugeCover.flac")
+        try Self.makeSyntheticFLAC(
+            sampleRate: 44_100,
+            channels: 2,
+            bitDepth: 16,
+            totalSamples: 44_100 * 60,
+            comments: [("TITLE", "Huge Cover")],
+            picturePNG: crimsonLargePNG + Data(count: 5 * 1024 * 1024)
+        ).write(to: hugeCoverURL, options: .atomic)
+        let hugeCover = await AudioMetadataReader.readRichMetadata(from: hugeCoverURL, fallbackTitle: "", fallbackAlbum: "")
+        #expect(hugeCover.parsed.title == "Huge Cover")
+        #expect(hugeCover.parsed.artworkData != nil)
+
+        // 7) The movie header decides the MP4 duration, not whichever track (chapters, video) comes last
+        func durationAtom(_ type: String, milliseconds: UInt32) -> Data {
+            var payload = Data(count: 12)
+            Self.appendU32BE(1000, to: &payload)
+            Self.appendU32BE(milliseconds, to: &payload)
+            return Self.makeAtom(type, payload: payload + Data(count: 4))
+        }
+        let tracks = [200_000, 199_400].map { ms in
+            Self.makeAtom("trak", payload: Self.makeAtom("mdia", payload: durationAtom("mdhd", milliseconds: ms)))
+        }
+        let chaptered = Self.makeAtom("ftyp", payload: Data("M4A \0\0\0\0M4A mp42".utf8))
+            + Self.makeAtom("moov", payload: durationAtom("mvhd", milliseconds: 200_010) + tracks[0] + tracks[1])
+        #expect(AudioMetadataReader.parsePrefixData(chaptered, fileName: "chapters.m4a").durationSeconds == 200.01)
+    }
+
+    @Test("ID3 text marked Latin-1 is read as GBK or UTF-8 only when the bytes clearly are, and Western accents stay intact")
+    func verifyLegacyID3TextEncodingDetection() throws {
+        let gb18030 = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+        )
+        func parsedTitle(_ bytes: Data) -> String? {
+            var frame = Data("TIT2".utf8)
+            Self.appendU32BE(UInt32(bytes.count + 1), to: &frame)
+            frame.append(contentsOf: [0, 0, 0]) // flags, then encoding 0
+            frame.append(bytes)
+            var tag = Data([0x49, 0x44, 0x33, 3, 0, 0])
+            Self.appendSynchsafe32(frame.count, to: &tag)
+            return AudioMetadataReader.parsePrefixData(tag + frame, fileName: "legacy.mp3").title
+        }
+        for title in ["周杰伦", "李娜", "朱镕基", "鄧麗君", "DJ阿杰", "Love 爱", "黄家驹 - 海阔天空 (Live)"] {
+            #expect(parsedTitle(try #require(title.data(using: gb18030))) == title)
+        }
+        for title in ["Beyoncé", "周杰伦"] {
+            #expect(parsedTitle(Data(title.utf8)) == title)
+        }
+        for title in ["Beyoncé", "Björk", "Größe", "Motörhead", "créée", "Sigur Rós", "Ação", "CANÇÃO DO CORAÇÃO", "Nº 1", "Plain"] {
+            #expect(parsedTitle(try #require(title.data(using: .isoLatin1))) == title)
+        }
     }
 
     @Test("StreamProxyServer emits two-stage onEarlyMetadata without extra upstream connections or probe triggers")
@@ -695,6 +748,14 @@ struct MediaAndLyricsTests {
         #expect(doc.activeLineIndex(at: 20.0) == 1)
         #expect(doc.activeLineIndex(at: 92.0) == 3)
 
+        // Word-by-word timing tags never show up in the text
+        let wordTimed = LyricsParser.parse("""
+        [00:01.00]<00:01.00> When <00:01.40> the <00:01.80> music <00:02.20>
+        [00:03.00]<00:03.00>你<00:03.20>好[00:03.40]世界
+        [00:05.00]Track 3 <Live> [2:30]
+        """)
+        #expect(wordTimed.lines.map(\.primaryText) == ["When the music", "你好世界", "Track 3 <Live> [2:30]"])
+
         // Plain unsynchronized lyrics fallback
         let plainDoc = LyricsParser.parse("第一行纯文本歌词\n第二行纯文本歌词")
         #expect(plainDoc.isSynchronized == false)
@@ -730,7 +791,8 @@ struct MediaAndLyricsTests {
                 durationSeconds: 180,
                 forceUpdate: true
             )
-            #expect(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] != nil)
+            let vinylArtwork = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork
+            #expect((vinylArtwork?.image(at: CGSize(width: 256, height: 256))?.size.width ?? 0) > 0)
             coord.updateNowPlaying(metadata: nil, isPlaying: false, elapsedSeconds: 0, durationSeconds: 0, forceUpdate: true)
         }
         #endif

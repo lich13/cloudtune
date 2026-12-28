@@ -55,8 +55,13 @@ package struct ParsedAudioMetadata: Equatable, Sendable {
     }
 }
 
+private extension String.Encoding {
+    static let gb18030 = String.Encoding(
+        rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+    )
+}
+
 package enum QRCodeGenerator {
-    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
     /// Fixed warm-parchment `#F6F1E8` substrate and deep-pine `#13271F` modules across light & dark themes.
@@ -78,13 +83,15 @@ package enum QRCodeGenerator {
         let scale = max(1.0, CGFloat(dimension) / max(1.0, colored.extent.width))
         let scaled = colored.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
 
-        return ciContext.pngRepresentation(of: scaled, format: .RGBA8, colorSpace: sRGBColorSpace)
+        // Only the login screen needs this, so the GPU context is not kept around.
+        return CIContext(options: [.useSoftwareRenderer: false])
+            .pngRepresentation(of: scaled, format: .RGBA8, colorSpace: sRGBColorSpace)
     }
 }
 
 package enum AudioMetadataReader {
     private static let initialPrefixReadBytes = 64 * 1024
-    private static let richPrefixReadCapBytes = 4 * 1024 * 1024
+    private static let richPrefixReadCapBytes = 16 * 1024 * 1024
     private static let trailingMoovMaxBytes = 16 * 1024 * 1024
 
     /// Inspects the first bytes (typically 64 KiB) to determine the exact prefix length needed
@@ -272,20 +279,11 @@ package enum AudioMetadataReader {
                 }
             }
 
-            let containerHeaderComplete = parsed.qualityBadge != nil
-                && parsed.durationSeconds != nil
-                && parsed.title != nil
-                && parsed.artist != nil
-                && parsed.album != nil
-                && parsed.artworkData != nil
-
-            let needsAssetMetadata = !containerHeaderComplete && (
-                parsed.title == nil
+            let needsAssetMetadata = parsed.title == nil
                 || parsed.artist == nil
                 || parsed.album == nil
                 || parsed.artworkData == nil
                 || parsed.durationSeconds == nil
-            )
 
             if needsAssetMetadata {
                 let asset = AVURLAsset(url: fileURL)
@@ -756,13 +754,44 @@ package enum AudioMetadataReader {
         }
     }
 
+    /// ID3 encoding 0 means Latin-1, but older Chinese taggers wrote GBK (and some wrote UTF-8) under that marker.
+    private static func decodeLegacyText(_ raw: Data) -> String? {
+        if raw.contains(where: { $0 >= 0x80 }) {
+            if let utf8 = String(data: raw, encoding: .utf8) { return utf8 }
+            if looksLikeGBK(raw), let chinese = String(data: raw, encoding: .gb18030) { return chinese }
+        }
+        return String(data: raw, encoding: .isoLatin1)
+    }
+
+    /// Accented Latin-1 letters also form valid GBK pairs ("ÇÃ" in "CANÇÃO"), so a common Chinese character alone
+    /// is not enough: something Western text rarely has must back it up.
+    private static func looksLikeGBK(_ raw: Data) -> Bool {
+        let bytes = [UInt8](raw)
+        var hasCommonHanzi = false
+        var hasAdjacentPairs = false
+        var previousPairEnd = -1
+        var index = 0
+        while index + 1 < bytes.count {
+            guard bytes[index] >= 0x81, bytes[index + 1] >= 0x40 else {
+                index += 1
+                continue
+            }
+            if (0xB0...0xD7).contains(bytes[index]), bytes[index + 1] >= 0xA1 { hasCommonHanzi = true }
+            if previousPairEnd == index { hasAdjacentPairs = true }
+            index += 2
+            previousPairEnd = index
+        }
+        guard hasCommonHanzi else { return false }
+        return hasAdjacentPairs
+            || bytes.contains { (0x80...0xBF).contains($0) }
+            || !bytes.contains { (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) }
+    }
+
     private static func decodeID3String(_ b: UnsafeBufferPointer<UInt8>, start: Int, end: Int, encoding: UInt8, joinNullSeparated: Bool = true) -> String? {
         guard end > start else { return nil }
         let raw = sliceData(b, start: start, count: end - start)
         let decoded: String?
         switch encoding {
-        case 0:
-            decoded = String(data: raw, encoding: .isoLatin1)
         case 1:
             if raw.count >= 2 {
                 let b0 = raw[raw.startIndex]
@@ -782,7 +811,7 @@ package enum AudioMetadataReader {
         case 3:
             decoded = String(data: raw, encoding: .utf8)
         default:
-            decoded = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .isoLatin1)
+            decoded = decodeLegacyText(raw)
         }
         guard var s = decoded else { return nil }
         while s.last == "\0" { s.removeLast() }
@@ -1234,7 +1263,8 @@ package enum AudioMetadataReader {
     }
 
     private static func parseMP4DurationAtom(bytes: UnsafeBufferPointer<UInt8>, start: Int, end: Int, into out: inout ParsedAudioMetadata) {
-        guard 20 <= end - start else { return }
+        // `mvhd` comes first and covers the whole movie; chapter and video tracks can differ by fractions of a second.
+        guard out.durationSeconds == nil, 20 <= end - start else { return }
         let version = bytes[start]
         if version == 0 {
             let timescale = readU32BE(bytes, at: start + 12)
@@ -1747,13 +1777,6 @@ package final class NowPlayingCoordinator {
             return
         }
 
-        let resolvedArtworkPair: (data: Data, digest: SHA256Digest)? = {
-            if let artworkData = metadata.artworkData, let digest = metadata.artworkDigest {
-                return (artworkData, digest)
-            }
-            return Self.fallbackVinylArtwork
-        }()
-        let digest = resolvedArtworkPair?.digest
         let safeDuration = (durationSeconds > 0 && durationSeconds.isFinite) ? durationSeconds : 0
         let safeElapsed = max(0, elapsedSeconds.isFinite ? elapsedSeconds : 0)
         let resolvedRate = playbackRate ?? (isPlaying ? 1.0 : 0.0)
@@ -1764,7 +1787,7 @@ package final class NowPlayingCoordinator {
             title: metadata.title,
             artist: metadata.artist,
             album: metadata.album,
-            artworkDigest: digest,
+            artworkDigest: metadata.artworkDigest,
             isPlaying: isPlaying,
             effectiveRateTenths: effectiveRateTenths,
             roundedDurationTenths: Int((safeDuration * 10).rounded())
@@ -1791,10 +1814,7 @@ package final class NowPlayingCoordinator {
         if safeDuration > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = safeDuration
         }
-        if let pair = resolvedArtworkPair,
-           let artwork = resolvedArtwork(from: pair.data, digest: pair.digest) {
-            info[MPMediaItemPropertyArtwork] = artwork
-        }
+        info[MPMediaItemPropertyArtwork] = resolvedArtwork(for: metadata)
         center.nowPlayingInfo = info
         lastPublishedKey = key
         lastPublishedElapsed = safeElapsed
@@ -1807,53 +1827,67 @@ package final class NowPlayingCoordinator {
     }
 
     #if canImport(MediaPlayer)
-    private nonisolated static let fallbackVinylArtwork: (data: Data, digest: SHA256Digest)? = {
-        guard let data = ArtworkPaletteExtractor.defaultVinylArtworkPNGData(dimension: 768) else { return nil }
-        return (data, SHA256.hash(data: data))
-    }()
+    private nonisolated static let artworkMaxPixelSize = 1024
+    private nonisolated static let fallbackVinylPNG = ArtworkPaletteExtractor.defaultVinylArtworkPNGData(dimension: 768)
 
-    private func resolvedArtwork(from data: Data, digest: SHA256Digest) -> MPMediaItemArtwork? {
-        if cachedArtworkDigest == digest, let cachedArtwork {
+    private func resolvedArtwork(for metadata: NowPlayingMetadata) -> MPMediaItemArtwork {
+        if cachedArtworkDigest == metadata.artworkDigest, let cachedArtwork {
             return cachedArtwork
         }
-        let created = Self.makeMediaArtwork(from: data)
-        cachedArtworkDigest = digest
+        let created = metadata.artworkData.flatMap(Self.makeMediaArtwork)
+            ?? Self.lazyArtwork(boundsSize: CGSize(width: 768, height: 768)) { Self.fallbackVinylPNG }
+        cachedArtworkDigest = metadata.artworkDigest
         cachedArtwork = created
         return created
     }
 
+    /// Reads only the image header; see `lazyArtwork` for when it is decoded.
     nonisolated package static func makeMediaArtwork(from data: Data) -> MPMediaItemArtwork? {
-        guard !data.isEmpty,
-              let src = CGImageSourceCreateWithData(
+        guard let src = CGImageSourceCreateWithData(
                   data as CFData,
                   [kCGImageSourceShouldCache: false] as CFDictionary
-              ) else {
+              ),
+              let properties = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue, width > 0,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue, height > 0 else {
+            return nil
+        }
+        let scale = min(1, Double(artworkMaxPixelSize) / max(width, height))
+        var size = CGSize(width: (width * scale).rounded(), height: (height * scale).rounded())
+        if let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue, orientation >= 5 {
+            size = CGSize(width: size.height, height: size.width)
+        }
+        return lazyArtwork(boundsSize: size) { data }
+    }
+
+    /// The system calls the handler off the main thread, so drawing and decoding wait until then
+    /// instead of stalling the track change.
+    nonisolated private static func lazyArtwork(
+        boundsSize: CGSize,
+        data: @escaping @Sendable () -> Data?
+    ) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: boundsSize) { _ in
+            let image = data().flatMap(decodeArtwork)
+            #if os(macOS)
+            return image.map { NSImage(cgImage: $0, size: boundsSize) } ?? NSImage(size: boundsSize)
+            #else
+            return image.map { UIImage(cgImage: $0) } ?? UIImage()
+            #endif
+        }
+    }
+
+    nonisolated private static func decodeArtwork(_ data: Data) -> CGImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             return nil
         }
         let thumbOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1024
+            kCGImageSourceThumbnailMaxPixelSize: artworkMaxPixelSize
         ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOptions as CFDictionary)
-                ?? CGImageSourceCreateImageAtIndex(src, 0, nil),
-              cgImage.width > 0,
-              cgImage.height > 0 else {
-            return nil
-        }
-        let boundsSize = CGSize(width: cgImage.width, height: cgImage.height)
-        #if os(macOS)
-        return MPMediaItemArtwork(boundsSize: boundsSize) { _ in
-            NSImage(cgImage: cgImage, size: boundsSize)
-        }
-        #elseif os(iOS)
-        return MPMediaItemArtwork(boundsSize: boundsSize) { _ in
-            UIImage(cgImage: cgImage)
-        }
-        #else
-        return nil
-        #endif
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOptions as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(src, 0, nil)
     }
     #endif
 }
@@ -1923,6 +1957,11 @@ package enum LyricsParser {
     private static let leadingTimeTagRegex = try! NSRegularExpression(
         pattern: #"^\[(\d{1,3}):(\d{2})(?::(\d{2})\.(\d{1,3})|\.(\d{1,3})|:(\d{1,3}))?\]"#
     )
+    /// Word timing inside a line, e.g. `<00:12.34>`; a tag between two spaces takes one of them with it.
+    private static let inlineTimeTagPattern: String = {
+        let tag = #"[<\[]\d{1,3}:\d{2}[.:]\d{1,3}[>\]]"#
+        return "(?<= )\(tag) +|\(tag)"
+    }()
     private static let metaTagRegex = try! NSRegularExpression(
         pattern: #"^\[([A-Za-z_][A-Za-z0-9_-]*):(.*)\]$"#
     )
@@ -1987,7 +2026,9 @@ package enum LyricsParser {
             }
 
             if !timestamps.isEmpty {
-                let lyricBody = cursor.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lyricBody = cursor
+                    .replacingOccurrences(of: inlineTimeTagPattern, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !lyricBody.isEmpty {
                     for ts in timestamps {
                         timedEntries.append(RawTimedEntry(rawTime: ts, order: nextOrder, text: lyricBody))
@@ -2101,10 +2142,7 @@ package enum LyricsParser {
             if oddZeroes >= 3, let le = String(data: data, encoding: .utf16LittleEndian) { return le }
             if evenZeroes >= 3, let be = String(data: data, encoding: .utf16BigEndian) { return be }
         }
-        let gb18030 = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
-        if let s = String(data: data, encoding: String.Encoding(rawValue: gb18030)) {
-            return s
-        }
+        if let s = String(data: data, encoding: .gb18030) { return s }
         if let s = String(data: data, encoding: .utf8) { return s }
         if let s = String(data: data, encoding: .utf16) { return s }
         return String(data: data, encoding: .isoLatin1) ?? ""
@@ -2145,27 +2183,8 @@ package struct ArtworkPalette: Equatable, Sendable {
     )
 }
 
-private final class VinylArtworkCacheBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var entries: [Int: Data] = [:]
-
-    func get(_ dim: Int) -> Data? {
-        lock.withLock { entries[dim] }
-    }
-
-    func put(_ dim: Int, _ data: Data) {
-        lock.withLock {
-            if entries.count >= 6 && entries[dim] == nil {
-                entries.removeAll()
-            }
-            entries[dim] = data
-        }
-    }
-}
-
 package enum ArtworkPaletteExtractor {
     private static let sampleGridSize = 24
-    private static let vinylCache = VinylArtworkCacheBox()
     private static let sRGBSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
     package static func extract(from data: Data?) -> ArtworkPalette {
@@ -2308,9 +2327,6 @@ package enum ArtworkPaletteExtractor {
 
     package static func defaultVinylArtworkPNGData(dimension: Int = 768) -> Data? {
         let dim = max(64, min(2048, dimension))
-        if let cached = vinylCache.get(dim) {
-            return cached
-        }
         guard let ctx = CGContext(
             data: nil,
             width: dim,
@@ -2324,7 +2340,6 @@ package enum ArtworkPaletteExtractor {
         }
 
         let size = CGFloat(dim)
-        let fullRect = CGRect(x: 0, y: 0, width: size, height: size)
         let center = CGPoint(x: size * 0.5, y: size * 0.5)
 
         // 1. Deep pine-emerald studio substrate gradient
@@ -2432,7 +2447,6 @@ package enum ArtworkPaletteExtractor {
         ctx.setStrokeColor(CGColor(srgbRed: 0xF6 / 255.0, green: 0xF1 / 255.0, blue: 0xE8 / 255.0, alpha: 0.45))
         ctx.setLineWidth(max(1.0, size * 0.002))
         ctx.strokeEllipse(in: holeRect)
-        _ = fullRect
 
         guard let outImage = ctx.makeImage() else { return nil }
         let pngOut = NSMutableData()
@@ -2443,9 +2457,7 @@ package enum ArtworkPaletteExtractor {
         guard CGImageDestinationFinalize(dest), pngOut.length > 0 else {
             return nil
         }
-        let result = pngOut as Data
-        vinylCache.put(dim, result)
-        return result
+        return pngOut as Data
     }
 
     private static func rgbToHSL(r: Double, g: Double, b: Double) -> (h: Double, s: Double, l: Double) {

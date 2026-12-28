@@ -1934,67 +1934,32 @@ package final class MediaCacheSession: @unchecked Sendable {
 
         do {
             try await ensureMetadataProbed(priority: priority)
-            let (probedTotal, oversized) = lock.withLock { (totalSize, isOversizedBlockPool) }
-            if oversized {
+            if usesOversizedBlockPool {
                 throw CloudTuneError.storageError("超大媒体采用滑动块池，不执行整曲落盘晋升")
             }
 
+            func failIfDiskIsFull() throws {
+                if isMemoryPassthroughActive {
+                    throw CloudTuneError.storageError("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
+                }
+            }
             var cursor: UInt64 = 0
-            if let total = probedTotal, total > 0 {
-                while cursor < total {
-                    try Task.checkCancellation()
-                    if lock.withLock({ memoryPassthroughMode }) {
-                        throw CloudTuneError.storageError("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
-                    }
-                    let chunk = try await readThroughSession(at: cursor, maxLength: 262_144, windowCapEnd: total)
-                    if lock.withLock({ memoryPassthroughMode }) {
-                        throw CloudTuneError.storageError("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
-                    }
-                    if chunk.isEmpty { break }
-                    cursor += UInt64(chunk.count)
-                }
-            } else {
-                // Unknown total length: pull sequentially until EOF triggers promotion
-                while true {
-                    try Task.checkCancellation()
-                    if lock.withLock({ memoryPassthroughMode }) {
-                        throw CloudTuneError.storageError("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
-                    }
-                    let chunk = try await readThroughSession(at: cursor, maxLength: 131_072, windowCapEnd: nil)
-                    if lock.withLock({ memoryPassthroughMode }) {
-                        throw CloudTuneError.storageError("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
-                    }
-                    if chunk.isEmpty { break }
-                    cursor += UInt64(chunk.count)
-                }
+            while true {
+                try failIfDiskIsFull()
+                let available = try await waitForBytes(at: cursor).available
+                guard available > 0 else { break }
+                cursor += available
+                advancePlayhead(pastBytesUpTo: cursor)
             }
-            if lock.withLock({ memoryPassthroughMode }) {
-                throw CloudTuneError.storageError("磁盘空间不足，无法完成完整缓存下载 (ENOSPC)")
+            try failIfDiskIsFull()
+            // Scheduled again here so that a retry after a failed promotion does not need to download anything.
+            lock.withLock { schedulePromotionIfCompleteLocked() }
+            await pendingPromotion?.value
+            return try lock.withLock { () -> URL in
+                if isPromoted { return promotedURL ?? cacheDestinationURL }
+                if isRevoked { throw CancellationError() }
+                throw CloudTuneError.storageError("缓存文件落盘失败")
             }
-            let waitDeadline = ContinuousClock.now + .seconds(10)
-            while ContinuousClock.now < waitDeadline {
-                if let promoted = lock.withLock({ isPromoted ? (promotedURL ?? cacheDestinationURL) : nil }) {
-                    return promoted
-                }
-                if lock.withLock({ isRevoked }) {
-                    throw CancellationError()
-                }
-                let complete: Bool = lock.withLock {
-                    let target = totalSize ?? cursor
-                    return target > 0 && intervals.isComplete(totalSize: target)
-                }
-                if complete {
-                    await lock.withLock { () -> Task<Void, Never>? in
-                        schedulePromotionIfCompleteLocked()
-                        return promotionTask
-                    }?.value
-                    if let promoted = lock.withLock({ isPromoted ? (promotedURL ?? cacheDestinationURL) : nil }) {
-                        return promoted
-                    }
-                }
-                try await Task.sleep(for: .milliseconds(25))
-            }
-            throw CloudTuneError.storageError("等待共享缓存晋升超时")
         } catch is CancellationError {
             wasCancelled = true
             throw CancellationError()
@@ -2008,6 +1973,30 @@ package final class MediaCacheSession: @unchecked Sendable {
     ) async throws -> Data {
         guard maxLength > 0 else { return Data() }
         while true {
+            let (available, epoch) = try await waitForBytes(at: offset)
+            let capRemaining = windowCapEnd.map { $0 > offset ? ($0 - offset) : 0 } ?? UInt64.max
+            let toRead = Int(min(UInt64(maxLength), min(available, capRemaining)))
+            guard toRead > 0 else { return Data() }
+            guard let chunk = try readBytesFromStorage(at: offset, maxLength: toRead, expectedEpoch: epoch), !chunk.isEmpty else {
+                continue
+            }
+            advancePlayhead(pastBytesUpTo: offset + UInt64(chunk.count))
+            return chunk
+        }
+    }
+
+    private func advancePlayhead(pastBytesUpTo end: UInt64) {
+        let pacedStream = lock.withLock {
+            playheadOffset = end - 1
+            scheduleSlidingWindowLocked(around: playheadOffset)
+            return takeReadySequentialPacerLocked()
+        }
+        pacedStream?.resume()
+    }
+
+    /// Suspends until bytes at `offset` are stored, starting the transfer that brings them. Zero available bytes mean the end of the asset.
+    private func waitForBytes(at offset: UInt64) async throws -> (available: UInt64, epoch: UInt64) {
+        while true {
             try Task.checkCancellation()
             let checkState = lock.withLock { () -> (revoked: Bool, total: UInt64?, avail: UInt64, epoch: UInt64, err: Error?, eofUnknown: Bool) in
                 playheadOffset = offset
@@ -2019,25 +2008,10 @@ package final class MediaCacheSession: @unchecked Sendable {
                 throw CancellationError()
             }
             if let total = checkState.total, total > 0, offset >= total {
-                return Data()
+                return (0, checkState.epoch)
             }
-            if checkState.avail > 0 {
-                let capRemaining = windowCapEnd.map { $0 > offset ? ($0 - offset) : 0 } ?? UInt64.max
-                let toRead = Int(min(UInt64(maxLength), min(checkState.avail, capRemaining)))
-                guard toRead > 0 else { return Data() }
-                guard let chunk = try readBytesFromStorage(at: offset, maxLength: toRead, expectedEpoch: checkState.epoch), !chunk.isEmpty else {
-                    continue
-                }
-                let pacedStream = lock.withLock {
-                    playheadOffset = offset + UInt64(chunk.count) - 1
-                    scheduleSlidingWindowLocked(around: playheadOffset)
-                    return takeReadySequentialPacerLocked()
-                }
-                pacedStream?.resume()
-                return chunk
-            }
-            if checkState.eofUnknown {
-                return Data()
+            if checkState.avail > 0 || checkState.eofUnknown {
+                return (checkState.avail, checkState.epoch)
             }
             if let err = checkState.err {
                 lock.withLock {

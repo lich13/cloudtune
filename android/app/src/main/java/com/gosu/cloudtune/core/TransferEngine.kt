@@ -1253,25 +1253,25 @@ class TransferEngine(
                 1
             }
 
-            if (!manifests.containsKey(id)) return true
-            var updatedManifest = (manifests[id] ?: manifest).copy(
-                schemaVersion = StagedDownloadManifest.CURRENT_SCHEMA_VERSION,
-                totalSize = totalSize,
-                partCount = effectiveParts
-            )
-            if (!supportsRange && !DisjointByteIntervals(updatedManifest.completedIntervals).isComplete(totalSize)) {
-                updatedManifest = updatedManifest.copy(completedIntervals = emptyList())
+            var knownIntervals = manifest.completedIntervals
+            if (!supportsRange && !DisjointByteIntervals(knownIntervals).isComplete(totalSize)) {
+                knownIntervals = emptyList()
                 stagedFile.delete()
                 sidecarFile.delete()
             }
 
-            PositionedStagingFile(stagedFile, sidecarFile, updatedManifest.completedIntervals).use { staging ->
+            PositionedStagingFile(stagedFile, sidecarFile, knownIntervals).use { staging ->
                 activeStagingFiles[id] = staging
                 try {
                     val initialIntervals = staging.currentIntervalsSnapshot()
-                    updatedManifest = updatedManifest.copy(completedIntervals = initialIntervals.intervals)
-                    manifests[id] = updatedManifest
-                    persistManifests(manifest.accountHash, manifestsFile)
+                    // Memory only: a restart re-probes the size and takes its progress from the sidecar.
+                    manifests.computeIfPresent(id) { _, latest ->
+                        latest.copy(
+                            totalSize = totalSize,
+                            partCount = effectiveParts,
+                            completedIntervals = initialIntervals.intervals
+                        )
+                    }
                     val resumedCompleted = if (totalSize > 0L) {
                         minOf(initialIntervals.totalCoveredBytes, totalSize)
                     } else {
@@ -1310,9 +1310,9 @@ class TransferEngine(
 
             exporter.export(
                 stagedFile = stagedFile,
-                relativeSubpath = updatedManifest.relativeSubpath,
+                relativeSubpath = manifest.relativeSubpath,
                 accountId = accountKey,
-                exportTreeUri = updatedManifest.exportTreeUri
+                exportTreeUri = manifest.exportTreeUri
             )
             stagedFile.delete()
             sidecarFile.delete()

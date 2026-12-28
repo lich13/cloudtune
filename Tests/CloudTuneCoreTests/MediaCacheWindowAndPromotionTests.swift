@@ -1,0 +1,130 @@
+import Foundation
+import Testing
+@testable import CloudTuneCore
+
+@Suite("MediaCacheSession sliding window, seek backfill & promotion lifecycle", .timeLimit(.minutes(1)))
+struct MediaCacheWindowAndPromotionTests {
+
+    /// Range-capable in-memory origin that records the Range header of every request it serves.
+    private struct RecordingOrigin: Sendable {
+        let asset: Data
+        let ranges = LockedBox<[String]>([])
+
+        var fetcher: MockUpstreamFetcher {
+            MockUpstreamFetcher { _, rangeHeader in
+                ranges.withValue { $0.append(rangeHeader ?? "") }
+                let total = UInt64(asset.count)
+                let parsed = rangeHeader.flatMap { RangeHeaderValidator.parseRequestRange($0) }
+                let span = parsed?.resolve(totalLength: total) ?? (start: 0, end: total - 1)
+                return (
+                    206,
+                    ["content-range": "bytes \(span.start)-\(span.end)/\(total)", "etag": "\"v1\""],
+                    AsyncThrowingStream { cont in
+                        cont.yield(asset.subdata(in: Int(span.start)..<(Int(span.end) + 1)))
+                        cont.finish()
+                    }
+                )
+            }
+        }
+    }
+
+    private struct Harness {
+        let root: URL
+        let store: CacheStore
+
+        init() throws {
+            root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cloudtune-window-\(UUID().uuidString)", isDirectory: true)
+            store = try CacheStore(cacheDirectory: root)
+        }
+
+        func makeSession(
+            trackId: String,
+            fileName: String,
+            size: Int,
+            threads: Int = 6,
+            fetcher: MockUpstreamFetcher
+        ) async throws -> MediaCacheSession {
+            try await MediaCacheSession(
+                registration: StreamSourceRegistration(
+                    accountHash: "acctWindow",
+                    trackId: trackId,
+                    remoteURL: URL(string: "https://cdn.example.invalid/\(fileName)")!,
+                    cacheDestinationURL: await store.cacheFileURL(trackId: trackId, originalFileName: fileName),
+                    expectedSize: UInt64(size),
+                    fileName: fileName,
+                    cacheLimitBytes: 512 * 1024 * 1024,
+                    cacheThreads: threads
+                ),
+                cacheStore: store,
+                semaphore: GlobalTransferSemaphore(maxPermits: 36),
+                fetcher: fetcher,
+                urlRefresher: nil,
+                onEdgeURLResolved: nil,
+                onStatusUpdate: nil,
+                onWriteThroughCompleted: nil,
+                onEarlyMetadata: nil
+            )
+        }
+
+        func cleanUp() {
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    private func readThrough(
+        _ session: MediaCacheSession,
+        from start: UInt64,
+        to end: UInt64,
+        settlingDownloadsBetweenReads: Bool = false
+    ) async throws -> Data {
+        var out = Data(capacity: Int(end - start))
+        var cursor = start
+        while cursor < end {
+            let chunk = try await session.readThroughSession(at: cursor, maxLength: 65_536, windowCapEnd: end)
+            if chunk.isEmpty { break }
+            out.append(chunk)
+            cursor += UInt64(chunk.count)
+            while settlingDownloadsBetweenReads && session.hasInFlightTransferWork {
+                try await Task.sleep(for: .microseconds(200))
+            }
+        }
+        return out
+    }
+
+    @Test("Sequential playback of a 60 MiB track costs about one upstream request per MiB")
+    func sequentialReadKeepsUpstreamRequestCountBounded() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let mib = 60
+        let origin = RecordingOrigin(asset: makePeriodicData(count: mib * 1_048_576, mul: 17, add: 5))
+        let session = try await harness.makeSession(
+            trackId: "seq60", fileName: "seq60.flac", size: origin.asset.count, fetcher: origin.fetcher
+        )
+        session.attachReader(initialOffset: 0)
+        // Playback is slower than the network, so the window is already full whenever the reader advances.
+        let played = try await readThrough(
+            session, from: 0, to: UInt64(origin.asset.count), settlingDownloadsBetweenReads: true
+        )
+        session.detachReader()
+        await session.revokeAndCancelAll().value
+
+        #expect(played == origin.asset)
+        // An unaligned window end used to cost one 64 KiB request per 64 KiB read (~600 here).
+        let requests = origin.ranges.withValue { $0.count }
+        #expect(requests <= mib * 3 / 2, "60 MiB took \(requests) upstream requests")
+    }
+
+    @Test("Single-connection M4A prefetch still loads the head after the seek-table tail")
+    func singleThreadPrefetchLoadsHeadAfterTailWarmup() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let origin = RecordingOrigin(asset: makePeriodicData(count: 3 * 1_048_576, mul: 13, add: 3))
+        let session = try await harness.makeSession(
+            trackId: "tail1", fileName: "tail1.m4a", size: origin.asset.count, threads: 1, fetcher: origin.fetcher
+        )
+        #expect(await session.runNextTrackPrefetch())
+        #expect(session.hasCachedSpan(start: 0, endExclusive: UInt64(origin.asset.count)))
+        await session.revokeAndCancelAll().value
+    }
+}

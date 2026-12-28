@@ -56,7 +56,6 @@ package final class MediaCacheSession: @unchecked Sendable {
     private static let earlyMetadataMaxBytes: UInt64 = 1_572_864
     private static let sidecarPersistMinBytes: UInt64 = 1_572_864
     private static let sidecarPersistMinInterval: Duration = .milliseconds(2500)
-    private static let windowRescheduleStrideBytes: UInt64 = 1_048_576
     package static let defaultOversizedIdleGraceDuration: Duration = .seconds(5)
 
     package let accountHash: String
@@ -85,6 +84,11 @@ package final class MediaCacheSession: @unchecked Sendable {
         let error: Error
         let range: ByteInterval?
         let epoch: UInt64
+    }
+
+    private struct WindowPlan: Equatable {
+        let cursorGrid: UInt64
+        let endExclusive: UInt64
     }
 
     private static let memoryChunkBytes: UInt64 = 65_536
@@ -142,8 +146,7 @@ package final class MediaCacheSession: @unchecked Sendable {
     private var activeReaderCount: Int = 0
     private var isPrefetching: Bool = false
     private var playheadOffset: UInt64 = 0
-    private var lastScheduledWindowCursor: UInt64 = UInt64.max
-    private var lastScheduledWindowEnd: UInt64 = 0
+    private var lastWindowPlan: WindowPlan?
     private var waiters: [UUID: ReaderWaiter] = [:]
     private var idleWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var scopedWorkerError: ScopedWorkerError?
@@ -523,6 +526,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                 residentBlockAccessSeq.removeAll()
                 eofReachedForUnknownTotal = false
                 tailWarmupScheduled = false
+                lastWindowPlan = nil
                 lastReservedQuotaBytes = 0
                 dirtySidecarBytes = 0
                 mutationSeq &+= 1
@@ -640,8 +644,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                 intervals = DisjointByteIntervals()
                 residentBlockAccessSeq.removeAll()
                 pendingWindowSlices.removeAll()
-                lastScheduledWindowCursor = UInt64.max
-                lastScheduledWindowEnd = 0
+                lastWindowPlan = nil
                 cancelled.append(contentsOf: inFlightSlices.values)
                 inFlightSlices.removeAll()
                 inFlightSliceTokens.removeAll()
@@ -703,8 +706,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             tasksToCancel.append(contentsOf: activeWindowWorkers.values)
             activeWindowWorkers.removeAll()
             pendingWindowSlices.removeAll()
-            lastScheduledWindowCursor = UInt64.max
-            lastScheduledWindowEnd = 0
+            lastWindowPlan = nil
             if let seq = sequentialFallbackTask {
                 tasksToCancel.append(seq)
                 sequentialFallbackTask = nil
@@ -852,8 +854,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             }
             if activeReaderCount == 0 && !isPrefetching {
                 pendingWindowSlices.removeAll()
-                lastScheduledWindowCursor = UInt64.max
-                lastScheduledWindowEnd = 0
+                lastWindowPlan = nil
                 idleWindowTasks = Array(activeWindowWorkers.values)
                 activeWindowWorkers.removeAll()
                 if supportsRange == false || isOversizedBlockPool {
@@ -961,6 +962,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         lock.withLock {
             guard !isRevoked, !isPromoted, activeReaderCount == 0, !isPrefetching else { return }
             pendingWindowSlices.removeAll()
+            lastWindowPlan = nil
             tasksToCancel.append(contentsOf: activeWindowWorkers.values)
             activeWindowWorkers.removeAll()
             tasksToCancel.append(contentsOf: inFlightSlices.values)
@@ -1047,7 +1049,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         do {
             try await ensureMetadataProbed(priority: .nextTrackPrefetch)
             probeSucceeded = true
-            scheduleSlidingWindowIfNeeded(around: 0, priorityOverride: .nextTrackPrefetch)
+            scheduleSlidingWindowIfNeeded(around: 0)
             await waitUntilWorkersIdleOrCancelled()
         } catch {
             // Best-effort prefetch
@@ -1062,6 +1064,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             wasRevoked = isRevoked
             if activeReaderCount == 0 && !isRevoked {
                 pendingWindowSlices.removeAll()
+                lastWindowPlan = nil
                 tasksToCancel.append(contentsOf: activeWindowWorkers.values)
                 activeWindowWorkers.removeAll()
                 tasksToCancel.append(contentsOf: inFlightSlices.values)
@@ -2134,6 +2137,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                     residentBlockAccessSeq.removeAll()
                     eofReachedForUnknownTotal = false
                     tailWarmupScheduled = false
+                    lastWindowPlan = nil
                     lastReservedQuotaBytes = 0
                     dirtySidecarBytes = 0
                     mutationSeq &+= 1
@@ -2473,8 +2477,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                 guard let chunk = try readBytesFromStorage(at: offset, maxLength: toRead, expectedEpoch: checkState.epoch), !chunk.isEmpty else {
                     continue
                 }
-                if checkState.supports == true {
-                    scheduleSlidingWindowIfNeeded(around: offset + UInt64(chunk.count))
+                lock.withLock {
+                    playheadOffset = offset + UInt64(chunk.count) - 1
+                    scheduleSlidingWindowLocked(around: playheadOffset)
                 }
                 return chunk
             }
@@ -2552,8 +2557,9 @@ package final class MediaCacheSession: @unchecked Sendable {
                 promoteCoveredWaiter = true
                 return
             }
-            pendingWindowSlices.removeAll {
-                $0.start >= firstMissing.start && $0.endExclusive <= firstMissing.endExclusive
+            let urgentSpan = DisjointByteIntervals(intervals: [firstMissing])
+            pendingWindowSlices = pendingWindowSlices.flatMap {
+                urgentSpan.missingRanges(in: $0.start, endExclusive: $0.endExclusive)
             }
             nextWorkerToken &+= 1
             let token = nextWorkerToken
@@ -2568,116 +2574,94 @@ package final class MediaCacheSession: @unchecked Sendable {
         }
     }
 
-    private func scheduleSlidingWindowIfNeeded(
-        around cursor: UInt64,
-        priorityOverride: TransferPriority? = nil
-    ) {
-        let ownerKey = "session:\(accountHash):\(trackId)"
-        let tailKey = "\(ownerKey):tail"
-        lock.withLock {
-            guard !isRevoked, !isPromoted, supportsRange == true else { return }
-            guard let total = totalSize, total >= Self.multiConnectionThresholdBytes else { return }
-            guard activeReaderCount > 0 || isPrefetching else { return }
+    private func scheduleSlidingWindowIfNeeded(around cursor: UInt64) {
+        lock.withLock { scheduleSlidingWindowLocked(around: cursor) }
+    }
 
-            if !tailWarmupScheduled && !memoryPassthroughMode && Self.isSeekTableTailContainer(fileName) && total >= 2 * Self.windowSliceBytes {
-                tailWarmupScheduled = true
-                let tailStart = total > Self.seekTailWarmupBytes ? (total - Self.seekTailWarmupBytes) : 0
-                if !intervals.contains(start: tailStart, endExclusive: total) {
-                    let missingTail = intervals.missingRanges(in: tailStart, endExclusive: total)
-                    if let lastSpan = missingTail.last {
-                        let covered = inFlightSlices.keys.contains {
-                            $0.start <= lastSpan.start && $0.endExclusive >= lastSpan.endExclusive
-                        }
-                        if !covered {
-                            nextWorkerToken &+= 1
-                            let token = nextWorkerToken
-                            let tailPriority: TransferPriority = activeReaderCount > 0
-                                ? .urgentPlayback
-                                : (priorityOverride ?? .nextTrackPrefetch)
-                            inFlightSliceTokens[lastSpan] = token
-                            inFlightSlices[lastSpan] = Task<Void, Never> { [weak self] in
-                                await self?.runRangeSlice(lastSpan, priority: tailPriority, ownerKey: tailKey, sliceToken: token)
-                            }
-                        }
-                    }
+    private func scheduleSlidingWindowLocked(around cursor: UInt64) {
+        guard !isRevoked, !isPromoted, supportsRange == true else { return }
+        guard let total = totalSize, total >= Self.multiConnectionThresholdBytes else { return }
+        guard activeReaderCount > 0 || isPrefetching else { return }
+
+        if !tailWarmupScheduled && !memoryPassthroughMode && Self.isSeekTableTailContainer(fileName) && total >= 2 * Self.windowSliceBytes {
+            tailWarmupScheduled = true
+            let tailStart = total > Self.seekTailWarmupBytes ? (total - Self.seekTailWarmupBytes) : 0
+            if let lastSpan = intervals.missingRanges(in: tailStart, endExclusive: total).last,
+               !inFlightSlices.keys.contains(where: { $0.start <= lastSpan.start && $0.endExclusive >= lastSpan.endExclusive }) {
+                nextWorkerToken &+= 1
+                let token = nextWorkerToken
+                let tailKey = "session:\(accountHash):\(trackId):tail"
+                let tailPriority: TransferPriority = activeReaderCount > 0 ? .urgentPlayback : .nextTrackPrefetch
+                inFlightSliceTokens[lastSpan] = token
+                inFlightSlices[lastSpan] = Task<Void, Never> { [weak self] in
+                    await self?.runRangeSlice(lastSpan, priority: tailPriority, ownerKey: tailKey, sliceToken: token)
                 }
             }
+        }
 
-            var windowEnd: UInt64
+        var windowEnd: UInt64
+        if isOversizedBlockPool && !memoryPassthroughMode {
+            let cursorBlock = cursor / Self.oversizedBlockBytes
+            windowEnd = min(total, (cursorBlock + Self.oversizedVideoWindowBlocks) * Self.oversizedBlockBytes)
+        } else {
+            let windowBytes: UInt64
             if memoryPassthroughMode {
-                windowEnd = min(total, cursor + 2 * 1024 * 1024)
-            } else if isOversizedBlockPool {
-                let cursorBlock = cursor / Self.oversizedBlockBytes
-                windowEnd = min(total, (cursorBlock + Self.oversizedVideoWindowBlocks) * Self.oversizedBlockBytes)
+                windowBytes = 2 * Self.windowSliceBytes
             } else {
-                let baseWindow = Cloud189Protocol.isVideoFile(fileName) ? Self.videoWindowBytes : Self.audioWindowBytes
-                windowEnd = min(total, cursor + baseWindow)
-                if total > windowEnd && (total - windowEnd) <= Self.tailExtendThresholdBytes {
-                    windowEnd = total
-                }
+                windowBytes = Cloud189Protocol.isVideoFile(fileName) ? Self.videoWindowBytes : Self.audioWindowBytes
             }
-            guard windowEnd > cursor else { return }
-
-            let nonWindowInFlight = max(0, inFlightSlices.count - activeWindowWorkers.count)
-            let maxWorkers = max(0, min(cacheThreads, AccountSettings.maxCacheThreads) - nonWindowInFlight)
-
-            // Watermark guard: skip full DisjointByteIntervals copy + slice recompute on minor sequential playhead advances
-            if lastScheduledWindowCursor != UInt64.max,
-               cursor >= lastScheduledWindowCursor,
-               cursor < lastScheduledWindowEnd,
-               (cursor - lastScheduledWindowCursor) < Self.windowRescheduleStrideBytes,
-               windowEnd <= lastScheduledWindowEnd,
-               (!pendingWindowSlices.isEmpty || activeWindowWorkers.count >= maxWorkers) {
-                if activeWindowWorkers.count < maxWorkers && !pendingWindowSlices.isEmpty {
-                    let effectivePriority: TransferPriority = priorityOverride
-                        ?? (activeReaderCount > 0 ? .activeStreamWindow : .nextTrackPrefetch)
-                    while activeWindowWorkers.count < maxWorkers && !pendingWindowSlices.isEmpty {
-                        nextWindowWorkerID &+= 1
-                        let wid = nextWindowWorkerID
-                        activeWindowWorkers[wid] = Task<Void, Never> { [weak self] in
-                            await self?.runWindowWorkerLoop(workerID: wid, defaultPriority: effectivePriority, ownerKey: ownerKey)
-                        }
-                    }
-                }
-                return
+            // An unaligned end would open a new sliver-sized gap (= one upstream request) on every 64 KiB read.
+            windowEnd = (cursor + windowBytes) / Self.windowSliceBytes * Self.windowSliceBytes
+            let tailSlack = memoryPassthroughMode ? 0 : Self.tailExtendThresholdBytes
+            if total <= windowEnd + tailSlack {
+                windowEnd = total
             }
-            lastScheduledWindowCursor = cursor
-            lastScheduledWindowEnd = windowEnd
+        }
+        guard windowEnd > cursor else { return }
 
+        // Re-slice only when the window itself moves. A failed window slice is therefore not retried until
+        // the reader advances to the next grid cell or an urgent slice proves the upstream is back.
+        let plan = WindowPlan(cursorGrid: cursor / Self.windowSliceBytes, endExclusive: windowEnd)
+        if plan != lastWindowPlan {
+            lastWindowPlan = plan
             var effectiveCovered = memoryPassthroughMode ? memoryIntervals : intervals
-            for inflightSpan in inFlightSlices.keys {
-                effectiveCovered.insert(start: inflightSpan.start, endExclusive: inflightSpan.endExclusive)
+            for span in inFlightSlices.keys {
+                effectiveCovered.insert(start: span.start, endExclusive: span.endExclusive)
             }
-            let missing = effectiveCovered.missingRanges(in: cursor, endExclusive: windowEnd)
-            var desiredSlices: [ByteInterval] = []
-            for span in missing {
-                var pos = span.start
-                while pos < span.endExclusive {
-                    let gridEnd = ((pos / Self.windowSliceBytes) + 1) * Self.windowSliceBytes
-                    let nextEnd = min(span.endExclusive, max(pos + 1, gridEnd))
-                    desiredSlices.append(ByteInterval(start: pos, endExclusive: nextEnd))
-                    pos = nextEnd
-                }
-            }
-            pendingWindowSlices = desiredSlices
+            pendingWindowSlices = Self.gridSlices(of: effectiveCovered.missingRanges(in: cursor, endExclusive: windowEnd))
+        }
+        startWindowWorkersLocked()
+    }
 
-            let effectivePriority: TransferPriority = priorityOverride
-                ?? (activeReaderCount > 0 ? .activeStreamWindow : .nextTrackPrefetch)
-            while activeWindowWorkers.count < maxWorkers && !pendingWindowSlices.isEmpty {
-                nextWindowWorkerID &+= 1
-                let wid = nextWindowWorkerID
-                activeWindowWorkers[wid] = Task<Void, Never> { [weak self] in
-                    await self?.runWindowWorkerLoop(workerID: wid, defaultPriority: effectivePriority, ownerKey: ownerKey)
-                }
+    private static func gridSlices(of spans: [ByteInterval]) -> [ByteInterval] {
+        var slices: [ByteInterval] = []
+        for span in spans {
+            var pos = span.start
+            while pos < span.endExclusive {
+                let gridEnd = ((pos / windowSliceBytes) + 1) * windowSliceBytes
+                let end = min(span.endExclusive, gridEnd)
+                slices.append(ByteInterval(start: pos, endExclusive: end))
+                pos = end
+            }
+        }
+        return slices
+    }
+
+    private func startWindowWorkersLocked() {
+        let nonWindowInFlight = max(0, inFlightSlices.count - activeWindowWorkers.count)
+        let maxWorkers = max(0, min(cacheThreads, AccountSettings.maxCacheThreads) - nonWindowInFlight)
+        let wanted = min(maxWorkers, activeWindowWorkers.count + pendingWindowSlices.count)
+        while activeWindowWorkers.count < wanted {
+            nextWindowWorkerID &+= 1
+            let wid = nextWindowWorkerID
+            activeWindowWorkers[wid] = Task<Void, Never> { [weak self] in
+                await self?.runWindowWorkerLoop(workerID: wid)
             }
         }
     }
 
-    private func runWindowWorkerLoop(
-        workerID: Int,
-        defaultPriority: TransferPriority,
-        ownerKey: String
-    ) async {
+    private func runWindowWorkerLoop(workerID: Int) async {
+        let ownerKey = "session:\(accountHash):\(trackId)"
         defer {
             var clearStatusSeq: UInt64?
             var idleToWake: [CheckedContinuation<Void, Never>] = []
@@ -2715,7 +2699,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                     if coveredRef.contains(start: next.start, endExclusive: next.endExclusive) {
                         continue
                     }
-                    let prio: TransferPriority = activeReaderCount > 0 ? .activeStreamWindow : defaultPriority
+                    let prio: TransferPriority = activeReaderCount > 0 ? .activeStreamWindow : .nextTrackPrefetch
                     nextWorkerToken &+= 1
                     let token = nextWorkerToken
                     inFlightSliceTokens[next] = token
@@ -2725,10 +2709,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                 return nil
             }
             guard let (slice, prio, token) = claimed else { break }
-            await runRangeSlice(slice, priority: prio, ownerKey: ownerKey, sliceToken: token, removeFromInFlightOnExit: true)
-            if lock.withLock({ activeReaderCount > 0 }) {
-                scheduleSlidingWindowIfNeeded(around: lock.withLock { playheadOffset })
-            }
+            await runRangeSlice(slice, priority: prio, ownerKey: ownerKey, sliceToken: token)
             await Task.yield()
         }
     }
@@ -2737,65 +2718,60 @@ package final class MediaCacheSession: @unchecked Sendable {
         _ slice: ByteInterval,
         priority: TransferPriority,
         ownerKey: String,
-        sliceToken: UInt64,
-        removeFromInFlightOnExit: Bool = true
+        sliceToken: UInt64
     ) async {
         defer {
-            if removeFromInFlightOnExit {
-                var waitersToFail: [(ReaderWaiter, Error)] = []
-                var idleToWake: [CheckedContinuation<Void, Never>] = []
-                var retryWaiters: [ReaderWaiter] = []
-                var clearStatusSeq: UInt64?
-                var refreshWindowHead: UInt64?
-                lock.withLock {
-                    guard inFlightSliceTokens[slice] == sliceToken else { return }
-                    inFlightSliceTokens.removeValue(forKey: slice)
-                    inFlightSlices.removeValue(forKey: slice)
-                    if priority == .urgentPlayback, !isRevoked, !isPromoted, supportsRange == true, (activeReaderCount > 0 || isPrefetching) {
-                        refreshWindowHead = playheadOffset
-                    }
-                    idleToWake = drainIdleWaitersLocked()
-                    if !isRevoked && !isPromoted && !waiters.isEmpty {
-                        // Only fail parked waiters whose offset falls inside the failed slice & epoch (never poison unrelated readers!)
-                        for (id, waiter) in waiters {
-                            if let err = matchingScopedErrorLocked(forOffset: waiter.offset) {
-                                waiters.removeValue(forKey: id)
-                                waitersToFail.append((waiter, err))
-                            } else if waiter.offset >= slice.start && waiter.offset < slice.endExclusive,
-                                      availableBytesLocked(from: waiter.offset) == 0,
-                                      !inFlightSlices.keys.contains(where: { $0.start <= waiter.offset && $0.endExclusive > waiter.offset }) {
-                                waiters.removeValue(forKey: id)
-                                retryWaiters.append(waiter)
-                            }
-                        }
-                    }
-                    if inFlightSlices.isEmpty && activeWindowWorkers.isEmpty && sequentialFallbackTask == nil {
-                        if activeReaderCount == 0 && !isPrefetching && didPublishRunningStatus {
-                            didPublishRunningStatus = false
-                            statusSeq &+= 1
-                            clearStatusSeq = statusSeq
+            var waitersToFail: [(ReaderWaiter, Error)] = []
+            var idleToWake: [CheckedContinuation<Void, Never>] = []
+            var retryWaiters: [ReaderWaiter] = []
+            var clearStatusSeq: UInt64?
+            lock.withLock {
+                guard inFlightSliceTokens[slice] == sliceToken else { return }
+                inFlightSliceTokens.removeValue(forKey: slice)
+                inFlightSlices.removeValue(forKey: slice)
+                if priority == .urgentPlayback, availableBytesLocked(from: slice.start) >= slice.length {
+                    lastWindowPlan = nil
+                }
+                // Must precede drainIdleWaitersLocked: the slot this slice held may be the only one the window had.
+                scheduleSlidingWindowLocked(around: playheadOffset)
+                idleToWake = drainIdleWaitersLocked()
+                if !isRevoked && !isPromoted && !waiters.isEmpty {
+                    // Only fail parked waiters whose offset falls inside the failed slice & epoch (never poison unrelated readers!)
+                    for (id, waiter) in waiters {
+                        if let err = matchingScopedErrorLocked(forOffset: waiter.offset) {
+                            waiters.removeValue(forKey: id)
+                            waitersToFail.append((waiter, err))
+                        } else if waiter.offset >= slice.start && waiter.offset < slice.endExclusive,
+                                  availableBytesLocked(from: waiter.offset) == 0,
+                                  !inFlightSlices.keys.contains(where: { $0.start <= waiter.offset && $0.endExclusive > waiter.offset }) {
+                            waiters.removeValue(forKey: id)
+                            retryWaiters.append(waiter)
                         }
                     }
                 }
-                for (w, err) in waitersToFail {
-                    w.continuation.resume(throwing: err)
-                }
-                for w in retryWaiters {
-                    w.continuation.resume(returning: ())
-                }
-                for c in idleToWake {
-                    c.resume()
-                }
-                if let head = refreshWindowHead {
-                    scheduleSlidingWindowIfNeeded(around: head)
-                }
-                if let expectedSeq = clearStatusSeq, let onStatusUpdate {
-                    let tid = trackId
-                    let acct = accountHash
-                    Task { [weak self] in
-                        guard let self, self.lock.withLock({ self.statusSeq == expectedSeq }) else { return }
-                        await onStatusUpdate("stream:\(tid)", acct, nil)
+                if inFlightSlices.isEmpty && activeWindowWorkers.isEmpty && sequentialFallbackTask == nil {
+                    if activeReaderCount == 0 && !isPrefetching && didPublishRunningStatus {
+                        didPublishRunningStatus = false
+                        statusSeq &+= 1
+                        clearStatusSeq = statusSeq
                     }
+                }
+            }
+            for (w, err) in waitersToFail {
+                w.continuation.resume(throwing: err)
+            }
+            for w in retryWaiters {
+                w.continuation.resume(returning: ())
+            }
+            for c in idleToWake {
+                c.resume()
+            }
+            if let expectedSeq = clearStatusSeq, let onStatusUpdate {
+                let tid = trackId
+                let acct = accountHash
+                Task { [weak self] in
+                    guard let self, self.lock.withLock({ self.statusSeq == expectedSeq }) else { return }
+                    await onStatusUpdate("stream:\(tid)", acct, nil)
                 }
             }
         }
@@ -2804,7 +2780,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         let targetEndExclusive = slice.endExclusive
         var attempt = 0
         var epochResetCount = 0
-        let sliceDeadline = ContinuousClock.now + .seconds(RecoveryRetryPolicy.defaultStreamSliceDeadlineSeconds)
+        var sliceDeadline = ContinuousClock.now + .seconds(RecoveryRetryPolicy.defaultStreamSliceDeadlineSeconds)
 
         while cursor < targetEndExclusive && !Task.isCancelled {
             let skipAvail = lock.withLock { () -> UInt64? in
@@ -2930,6 +2906,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                         cursor += written
                         bytesReadThisOpen += written
                         attempt = 0
+                        sliceDeadline = .now + .seconds(RecoveryRetryPolicy.defaultStreamSliceDeadlineSeconds)
                         lock.withLock {
                             // Clear scoped error only if our successful slice overlaps it!
                             if let cur = scopedWorkerError, cur.epoch == streamEpoch,
@@ -2967,16 +2944,20 @@ package final class MediaCacheSession: @unchecked Sendable {
             } catch {
                 attempt += 1
                 let remMs = Int(EMARateMeter.durationSeconds(ContinuousClock.now.duration(to: sliceDeadline)) * 1000.0)
-                if attempt > 4 || remMs <= 0 {
-                    lock.withLock {
-                        scopedWorkerError = ScopedWorkerError(
-                            error: error,
-                            range: slice,
-                            epoch: storageEpoch
-                        )
+                let shouldGiveUp: Bool = lock.withLock {
+                    let readerIsWaiting = waiters.values.contains { $0.offset >= slice.start && $0.offset < slice.endExclusive }
+                    // A reader stalled by a network handover still has buffered audio to play, so outlast the outage for it.
+                    let outlastsOutage = readerIsWaiting && RecoveryRetryPolicy.isConnectivityError(error)
+                    guard remMs <= 0 || (attempt > 4 && !outlastsOutage) else { return false }
+                    if readerIsWaiting {
+                        scopedWorkerError = ScopedWorkerError(error: error, range: slice, epoch: storageEpoch)
                     }
-                    return
+                    if priority != .urgentPlayback {
+                        pendingWindowSlices.removeAll()
+                    }
+                    return true
                 }
+                if shouldGiveUp { return }
                 if attempt == 2, urlRefresher != nil {
                     let staleURL = lock.withLock { remoteURL }
                     _ = try? await refreshRemoteURLSingleFlight(failedURL: staleURL)

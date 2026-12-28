@@ -705,6 +705,14 @@ package enum RecoveryRetryPolicy {
     package static let urlRefreshTriggerStatusCodes: Set<Int> = [401, 403, 404, 410, 502, 503, 504]
     package static let retryableTransientStatusCodes: Set<Int> = [408, 429, 500, 502, 503, 504]
 
+    package static func isConnectivityError(_ error: Error) -> Bool {
+        guard let code = (error as? URLError)?.code else { return false }
+        return [
+            .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost,
+            .cannotFindHost, .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff
+        ].contains(code)
+    }
+
     package static func shouldTriggerURLRefresh(statusCode: Int) -> Bool {
         urlRefreshTriggerStatusCodes.contains(statusCode)
     }

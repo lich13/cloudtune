@@ -12,7 +12,7 @@ struct Slice3PlaybackRecoveryUITests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloudtune-s3-ui-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try AccountScopedStore(rootDirectory: root)
-        let isolatedPool = UpstreamSessionPool(shardCount: 1)
+        let isolatedPool = UpstreamSessionPool()
         let sharedEpochBefore = UpstreamSessionPool.shared.currentNetworkEpoch()
         let vm = CloudTuneViewModel(
             accountStore: store,
@@ -168,7 +168,7 @@ struct Slice3PlaybackRecoveryUITests {
             accountStore: store,
             keychainBackend: InMemoryKeychainBackend(),
             upstreamFetcher: LocalFetcher(payload: wav),
-            upstreamSessionPool: UpstreamSessionPool(shardCount: 1),
+            upstreamSessionPool: UpstreamSessionPool(),
             userDefaults: defaults,
             enableLiveObservers: true
         )

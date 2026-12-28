@@ -3178,7 +3178,8 @@ package final class MediaCacheSession: @unchecked Sendable {
         if heldPermit == nil {
             heldPermit = try await semaphore.acquire(priority: priority, ownerKey: ownerKey)
         }
-        let initial = try await fetcher.openUpstream(url: currentURL, rangeHeader: rangeHeader)
+        let isUrgent = priority == .urgentPlayback
+        let initial = try await fetcher.openUpstream(url: currentURL, rangeHeader: rangeHeader, isUrgent: isUrgent)
 
         if RecoveryRetryPolicy.shouldTriggerURLRefresh(statusCode: initial.statusCode), urlRefresher != nil {
             // Release transfer permit BEFORE awaiting single-flight URL refresh to prevent multi-slice deadlock!
@@ -3189,7 +3190,7 @@ package final class MediaCacheSession: @unchecked Sendable {
             let refreshed = try await refreshRemoteURLSingleFlight(failedURL: currentURL)
             currentURL = refreshed
             heldPermit = try await semaphore.acquire(priority: priority, ownerKey: ownerKey)
-            let reopened = try await fetcher.openUpstream(url: refreshed, rangeHeader: rangeHeader)
+            let reopened = try await fetcher.openUpstream(url: refreshed, rangeHeader: rangeHeader, isUrgent: isUrgent)
             if (200..<300).contains(reopened.statusCode), reopened.finalURL != currentURL {
                 let updatedEdge: Bool = lock.withLock {
                     if !isRevoked, remoteURL == currentURL {

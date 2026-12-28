@@ -129,6 +129,14 @@ package struct UpstreamConnectionMetricsSnapshot: Equatable, Sendable {
 
 package protocol UpstreamStreamFetcher: Sendable {
     func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream
+    /// `isUrgent` marks a request a reader is stalled on, so it is not queued behind bulk downloads to the same host.
+    func openUpstream(url: URL, rangeHeader: String?, isUrgent: Bool) async throws -> OpenedUpstreamStream
+}
+
+extension UpstreamStreamFetcher {
+    package func openUpstream(url: URL, rangeHeader: String?, isUrgent: Bool) async throws -> OpenedUpstreamStream {
+        try await openUpstream(url: url, rangeHeader: rangeHeader)
+    }
 }
 
 private final class UpstreamTaskContext: @unchecked Sendable {
@@ -376,38 +384,40 @@ private final class UpstreamTaskContext: @unchecked Sendable {
 private final class UpstreamStreamLifetimeBox: @unchecked Sendable {
     private let taskID: Int
     private let context: UpstreamTaskContext
-    private let shard: UpstreamSessionShard
+    private let pool: UpstreamSessionPool
 
-    init(taskID: Int, context: UpstreamTaskContext, shard: UpstreamSessionShard) {
+    init(taskID: Int, context: UpstreamTaskContext, pool: UpstreamSessionPool) {
         self.taskID = taskID
         self.context = context
-        self.shard = shard
+        self.pool = pool
     }
 
     deinit {
-        shard.cancelTask(id: taskID, fallbackContext: context)
+        pool.cancelTask(id: taskID, fallbackContext: context)
     }
 
     func nextChunk() async throws -> Data? {
         let id = taskID
         let ctx = context
-        let owner = shard
+        let owner = pool
         return try await context.nextChunk {
             owner.cancelTask(id: id, fallbackContext: ctx)
         }
     }
 }
 
-private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let shardIndex: Int
-    private weak var pool: UpstreamSessionPool?
+package final class UpstreamSessionPool: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    package static let shared = UpstreamSessionPool()
+
     private let lock = NSLock()
     private var contextsByTaskID: [Int: UpstreamTaskContext] = [:]
     private var _session: URLSession?
+    private var activeNetworkEpoch: UInt64 = 1
+    private var reusedConnections: Int = 0
+    private var freshConnections: Int = 0
 
-    init(shardIndex: Int, pool: UpstreamSessionPool) {
-        self.shardIndex = shardIndex
-        self.pool = pool
+    package func currentNetworkEpoch() -> UInt64 {
+        lock.withLock { activeNetworkEpoch }
     }
 
     private func ensureSessionLocked() -> URLSession {
@@ -419,10 +429,11 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
-        config.httpMaximumConnectionsPerHost = 8
+        // Concurrency is GlobalTransferSemaphore's job; a lower cap here would leave permit holders queueing inside URLSession.
+        config.httpMaximumConnectionsPerHost = GlobalTransferSemaphore.defaultUrgentPermits + GlobalTransferSemaphore.defaultSharedPermits
         config.timeoutIntervalForRequest = 30
         let delegateQueue = OperationQueue()
-        delegateQueue.name = "com.gosu.cloudtune.upstream.shard.\(shardIndex)"
+        delegateQueue.name = "com.gosu.cloudtune.upstream"
         delegateQueue.qualityOfService = .userInitiated
         delegateQueue.maxConcurrentOperationCount = 1
         let created = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
@@ -430,9 +441,10 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         return created
     }
 
-    func openUpstream(
+    fileprivate func openUpstream(
         url: URL,
         rangeHeader: String?,
+        isUrgent: Bool,
         highWaterMarkBytes: Int,
         lowWaterMarkBytes: Int
     ) async throws -> OpenedUpstreamStream {
@@ -448,30 +460,21 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
         }
 
-        let (taskID, context, alreadyStale) = lock.withLock { () -> (Int, UpstreamTaskContext, Bool) in
-            let activeSession = ensureSessionLocked()
-            let dataTask = activeSession.dataTask(with: req)
+        let (taskID, context) = lock.withLock { () -> (Int, UpstreamTaskContext) in
+            let dataTask = ensureSessionLocked().dataTask(with: req)
+            if isUrgent {
+                dataTask.priority = URLSessionTask.highPriority
+            }
             let id = dataTask.taskIdentifier
-            let capturedEpoch = pool?.currentNetworkEpoch() ?? 1
             let ctx = UpstreamTaskContext(
                 task: dataTask,
                 originalURL: normalizedInitial,
-                networkEpoch: capturedEpoch,
+                networkEpoch: activeNetworkEpoch,
                 highWaterMarkBytes: highWaterMarkBytes,
                 lowWaterMarkBytes: lowWaterMarkBytes
             )
             contextsByTaskID[id] = ctx
-            // Double-check against a concurrent onNetworkEpochAdvanced() so stale tasks never slip through.
-            let latestEpoch = pool?.currentNetworkEpoch() ?? capturedEpoch
-            if capturedEpoch < latestEpoch {
-                contextsByTaskID.removeValue(forKey: id)
-                return (id, ctx, true)
-            }
-            return (id, ctx, false)
-        }
-        if alreadyStale {
-            context.cancel(with: URLError(.networkConnectionLost))
-            throw URLError(.networkConnectionLost)
+            return (id, ctx)
         }
 
         let (statusCode, headers, finalURL): (Int, [String: String], URL)
@@ -488,7 +491,7 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
             throw error
         }
 
-        let lifetimeBox = UpstreamStreamLifetimeBox(taskID: taskID, context: context, shard: self)
+        let lifetimeBox = UpstreamStreamLifetimeBox(taskID: taskID, context: context, pool: self)
         let stream = AsyncThrowingStream<Data, Error>(unfolding: {
             try await lifetimeBox.nextChunk()
         })
@@ -501,19 +504,20 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         )
     }
 
-    func cancelTask(id: Int, fallbackContext: UpstreamTaskContext? = nil) {
+    fileprivate func cancelTask(id: Int, fallbackContext: UpstreamTaskContext) {
         let removed = lock.withLock {
             contextsByTaskID.removeValue(forKey: id)
         }
-        (removed ?? fallbackContext)?.cancel()
+        (removed ?? fallbackContext).cancel()
     }
 
     @discardableResult
-    func cancelTasksOlderThan(epoch: UInt64) -> Int {
+    package func onNetworkEpochAdvanced(_ newEpoch: UInt64) -> Int {
         let (staleContexts, activeSession) = lock.withLock { () -> ([UpstreamTaskContext], URLSession?) in
+            activeNetworkEpoch = max(activeNetworkEpoch, newEpoch)
             var stale: [UpstreamTaskContext] = []
             var staleIDs: [Int] = []
-            for (id, ctx) in contextsByTaskID where ctx.networkEpoch < epoch {
+            for (id, ctx) in contextsByTaskID where ctx.networkEpoch < activeNetworkEpoch {
                 stale.append(ctx)
                 staleIDs.append(id)
             }
@@ -530,7 +534,7 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         return staleContexts.count
     }
 
-    func invalidateAndCancel() {
+    package func invalidateAndCancel() {
         let (activeContexts, activeSession) = lock.withLock { () -> ([UpstreamTaskContext], URLSession?) in
             let all = Array(contextsByTaskID.values)
             contextsByTaskID.removeAll()
@@ -544,7 +548,7 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         activeSession?.invalidateAndCancel()
     }
 
-    func urlSession(
+    package func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse,
@@ -575,7 +579,7 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         completionHandler(redirected)
     }
 
-    func urlSession(
+    package func urlSession(
         _ session: URLSession,
         dataTask: URLSessionDataTask,
         didReceive response: URLResponse,
@@ -589,85 +593,22 @@ private final class UpstreamSessionShard: NSObject, URLSessionDataDelegate, @unc
         ctx.handleResponse(response, completionHandler: completionHandler)
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    package func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         let ctx = lock.withLock { contextsByTaskID[dataTask.taskIdentifier] }
         ctx?.handleData(data)
     }
 
-    func urlSession(
+    package func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
-        pool?.recordMetrics(metrics)
+        recordMetrics(metrics)
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    package func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let ctx = lock.withLock { contextsByTaskID.removeValue(forKey: task.taskIdentifier) }
         ctx?.handleCompletion(error: error)
-    }
-}
-
-package final class UpstreamSessionPool: @unchecked Sendable {
-    package static let shared = UpstreamSessionPool(shardCount: 4)
-
-    private let lock = NSLock()
-    private var nextShardCursor: UInt64 = 0
-    private var activeNetworkEpoch: UInt64 = 1
-    private var reusedConnections: Int = 0
-    private var freshConnections: Int = 0
-    private var shards: [UpstreamSessionShard] = []
-
-    package init(shardCount: Int) {
-        let count = max(1, shardCount)
-        self.shards = (0..<count).map { idx in
-            UpstreamSessionShard(shardIndex: idx, pool: self)
-        }
-    }
-
-    package func currentNetworkEpoch() -> UInt64 {
-        lock.withLock { activeNetworkEpoch }
-    }
-
-    @discardableResult
-    package func onNetworkEpochAdvanced(_ newEpoch: UInt64) -> Int {
-        let effectiveEpoch: UInt64 = lock.withLock {
-            if newEpoch > activeNetworkEpoch {
-                activeNetworkEpoch = newEpoch
-            }
-            return activeNetworkEpoch
-        }
-        var cancelled = 0
-        for shard in shards {
-            cancelled += shard.cancelTasksOlderThan(epoch: effectiveEpoch)
-        }
-        return cancelled
-    }
-
-    package func invalidateAndCancel() {
-        for shard in shards {
-            shard.invalidateAndCancel()
-        }
-    }
-
-    fileprivate func selectShard(for url: URL? = nil) -> UpstreamSessionShard {
-        if let host = url?.host?.lowercased(), !host.isEmpty {
-            let port = url?.port ?? (url?.scheme?.lowercased() == "http" ? 80 : 443)
-            // Deterministic FNV-1a host-affinity hash so requests to the same CDN edge share HTTP/2 & TLS sessions
-            var h: UInt64 = 14_695_981_039_346_656_037
-            for b in host.utf8 {
-                h ^= UInt64(b)
-                h &*= 1_099_511_628_211
-            }
-            h ^= UInt64(port)
-            h &*= 1_099_511_628_211
-            return shards[Int(h % UInt64(shards.count))]
-        }
-        return lock.withLock {
-            let idx = Int(nextShardCursor % UInt64(shards.count))
-            nextShardCursor &+= 1
-            return shards[idx]
-        }
     }
 
     func recordMetrics(_ metrics: URLSessionTaskMetrics) {
@@ -722,9 +663,14 @@ package struct URLSessionUpstreamStreamFetcher: UpstreamStreamFetcher {
     }
 
     package func openUpstream(url: URL, rangeHeader: String?) async throws -> OpenedUpstreamStream {
-        try await pool.selectShard(for: url).openUpstream(
+        try await openUpstream(url: url, rangeHeader: rangeHeader, isUrgent: false)
+    }
+
+    package func openUpstream(url: URL, rangeHeader: String?, isUrgent: Bool) async throws -> OpenedUpstreamStream {
+        try await pool.openUpstream(
             url: url,
             rangeHeader: rangeHeader,
+            isUrgent: isUrgent,
             highWaterMarkBytes: highWaterMarkBytes,
             lowWaterMarkBytes: lowWaterMarkBytes
         )

@@ -32,8 +32,8 @@ package enum MacFullScreenLayoutMode: String, CaseIterable, Sendable {
 
     package var title: String {
         switch self {
-        case .splitLyrics: return "分栏歌词"
-        case .centeredArtwork: return "巨幅封面"
+        case .splitLyrics: return "歌词"
+        case .centeredArtwork: return "封面"
         }
     }
 
@@ -74,9 +74,8 @@ package struct MacFullScreenPlayerView: View {
     package var body: some View {
         let palette = theaterPalette
         let track = viewModel.currentTrack
-        let title = cloudTuneResolvedDisplayTitle(for: viewModel)
-        let artist = viewModel.nowPlayingMetadata?.artist?.trimmedNilIfEmpty ?? track?.displayArtist
-        let album = viewModel.nowPlayingMetadata?.album?.trimmedNilIfEmpty ?? track?.displayAlbum
+        let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
+        let subtitle = viewModel.nowPlayingSubtitle
 
         GeometryReader { geo in
             let stageWidth = max(640, geo.size.width)
@@ -105,8 +104,7 @@ package struct MacFullScreenPlayerView: View {
                         case .splitLyrics:
                             splitTheaterStage(
                                 title: title,
-                                artist: artist,
-                                album: album,
+                                subtitle: subtitle,
                                 stageWidth: stageWidth,
                                 stageHeight: stageHeight,
                                 palette: palette
@@ -114,8 +112,7 @@ package struct MacFullScreenPlayerView: View {
                         case .centeredArtwork:
                             centeredArtworkStage(
                                 title: title,
-                                artist: artist,
-                                album: album,
+                                subtitle: subtitle,
                                 stageWidth: stageWidth,
                                 stageHeight: stageHeight,
                                 palette: palette
@@ -155,9 +152,6 @@ package struct MacFullScreenPlayerView: View {
         .onDisappear {
             autoHideTask?.cancel()
             autoHideTask = nil
-        }
-        .onExitCommand {
-            viewModel.isShowingFullScreenPlayer = false
         }
     }
 
@@ -319,7 +313,7 @@ package struct MacFullScreenPlayerView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.down.right.and.arrow.up.left")
                             .font(.system(size: 12, weight: .semibold))
-                        Text("退出全屏")
+                        Text("退出大屏")
                             .font(.system(size: 12.5, weight: .semibold))
                     }
                     .foregroundStyle(palette.inkPrimary)
@@ -338,7 +332,7 @@ package struct MacFullScreenPlayerView: View {
                 .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.12), cornerRadius: 16))
                 .fixedSize(horizontal: true, vertical: false)
                 .keyboardShortcut(.escape, modifiers: [])
-                .help("退出沉浸式全屏播放器 (Esc / ⇧⌘F)")
+                .help("退出大屏播放 (Esc / ⇧⌘F)")
                 #if DEBUG
                 .onGeometryChange(for: CGRect.self) { proxy in
                     proxy.frame(in: .global)
@@ -354,8 +348,7 @@ package struct MacFullScreenPlayerView: View {
     @ViewBuilder
     private func splitTheaterStage(
         title: String,
-        artist: String?,
-        album: String?,
+        subtitle: String,
         stageWidth: CGFloat,
         stageHeight: CGFloat,
         palette: CloudTunePalette
@@ -383,8 +376,7 @@ package struct MacFullScreenPlayerView: View {
                         .lineLimit(2)
                         .multilineTextAlignment(.center)
 
-                    let metaLine = [artist, album].compactMap { $0?.trimmedNilIfEmpty }.joined(separator: " — ")
-                    Text(metaLine.isEmpty ? "CloudTune 无损串流剧场" : metaLine)
+                    Text(subtitle)
                         .font(.system(size: 14.5, weight: .medium))
                         .foregroundStyle(palette.inkSecondary)
                         .lineLimit(1)
@@ -429,8 +421,7 @@ package struct MacFullScreenPlayerView: View {
     @ViewBuilder
     private func centeredArtworkStage(
         title: String,
-        artist: String?,
-        album: String?,
+        subtitle: String,
         stageWidth: CGFloat,
         stageHeight: CGFloat,
         palette: CloudTunePalette
@@ -460,8 +451,7 @@ package struct MacFullScreenPlayerView: View {
                         .lineLimit(2)
                         .multilineTextAlignment(.center)
 
-                    let metaLine = [artist, album].compactMap { $0?.trimmedNilIfEmpty }.joined(separator: " — ")
-                    Text(metaLine.isEmpty ? "CloudTune 无损串流剧场" : metaLine)
+                    Text(subtitle)
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(palette.inkSecondary)
                         .lineLimit(1)
@@ -489,91 +479,19 @@ package struct MacFullScreenPlayerView: View {
 
     @ViewBuilder
     private func theaterTransportAndVolumeControls(palette: CloudTunePalette) -> some View {
+        let controls = PlayerControlStyle.theater(palette)
         VStack(spacing: 14) {
-            HStack(spacing: 22) {
-                theaterIconButton(
-                    systemImage: "shuffle",
-                    help: "随机播放 (⌥⌘S)",
-                    isActive: viewModel.shuffle,
-                    size: 34,
-                    fontSize: 15,
-                    palette: palette
-                ) {
-                    viewModel.toggleShuffle()
-                }
-
-                theaterIconButton(
-                    systemImage: "backward.fill",
-                    help: "上一首",
-                    isDisabled: !viewModel.canSkipPrevious,
-                    size: 38,
-                    fontSize: 18,
-                    palette: palette
-                ) {
-                    Task { await viewModel.playAdjacent(direction: -1) }
-                }
-
-                Button {
-                    Task { await viewModel.togglePlayback() }
-                } label: {
-                    Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(Color(red: 0x0B / 255.0, green: 0x22 / 255.0, blue: 0x1C / 255.0))
-                        .frame(width: 52, height: 52)
-                        .background(
-                            Circle()
-                                .fill(Color(red: 0xFA / 255.0, green: 0xF7 / 255.0, blue: 0xF0 / 255.0))
-                        )
-                        .shadow(color: Color.black.opacity(0.32), radius: 12, x: 0, y: 5)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.14), cornerRadius: 26))
-                .accessibilityLabel(viewModel.isPlaying ? "暂停" : "播放")
-
-                theaterIconButton(
-                    systemImage: "forward.fill",
-                    help: "下一首",
-                    isDisabled: !viewModel.canSkipNext,
-                    size: 38,
-                    fontSize: 18,
-                    palette: palette
-                ) {
-                    Task { await viewModel.playAdjacent(direction: 1) }
-                }
-
-                theaterIconButton(
-                    systemImage: viewModel.loopMode == .one ? "repeat.1" : "repeat",
-                    help: "循环模式 (⌥⌘R)",
-                    isActive: viewModel.loopMode != .off,
-                    size: 34,
-                    fontSize: 15,
-                    palette: palette
-                ) {
-                    viewModel.cycleLoopMode()
-                }
-            }
+            TransportControls(
+                viewModel: viewModel,
+                metrics: .init(skip: 38, skipIcon: 18, play: 52, playIcon: 20, mode: 34, modeIcon: 15, spacing: 22),
+                style: controls
+            )
 
             HStack(spacing: 10) {
-                theaterIconButton(
-                    systemImage: viewModel.isMuted ? "speaker.slash.fill" : "speaker.wave.1.fill",
-                    help: viewModel.isMuted ? "取消静音" : "静音",
-                    isActive: viewModel.isMuted,
-                    size: 28,
-                    fontSize: 13,
-                    palette: palette
-                ) {
-                    viewModel.toggleMute()
-                }
+                MuteButton(viewModel: viewModel, style: controls)
 
-                Slider(
-                    value: Binding(
-                        get: { viewModel.volume },
-                        set: { viewModel.setVolume($0) }
-                    ),
-                    in: 0.0...1.0
-                )
-                .tint(palette.accent)
-                .frame(maxWidth: 260)
+                VolumeSlider(viewModel: viewModel, palette: palette)
+                    .frame(maxWidth: 260)
 
                 Image(systemName: "speaker.wave.3.fill")
                     .font(.system(size: 12.5, weight: .medium))
@@ -586,7 +504,7 @@ package struct MacFullScreenPlayerView: View {
     private func theaterQueueStage(palette: CloudTunePalette) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("接下来播放 (\(viewModel.upcomingTracks.count))")
+                Text("接下来播放 (\(viewModel.upcomingCount))")
                     .font(.system(size: 16, weight: .bold).monospacedDigit())
                     .foregroundStyle(palette.inkPrimary)
                 Spacer()
@@ -644,40 +562,11 @@ package struct MacFullScreenPlayerView: View {
             .padding(.vertical, 6)
             .background(
                 Capsule()
-                    .fill(isActive ? AnyShapeStyle(palette.primaryGradient) : AnyShapeStyle(Color.clear))
+                    .fill(isActive ? palette.accent : Color.clear)
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.10), cornerRadius: 14))
-    }
-
-    @ViewBuilder
-    private func theaterIconButton(
-        systemImage: String,
-        help: String,
-        isActive: Bool = false,
-        isDisabled: Bool = false,
-        size: CGFloat,
-        fontSize: CGFloat,
-        palette: CloudTunePalette,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: fontSize, weight: isActive ? .bold : .semibold))
-                .foregroundStyle(isActive ? palette.accent : palette.inkPrimary.opacity(0.86))
-                .frame(width: size, height: size)
-                .background(
-                    RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                        .fill(isActive ? palette.accentSoft : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.10), cornerRadius: size * 0.28))
-        .disabled(isDisabled)
-        .opacity(isDisabled ? 0.35 : 1.0)
-        .help(help)
-        .accessibilityLabel(help)
     }
 }
 #endif

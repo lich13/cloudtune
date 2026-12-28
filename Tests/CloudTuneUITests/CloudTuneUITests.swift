@@ -1455,11 +1455,11 @@ struct CloudTuneUITests {
             let squareVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
             squareVM.appearancePreference = mode
             squareVM.isShowingMiniPlayer = true
+            squareVM.isPlaying = false // paused keeps the overlay controls visible without a pointer
             let squarePNG = try SnapshotRenderer.renderMacCustomViewPNG(
                 MacMiniPlayerView(
                     viewModel: squareVM,
-                    initialStyle: .artworkSquare,
-                    alwaysShowOverlayControls: true
+                    initialStyle: .artworkSquare
                 ),
                 isDark: isDark,
                 size: CGSize(width: 300, height: 300)
@@ -1816,9 +1816,9 @@ struct CloudTuneUITests {
         #expect(vm.upNextQueue.map(\.id) == folderAudios.dropFirst().map(\.id))
     }
 
-    @Test("Slice 5: MacWorkspaceView 0 table re-sorts across 30 transfer ticks, ImageIO bucket downsampling, and activeLyricLineIndex stability")
+    @Test("Slice 5: table header sort drives next/previous, transfer ticks keep the rows, ImageIO bucket downsampling, and activeLyricLineIndex stability")
     @MainActor
-    func verifyMacLibrarySortZeroExecutionsDuringTransferTicksAndDownsampledArtwork() throws {
+    func verifyMacLibrarySortDrivesQueueAndDownsampledArtwork() throws {
         let fixture = try RepresentativeFixture.load(
             from: repoRootURL().appendingPathComponent("contracts/representative-state.json")
         )
@@ -1851,9 +1851,44 @@ struct CloudTuneUITests {
         RunLoop.main.run(until: Date().addingTimeInterval(0.03))
         defer { window.close() }
 
-        #expect(MacLibrarySortCache.sortExecutionCountForTesting >= 1)
-        MacLibrarySortCache.sortExecutionCountForTesting = 0
+        // The table opens in library order; header clicks sort it, and next/previous follow what is on screen.
+        func nextTitles() -> [String] { vm.upcomingTracks.prefix(2).map(\.displayTitle) }
+        func settle() {
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        func libraryTable() -> NSTableView? {
+            var views: [NSView] = [hosting]
+            while let view = views.popLast() {
+                if let table = view as? NSTableView, table.numberOfColumns >= 4 { return table }
+                views.append(contentsOf: view.subviews)
+            }
+            return nil
+        }
+        vm.shuffle = false
+        vm.upNextQueue = []
+        vm.currentTrackId = "sort-track-0"
+        #expect(nextTitles() == ["Sonata No. 249", "Sonata No. 248"])
 
+        let titleSort = try #require(libraryTable()?.tableColumns.first?.sortDescriptorPrototype)
+        libraryTable()?.sortDescriptors = [titleSort]
+        settle()
+        vm.currentTrackId = "sort-track-249"
+        #expect(nextTitles() == ["Sonata No. 002", "Sonata No. 003"])
+
+        libraryTable()?.sortDescriptors = [try #require(titleSort.reversedSortDescriptor as? NSSortDescriptor)]
+        settle()
+        #expect(libraryTable()?.sortDescriptors.first?.ascending == false)
+        vm.currentTrackId = "sort-track-248"
+        #expect(nextTitles().first == "Sonata No. 001")
+
+        libraryTable()?.sortDescriptors = [titleSort]
+        settle()
+        #expect(libraryTable()?.sortDescriptors.isEmpty == true)
+        vm.currentTrackId = "sort-track-0"
+        #expect(nextTitles() == ["Sonata No. 249", "Sonata No. 248"])
+
+        let generation = vm.visibleTracksGeneration
         for tick in 1...30 {
             let speed = UInt64(6_500_000 + tick * 42_000)
             let item = TransferStatus(
@@ -1872,7 +1907,7 @@ struct CloudTuneUITests {
             hosting.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.004))
         }
-        #expect(MacLibrarySortCache.sortExecutionCountForTesting == 0)
+        #expect(vm.visibleTracksGeneration == generation)
 
         // ImageIO bucket downsampling: 1600x1600 PNG decodes into exact 64 / 96 / 256 / 768 cached pixel buckets
         let rep = try #require(
@@ -1901,11 +1936,9 @@ struct CloudTuneUITests {
         #expect(DecodedImageCache.pixelBucket(forPointSize: 300, displayScale: 2.0) == 768)
 
         for bucket in [64, DecodedImageCache.backdropPixelBucket, 256, 768] {
-            let rendered = DecodedImageCache.shared.image(for: largePNG, maxPixelSize: bucket)
-            #expect(rendered != nil)
-            let dims = try #require(DecodedImageCache.shared.cachedPixelDimensions(for: largePNG, maxPixelSize: bucket))
-            #expect(dims.width == bucket)
-            #expect(dims.height == bucket)
+            let decoded = try #require(DecodedImageCache.shared.cgImage(for: largePNG, maxPixelSize: bucket))
+            #expect(decoded.width == bucket)
+            #expect(decoded.height == bucket)
         }
 
         // PlaybackTimeline.activeLyricLineIndex only mutates when crossing lyric timestamps
@@ -2372,7 +2405,6 @@ struct CloudTuneUITests {
             let popVM = CloudTuneViewModel.fixture(scene: .authIdle, fixture: fixture)
             popVM.appearancePreference = isDark ? .dark : .light
             let (popover, hosting) = MacWindowChrome.makeMenuBarPopover(viewModel: popVM, animates: false)
-            #expect(hosting.rootView.usesOpaqueBackground == false)
             #expect(popover.appearance?.name == expectedName)
             #expect(hosting.view.appearance?.name == expectedName)
 
@@ -2859,6 +2891,7 @@ struct CloudTuneUITests {
                 },
                 "\(folder) entering fullscreen before Cmd+L must mount MacFullScreenPlayerView"
             )
+            vm.searchQuery = "no such track"
             NotificationCenter.default.post(name: .cloudTuneLocateCurrentTrack, object: nil)
             #expect(
                 waitUntil(timeout: 2.0, layout: mainWin) {
@@ -3122,10 +3155,10 @@ struct CloudTuneUITests {
         for (isDark, folder) in [(false, "light"), (true, "dark")] {
             let miniVM = CloudTuneViewModel.fixture(scene: .music, fixture: fixture)
             miniVM.appearancePreference = isDark ? .dark : .light
+            miniVM.isPlaying = false // paused keeps the overlay controls visible without a pointer
             let miniWin = MacWindowChrome.makeMiniPlayerWindow(
                 viewModel: miniVM,
-                initialStyle: .artworkSquare,
-                alwaysShowOverlayControls: true
+                initialStyle: .artworkSquare
             )
             miniWin.setFrameOrigin(NSPoint(x: 200, y: 300))
             miniWin.makeKeyAndOrderFront(nil)

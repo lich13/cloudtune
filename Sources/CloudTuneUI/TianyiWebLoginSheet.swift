@@ -27,11 +27,7 @@ package struct TianyiWebLoginSheet: View {
     }
 
     private var isDark: Bool {
-        switch viewModel.appearancePreference {
-        case .light: return false
-        case .dark: return true
-        case .system: return colorScheme == .dark
-        }
+        viewModel.appearancePreference.isDark(system: colorScheme)
     }
 
     private var isCompactHeader: Bool {
@@ -52,7 +48,7 @@ package struct TianyiWebLoginSheet: View {
                         .foregroundStyle(palette.inkPrimary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    Text(isSubmittingCallback ? "正在安全验证登录凭据…" : (loadErrorMessage ?? currentPageTitle))
+                    Text(isSubmittingCallback ? "正在登录…" : (loadErrorMessage ?? currentPageTitle))
                         .font(.system(size: 12))
                         .foregroundStyle(loadErrorMessage != nil ? palette.destructive : palette.inkTertiary)
                         .lineLimit(1)

@@ -1,5 +1,6 @@
 import AVKit
 import CloudTuneCore
+import CoreImage
 import CryptoKit
 import ImageIO
 import SwiftUI
@@ -14,21 +15,13 @@ package final class DecodedImageCache: @unchecked Sendable {
     package static let maxMemoryBytes = 64 * 1024 * 1024
     package static let backdropPixelBucket = 96
 
-    #if os(macOS)
-    private let cache: NSCache<NSString, NSImage> = {
-        let c = NSCache<NSString, NSImage>()
-        c.countLimit = 128
-        c.totalCostLimit = DecodedImageCache.maxMemoryBytes
-        return c
+    private let cache: NSCache<NSData, CGImage> = {
+        let cache = NSCache<NSData, CGImage>()
+        cache.totalCostLimit = DecodedImageCache.maxMemoryBytes
+        return cache
     }()
-    #elseif os(iOS)
-    private let cache: NSCache<NSString, UIImage> = {
-        let c = NSCache<NSString, UIImage>()
-        c.countLimit = 128
-        c.totalCostLimit = DecodedImageCache.maxMemoryBytes
-        return c
-    }()
-    #endif
+    // A 96px blur is cheap on the CPU and skips compiling Metal shaders on the first song.
+    private let blurContext = CIContext(options: [.useSoftwareRenderer: true])
 
     package static func pixelBucket(forPointSize pointSize: CGFloat, displayScale: CGFloat) -> Int {
         let requestedPx = max(1, Int(ceil(pointSize * max(1.0, displayScale))))
@@ -37,44 +30,28 @@ package final class DecodedImageCache: @unchecked Sendable {
         return 768
     }
 
-    private static func hexString(for digest: SHA256Digest) -> String {
-        var hex = ""
-        hex.reserveCapacity(64)
-        for byte in digest {
-            let hi = Int(byte >> 4)
-            let lo = Int(byte & 0x0F)
-            hex.append(Character(UnicodeScalar(hi < 10 ? 48 + hi : 87 + hi)!))
-            hex.append(Character(UnicodeScalar(lo < 10 ? 48 + lo : 87 + lo)!))
-        }
-        return hex
-    }
-
     package func image(
         for data: Data,
         digest: SHA256Digest? = nil,
         maxPixelSize: Int?
     ) -> Image? {
-        guard !data.isEmpty else { return nil }
-        let resolvedDigest = digest ?? SHA256.hash(data: data)
-        let hex = Self.hexString(for: resolvedDigest)
-        let bucketTag = maxPixelSize ?? 0
-        let key = "\(data.count):\(hex):\(bucketTag)" as NSString
+        cgImage(for: data, digest: digest, maxPixelSize: maxPixelSize).map { Image(decorative: $0, scale: 1) }
+    }
 
-        #if os(macOS)
-        if let cached = cache.object(forKey: key) {
-            return Image(nsImage: cached)
-        }
-        #elseif os(iOS)
-        if let cached = cache.object(forKey: key) {
-            return Image(uiImage: cached)
-        }
-        #endif
+    package func cgImage(
+        for data: Data,
+        digest: SHA256Digest? = nil,
+        maxPixelSize: Int?
+    ) -> CGImage? {
+        guard !data.isEmpty else { return nil }
+        let key = Self.cacheKey(digest ?? SHA256.hash(data: data), variant: maxPixelSize ?? 0)
+        if let cached = cache.object(forKey: key) { return cached }
 
         let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithData(data as CFData, srcOptions as CFDictionary) else {
             return nil
         }
-        let cgImage: CGImage?
+        let decoded: CGImage?
         if let bucket = maxPixelSize, bucket > 0 {
             let thumbOptions: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -82,60 +59,51 @@ package final class DecodedImageCache: @unchecked Sendable {
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: bucket
             ]
-            cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+            decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
         } else {
             let fullOptions: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
-            cgImage = CGImageSourceCreateImageAtIndex(source, 0, fullOptions as CFDictionary)
+            decoded = CGImageSourceCreateImageAtIndex(source, 0, fullOptions as CFDictionary)
         }
-        guard let cgImage else { return nil }
-        let byteCost = max(1, cgImage.width * cgImage.height * 4)
-
-        #if os(macOS)
-        let decoded = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        cache.setObject(decoded, forKey: key, cost: byteCost)
-        return Image(nsImage: decoded)
-        #elseif os(iOS)
-        let decoded = UIImage(cgImage: cgImage)
-        cache.setObject(decoded, forKey: key, cost: byteCost)
-        return Image(uiImage: decoded)
-        #else
-        return nil
-        #endif
+        guard let decoded else { return nil }
+        cache.setObject(decoded, forKey: key, cost: max(1, decoded.width * decoded.height * 4))
+        return decoded
     }
 
-    package func cachedPixelDimensions(
-        for data: Data,
-        digest: SHA256Digest? = nil,
-        maxPixelSize: Int?
-    ) -> (width: Int, height: Int)? {
-        guard !data.isEmpty else { return nil }
-        let resolvedDigest = digest ?? SHA256.hash(data: data)
-        let hex = Self.hexString(for: resolvedDigest)
-        let key = "\(data.count):\(hex):\(maxPixelSize ?? 0)" as NSString
-        #if os(macOS)
-        guard let cached = cache.object(forKey: key),
-              let cg = cached.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+    /// A small pre-blurred cover. Stretched behind a player it looks like a full-size blur
+    /// without paying for one on every frame.
+    package func backdropImage(for data: Data, digest: SHA256Digest?) -> Image? {
+        let digest = digest ?? SHA256.hash(data: data)
+        let key = Self.cacheKey(digest, variant: -1)
+        if let cached = cache.object(forKey: key) { return Image(decorative: cached, scale: 1) }
+        guard let thumbnail = cgImage(for: data, digest: digest, maxPixelSize: Self.backdropPixelBucket) else {
             return nil
         }
-        return (cg.width, cg.height)
-        #elseif os(iOS)
-        guard let cached = cache.object(forKey: key),
-              let cg = cached.cgImage else {
-            return nil
-        }
-        return (cg.width, cg.height)
-        #else
-        return nil
-        #endif
+        let source = CIImage(cgImage: thumbnail)
+        let blurred = source.clampedToExtent().applyingGaussianBlur(sigma: 5)
+        guard let output = blurContext.createCGImage(blurred, from: source.extent) else { return nil }
+        cache.setObject(output, forKey: key, cost: output.width * output.height * 4)
+        return Image(decorative: output, scale: 1)
+    }
+
+    private static func cacheKey(_ digest: SHA256Digest, variant: Int) -> NSData {
+        var key = Data(digest)
+        withUnsafeBytes(of: variant) { key.append(contentsOf: $0) }
+        return key as NSData
     }
 }
 
-private func decodePlatformImage(
-    _ data: Data,
-    digest: SHA256Digest? = nil,
-    maxPixelSize: Int?
-) -> Image? {
-    DecodedImageCache.shared.image(for: data, digest: digest, maxPixelSize: maxPixelSize)
+/// A light tick on iPhone and iPad, nothing on the Mac.
+@MainActor
+package enum Haptics {
+    #if os(iOS)
+    private static let generator = UISelectionFeedbackGenerator()
+    #endif
+
+    package static func selection() {
+        #if os(iOS)
+        generator.selectionChanged()
+        #endif
+    }
 }
 
 package struct InteractiveSurfaceButtonStyle: ButtonStyle {
@@ -187,6 +155,31 @@ package struct InteractiveSurfaceButtonStyle: ButtonStyle {
                     isHovered = hovering
                 }
                 #endif
+        }
+    }
+}
+
+/// Shows whichever matters most: a validation error, the running operation, or the last status.
+package struct WorkspaceStatusBanner: View {
+    package let viewModel: CloudTuneViewModel
+    package let palette: CloudTunePalette
+
+    package init(viewModel: CloudTuneViewModel, palette: CloudTunePalette) {
+        self.viewModel = viewModel
+        self.palette = palette
+    }
+
+    package var body: some View {
+        if let message = viewModel.settingsValidationError ?? viewModel.busyLabel ?? viewModel.statusMessage,
+           !message.isEmpty {
+            SubtleStatusBanner(
+                message: message,
+                isError: viewModel.settingsValidationError != nil
+                    || (viewModel.busyLabel == nil && viewModel.statusKind == .error),
+                busyLabel: viewModel.busyLabel,
+                palette: palette,
+                onDismiss: { viewModel.statusMessage = nil }
+            )
         }
     }
 }
@@ -427,11 +420,12 @@ package struct ArtworkView: View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let bucket = DecodedImageCache.pixelBucket(forPointSize: size, displayScale: displayScale)
         ZStack {
-            if let artworkData, let decoded = decodePlatformImage(artworkData, digest: artworkDigest, maxPixelSize: bucket) {
+            if let artworkData, let decoded = DecodedImageCache.shared.image(for: artworkData, digest: artworkDigest, maxPixelSize: bucket) {
                 decoded
                     .resizable()
                     .scaledToFill()
                     .frame(width: size, height: size)
+                    .id(artworkDigest)
                     .transition(.opacity)
             } else {
                 let tones = mineralTones
@@ -458,58 +452,211 @@ package struct ArtworkView: View {
     }
 }
 
-/// Async bounded-LRU cover thumbnail view for locally cached library tracks / albums.
+/// Cover for a library track: the live artwork while it plays, otherwise a thumbnail from files already on disk.
 /// Never triggers network requests — uncached items stay on the crisp mineral placeholder.
 package struct CachedTrackArtworkView: View {
-    package let explicitArtworkData: Data?
-    package let explicitArtworkDigest: SHA256Digest?
-    package let cacheKey: String
+    package let viewModel: CloudTuneViewModel
+    package let track: TrackSummary
+    package let isCurrent: Bool
     package let seedText: String
     package let size: CGFloat
     package let cornerRadius: CGFloat
     package let palette: CloudTunePalette
-    package let loadCachedThumbnail: (@MainActor () async -> (Data, SHA256Digest)?)?
 
     @State private var loadedThumbnail: (Data, SHA256Digest)?
 
     package init(
-        explicitArtworkData: Data?,
-        explicitArtworkDigest: SHA256Digest? = nil,
-        cacheKey: String,
-        seedText: String,
+        viewModel: CloudTuneViewModel,
+        track: TrackSummary,
+        isCurrent: Bool,
+        seedText: String? = nil,
         size: CGFloat,
         cornerRadius: CGFloat = 10,
-        palette: CloudTunePalette,
-        loadCachedThumbnail: (@MainActor () async -> (Data, SHA256Digest)?)? = nil
+        palette: CloudTunePalette
     ) {
-        self.explicitArtworkData = explicitArtworkData
-        self.explicitArtworkDigest = explicitArtworkDigest
-        self.cacheKey = cacheKey
-        self.seedText = seedText
+        self.viewModel = viewModel
+        self.track = track
+        self.isCurrent = isCurrent
+        self.seedText = seedText ?? track.displayTitle
         self.size = size
         self.cornerRadius = cornerRadius
         self.palette = palette
-        self.loadCachedThumbnail = loadCachedThumbnail
     }
 
     package var body: some View {
-        let resolvedData = explicitArtworkData ?? loadedThumbnail?.0
-        let resolvedDigest = explicitArtworkData != nil ? explicitArtworkDigest : loadedThumbnail?.1
+        let playing = isCurrent ? viewModel.nowPlayingMetadata : nil
+        let usesLiveArtwork = playing?.artworkData != nil
         ArtworkView(
-            artworkData: resolvedData,
-            artworkDigest: resolvedDigest,
+            artworkData: playing?.artworkData ?? loadedThumbnail?.0,
+            artworkDigest: usesLiveArtwork ? playing?.artworkDigest : loadedThumbnail?.1,
             seedText: seedText,
             size: size,
             cornerRadius: cornerRadius,
             palette: palette
         )
-        .task(id: "\(cacheKey)|\(explicitArtworkData == nil)") {
-            guard explicitArtworkData == nil, let loadCachedThumbnail else {
+        .task(id: "\(track.id)|\(track.coverFileId ?? "")|\(usesLiveArtwork)") {
+            guard !usesLiveArtwork else {
                 loadedThumbnail = nil
                 return
             }
-            loadedThumbnail = await loadCachedThumbnail()
+            let thumbnail = await viewModel.loadCachedArtworkThumbnail(trackId: track.id, coverFileId: track.coverFileId)
+            guard !Task.isCancelled else { return }
+            loadedThumbnail = thumbnail
         }
+    }
+}
+
+package extension AlbumGroup {
+    /// `subtitle` already falls back to the track count, so appending the count to it would repeat it.
+    var artistAndCountText: String {
+        let count = "\(tracks.count) 首"
+        return tracks.lazy.compactMap(\.displayArtist).first.map { "\($0) · \(count)" } ?? count
+    }
+}
+
+/// One album in the library grid. The play button overlays the card instead of living inside its label,
+/// so VoiceOver and the keyboard can reach both.
+package struct AlbumGridCard: View {
+    package let viewModel: CloudTuneViewModel
+    package let album: AlbumGroup
+    package let isSelected: Bool
+    package let palette: CloudTunePalette
+    package let onOpen: () -> Void
+
+    @State private var isHovered = false
+
+    package init(
+        viewModel: CloudTuneViewModel,
+        album: AlbumGroup,
+        isSelected: Bool = false,
+        palette: CloudTunePalette,
+        onOpen: @escaping () -> Void
+    ) {
+        self.viewModel = viewModel
+        self.album = album
+        self.isSelected = isSelected
+        self.palette = palette
+        self.onOpen = onOpen
+    }
+
+    package var body: some View {
+        let isCurrent = viewModel.currentTrackId.map { album.containsTrack(id: $0) } ?? false
+        Button {
+            Haptics.selection()
+            onOpen()
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                GeometryReader { geo in
+                    CachedTrackArtworkView(
+                        viewModel: viewModel,
+                        track: album.leadTrack,
+                        isCurrent: isCurrent,
+                        seedText: album.title,
+                        size: geo.size.width,
+                        cornerRadius: 14,
+                        palette: palette
+                    )
+                }
+                .aspectRatio(1, contentMode: .fit)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(isSelected ? palette.accent : Color.clear, lineWidth: 2)
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(album.title)
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(isCurrent ? palette.accent : palette.inkPrimary)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(album.artistAndCountText)
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(palette.inkSecondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        QualitySpecBadge(
+                            qualityBadge: album.leadTrack.qualityBadge,
+                            track: album.leadTrack,
+                            compact: true,
+                            palette: palette
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+            }
+            .padding(8)
+            .background(cardBackground(isCurrent: isCurrent))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 16, pressScale: 0.985))
+        .overlay(alignment: .top) {
+            Color.clear
+                .aspectRatio(1, contentMode: .fit)
+                .overlay(alignment: .bottomTrailing) { playButton(isCurrent: isCurrent) }
+                .padding(8)
+        }
+        .onHover { isHovered = $0 }
+        .contextMenu {
+            Button {
+                Task { await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks) }
+            } label: {
+                Label("按序播放整张专辑", systemImage: "play.fill")
+            }
+            Button {
+                album.tracks.forEach(viewModel.appendToQueue)
+            } label: {
+                Label("全部加入待播队列", systemImage: "text.append")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func cardBackground(isCurrent: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        #if os(iOS)
+        shape.fill(isCurrent ? palette.rowActiveSurface : palette.surfacePrimary)
+            .overlay(shape.strokeBorder(isCurrent ? palette.rowActiveBorder : palette.cardBorder, lineWidth: 1))
+        #else
+        shape.fill(isHovered || isSelected ? palette.rowHoverSurface : Color.clear)
+        #endif
+    }
+
+    @ViewBuilder
+    private func playButton(isCurrent: Bool) -> some View {
+        let isPlaying = isCurrent && viewModel.isPlaying
+        #if os(iOS)
+        let isVisible = true
+        let diameter: CGFloat = 32
+        #else
+        let isVisible = isHovered || isPlaying
+        let diameter: CGFloat = 36
+        #endif
+        Button {
+            Haptics.selection()
+            Task {
+                if isCurrent {
+                    await viewModel.togglePlayback()
+                } else {
+                    await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks)
+                }
+            }
+        } label: {
+            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(palette.primaryForeground)
+                .frame(width: diameter, height: diameter)
+                .background(Circle().fill(palette.accent))
+                .shadow(color: Color.black.opacity(palette.isDark ? 0.35 : 0.16), radius: 6, x: 0, y: 2)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 22))
+        .padding(4)
+        .opacity(isVisible ? 1 : 0)
+        .allowsHitTesting(isVisible)
+        .animation(.easeOut(duration: 0.16), value: isVisible)
+        .help(isPlaying ? "暂停播放" : "播放整张专辑")
+        .accessibilityLabel(isPlaying ? "暂停播放专辑 \(album.title)" : "播放专辑 \(album.title)")
     }
 }
 
@@ -639,16 +786,11 @@ package struct FluidArtworkBackdropView: View {
                     )
 
                     if let artworkData,
-                       let decoded = decodePlatformImage(
-                           artworkData,
-                           digest: artworkDigest,
-                           maxPixelSize: DecodedImageCache.backdropPixelBucket
-                       ) {
-                        decoded
+                       let blurred = DecodedImageCache.shared.backdropImage(for: artworkData, digest: artworkDigest) {
+                        blurred
                             .resizable()
                             .scaledToFill()
-                            .frame(width: w * 1.18, height: h * 1.18)
-                            .blur(radius: 64)
+                            .frame(width: w, height: h)
                             .opacity(0.24)
                     }
 
@@ -679,16 +821,11 @@ package struct FluidArtworkBackdropView: View {
                     Color(red: 0xF6 / 255.0, green: 0xF8 / 255.0, blue: 0xFA / 255.0)
 
                     if let artworkData,
-                       let decoded = decodePlatformImage(
-                           artworkData,
-                           digest: artworkDigest,
-                           maxPixelSize: DecodedImageCache.backdropPixelBucket
-                       ) {
-                        decoded
+                       let blurred = DecodedImageCache.shared.backdropImage(for: artworkData, digest: artworkDigest) {
+                        blurred
                             .resizable()
                             .scaledToFill()
-                            .frame(width: w * 1.18, height: h * 1.18)
-                            .blur(radius: 68)
+                            .frame(width: w, height: h)
                             .opacity(0.13)
                     }
 
@@ -928,7 +1065,44 @@ package enum ScrubberLayoutStyle: Sendable {
     case iosStacked(fontSize: CGFloat)
 }
 
-/// Isolated leaf scrubber view observing ONLY `PlaybackTimeline` (`currentTime` & `duration`),
+/// Follows the exact position, so it is the only part of the scrubber that redraws on every tick.
+private struct PlaybackPositionSlider: View {
+    let timeline: PlaybackTimeline
+    let previewSeconds: Double?
+    let palette: CloudTunePalette
+    let touchHeight: CGFloat
+    let onPreviewChange: (Double?) -> Void
+    let onSeek: (Double) -> Void
+
+    var body: some View {
+        InteractiveScrubSlider(
+            value: previewSeconds ?? timeline.currentTime,
+            total: timeline.duration,
+            palette: palette,
+            touchHeight: touchHeight,
+            onPreviewChange: onPreviewChange,
+            onSeek: onSeek
+        )
+    }
+}
+
+private struct PlaybackClockText: View {
+    let timeline: PlaybackTimeline
+    let previewSeconds: Double?
+    var showsRemaining = false
+
+    var body: some View {
+        let seconds = previewSeconds ?? Double(timeline.displaySecond)
+        Text(
+            showsRemaining
+                ? "-\(CloudTuneFormatters.formatClock(max(0, timeline.duration - seconds)))"
+                : CloudTuneFormatters.formatClock(seconds)
+        )
+        .lineLimit(1)
+    }
+}
+
+/// Isolated leaf scrubber view observing ONLY `PlaybackTimeline`,
 /// holding `scrubPreviewSeconds` across in-flight `seekPlayback` calls to prevent release bounce-back flicker.
 package struct NowPlayingScrubberView: View {
     package let timeline: PlaybackTimeline
@@ -953,16 +1127,29 @@ package struct NowPlayingScrubberView: View {
         self.onSeek = onSeek
     }
 
-    private var displayedSeconds: Double {
-        scrubPreviewSeconds ?? timeline.currentTime
+    private var elapsedLabel: some View {
+        PlaybackClockText(timeline: timeline, previewSeconds: scrubPreviewSeconds)
     }
 
-    private var trailingDurationLabel: String {
+    @ViewBuilder
+    private var trailingLabel: some View {
         if showRemainingTime && timeline.duration > 0 {
-            let remaining = max(0, timeline.duration - displayedSeconds)
-            return "-\(CloudTuneFormatters.formatClock(remaining))"
+            PlaybackClockText(timeline: timeline, previewSeconds: scrubPreviewSeconds, showsRemaining: true)
+        } else {
+            Text(CloudTuneFormatters.formatClock(timeline.duration))
+                .lineLimit(1)
         }
-        return CloudTuneFormatters.formatClock(timeline.duration)
+    }
+
+    private func slider(touchHeight: CGFloat) -> some View {
+        PlaybackPositionSlider(
+            timeline: timeline,
+            previewSeconds: scrubPreviewSeconds,
+            palette: palette,
+            touchHeight: touchHeight,
+            onPreviewChange: handlePreviewChange,
+            onSeek: commitSeek
+        )
     }
 
     private func handlePreviewChange(_ preview: Double?) {
@@ -991,63 +1178,36 @@ package struct NowPlayingScrubberView: View {
         switch layout {
         case .macHorizontal:
             HStack(spacing: 8) {
-                Text(CloudTuneFormatters.formatClock(displayedSeconds))
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(palette.inkTertiary)
-                    .lineLimit(1)
+                elapsedLabel
                     .frame(width: 40, alignment: .trailing)
 
-                InteractiveScrubSlider(
-                    value: displayedSeconds,
-                    total: timeline.duration,
-                    palette: palette,
-                    touchHeight: 20,
-                    onPreviewChange: handlePreviewChange,
-                    onSeek: commitSeek
-                )
+                slider(touchHeight: 20)
 
                 Button {
                     showRemainingTime.toggle()
                 } label: {
-                    Text(trailingDurationLabel)
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(palette.inkTertiary)
-                        .lineLimit(1)
+                    trailingLabel
                         .frame(width: 46, alignment: .leading)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 4))
             }
+            .font(.system(size: 11, weight: .medium).monospacedDigit())
+            .foregroundStyle(palette.inkTertiary)
 
         case .compactStrip:
-            InteractiveScrubSlider(
-                value: displayedSeconds,
-                total: timeline.duration,
-                palette: palette,
-                touchHeight: 20,
-                onPreviewChange: handlePreviewChange,
-                onSeek: commitSeek
-            )
+            slider(touchHeight: 20)
 
         case let .iosStacked(fontSize):
             VStack(spacing: 2) {
-                InteractiveScrubSlider(
-                    value: displayedSeconds,
-                    total: timeline.duration,
-                    palette: palette,
-                    touchHeight: 32,
-                    onPreviewChange: handlePreviewChange,
-                    onSeek: commitSeek
-                )
+                slider(touchHeight: 32)
                 HStack {
-                    Text(CloudTuneFormatters.formatClock(displayedSeconds))
-                        .lineLimit(1)
+                    elapsedLabel
                     Spacer()
                     Button {
                         showRemainingTime.toggle()
                     } label: {
-                        Text(trailingDurationLabel)
-                            .lineLimit(1)
+                        trailingLabel
                             .padding(.vertical, 2)
                             .contentShape(Rectangle())
                     }
@@ -1143,9 +1303,7 @@ package struct SyncedLyricsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(24)
         } else {
-            let activeIdx: Int? = timeline.hasBoundLyrics(matching: document)
-                ? timeline.activeLyricLineIndex
-                : document.activeLineIndex(at: timeline.currentTime)
+            let activeIdx = timeline.activeLyricLineIndex
             ScrollViewReader { proxy in
                 ZStack(alignment: .bottomTrailing) {
                     ScrollView(.vertical, showsIndicators: false) {
@@ -1184,18 +1342,11 @@ package struct SyncedLyricsView: View {
                     }
                     #endif
 
-                    if isUserScrollingPaused && document.isSynchronized, let activeIdx {
+                    if isUserScrollingPaused && document.isSynchronized, activeIdx != nil {
                         Button {
                             resumeAutoScrollTask?.cancel()
                             resumeAutoScrollTask = nil
                             isUserScrollingPaused = false
-                            if reduceMotion {
-                                proxy.scrollTo(activeIdx, anchor: .center)
-                            } else {
-                                withAnimation(.easeInOut(duration: 0.30)) {
-                                    proxy.scrollTo(activeIdx, anchor: .center)
-                                }
-                            }
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "arrow.uturn.left.circle.fill")
@@ -1229,9 +1380,6 @@ package struct SyncedLyricsView: View {
                 }
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: isUserScrollingPaused)
                 .onAppear {
-                    if !timeline.hasBoundLyrics(matching: document) {
-                        timeline.updateLyricsDocument(document)
-                    }
                     if document.isSynchronized, let activeIdx {
                         proxy.scrollTo(activeIdx, anchor: .center)
                     }
@@ -1264,19 +1412,19 @@ package struct SyncedLyricsView: View {
                     #if os(macOS)
                     isDocumentSynchronized = nextDoc.isSynchronized
                     #endif
-                    timeline.updateLyricsDocument(nextDoc)
+                    proxy.scrollTo(activeIdx ?? 0, anchor: .center)
                 }
-                .onChange(of: activeIdx) { _, nextIdx in
-                    guard document.isSynchronized, !isUserScrollingPaused, let nextIdx else { return }
-                    if reduceMotion {
-                        proxy.scrollTo(nextIdx, anchor: .center)
-                    } else {
-                        withAnimation(.easeInOut(duration: 0.32)) {
-                            proxy.scrollTo(nextIdx, anchor: .center)
-                        }
-                    }
-                }
+                .onChange(of: activeIdx) { followActiveLine(activeIdx, using: proxy) }
+                // Browsing by hand ends between two lines, so catch up now instead of at the next one.
+                .onChange(of: isUserScrollingPaused) { followActiveLine(activeIdx, using: proxy) }
             }
+        }
+    }
+
+    private func followActiveLine(_ index: Int?, using proxy: ScrollViewProxy) {
+        guard document.isSynchronized, !isUserScrollingPaused, let index else { return }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.32)) {
+            proxy.scrollTo(index, anchor: .center)
         }
     }
 
@@ -1301,6 +1449,7 @@ package struct SyncedLyricsView: View {
         let lineOpacity: Double = {
             guard isSynced else { return 0.88 }
             if isActive { return 1.0 }
+            if isUserScrollingPaused { return 0.7 }
             guard let activeIndex else { return index == 0 ? 0.68 : 0.44 }
             let dist = abs(index - activeIndex)
             switch dist {
@@ -1309,25 +1458,26 @@ package struct SyncedLyricsView: View {
             default: return 0.26
             }
         }()
-        let primarySize: CGFloat = (isActive ? 19.5 : 15.5) * fontScale
-        let secondarySize: CGFloat = (isActive ? 13.5 : 12.0) * fontScale
 
-        let content = VStack(alignment: .leading, spacing: 4) {
-            Text(line.primaryText)
-                .font(.system(size: primarySize, weight: isActive ? .bold : .semibold))
-                .foregroundStyle(activeLineInk)
-                .fixedSize(horizontal: false, vertical: true)
-            if let secondary = line.secondaryText?.trimmedNilIfEmpty {
-                Text(secondary)
-                    .font(.system(size: secondarySize, weight: isActive ? .medium : .regular))
-                    .foregroundStyle(activeLineInk.opacity(isActive ? 0.84 : 0.72))
-                    .fixedSize(horizontal: false, vertical: true)
+        // Only scale and opacity change for the active line. Changing the font would re-wrap it
+        // and move the scroll target while the scroll animation is running.
+        let content = LyricLineLayout {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(line.primaryText)
+                    .font(.system(size: 17.5 * fontScale, weight: .semibold))
+                    .foregroundStyle(activeLineInk)
+                if let secondary = line.secondaryText?.trimmedNilIfEmpty {
+                    Text(secondary)
+                        .font(.system(size: 13 * fontScale, weight: .medium))
+                        .foregroundStyle(activeLineInk.opacity(0.8))
+                }
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .scaleEffect(isActive ? LyricLineLayout.activeScale : 1, anchor: .leading)
         }
         .opacity(lineOpacity)
         .padding(.horizontal, 10)
-        .padding(.vertical, isActive ? 9 : 7)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 8)
         .background {
             if isActive {
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -1352,6 +1502,24 @@ package struct SyncedLyricsView: View {
     }
 }
 
+/// Wraps a line narrower than the row so the active line can scale up without being clipped.
+private struct LyricLineLayout: Layout {
+    static let activeScale: CGFloat = 1.08
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.replacingUnspecifiedDimensions().width
+        let line = subviews[0].sizeThatFits(ProposedViewSize(width: width / Self.activeScale, height: nil))
+        return CGSize(width: width, height: line.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(
+            at: bounds.origin,
+            proposal: ProposedViewSize(width: bounds.width / Self.activeScale, height: nil)
+        )
+    }
+}
+
 package enum QueueSurfaceStyle: Sendable {
     case macInspector
     case macCompactDrawer
@@ -1366,6 +1534,8 @@ package struct UpcomingQueueListView: View {
     package let style: QueueSurfaceStyle
     package let showRecentlyPlayed: Bool
     package let embedInScrollView: Bool
+
+    private static let previewLimit = 200
 
     package init(
         viewModel: CloudTuneViewModel,
@@ -1382,7 +1552,7 @@ package struct UpcomingQueueListView: View {
     }
 
     package var body: some View {
-        let upcoming = viewModel.upcomingTracks
+        let upcoming = Array(viewModel.upcomingTracks.prefix(Self.previewLimit))
         if upcoming.isEmpty && (!showRecentlyPlayed || viewModel.recentlyPlayedTracks.isEmpty) {
             emptyState
         } else if embedInScrollView {
@@ -1436,14 +1606,8 @@ package struct UpcomingQueueListView: View {
         case .macTheater, .iosFullPlayer: 8
         default: 6
         }
-        if upcoming.count > 60 {
-            LazyVStack(alignment: .leading, spacing: rowSpacing) {
-                rowsContent(upcoming: upcoming)
-            }
-        } else {
-            VStack(alignment: .leading, spacing: rowSpacing) {
-                rowsContent(upcoming: upcoming)
-            }
+        LazyVStack(alignment: .leading, spacing: rowSpacing) {
+            rowsContent(upcoming: upcoming)
         }
     }
 
@@ -1451,6 +1615,14 @@ package struct UpcomingQueueListView: View {
     private func rowsContent(upcoming: [TrackSummary]) -> some View {
         ForEach(upcoming) { item in
             queueRow(item: item)
+        }
+        let hiddenCount = viewModel.upcomingCount - upcoming.count
+        if hiddenCount > 0 {
+            Text("另有 \(hiddenCount) 首")
+                .font(.system(size: 12).monospacedDigit())
+                .foregroundStyle(palette.inkTertiary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
         }
 
         if showRecentlyPlayed && !viewModel.recentlyPlayedTracks.isEmpty {
@@ -1496,9 +1668,10 @@ package struct UpcomingQueueListView: View {
                 Task { await viewModel.playFromUpcomingQueue(item) }
             } label: {
                 HStack(spacing: isTheater ? 12 : (style == .iosFullPlayer ? 10 : 8)) {
-                    ArtworkView(
-                        artworkData: nil,
-                        seedText: item.displayTitle,
+                    CachedTrackArtworkView(
+                        viewModel: viewModel,
+                        track: item,
+                        isCurrent: false,
                         size: artworkSize,
                         cornerRadius: isTheater ? 8 : (style == .iosFullPlayer ? 7 : 6),
                         palette: palette
@@ -1578,9 +1751,10 @@ package struct UpcomingQueueListView: View {
             Task { await viewModel.playTrack(item) }
         } label: {
             HStack(spacing: isTheater ? 12 : 8) {
-                ArtworkView(
-                    artworkData: nil,
-                    seedText: item.displayTitle,
+                CachedTrackArtworkView(
+                    viewModel: viewModel,
+                    track: item,
+                    isCurrent: item.id == viewModel.currentTrackId,
                     size: isTheater ? 34 : 28,
                     cornerRadius: isTheater ? 7 : 6,
                     palette: palette
@@ -1650,7 +1824,7 @@ package struct PrimaryActionButton: View {
             .padding(.vertical, 9)
             .background(
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(palette.primaryGradient)
+                    .fill(palette.accent)
             )
             .contentShape(Rectangle())
         }
@@ -1748,7 +1922,7 @@ package struct ToggleChipButton: View {
             .padding(.vertical, 7)
             .background(
                 Capsule()
-                    .fill(isActive ? AnyShapeStyle(palette.primaryGradient) : AnyShapeStyle(palette.rowSurface))
+                    .fill(isActive ? palette.accent : palette.rowSurface)
             )
             .overlay(
                 Capsule()
@@ -1899,18 +2073,19 @@ package struct FolderRowButton: View {
 package struct TransferRowCardView: View {
     package let item: TransferStatus
     package let palette: CloudTunePalette
-    package let onPause: () -> Void
-    package let onResume: () -> Void
+    /// Rows without an action, such as playback caches, hide its button.
+    package let onPause: (() -> Void)?
+    package let onResume: (() -> Void)?
     package let onPickDirectoryAndResume: (() -> Void)?
-    package let onDelete: () -> Void
+    package let onDelete: (() -> Void)?
 
     package init(
         item: TransferStatus,
         palette: CloudTunePalette,
-        onPause: @escaping () -> Void,
-        onResume: @escaping () -> Void,
+        onPause: (() -> Void)? = nil,
+        onResume: (() -> Void)? = nil,
         onPickDirectoryAndResume: (() -> Void)? = nil,
-        onDelete: @escaping () -> Void
+        onDelete: (() -> Void)? = nil
     ) {
         self.item = item
         self.palette = palette
@@ -1922,76 +2097,38 @@ package struct TransferRowCardView: View {
 
     package var body: some View {
         let pct = CloudTuneFormatters.formatPercent(transferred: item.transferredBytes, total: item.totalBytes)
-        let stateSummary: String = {
-            if let path = item.path, !path.isEmpty {
-                return "\(item.localizedStateLabel) · \(path)"
-            }
-            return item.localizedStateLabel
-        }()
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(item.label)
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(palette.inkPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text(stateSummary)
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.inkTertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if let pct {
-                        progressBar(pct: pct)
-                    }
-                }
-                .frame(minWidth: 200, maxWidth: .infinity, alignment: .leading)
-
-                HStack(spacing: 6) {
+        let summary = [
+            item.localizedStateLabel,
+            pct.map { String(format: "%.1f%%", $0) },
+            item.path?.trimmedNilIfEmpty
+        ].compactMap { $0 }.joined(separator: " · ")
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(item.label)
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundStyle(palette.inkPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if ["running", "streaming"].contains(item.state) {
                     Text("\(CloudTuneFormatters.formatBytes(item.bytesPerSecond))/s")
                         .font(.system(size: 12, weight: .medium).monospacedDigit())
                         .foregroundStyle(palette.inkTertiary)
-                        .lineLimit(1)
-                    if let pct {
-                        Text(String(format: "%.1f%%", pct))
-                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(palette.inkSecondary)
-                            .lineLimit(1)
-                    }
-                    actionButtons
-                }
-                .fixedSize(horizontal: true, vertical: false)
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Text(item.label)
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(palette.inkPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text("\(CloudTuneFormatters.formatBytes(item.bytesPerSecond))/s")
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundStyle(palette.inkTertiary)
-                        .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                 }
-                if let pct {
-                    progressBar(pct: pct)
-                }
-                HStack(spacing: 8) {
-                    Text(pct != nil ? "\(stateSummary) · \(String(format: "%.1f%%", pct!))" : stateSummary)
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundStyle(palette.inkSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 4)
-                    HStack(spacing: 6) {
-                        actionButtons
-                    }
+            }
+            if let pct {
+                progressBar(pct: pct)
+            }
+            HStack(spacing: 6) {
+                Text(summary)
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(palette.inkSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                actionButtons
                     .fixedSize(horizontal: true, vertical: false)
-                }
             }
         }
         .padding(.horizontal, 13)
@@ -2021,16 +2158,16 @@ package struct TransferRowCardView: View {
 
     @ViewBuilder
     private var actionButtons: some View {
-        if item.canPause {
+        if item.canPause, let onPause {
             SecondaryActionButton("暂停", palette: palette, action: onPause)
         }
-        if item.canResume {
+        if item.canResume, let onResume {
             SecondaryActionButton("继续", palette: palette, action: onResume)
         }
         if item.kind == "download", item.state.hasPrefix("failed"), let onPickDirectoryAndResume {
             SecondaryActionButton("重选目录", palette: palette, action: onPickDirectoryAndResume)
         }
-        if item.canDelete {
+        if item.canDelete, let onDelete {
             SecondaryActionButton("删除", palette: palette, action: onDelete)
         }
     }
@@ -2050,7 +2187,7 @@ package struct QrCodeArtworkView: View {
     }
 
     package var body: some View {
-        if let pngData, let image = decodePlatformImage(pngData, maxPixelSize: nil) {
+        if let pngData, let image = DecodedImageCache.shared.image(for: pngData, maxPixelSize: nil) {
             VStack(spacing: 10) {
                 image
                     .interpolation(.none)

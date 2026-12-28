@@ -42,6 +42,44 @@ private func presentMacPanelAsync(
     }
 }
 
+@MainActor
+private func pickExportDirectory() async -> URL? {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.canCreateDirectories = true
+    panel.allowsMultipleSelection = false
+    panel.prompt = "选择导出目录"
+    return await presentMacPanelAsync(panel) == .OK ? panel.url : nil
+}
+
+private extension CloudTuneViewModel {
+    func openVideoExternally(_ video: TrackSummary) async {
+        if let cachedURL = await requestExternalVideoPlayback(video) {
+            NSWorkspace.shared.open(cachedURL)
+        }
+    }
+
+    /// Asks for an export folder once when none is set. Cancelling the panel cancels the export.
+    func withExportDirectory(_ export: (URL?) async -> Void) async {
+        guard committedSettings.exportFolderDisplayName == nil else {
+            await export(nil)
+            return
+        }
+        guard let directory = await pickExportDirectory(),
+              await saveExportDirectoryBookmark(directory) else { return }
+        await export(directory)
+    }
+
+    func exportTracks(_ tracks: [TrackSummary]) async {
+        await withExportDirectory { directory in
+            for track in tracks {
+                await enqueueTrackDownload(track, explicitDirectoryURL: directory)
+            }
+        }
+    }
+}
+
 package enum MacShortcutFocusGuard {
     @MainActor
     package static func shouldAllowSingleKeyPlaybackShortcut(in window: NSWindow?) -> Bool {
@@ -74,8 +112,6 @@ private extension TrackSummary {
 
 @MainActor
 package final class MacLibrarySortCache {
-    package static var sortExecutionCountForTesting: Int = 0
-
     private var cachedGeneration: UInt64 = .max
     private var cachedSortOrder: [KeyPathComparator<TrackSummary>] = []
     private var cachedRows: [TrackSummary] = []
@@ -87,16 +123,41 @@ package final class MacLibrarySortCache {
         generation: UInt64,
         sortOrder: [KeyPathComparator<TrackSummary>]
     ) -> [TrackSummary] {
-        guard !tracks.isEmpty else { return [] }
+        guard !sortOrder.isEmpty else { return tracks }
         if cachedGeneration == generation && cachedSortOrder == sortOrder {
             return cachedRows
         }
-        Self.sortExecutionCountForTesting &+= 1
-        let sorted = tracks.sorted(using: sortOrder)
+        let sorted = Self.sorted(tracks, by: sortOrder)
         cachedGeneration = generation
         cachedSortOrder = sortOrder
         cachedRows = sorted
         return sorted
+    }
+
+    /// `displayTitle` runs several regular expressions on untagged tracks, so it is read once per track
+    /// instead of once per comparison.
+    static func sorted(
+        _ tracks: [TrackSummary],
+        by sortOrder: [KeyPathComparator<TrackSummary>]
+    ) -> [TrackSummary] {
+        guard sortOrder.contains(where: { $0.keyPath == \TrackSummary.displayTitle }) else {
+            return tracks.sorted(using: sortOrder)
+        }
+        let titles = tracks.map(\.displayTitle)
+        return tracks.indices.sorted { lhs, rhs in
+            for comparator in sortOrder {
+                let result: ComparisonResult
+                if comparator.keyPath == \TrackSummary.displayTitle {
+                    var titleComparator = String.StandardComparator.localizedStandard
+                    titleComparator.order = comparator.order
+                    result = titleComparator.compare(titles[lhs], titles[rhs])
+                } else {
+                    result = comparator.compare(tracks[lhs], tracks[rhs])
+                }
+                if result != .orderedSame { return result == .orderedAscending }
+            }
+            return lhs < rhs
+        }.map { tracks[$0] }
     }
 }
 
@@ -127,14 +188,12 @@ private struct TransfersHeaderSubtitleView: View {
     }
 }
 
-private struct MacTransfersWorkspacePaneView: View {
-    @Bindable var viewModel: CloudTuneViewModel
-    let progress: TransferProgressState
+private struct MacTransfersPane: View {
+    let viewModel: CloudTuneViewModel
     let palette: CloudTunePalette
-    let onPickDirectoryAndResume: (String) -> Void
 
     var body: some View {
-        let items = progress.snapshot.items
+        let items = viewModel.transferProgress.snapshot.items
         let downloads = items.filter { $0.kind == "download" }
         let streamCaches = items.filter { $0.kind != "download" }
 
@@ -148,7 +207,7 @@ private struct MacTransfersWorkspacePaneView: View {
                         Text("当前没有传输任务")
                             .font(.system(size: 14.5, weight: .semibold))
                             .foregroundStyle(palette.inkPrimary)
-                        Text("从「曲库」右键导出，或在「云盘」点击整夹下载后在此查看实时分片进度。")
+                        Text("从曲库右键导出，或在云盘下载整个文件夹。")
                             .font(.system(size: 12.5))
                             .foregroundStyle(palette.inkTertiary)
                     }
@@ -159,14 +218,20 @@ private struct MacTransfersWorkspacePaneView: View {
                         Text("导出下载 (\(downloads.count))")
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
                             .foregroundStyle(palette.inkTertiary)
-                        VStack(spacing: 8) {
+                        LazyVStack(spacing: 8) {
                             ForEach(downloads) { item in
                                 TransferRowCardView(
                                     item: item,
                                     palette: palette,
                                     onPause: { Task { await viewModel.pauseTransfer(item.id) } },
                                     onResume: { Task { await viewModel.resumeTransfer(item.id) } },
-                                    onPickDirectoryAndResume: { onPickDirectoryAndResume(item.id) },
+                                    onPickDirectoryAndResume: {
+                                        Task {
+                                            guard let directory = await pickExportDirectory(),
+                                                  await viewModel.saveExportDirectoryBookmark(directory) else { return }
+                                            await viewModel.resumeTransfer(item.id, explicitDirectoryURL: directory)
+                                        }
+                                    },
                                     onDelete: { Task { await viewModel.deleteTransfer(item.id) } }
                                 )
                             }
@@ -174,19 +239,13 @@ private struct MacTransfersWorkspacePaneView: View {
                     }
 
                     if !streamCaches.isEmpty {
-                        Text("流式写穿与预取缓存 (\(streamCaches.count))")
+                        Text("播放缓存 (\(streamCaches.count))")
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
                             .foregroundStyle(palette.inkTertiary)
                             .padding(.top, 6)
-                        VStack(spacing: 8) {
+                        LazyVStack(spacing: 8) {
                             ForEach(streamCaches) { item in
-                                TransferRowCardView(
-                                    item: item,
-                                    palette: palette,
-                                    onPause: {},
-                                    onResume: {},
-                                    onDelete: {}
-                                )
+                                TransferRowCardView(item: item, palette: palette)
                             }
                         }
                     }
@@ -197,6 +256,11 @@ private struct MacTransfersWorkspacePaneView: View {
     }
 }
 
+private struct TableContentID: Hashable {
+    let sortOrder: [KeyPathComparator<TrackSummary>]
+    let searchQuery: String
+}
+
 package struct MacWorkspaceView: View {
     @Bindable package var viewModel: CloudTuneViewModel
     @Environment(\.colorScheme) private var colorScheme
@@ -204,9 +268,7 @@ package struct MacWorkspaceView: View {
     @State private var rememberedSidebarWidth: CGFloat = 224
     @State private var selectedTrackIDs: Set<TrackSummary.ID> = []
     @State private var expandedAlbumID: String?
-    @State private var sortOrder: [KeyPathComparator<TrackSummary>] = [
-        .init(\.displayTitle, order: .forward)
-    ]
+    @State private var sortOrder: [KeyPathComparator<TrackSummary>] = []
     @State private var sortCache = MacLibrarySortCache()
     @State private var scrollToTrackTrigger: Int = 0
     @State private var pendingScrollTrackId: TrackSummary.ID?
@@ -242,23 +304,7 @@ package struct MacWorkspaceView: View {
     }
 
     private var isDark: Bool {
-        switch viewModel.appearancePreference {
-        case .light: return false
-        case .dark: return true
-        case .system: return colorScheme == .dark
-        }
-    }
-
-    private var sortedVisibleTracks: [TrackSummary] {
-        sortCache.resolve(
-            tracks: viewModel.visibleTracks,
-            generation: viewModel.visibleTracksGeneration,
-            sortOrder: sortOrder
-        )
-    }
-
-    private var sidebarModules: [ModuleTab] {
-        [.music, .video, .cloud, .transfers]
+        viewModel.appearancePreference.isDark(system: colorScheme)
     }
 
     package var body: some View {
@@ -270,7 +316,7 @@ package struct MacWorkspaceView: View {
                 .ignoresSafeArea()
 
             if !viewModel.isAuthenticated {
-                authStage(palette: palette)
+                MacAuthStage(viewModel: viewModel, palette: palette)
             } else if viewModel.isShowingFullScreenPlayer {
                 MacFullScreenPlayerView(viewModel: viewModel)
                     .transition(.opacity)
@@ -333,11 +379,7 @@ package struct MacWorkspaceView: View {
             }
         }
         .onExitCommand {
-            if viewModel.isShowingFullScreenPlayer {
-                viewModel.isShowingFullScreenPlayer = false
-            } else if pendingSearchFocus {
-                cancelPendingSearchFocus()
-            }
+            if pendingSearchFocus { cancelPendingSearchFocus() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .cloudTuneFocusSearch)) { _ in
             guard searchFocusCoordinator.canHandleWindowCommand else { return }
@@ -393,12 +435,7 @@ package struct MacWorkspaceView: View {
         }
         .sheet(isPresented: Binding(
             get: { viewModel.activeVideoURL != nil },
-            set: {
-                if !$0 {
-                    viewModel.activeVideoURL = nil
-                    viewModel.activeVideoTrack = nil
-                }
-            }
+            set: { if !$0 { viewModel.activeVideoURL = nil } }
         )) {
             if let videoURL = viewModel.activeVideoURL {
                 MacVideoPlayerSheet(
@@ -408,14 +445,10 @@ package struct MacWorkspaceView: View {
                     onOpenExternal: {
                         if let track = viewModel.activeVideoTrack {
                             viewModel.activeVideoURL = nil
-                            viewModel.activeVideoTrack = nil
-                            Task { await triggerExternalVideoFlow(track) }
+                            Task { await viewModel.openVideoExternally(track) }
                         }
                     },
-                    onClose: {
-                        viewModel.activeVideoURL = nil
-                        viewModel.activeVideoTrack = nil
-                    }
+                    onClose: { viewModel.activeVideoURL = nil }
                 )
                 .id(videoURL)
                 .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
@@ -448,7 +481,84 @@ package struct MacWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func authStage(palette: CloudTunePalette) -> some View {
+    private func authenticatedWorkbench(palette: CloudTunePalette) -> some View {
+        VStack(spacing: 0) {
+            NavigationSplitView(columnVisibility: $columnVisibility) {
+                MacSidebarPane(viewModel: viewModel, palette: palette, rememberedWidth: $rememberedSidebarWidth)
+                    .navigationSplitViewColumnWidth(min: 205, ideal: rememberedSidebarWidth, max: 256)
+            } detail: {
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        MacDetailHeaderBar(viewModel: viewModel, palette: palette) {
+                            MacLibrarySearchField(
+                                viewModel: viewModel,
+                                palette: palette,
+                                coordinator: searchFocusCoordinator,
+                                focusRequestID: searchFocusRequestID,
+                                isFocusPending: $pendingSearchFocus,
+                                isFocused: $isSearchFocused,
+                                canFocus: { canFocusDetailSearchField },
+                                onCancel: { cancelPendingSearchFocus() }
+                            )
+                        }
+                        Divider().overlay(palette.separator)
+                        WorkspaceStatusBanner(viewModel: viewModel, palette: palette)
+                            .padding(.horizontal, 18)
+                            .padding(.top, 10)
+                        detailModuleContent(palette: palette)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if viewModel.isShowingNowPlaying {
+                        Divider().overlay(palette.separator)
+                        MacInspectorPane(viewModel: viewModel, palette: palette)
+                            .frame(width: 316)
+                    }
+                }
+                .background(palette.canvasBackground)
+            }
+
+            Divider().overlay(palette.separator)
+
+            MacNowPlayingBarView(viewModel: viewModel, palette: palette)
+        }
+    }
+
+    @ViewBuilder
+    private func detailModuleContent(palette: CloudTunePalette) -> some View {
+        if viewModel.isShowingAlbumStage {
+            MacAlbumStagePane(viewModel: viewModel, palette: palette)
+        } else {
+            switch viewModel.activeModule {
+            case .music, .settings:
+                MacMusicTablePane(
+                    viewModel: viewModel,
+                    palette: palette,
+                    sortCache: sortCache,
+                    scrollStore: musicTableScrollStore,
+                    scrollTrigger: scrollToTrackTrigger,
+                    pendingScrollTrackId: $pendingScrollTrackId,
+                    selectedTrackIDs: $selectedTrackIDs,
+                    expandedAlbumID: $expandedAlbumID,
+                    sortOrder: $sortOrder
+                )
+            case .video:
+                MacVideoPane(viewModel: viewModel, palette: palette)
+            case .cloud:
+                MacCloudPane(viewModel: viewModel, palette: palette)
+            case .transfers:
+                MacTransfersPane(viewModel: viewModel, palette: palette)
+            }
+        }
+    }
+}
+
+private struct MacAuthStage: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+
+    var body: some View {
         VStack(spacing: 18) {
             if let status = viewModel.settingsValidationError ?? viewModel.busyLabel ?? viewModel.statusMessage,
                !status.isEmpty {
@@ -471,7 +581,7 @@ package struct MacWorkspaceView: View {
                             Text("CloudTune")
                                 .font(.system(size: 24, weight: .bold))
                                 .foregroundStyle(palette.inkPrimary)
-                            Text("天翼云盘无损音乐与媒体工作台")
+                            Text("播放天翼云盘里的音乐和视频")
                                 .font(.system(size: 13))
                                 .foregroundStyle(palette.inkSecondary)
                         }
@@ -558,53 +668,27 @@ package struct MacWorkspaceView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    @ViewBuilder
-    private func authenticatedWorkbench(palette: CloudTunePalette) -> some View {
-        VStack(spacing: 0) {
-            NavigationSplitView(columnVisibility: $columnVisibility) {
-                sidebarPane(palette: palette)
-                    .navigationSplitViewColumnWidth(min: 205, ideal: rememberedSidebarWidth, max: 256)
-            } detail: {
-                HStack(spacing: 0) {
-                    VStack(spacing: 0) {
-                        detailHeaderBar(palette: palette)
-                        Divider().overlay(palette.separator)
-                        if let status = viewModel.settingsValidationError ?? viewModel.busyLabel ?? viewModel.statusMessage,
-                           !status.isEmpty {
-                            let isErr = viewModel.settingsValidationError != nil
-                                || (viewModel.busyLabel == nil && viewModel.statusKind == .error)
-                            SubtleStatusBanner(
-                                message: status,
-                                isError: isErr,
-                                busyLabel: viewModel.busyLabel,
-                                palette: palette,
-                                onDismiss: { viewModel.statusMessage = nil }
-                            )
-                            .padding(.horizontal, 18)
-                            .padding(.top, 10)
-                        }
-                        detailModuleContent(palette: palette)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    if viewModel.isShowingNowPlaying {
-                        Divider().overlay(palette.separator)
-                        nowPlayingInspectorPane(palette: palette)
-                            .frame(width: 316)
-                    }
-                }
-                .background(palette.canvasBackground)
+    private func saveQRImageToDisk(_ pngData: Data) async {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = "CloudTune-Tianyi-QRCode.png"
+        if await presentMacPanelAsync(panel) == .OK, let url = panel.url {
+            do {
+                try pngData.write(to: url, options: .atomic)
+                viewModel.setStatus("二维码已保存至 \(url.lastPathComponent)", kind: .info)
+            } catch {
+                viewModel.setStatus("保存二维码失败：\(error.localizedDescription)", kind: .error)
             }
-
-            Divider().overlay(palette.separator)
-
-            MacNowPlayingBarView(viewModel: viewModel, palette: palette)
         }
     }
+}
 
-    @ViewBuilder
-    private func sidebarPane(palette: CloudTunePalette) -> some View {
+private struct MacSidebarPane: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+    @Binding var rememberedWidth: CGFloat
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 CloudTuneBrandMarkView(size: 28, cornerRadius: 7)
@@ -623,13 +707,7 @@ package struct MacWorkspaceView: View {
             .padding(.top, 12)
             .padding(.bottom, 6)
 
-            Text("资料库与云盘")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(palette.inkTertiary)
-                .padding(.horizontal, 12)
-                .padding(.top, 4)
-
-            ForEach(sidebarModules) { tab in
+            ForEach([ModuleTab.music, .video, .cloud, .transfers]) { tab in
                 let isSelected = (viewModel.activeModule == tab)
                     || (viewModel.activeModule == .settings && tab == .music)
                 Button {
@@ -701,9 +779,9 @@ package struct MacWorkspaceView: View {
                         },
                         .item(
                             title: "切换深浅外观",
-                            systemImage: isDark ? "sun.max" : "moon"
+                            systemImage: palette.isDark ? "sun.max" : "moon"
                         ) {
-                            Task { await viewModel.setAppearanceMode(isDark ? .light : .dark) }
+                            Task { await viewModel.setAppearanceMode(palette.isDark ? .light : .dark) }
                         },
                         .separator,
                         .item(title: "退出登录", systemImage: "rectangle.portrait.and.arrow.right") {
@@ -716,19 +794,22 @@ package struct MacWorkspaceView: View {
         }
         .padding(.horizontal, 10)
         .frame(maxHeight: .infinity)
-        .background(.ultraThinMaterial)
-        .background(palette.sidebarBackground.opacity(0.86))
+        .background(palette.sidebarBackground)
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { newWidth in
             if newWidth >= 205 && newWidth <= 256 {
-                rememberedSidebarWidth = newWidth
+                rememberedWidth = newWidth
             }
         }
     }
+}
 
-    @ViewBuilder
-    private func detailHeaderTitleBlock(palette: CloudTunePalette) -> some View {
+private struct MacDetailHeaderTitle: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             let effectiveTitle = viewModel.activeModule == .settings ? ModuleTab.music.title : viewModel.activeModule.title
             Text(effectiveTitle)
@@ -763,9 +844,13 @@ package struct MacWorkspaceView: View {
             }
         }
     }
+}
 
-    @ViewBuilder
-    private func detailHeaderModePicker(palette: CloudTunePalette) -> some View {
+private struct MacLibraryModePicker: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+
+    var body: some View {
         HStack(spacing: 2) {
             ForEach(LibraryViewMode.allCases) { mode in
                 let isSelected = viewModel.libraryViewMode == mode
@@ -803,16 +888,26 @@ package struct MacWorkspaceView: View {
         )
         .fixedSize(horizontal: true, vertical: false)
     }
+}
 
-    @ViewBuilder
-    private func detailHeaderSearchField(palette: CloudTunePalette) -> some View {
+private struct MacLibrarySearchField: View {
+    @Bindable var viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+    let coordinator: MacSearchFieldFocusCoordinator
+    let focusRequestID: UInt64
+    @Binding var isFocusPending: Bool
+    @FocusState.Binding var isFocused: Bool
+    let canFocus: @MainActor () -> Bool
+    let onCancel: @MainActor () -> Void
+
+    var body: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 12))
                 .foregroundStyle(palette.inkTertiary)
             TextField("过滤曲目或目录 (⌘F)", text: $viewModel.searchQuery)
                 .textFieldStyle(.plain)
-                .focused($isSearchFocused)
+                .focused($isFocused)
                 .font(.system(size: 12.5))
                 .foregroundStyle(palette.inkPrimary)
                 .frame(minWidth: 0, idealWidth: 168, maxWidth: .infinity)
@@ -838,19 +933,17 @@ package struct MacWorkspaceView: View {
         .frame(maxWidth: .infinity)
         .background(
             MacSearchFieldFocusBridge(
-                coordinator: searchFocusCoordinator,
-                isFocusPending: pendingSearchFocus && canFocusDetailSearchField,
-                focusRequestID: searchFocusRequestID,
-                isStillPending: { pendingSearchFocus && canFocusDetailSearchField },
+                coordinator: coordinator,
+                isFocusPending: isFocusPending && canFocus(),
+                focusRequestID: focusRequestID,
+                isStillPending: { isFocusPending && canFocus() },
                 onFocusSettled: {
-                    pendingSearchFocus = false
-                    if !isSearchFocused {
-                        isSearchFocused = true
+                    isFocusPending = false
+                    if !isFocused {
+                        isFocused = true
                     }
                 },
-                onFocusCancelled: {
-                    cancelPendingSearchFocus()
-                }
+                onFocusCancelled: onCancel
             )
             .allowsHitTesting(false)
         )
@@ -863,18 +956,59 @@ package struct MacWorkspaceView: View {
                 .strokeBorder(palette.accentBorder, lineWidth: 1)
         )
         .onAppear {
-            if pendingSearchFocus && canFocusDetailSearchField {
+            if isFocusPending && canFocus() {
                 Task { @MainActor in
-                    if pendingSearchFocus && canFocusDetailSearchField {
-                        isSearchFocused = true
+                    if isFocusPending && canFocus() {
+                        isFocused = true
                     }
                 }
             }
         }
     }
+}
 
-    @ViewBuilder
-    private func detailHeaderMusicActionButtons(palette: CloudTunePalette) -> some View {
+private struct MacDetailHeaderBar<SearchField: View>: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+    @ViewBuilder let searchField: () -> SearchField
+
+    var body: some View {
+        Group {
+            if viewModel.activeModule == .music || viewModel.activeModule == .settings {
+                DetailHeaderMusicLayout {
+                    MacDetailHeaderTitle(viewModel: viewModel, palette: palette)
+                    MacLibraryModePicker(viewModel: viewModel, palette: palette)
+                    searchField()
+                    libraryActions
+                }
+            } else if viewModel.activeModule == .transfers {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        MacDetailHeaderTitle(viewModel: viewModel, palette: palette)
+                            .frame(minWidth: 160, alignment: .leading)
+                        Spacer(minLength: 12)
+                        exportFolderButton
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        MacDetailHeaderTitle(viewModel: viewModel, palette: palette)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        exportFolderButton
+                    }
+                }
+            } else {
+                HStack(spacing: 12) {
+                    MacDetailHeaderTitle(viewModel: viewModel, palette: palette)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.surfacePrimary)
+    }
+
+    private var libraryActions: some View {
         HStack(spacing: 8) {
             SecondaryActionButton("扫描曲库", systemImage: "arrow.clockwise", palette: palette) {
                 Task { await viewModel.scanMusicLibrary() }
@@ -888,81 +1022,26 @@ package struct MacWorkspaceView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    @ViewBuilder
-    private func detailHeaderBar(palette: CloudTunePalette) -> some View {
-        Group {
-            if viewModel.activeModule == .music || viewModel.activeModule == .settings {
-                DetailHeaderMusicLayout {
-                    detailHeaderTitleBlock(palette: palette)
-                    detailHeaderModePicker(palette: palette)
-                    detailHeaderSearchField(palette: palette)
-                    detailHeaderMusicActionButtons(palette: palette)
-                }
-            } else if viewModel.activeModule == .transfers {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) {
-                        detailHeaderTitleBlock(palette: palette)
-                            .frame(minWidth: 160, alignment: .leading)
-                        Spacer(minLength: 12)
-                        SecondaryActionButton("选择导出目录", systemImage: "folder.badge.gearshape", palette: palette) {
-                            Task {
-                                if let url = await pickDirectoryViaOpenPanel() {
-                                    await viewModel.saveExportDirectoryBookmark(url)
-                                }
-                            }
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        detailHeaderTitleBlock(palette: palette)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        SecondaryActionButton("选择导出目录", systemImage: "folder.badge.gearshape", palette: palette) {
-                            Task {
-                                if let url = await pickDirectoryViaOpenPanel() {
-                                    await viewModel.saveExportDirectoryBookmark(url)
-                                }
-                            }
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-            } else {
-                HStack(spacing: 12) {
-                    detailHeaderTitleBlock(palette: palette)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+    private var exportFolderButton: some View {
+        SecondaryActionButton("选择导出目录", systemImage: "folder.badge.gearshape", palette: palette) {
+            Task {
+                if let directory = await pickExportDirectory() {
+                    await viewModel.saveExportDirectoryBookmark(directory)
                 }
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.surfacePrimary)
+        .fixedSize(horizontal: true, vertical: false)
     }
+}
 
-    @ViewBuilder
-    private func detailModuleContent(palette: CloudTunePalette) -> some View {
-        if viewModel.isShowingAlbumStage {
-            albumStagePane(palette: palette)
-        } else {
-            switch viewModel.activeModule {
-            case .music, .settings:
-                musicTablePane(palette: palette)
-            case .video:
-                videoWorkspacePane(palette: palette)
-            case .cloud:
-                cloudBrowserPane(palette: palette)
-            case .transfers:
-                transfersWorkspacePane(palette: palette)
-            }
-        }
-    }
+private struct MacAlbumStagePane: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
 
-    @ViewBuilder
-    private func albumStagePane(palette: CloudTunePalette) -> some View {
+    var body: some View {
         let track = viewModel.currentTrack
-        let title = cloudTuneResolvedDisplayTitle(for: viewModel)
-        let artist = viewModel.nowPlayingMetadata?.artist?.trimmedNilIfEmpty ?? track?.displayArtist
-        let album = viewModel.nowPlayingMetadata?.album?.trimmedNilIfEmpty ?? track?.displayAlbum
+        let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
+        let subtitle = viewModel.nowPlayingSubtitle
 
         GeometryReader { geo in
             let artworkSize = min(300, max(196, geo.size.height - 200))
@@ -1008,7 +1087,6 @@ package struct MacWorkspaceView: View {
                                 .multilineTextAlignment(.center)
                                 .frame(maxWidth: 560)
 
-                            let subtitle = [artist, album].compactMap { $0?.trimmedNilIfEmpty }.joined(separator: " · ")
                             if !subtitle.isEmpty {
                                 Text(subtitle)
                                     .font(.system(size: 14.5, weight: .medium))
@@ -1033,9 +1111,58 @@ package struct MacWorkspaceView: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
     }
+}
 
-    @ViewBuilder
-    private func musicTablePane(palette: CloudTunePalette) -> some View {
+private struct MacMusicTablePane: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+    let sortCache: MacLibrarySortCache
+    let scrollStore: MacTableScrollPositionStore
+    let scrollTrigger: Int
+    @Binding var pendingScrollTrackId: TrackSummary.ID?
+    @Binding var selectedTrackIDs: Set<TrackSummary.ID>
+    @Binding var expandedAlbumID: String?
+    @Binding var sortOrder: [KeyPathComparator<TrackSummary>]
+    @AppStorage("library.tableColumns") private var columnCustomization: TableColumnCustomization<TrackSummary>
+
+    private var sortedVisibleTracks: [TrackSummary] {
+        sortCache.resolve(
+            tracks: viewModel.visibleTracks,
+            generation: viewModel.visibleTracksGeneration,
+            sortOrder: sortOrder
+        )
+    }
+
+    /// A third click on the same header clears the sort, which is the only way back to library order.
+    private var tableSortOrder: Binding<[KeyPathComparator<TrackSummary>]> {
+        Binding(
+            get: { sortOrder },
+            set: { next in
+                if let old = sortOrder.first, let new = next.first,
+                   old.keyPath == new.keyPath, old.order == .reverse, new.order == .forward {
+                    sortOrder = []
+                } else {
+                    sortOrder = next
+                }
+            }
+        )
+    }
+
+    /// Next and previous follow the order shown in the table. A search only narrows the view,
+    /// so the queue still gets the whole library.
+    private func syncLibraryOrder() {
+        guard !sortOrder.isEmpty else {
+            viewModel.setLibraryOrder(ids: nil)
+            return
+        }
+        let rows = sortedVisibleTracks
+        let library = rows.count == viewModel.tracks.count
+            ? rows
+            : MacLibrarySortCache.sorted(viewModel.tracks, by: sortOrder)
+        viewModel.setLibraryOrder(ids: library.map(\.id))
+    }
+
+    var body: some View {
         let rows = sortedVisibleTracks
         if rows.isEmpty {
             VStack(spacing: 12) {
@@ -1054,45 +1181,21 @@ package struct MacWorkspaceView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if viewModel.libraryViewMode == .albums {
-            albumsGridPane(palette: palette)
+            MacAlbumsGridPane(viewModel: viewModel, palette: palette, expandedAlbumID: $expandedAlbumID)
         } else {
             ScrollViewReader { tableProxy in
-                Table(rows, selection: $selectedTrackIDs, sortOrder: $sortOrder) {
+                Table(
+                    rows,
+                    selection: $selectedTrackIDs,
+                    sortOrder: tableSortOrder,
+                    columnCustomization: $columnCustomization
+                ) {
                     TableColumn("曲目", value: \.displayTitle) { track in
-                        let isCurrent = track.id == viewModel.currentTrackId
-                        HStack(spacing: 10) {
-                            CachedTrackArtworkView(
-                                explicitArtworkData: isCurrent ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                                explicitArtworkDigest: isCurrent ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
-                                cacheKey: "track:\(track.id)|\(track.coverFileId ?? "")",
-                                seedText: track.displayTitle,
-                                size: 28,
-                                cornerRadius: 6,
-                                palette: palette,
-                                loadCachedThumbnail: {
-                                    await viewModel.loadCachedArtworkThumbnail(
-                                        trackId: track.id,
-                                        coverFileId: track.coverFileId
-                                    )
-                                }
-                            )
-                            if isCurrent {
-                                Image(systemName: viewModel.isPlaying ? "speaker.wave.2.fill" : "pause.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(palette.accent)
-                            }
-                            Text(track.displayTitle)
-                                .font(.system(size: 13, weight: isCurrent ? .semibold : .regular))
-                                .foregroundStyle(isCurrent ? palette.accent : palette.inkPrimary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            QualitySpecBadge(qualityBadge: track.qualityBadge, track: track, palette: palette)
-                                .fixedSize(horizontal: true, vertical: false)
-                            Spacer(minLength: 4)
-                        }
-                        .padding(.vertical, 2)
+                        MacTrackTitleCell(viewModel: viewModel, track: track, palette: palette)
                     }
                     .width(min: 220, ideal: 340)
+                    .customizationID("title")
+                    .disabledCustomizationBehavior(.visibility)
 
                     TableColumn("歌手", value: \.artistSortKey) { track in
                         let isCurrent = track.id == viewModel.currentTrackId
@@ -1106,6 +1209,7 @@ package struct MacWorkspaceView: View {
                             .truncationMode(.tail)
                     }
                     .width(min: 100, ideal: 150, max: 220)
+                    .customizationID("artist")
 
                     TableColumn("所属目录", value: \.folderPath) { track in
                         Text(track.folderPath)
@@ -1115,43 +1219,27 @@ package struct MacWorkspaceView: View {
                             .truncationMode(.middle)
                     }
                     .width(min: 120, ideal: 190)
+                    .customizationID("folder")
 
-                TableColumn("大小", value: \.sizeBytes) { track in
-                    Text(CloudTuneFormatters.formatBytes(track.sizeBytes))
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundStyle(palette.inkSecondary)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                }
-                .width(min: 76, ideal: 88, max: 110)
+                    TableColumn("大小", value: \.sizeBytes) { track in
+                        Text(CloudTuneFormatters.formatBytes(track.sizeBytes))
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .foregroundStyle(palette.inkSecondary)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                    .width(min: 76, ideal: 88, max: 110)
+                    .customizationID("size")
 
-                TableColumn("更新时间", value: \.modifiedSortKey) { track in
-                    Text(track.modifiedAt ?? "—")
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(palette.inkTertiary)
-                        .lineLimit(1)
-                }
-                .width(min: 132, ideal: 152, max: 175)
+                    TableColumn("更新时间", value: \.modifiedSortKey) { track in
+                        Text(track.modifiedAt ?? "—")
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(palette.inkTertiary)
+                            .lineLimit(1)
+                    }
+                    .width(min: 132, ideal: 152, max: 175)
+                    .customizationID("modified")
 
-                TableColumn("操作") { track in
-                    HStack(spacing: 4) {
-                        Button {
-                            Task {
-                                if track.id == viewModel.currentTrackId {
-                                    await viewModel.togglePlayback()
-                                } else {
-                                    await viewModel.playTrack(track)
-                                }
-                            }
-                        } label: {
-                            Image(systemName: track.id == viewModel.currentTrackId && viewModel.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(palette.accent)
-                                .frame(width: 26, height: 24)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 6))
-                        .help(track.id == viewModel.currentTrackId && viewModel.isPlaying ? "暂停播放" : "播放曲目")
-
+                    TableColumn("操作") { track in
                         MacPopUpMenuButton(
                             systemImage: "ellipsis",
                             accessibilityTitle: "曲目更多操作"
@@ -1168,48 +1256,49 @@ package struct MacWorkspaceView: View {
                                 },
                                 .separator,
                                 .item(title: "导出下载到本地", systemImage: "arrow.down.circle") {
-                                    Task { await enqueueDownloadEnsuringDirectory(track) }
+                                    Task { await viewModel.exportTracks([track]) }
                                 }
                             ]
                         }
                     }
+                    .width(36)
+                    .customizationID("actions")
+                    .disabledCustomizationBehavior(.visibility)
                 }
-                .width(68)
-            }
-            .contextMenu(forSelectionType: TrackSummary.ID.self) { selection in
-                let targets = rows.filter { selection.contains($0.id) }
-                if let first = targets.first {
-                    Button("播放《\(first.name)》") {
-                        Task { await viewModel.playTrack(first) }
-                    }
-                    Button("下一首播放") {
-                        for item in targets.reversed() {
-                            viewModel.playNext(item)
+                .alternatingRowBackgrounds(.disabled)
+                // Replaying a re-sort or a widened search as per-row moves and inserts freezes the window
+                // for a minute on large libraries; a fresh table only builds the visible rows.
+                .id(TableContentID(sortOrder: sortOrder, searchQuery: viewModel.searchQuery))
+                .contextMenu(forSelectionType: TrackSummary.ID.self) { selection in
+                    let targets = rows.filter { selection.contains($0.id) }
+                    if let first = targets.first {
+                        Button("播放《\(first.displayTitle)》") {
+                            Task { await viewModel.playTrack(first) }
                         }
-                    }
-                    Button("加入待播队列") {
-                        for item in targets {
-                            viewModel.appendToQueue(item)
-                        }
-                    }
-                    Divider()
-                    Button(targets.count > 1 ? "导出下载选中曲目 (\(targets.count))" : "导出下载") {
-                        Task {
-                            for item in targets {
-                                await enqueueDownloadEnsuringDirectory(item)
+                        Button("下一首播放") {
+                            for item in targets.reversed() {
+                                viewModel.playNext(item)
                             }
                         }
+                        Button("加入待播队列") {
+                            for item in targets {
+                                viewModel.appendToQueue(item)
+                            }
+                        }
+                        Divider()
+                        Button(targets.count > 1 ? "导出下载选中曲目 (\(targets.count))" : "导出下载") {
+                            Task { await viewModel.exportTracks(targets) }
+                        }
+                    }
+                } primaryAction: { selection in
+                    if let firstID = selection.first,
+                       let found = rows.first(where: { $0.id == firstID }) {
+                        Task { await viewModel.playTrack(found) }
                     }
                 }
-            } primaryAction: { selection in
-                if let firstID = selection.first,
-                   let found = rows.first(where: { $0.id == firstID }) {
-                    Task { await viewModel.playTrack(found) }
-                }
-            }
                 .background(
                     MacTableScrollPositionBridge(
-                        store: musicTableScrollStore,
+                        store: scrollStore,
                         shouldRecordScroll: {
                             viewModel.isAuthenticated
                                 && !viewModel.isShowingFullScreenPlayer
@@ -1219,101 +1308,156 @@ package struct MacWorkspaceView: View {
                     )
                     .allowsHitTesting(false)
                 )
+                .onChange(of: sortOrder, initial: true) { syncLibraryOrder() }
+                .onChange(of: viewModel.visibleTracksGeneration) {
+                    guard rows.count == viewModel.tracks.count else { return }
+                    syncLibraryOrder()
+                }
                 .onAppear {
                     if let target = pendingScrollTrackId {
-                        musicTableScrollStore.cancelPendingRestore()
+                        scrollStore.cancelPendingRestore()
                         pendingScrollTrackId = nil
                         tableProxy.scrollTo(target, anchor: UnitPoint(x: 0, y: 0.5))
-                        musicTableScrollStore.scheduleFlushLeftHorizontalOrigin(delayedFollowUp: true)
+                        scrollStore.scheduleFlushLeftHorizontalOrigin(delayedFollowUp: true)
                     }
                 }
-                .onChange(of: scrollToTrackTrigger) { _, _ in
+                .onChange(of: scrollTrigger) { _, _ in
                     if let target = pendingScrollTrackId {
-                        musicTableScrollStore.cancelPendingRestore()
+                        scrollStore.cancelPendingRestore()
                         pendingScrollTrackId = nil
                         withAnimation(.easeInOut(duration: 0.22)) {
                             tableProxy.scrollTo(target, anchor: UnitPoint(x: 0, y: 0.5))
                         }
-                        musicTableScrollStore.scheduleFlushLeftHorizontalOrigin(delayedFollowUp: true)
+                        scrollStore.scheduleFlushLeftHorizontalOrigin(delayedFollowUp: true)
                     }
                 }
             }
         }
     }
+}
 
-    @ViewBuilder
-    private func albumsGridPane(palette: CloudTunePalette) -> some View {
-        let albums = viewModel.visibleAlbumGroups
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if let expandedID = expandedAlbumID,
-                   let selectedAlbum = albums.first(where: { $0.id == expandedID }) {
-                    expandedAlbumTrackSheet(album: selectedAlbum, palette: palette)
+/// Owns its hover state so the pointer only redraws the row under it.
+private struct MacTrackTitleCell: View {
+    let viewModel: CloudTuneViewModel
+    let track: TrackSummary
+    let palette: CloudTunePalette
+    @State private var isHovered = false
+
+    var body: some View {
+        let isCurrent = track.id == viewModel.currentTrackId
+        let isPlaying = isCurrent && viewModel.isPlaying
+        HStack(spacing: 10) {
+            Button {
+                Task {
+                    if isCurrent {
+                        await viewModel.togglePlayback()
+                    } else {
+                        await viewModel.playTrack(track)
+                    }
                 }
+            } label: {
+                CachedTrackArtworkView(
+                    viewModel: viewModel,
+                    track: track,
+                    isCurrent: isCurrent,
+                    size: 28,
+                    cornerRadius: 6,
+                    palette: palette
+                )
+                .overlay {
+                    if isHovered {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.black.opacity(0.45))
+                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(Color.white)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 6))
+            .help(isPlaying ? "暂停播放" : "播放曲目")
+            .accessibilityLabel(isPlaying ? "暂停播放" : "播放《\(track.displayTitle)》")
 
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 176, maximum: 220), spacing: 18)],
-                    spacing: 20
-                ) {
-                    ForEach(albums) { album in
-                        let isCurrentAlbum = viewModel.currentTrackId.map { album.containsTrack(id: $0) } ?? false
-                        MacAlbumGridCard(
-                            album: album,
-                            artworkData: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                            artworkDigest: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
-                            isPlayingAlbum: isCurrentAlbum && viewModel.isPlaying,
-                            isExpanded: expandedAlbumID == album.id,
-                            palette: palette,
-                            loadCachedThumbnail: {
-                                await viewModel.loadCachedArtworkThumbnail(
-                                    trackId: album.leadTrack.id,
-                                    coverFileId: album.leadTrack.coverFileId
-                                )
-                            },
-                            onPlayAlbum: {
-                                Task {
-                                    if isCurrentAlbum {
-                                        await viewModel.togglePlayback()
-                                    } else {
-                                        await viewModel.playTrackFromCloudFolder(
-                                            album.leadTrack,
-                                            folderAudioFiles: album.tracks
-                                        )
-                                    }
-                                }
-                            },
-                            onToggleExpand: {
+            if isCurrent {
+                Image(systemName: isPlaying ? "speaker.wave.2.fill" : "pause.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+            }
+            Text(track.displayTitle)
+                .font(.system(size: 13, weight: isCurrent ? .semibold : .regular))
+                .foregroundStyle(isCurrent ? palette.accent : palette.inkPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            QualitySpecBadge(qualityBadge: track.qualityBadge, track: track, palette: palette)
+                .fixedSize(horizontal: true, vertical: false)
+            Spacer(minLength: 4)
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct MacAlbumsGridPane: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+    @Binding var expandedAlbumID: String?
+
+    private static let topAnchor = "album-grid-top"
+
+    var body: some View {
+        let albums = viewModel.visibleAlbumGroups
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if let expandedID = expandedAlbumID,
+                       let selectedAlbum = albums.first(where: { $0.id == expandedID }) {
+                        albumDetail(selectedAlbum)
+                    }
+
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 176, maximum: 220), spacing: 18)],
+                        spacing: 20
+                    ) {
+                        ForEach(albums) { album in
+                            AlbumGridCard(
+                                viewModel: viewModel,
+                                album: album,
+                                isSelected: expandedAlbumID == album.id,
+                                palette: palette
+                            ) {
                                 withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
                                     expandedAlbumID = (expandedAlbumID == album.id) ? nil : album.id
                                 }
                             }
-                        )
+                        }
                     }
                 }
+                .padding(20)
+                .id(Self.topAnchor)
             }
-            .padding(20)
+            .onChange(of: expandedAlbumID) { _, albumID in
+                guard albumID != nil else { return }
+                // The detail card sits above the grid, so an album tapped further down would open off-screen.
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(Self.topAnchor, anchor: .top)
+                }
+            }
         }
     }
 
-    @ViewBuilder
-    private func expandedAlbumTrackSheet(album: AlbumGroup, palette: CloudTunePalette) -> some View {
+    private func albumDetail(_ album: AlbumGroup) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 14) {
-                let isCurrentExpandedAlbum = album.tracks.contains(where: { $0.id == viewModel.currentTrackId })
                 CachedTrackArtworkView(
-                    explicitArtworkData: isCurrentExpandedAlbum ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                    explicitArtworkDigest: isCurrentExpandedAlbum ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
-                    cacheKey: "album-sheet:\(album.leadTrack.id)|\(album.leadTrack.coverFileId ?? "")",
+                    viewModel: viewModel,
+                    track: album.leadTrack,
+                    isCurrent: viewModel.currentTrackId.map { album.containsTrack(id: $0) } ?? false,
                     seedText: album.title,
                     size: 68,
                     cornerRadius: 12,
-                    palette: palette,
-                    loadCachedThumbnail: {
-                        await viewModel.loadCachedArtworkThumbnail(
-                            trackId: album.leadTrack.id,
-                            coverFileId: album.leadTrack.coverFileId
-                        )
-                    }
+                    palette: palette
                 )
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -1321,7 +1465,7 @@ package struct MacWorkspaceView: View {
                         .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(palette.inkPrimary)
                         .lineLimit(1)
-                    Text("\(album.subtitle) · 共 \(album.tracks.count) 首曲目")
+                    Text(album.artistAndCountText)
                         .font(.system(size: 12.5).monospacedDigit())
                         .foregroundStyle(palette.inkSecondary)
                         .lineLimit(1)
@@ -1397,22 +1541,20 @@ package struct MacWorkspaceView: View {
                 .strokeBorder(palette.rowActiveBorder, lineWidth: 1)
         )
     }
+}
 
-    @ViewBuilder
-    private func videoWorkspacePane(palette: CloudTunePalette) -> some View {
+private struct MacVideoPane: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+
+    var body: some View {
         let pane = viewModel.videoBrowser
         let folders = pane.payload?.folders ?? []
         let videos = pane.payload?.videoFiles ?? []
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                browserHeaderStrip(
-                    scope: .video,
-                    pane: pane,
-                    palette: palette,
-                    showSetMusicLibrary: false,
-                    showDownloadFolder: false
-                )
+                MacBrowserHeaderStrip(viewModel: viewModel, scope: .video, pane: pane, palette: palette)
 
                 if !folders.isEmpty {
                     Text("子目录")
@@ -1439,67 +1581,26 @@ package struct MacWorkspaceView: View {
                         .foregroundStyle(palette.inkTertiary)
                         .padding(.vertical, 12)
                 } else {
-                    VStack(spacing: 8) {
+                    LazyVStack(spacing: 8) {
                         ForEach(videos) { video in
-                            HStack(spacing: 12) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(palette.accentSoft)
-                                        .frame(width: 38, height: 38)
-                                    Image(systemName: "film")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(palette.accent)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(video.name)
-                                            .font(.system(size: 13.5, weight: .semibold))
-                                            .foregroundStyle(palette.inkPrimary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                            .layoutPriority(1)
-                                        if !video.fileExtensionUpper.isEmpty {
-                                            Text(video.fileExtensionUpper)
-                                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                                .foregroundStyle(palette.inkSecondary)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Capsule().fill(palette.surfaceSecondary))
-                                                .fixedSize(horizontal: true, vertical: false)
+                            TrackRowButton(track: video, actionLabel: "播放", palette: palette) {
+                                Task { await viewModel.openVideoInApp(video) }
+                            } trailingAccessory: {
+                                MacPopUpMenuButton(systemImage: "ellipsis.circle", accessibilityTitle: "视频操作") {
+                                    [
+                                        .item(title: "应用内播放", systemImage: "play.rectangle") {
+                                            Task { await viewModel.openVideoInApp(video) }
+                                        },
+                                        .item(title: "用外部播放器打开", systemImage: "arrow.up.right.square") {
+                                            Task { await viewModel.openVideoExternally(video) }
+                                        },
+                                        .separator,
+                                        .item(title: "导出下载", systemImage: "arrow.down.circle") {
+                                            Task { await viewModel.exportTracks([video]) }
                                         }
-                                    }
-                                    Text("\(video.folderPath) · \(CloudTuneFormatters.formatBytes(video.sizeBytes))")
-                                        .font(.system(size: 12).monospacedDigit())
-                                        .foregroundStyle(palette.inkTertiary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
+                                    ]
                                 }
-                                .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
-                                .layoutPriority(1)
-
-                                HStack(spacing: 8) {
-                                    SecondaryActionButton("应用内播放", systemImage: "play.rectangle.fill", palette: palette) {
-                                        Task { await viewModel.openVideoInApp(video) }
-                                    }
-                                    SecondaryActionButton("外部播放器", systemImage: "arrow.up.right.square", palette: palette) {
-                                        Task { await triggerExternalVideoFlow(video) }
-                                    }
-                                    SecondaryActionButton("导出", systemImage: "arrow.down.circle", palette: palette) {
-                                        Task { await enqueueDownloadEnsuringDirectory(video) }
-                                    }
-                                }
-                                .fixedSize(horizontal: true, vertical: false)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(palette.surfacePrimary)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(palette.cardBorder, lineWidth: 1)
-                            )
                         }
                     }
                 }
@@ -1507,9 +1608,13 @@ package struct MacWorkspaceView: View {
             .padding(18)
         }
     }
+}
 
-    @ViewBuilder
-    private func cloudBrowserPane(palette: CloudTunePalette) -> some View {
+private struct MacCloudPane: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+
+    var body: some View {
         let pane = viewModel.cloudBrowser
         let folders = pane.payload?.folders ?? []
         let audios = pane.payload?.audioFiles ?? []
@@ -1517,13 +1622,7 @@ package struct MacWorkspaceView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                browserHeaderStrip(
-                    scope: .cloud,
-                    pane: pane,
-                    palette: palette,
-                    showSetMusicLibrary: true,
-                    showDownloadFolder: true
-                )
+                MacBrowserHeaderStrip(viewModel: viewModel, scope: .cloud, pane: pane, palette: palette)
 
                 if !folders.isEmpty {
                     Text("文件夹 (\(folders.count))")
@@ -1544,7 +1643,7 @@ package struct MacWorkspaceView: View {
                         .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         .foregroundStyle(palette.inkTertiary)
                         .padding(.top, 4)
-                    VStack(spacing: 6) {
+                    LazyVStack(spacing: 6) {
                         ForEach(audios) { track in
                             TrackRowButton(
                                 track: track,
@@ -1571,7 +1670,7 @@ package struct MacWorkspaceView: View {
                                         },
                                         .separator,
                                         .item(title: "导出下载", systemImage: "arrow.down.circle") {
-                                            Task { await enqueueDownloadEnsuringDirectory(track) }
+                                            Task { await viewModel.exportTracks([track]) }
                                         }
                                     ]
                                 }
@@ -1585,10 +1684,10 @@ package struct MacWorkspaceView: View {
                         .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         .foregroundStyle(palette.inkTertiary)
                         .padding(.top, 4)
-                    VStack(spacing: 6) {
+                    LazyVStack(spacing: 6) {
                         ForEach(others) { item in
                             TrackRowButton(track: item, actionLabel: "导出下载", palette: palette) {
-                                Task { await enqueueDownloadEnsuringDirectory(item) }
+                                Task { await viewModel.exportTracks([item]) }
                             }
                         }
                     }
@@ -1597,32 +1696,15 @@ package struct MacWorkspaceView: View {
             .padding(18)
         }
     }
+}
 
-    @ViewBuilder
-    private func transfersWorkspacePane(palette: CloudTunePalette) -> some View {
-        MacTransfersWorkspacePaneView(
-            viewModel: viewModel,
-            progress: viewModel.transferProgress,
-            palette: palette,
-            onPickDirectoryAndResume: { taskId in
-                Task {
-                    if let dir = await pickDirectoryViaOpenPanel(),
-                       await viewModel.saveExportDirectoryBookmark(dir) {
-                        await viewModel.resumeTransfer(taskId, explicitDirectoryURL: dir)
-                    }
-                }
-            }
-        )
-    }
+private struct MacBrowserHeaderStrip: View {
+    let viewModel: CloudTuneViewModel
+    let scope: BrowserScope
+    let pane: BrowserPaneState
+    let palette: CloudTunePalette
 
-    @ViewBuilder
-    private func browserHeaderStrip(
-        scope: BrowserScope,
-        pane: BrowserPaneState,
-        palette: CloudTunePalette,
-        showSetMusicLibrary: Bool,
-        showDownloadFolder: Bool
-    ) -> some View {
+    var body: some View {
         HStack(spacing: 8) {
             if pane.breadcrumbs.count > 1 {
                 SecondaryActionButton("上一级", systemImage: "chevron.left", palette: palette) {
@@ -1656,24 +1738,14 @@ package struct MacWorkspaceView: View {
 
             Spacer(minLength: 8)
 
-            SecondaryActionButton("根目录", palette: palette) {
-                Task { await viewModel.browseTo(scope: scope, folderId: nil, nextBreadcrumbs: [.root]) }
-            }
-            if showDownloadFolder {
+            if scope == .cloud {
                 SecondaryActionButton("整夹下载", systemImage: "arrow.down.doc", palette: palette, isDisabled: pane.payload == nil) {
                     Task {
-                        if viewModel.committedSettings.exportFolderDisplayName == nil {
-                            if let dir = await pickDirectoryViaOpenPanel(),
-                               await viewModel.saveExportDirectoryBookmark(dir) {
-                                await viewModel.enqueueFolderDownload(from: pane, explicitDirectoryURL: dir)
-                            }
-                        } else {
-                            await viewModel.enqueueFolderDownload(from: pane)
+                        await viewModel.withExportDirectory { directory in
+                            await viewModel.enqueueFolderDownload(from: pane, explicitDirectoryURL: directory)
                         }
                     }
                 }
-            }
-            if showSetMusicLibrary {
                 PrimaryActionButton("设为音乐库", systemImage: "checkmark.circle", palette: palette, isDisabled: pane.payload == nil) {
                     Task { await viewModel.setFolderAsMusicLibrary(from: pane) }
                 }
@@ -1689,12 +1761,16 @@ package struct MacWorkspaceView: View {
                 .strokeBorder(palette.cardBorder, lineWidth: 1)
         )
     }
+}
 
-    @ViewBuilder
-    private func nowPlayingInspectorPane(palette: CloudTunePalette) -> some View {
+private struct MacInspectorPane: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+
+    var body: some View {
         let track = viewModel.currentTrack
-        let title = cloudTuneResolvedDisplayTitle(for: viewModel)
-        let subtitle = cloudTuneResolvedSubtitle(for: viewModel)
+        let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
+        let subtitle = viewModel.nowPlayingSubtitle
 
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
@@ -1820,7 +1896,7 @@ package struct MacWorkspaceView: View {
 
             case .queue:
                 HStack {
-                    Text("接下来播放 (\(viewModel.upcomingTracks.count))")
+                    Text("接下来播放 (\(viewModel.upcomingCount))")
                         .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
                         .foregroundStyle(palette.inkSecondary)
                     Spacer()
@@ -1851,47 +1927,6 @@ package struct MacWorkspaceView: View {
         .frame(maxHeight: .infinity)
         .background(palette.surfacePrimary)
     }
-
-    private func triggerExternalVideoFlow(_ video: TrackSummary) async {
-        if let cachedURL = await viewModel.requestExternalVideoPlayback(video) {
-            NSWorkspace.shared.open(cachedURL)
-        }
-    }
-
-    private func enqueueDownloadEnsuringDirectory(_ track: TrackSummary) async {
-        if viewModel.committedSettings.exportFolderDisplayName == nil {
-            if let dir = await pickDirectoryViaOpenPanel(),
-               await viewModel.saveExportDirectoryBookmark(dir) {
-                await viewModel.enqueueTrackDownload(track, explicitDirectoryURL: dir)
-            }
-        } else {
-            await viewModel.enqueueTrackDownload(track)
-        }
-    }
-
-    private func pickDirectoryViaOpenPanel() async -> URL? {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.prompt = "选择导出目录"
-        return await presentMacPanelAsync(panel) == .OK ? panel.url : nil
-    }
-
-    private func saveQRImageToDisk(_ pngData: Data) async {
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = "CloudTune-Tianyi-QRCode.png"
-        if await presentMacPanelAsync(panel) == .OK, let url = panel.url {
-            do {
-                try pngData.write(to: url, options: .atomic)
-                viewModel.setStatus("二维码已保存至 \(url.lastPathComponent)", kind: .info)
-            } catch {
-        viewModel.setStatus("保存二维码失败：\(error.localizedDescription)", kind: .error)
-            }
-        }
-    }
 }
 
 package struct MacNowPlayingBarView: View {
@@ -1905,8 +1940,9 @@ package struct MacNowPlayingBarView: View {
 
     package var body: some View {
         let track = viewModel.currentTrack
-        let title = cloudTuneResolvedDisplayTitle(for: viewModel)
-        let subtitle = cloudTuneResolvedSubtitle(for: viewModel)
+        let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
+        let subtitle = viewModel.nowPlayingSubtitle
+        let controls = PlayerControlStyle.desktop(palette)
 
         HStack(spacing: 14) {
             HStack(spacing: 10) {
@@ -1965,49 +2001,7 @@ package struct MacNowPlayingBarView: View {
             .frame(width: 276, alignment: .leading)
 
             VStack(spacing: 4) {
-                HStack(spacing: 14) {
-                    barIconButton(
-                        systemImage: "shuffle",
-                        help: "随机播放 (⌥⌘S)",
-                        isActive: viewModel.shuffle
-                    ) {
-                        viewModel.toggleShuffle()
-                    }
-                    barIconButton(
-                        systemImage: "backward.fill",
-                        help: "上一首",
-                        isDisabled: !viewModel.canSkipPrevious
-                    ) {
-                        Task { await viewModel.playAdjacent(direction: -1) }
-                    }
-                    Button {
-                        Task { await viewModel.togglePlayback() }
-                    } label: {
-                        Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(palette.primaryForeground)
-                            .frame(width: 34, height: 34)
-                            .background(Circle().fill(palette.accent))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.08), cornerRadius: 17))
-                    .help(viewModel.isPlaying ? "暂停" : "播放")
-
-                    barIconButton(
-                        systemImage: "forward.fill",
-                        help: "下一首",
-                        isDisabled: !viewModel.canSkipNext
-                    ) {
-                        Task { await viewModel.playAdjacent(direction: 1) }
-                    }
-                    barIconButton(
-                        systemImage: viewModel.loopMode == .one ? "repeat.1" : "repeat",
-                        help: "循环模式 (⌥⌘R)",
-                        isActive: viewModel.loopMode != .off
-                    ) {
-                        viewModel.cycleLoopMode()
-                    }
-                }
+                TransportControls(viewModel: viewModel, style: controls)
 
                 NowPlayingScrubberView(
                     timeline: viewModel.timeline,
@@ -2020,31 +2014,20 @@ package struct MacNowPlayingBarView: View {
             .frame(minWidth: 220, maxWidth: .infinity)
 
             HStack(spacing: 6) {
-                barIconButton(
-                    systemImage: viewModel.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                    help: viewModel.isMuted ? "取消静音" : "静音",
-                    isActive: viewModel.isMuted
-                ) {
-                    viewModel.toggleMute()
-                }
+                MuteButton(viewModel: viewModel, style: controls)
 
-                Slider(
-                    value: Binding(
-                        get: { viewModel.volume },
-                        set: { viewModel.setVolume($0) }
-                    ),
-                    in: 0.0...1.0
-                )
-                .tint(palette.accent)
-                .frame(width: 72)
+                VolumeSlider(viewModel: viewModel, palette: palette)
+                    .frame(width: 72)
 
                 AirPlayRoutePicker()
                     .frame(width: 26, height: 26)
 
-                barIconButton(
+                PlayerIconButton(
                     systemImage: "quote.bubble",
-                    help: "显示 / 隐藏同步歌词 (⌘')",
-                    isActive: viewModel.isShowingNowPlaying && viewModel.inspectorTab == .lyrics
+                    label: "显示 / 隐藏同步歌词",
+                    shortcut: "⌘'",
+                    isOn: viewModel.isShowingNowPlaying && viewModel.inspectorTab == .lyrics,
+                    style: controls
                 ) {
                     if viewModel.isShowingNowPlaying && viewModel.inspectorTab == .lyrics {
                         viewModel.isShowingNowPlaying = false
@@ -2054,10 +2037,12 @@ package struct MacNowPlayingBarView: View {
                     }
                 }
 
-                barIconButton(
+                PlayerIconButton(
                     systemImage: "list.bullet",
-                    help: "显示 / 隐藏待播队列 (⌘U)",
-                    isActive: viewModel.isShowingNowPlaying && viewModel.inspectorTab == .queue
+                    label: "显示 / 隐藏待播队列",
+                    shortcut: "⌘U",
+                    isOn: viewModel.isShowingNowPlaying && viewModel.inspectorTab == .queue,
+                    style: controls
                 ) {
                     if viewModel.isShowingNowPlaying && viewModel.inspectorTab == .queue {
                         viewModel.isShowingNowPlaying = false
@@ -2067,18 +2052,22 @@ package struct MacNowPlayingBarView: View {
                     }
                 }
 
-                barIconButton(
+                PlayerIconButton(
                     systemImage: "pip.enter",
-                    help: "进入迷你播放器 (⇧⌘M)",
-                    isActive: viewModel.isShowingMiniPlayer
+                    label: "进入迷你播放器",
+                    shortcut: "⇧⌘M",
+                    isOn: viewModel.isShowingMiniPlayer,
+                    style: controls
                 ) {
                     viewModel.isShowingMiniPlayer = true
                 }
 
-                barIconButton(
+                PlayerIconButton(
                     systemImage: "arrow.up.left.and.arrow.down.right",
-                    help: "进入沉浸式全屏播放器 (⇧⌘F)",
-                    isActive: viewModel.isShowingFullScreenPlayer
+                    label: "大屏播放",
+                    shortcut: "⇧⌘F",
+                    isOn: viewModel.isShowingFullScreenPlayer,
+                    style: controls
                 ) {
                     viewModel.isShowingFullScreenPlayer = true
                 }
@@ -2087,119 +2076,7 @@ package struct MacNowPlayingBarView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
-        .background(.regularMaterial)
-        .background(palette.surfacePrimary.opacity(0.88))
-    }
-
-    @ViewBuilder
-    private func barIconButton(
-        systemImage: String,
-        help: String = "",
-        isActive: Bool = false,
-        isDisabled: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 13, weight: isActive ? .bold : .medium))
-                .foregroundStyle(isActive ? palette.accent : palette.inkSecondary)
-                .frame(width: 28, height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isActive ? palette.accentSoft : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 6))
-        .disabled(isDisabled)
-        .opacity(isDisabled ? 0.4 : 1.0)
-        .help(help)
-        .accessibilityLabel(help.isEmpty ? systemImage : help)
-    }
-}
-
-private struct MacAlbumGridCard: View {
-    let album: AlbumGroup
-    let artworkData: Data?
-    let artworkDigest: SHA256Digest?
-    let isPlayingAlbum: Bool
-    let isExpanded: Bool
-    let palette: CloudTunePalette
-    let loadCachedThumbnail: (@MainActor () async -> (Data, SHA256Digest)?)?
-    let onPlayAlbum: () -> Void
-    let onToggleExpand: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ZStack(alignment: .bottomTrailing) {
-                Button(action: onToggleExpand) {
-                    GeometryReader { geo in
-                        let side = max(120, geo.size.width)
-                        CachedTrackArtworkView(
-                            explicitArtworkData: artworkData,
-                            explicitArtworkDigest: artworkDigest,
-                            cacheKey: "album:\(album.leadTrack.id)|\(album.leadTrack.coverFileId ?? "")",
-                            seedText: album.title,
-                            size: side,
-                            cornerRadius: 14,
-                            palette: palette,
-                            loadCachedThumbnail: loadCachedThumbnail
-                        )
-                    }
-                    .aspectRatio(1, contentMode: .fit)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(isExpanded ? palette.accent : Color.clear, lineWidth: 2)
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 14, pressScale: 0.985))
-
-                Button(action: onPlayAlbum) {
-                    Image(systemName: isPlayingAlbum ? "pause.fill" : "play.fill")
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(palette.primaryForeground)
-                        .frame(width: 36, height: 36)
-                        .background(Circle().fill(palette.accent))
-                        .shadow(color: Color.black.opacity(0.26), radius: 8, x: 0, y: 3)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: Color.white.opacity(0.12), cornerRadius: 18))
-                .padding(10)
-                .opacity((isHovered || isPlayingAlbum) ? 1.0 : 0.0)
-                .allowsHitTesting(isHovered || isPlayingAlbum)
-                .animation(.easeOut(duration: 0.16), value: isHovered)
-                .help(isPlayingAlbum ? "暂停播放" : "播放整张专辑")
-            }
-
-            Button(action: onToggleExpand) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(album.title)
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(palette.inkPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Text("\(album.subtitle) · \(album.tracks.count) 首")
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(palette.inkSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 6))
-        }
-        .padding(8)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(isHovered || isExpanded ? palette.rowHoverSurface : Color.clear)
-        )
-        .onHover { hovering in
-            isHovered = hovering
-        }
+        .background(palette.surfacePrimary)
     }
 }
 
@@ -2214,11 +2091,7 @@ package struct MacPreferencesView: View {
     }
 
     private var isDark: Bool {
-        switch viewModel.appearancePreference {
-        case .light: return false
-        case .dark: return true
-        case .system: return colorScheme == .dark
-        }
+        viewModel.appearancePreference.isDark(system: colorScheme)
     }
 
     package var body: some View {
@@ -2287,7 +2160,7 @@ package struct MacPreferencesView: View {
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.surfaceSecondary))
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("缓存上限与并发线程")
+                Text("缓存与下载")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(palette.inkSecondary)
 
@@ -2319,7 +2192,7 @@ package struct MacPreferencesView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Text("下载 / 预取线程")
+                    Text("下载线程")
                         .font(.system(size: 13))
                         .foregroundStyle(palette.inkPrimary)
                         .frame(width: 96, alignment: .leading)
@@ -2328,6 +2201,9 @@ package struct MacPreferencesView: View {
                         .font(.system(size: 13).monospacedDigit())
                         .frame(width: 64)
                         .onChange(of: viewModel.downloadThreadsDraft) { _, _ in viewModel.noteDraftEdited() }
+                    Text("预取线程")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.inkPrimary)
                     TextField("6", text: $viewModel.cacheThreadsDraft)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 13).monospacedDigit())
@@ -2352,14 +2228,8 @@ package struct MacPreferencesView: View {
                     Spacer(minLength: 4)
                     SecondaryActionButton("选择目录…", systemImage: "folder.badge.gearshape", palette: palette) {
                         Task {
-                            let panel = NSOpenPanel()
-                            panel.canChooseDirectories = true
-                            panel.canChooseFiles = false
-                            panel.allowsMultipleSelection = false
-                            panel.canCreateDirectories = true
-                            panel.prompt = "选择导出目录"
-                            if await presentMacPanelAsync(panel) == .OK, let dir = panel.url {
-                                await viewModel.saveExportDirectoryBookmark(dir)
+                            if let directory = await pickExportDirectory() {
+                                await viewModel.saveExportDirectoryBookmark(directory)
                             }
                         }
                     }
@@ -2403,22 +2273,20 @@ package struct MacPreferencesView: View {
     }
 }
 
+/// Owns its player so parent re-renders can never spin up extra `AVPlayer`s against the loopback proxy.
 struct MacAVPlayerRepresentable: NSViewRepresentable {
-    let player: AVPlayer
+    let url: URL
 
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.controlsStyle = .floating
         view.allowsPictureInPicturePlayback = true
-        view.player = player
+        view.player = AVPlayer(url: url)
+        view.player?.play()
         return view
     }
 
-    func updateNSView(_ nsView: AVPlayerView, context: Context) {
-        if nsView.player !== player {
-            nsView.player = player
-        }
-    }
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {}
 
     static func dismantleNSView(_ nsView: AVPlayerView, coordinator: ()) {
         nsView.player?.pause()
@@ -2433,22 +2301,6 @@ struct MacVideoPlayerSheet: View {
     let palette: CloudTunePalette
     let onOpenExternal: () -> Void
     let onClose: () -> Void
-    @State private var videoPlayer: AVPlayer
-
-    init(
-        title: String,
-        url: URL,
-        palette: CloudTunePalette,
-        onOpenExternal: @escaping () -> Void,
-        onClose: @escaping () -> Void
-    ) {
-        self.title = title
-        self.url = url
-        self.palette = palette
-        self.onOpenExternal = onOpenExternal
-        self.onClose = onClose
-        _videoPlayer = State(initialValue: AVPlayer(url: url))
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2460,29 +2312,16 @@ struct MacVideoPlayerSheet: View {
                 Spacer()
                 SecondaryActionButton("外部播放器打开", systemImage: "arrow.up.right.square", palette: palette, action: onOpenExternal)
                     .fixedSize(horizontal: true, vertical: false)
-                SecondaryActionButton("关闭", systemImage: "xmark", palette: palette) {
-                    videoPlayer.pause()
-                    onClose()
-                }
-                .fixedSize(horizontal: true, vertical: false)
+                SecondaryActionButton("关闭", systemImage: "xmark", palette: palette, action: onClose)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .padding(12)
             .background(palette.surfacePrimary)
 
             Divider().overlay(palette.separator)
 
-            MacAVPlayerRepresentable(player: videoPlayer)
+            MacAVPlayerRepresentable(url: url)
                 .frame(minWidth: 880, minHeight: 520)
-                .onAppear { videoPlayer.play() }
-                .onChange(of: url) { _, nextURL in
-                    videoPlayer.pause()
-                    videoPlayer.replaceCurrentItem(with: AVPlayerItem(url: nextURL))
-                    videoPlayer.play()
-                }
-                .onDisappear {
-                    videoPlayer.pause()
-                    videoPlayer.replaceCurrentItem(with: nil)
-                }
         }
     }
 }
@@ -2494,7 +2333,10 @@ struct MacExternalVideoChoiceSheet: View {
     let onOpenStreamInInstalledPlayer: (URL) -> Void
     let onCancel: () -> Void
 
-    private var installedVideoPlayers: [(name: String, url: URL)] {
+    // Each lookup asks LaunchServices, so it runs once per presentation instead of on every redraw.
+    @State private var installedPlayers: [(name: String, url: URL)] = []
+
+    private static func findInstalledPlayers() -> [(name: String, url: URL)] {
         let bundleIds = [
             "com.colliderli.iina",
             "org.videolan.vlc",
@@ -2519,14 +2361,14 @@ struct MacExternalVideoChoiceSheet: View {
             Text("选择本地视频打开方式")
                 .font(.system(size: 16, weight: .bold))
                 .foregroundStyle(palette.inkPrimary)
-            Text("《\(choice.video.name)》尚未缓存到本地。为避免远程链接被交给浏览器，您可以先缓存后打开，或直接指定本机已安装的视频播放器读取本地代理流。")
+            Text("《\(choice.video.name)》尚未缓存。可以先缓存再打开，或用其他播放器在线播放。")
                 .font(.system(size: 13))
                 .foregroundStyle(palette.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             PrimaryActionButton("先缓存到本地再打开（推荐）", systemImage: "arrow.down.circle.fill", palette: palette, action: onDownloadThenOpen)
 
-            if choice.streamURL?.host == "127.0.0.1" && !installedVideoPlayers.isEmpty {
+            if choice.streamURL?.host == "127.0.0.1" && !installedPlayers.isEmpty {
                 Divider().overlay(palette.separator)
                 Text("直接用已安装播放器串流：")
                     .font(.system(size: 12, weight: .semibold))
@@ -2536,7 +2378,7 @@ struct MacExternalVideoChoiceSheet: View {
                     alignment: .leading,
                     spacing: 8
                 ) {
-                    ForEach(installedVideoPlayers, id: \.url) { player in
+                    ForEach(installedPlayers, id: \.url) { player in
                         SecondaryActionButton(player.name, systemImage: "play.tv", palette: palette) {
                             onOpenStreamInInstalledPlayer(player.url)
                         }
@@ -2563,6 +2405,7 @@ struct MacExternalVideoChoiceSheet: View {
         .padding(22)
         .frame(width: 500)
         .background(palette.surfacePrimary)
+        .onAppear { installedPlayers = Self.findInstalledPlayers() }
     }
 }
 
@@ -2881,7 +2724,7 @@ private final class MacTableScrollAnchorNSView: NSView {
             while let v = stack.popLast() {
                 if let sv = v as? NSScrollView,
                    let table = sv.documentView as? NSTableView,
-                   table.numberOfColumns >= 4 {
+                   table.numberOfColumns >= 2 {
                     let svInWindow = sv.convert(sv.bounds, to: nil)
                     if svInWindow.intersects(anchorInWindow) {
                         return sv

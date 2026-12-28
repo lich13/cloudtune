@@ -12,13 +12,10 @@ public struct IOSRootView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isShowingFolderPicker = false
+    @State private var exportRequest: IOSExportRequest?
     @State private var isShowingShareSheet = false
-    @State private var pendingExportTrack: TrackSummary?
-    @State private var pendingExportPane: BrowserPaneState?
-    @State private var pendingResumeTransferId: String?
     @State private var splitVisibility: NavigationSplitViewVisibility = .all
-    @State private var hapticCounter: Int = 0
+    @State private var isIPadInspectorVisible = true
     @State private var pendingIPadSearchFocus: Bool = false
     @State private var presentedAlbumGroup: AlbumGroup?
     @FocusState private var isIPadSearchFocused: Bool
@@ -41,11 +38,7 @@ public struct IOSRootView: View {
     }
 
     private var isDark: Bool {
-        switch viewModel.appearancePreference {
-        case .light: return false
-        case .dark: return true
-        case .system: return colorScheme == .dark
-        }
+        viewModel.appearancePreference.isDark(system: colorScheme)
     }
 
     private var usesRegularSplitLayout: Bool {
@@ -63,14 +56,13 @@ public struct IOSRootView: View {
                 .ignoresSafeArea()
 
             if !viewModel.isAuthenticated {
-                iosLoginStage(palette: palette)
+                IOSLoginStage(viewModel: viewModel, palette: palette)
             } else if usesRegularSplitLayout {
                 ipadSplitLayout(palette: palette)
                     .fullScreenCover(isPresented: $viewModel.isShowingNowPlaying) {
                         IOSFullPlayerView(
                             viewModel: viewModel,
-                            palette: palette,
-                            onHaptic: { hapticCounter += 1 }
+                            palette: palette
                         )
                         .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
                     }
@@ -79,8 +71,7 @@ public struct IOSRootView: View {
                     .sheet(isPresented: $viewModel.isShowingNowPlaying) {
                         IOSFullPlayerView(
                             viewModel: viewModel,
-                            palette: palette,
-                            onHaptic: { hapticCounter += 1 }
+                            palette: palette
                         )
                         .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
                         .presentationDetents([.large])
@@ -90,7 +81,6 @@ public struct IOSRootView: View {
         }
         .tint(palette.accent)
         .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
-        .sensoryFeedback(.selection, trigger: hapticCounter)
         .sheet(isPresented: $viewModel.isShowingWebLoginSheet) {
             TianyiWebLoginSheet(viewModel: viewModel)
                 .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
@@ -136,39 +126,10 @@ public struct IOSRootView: View {
             .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
             .interactiveDismissDisabled(viewModel.hasUnsavedSettingsDrafts)
         }
-        .sheet(isPresented: $isShowingFolderPicker, onDismiss: {
-            pendingExportTrack = nil
-            pendingExportPane = nil
-            pendingResumeTransferId = nil
-        }) {
-            IOSFolderPicker { pickedURL in
-                let trackToExport = pendingExportTrack
-                let paneToExport = pendingExportPane
-                let resumeId = pendingResumeTransferId
-                pendingExportTrack = nil
-                pendingExportPane = nil
-                pendingResumeTransferId = nil
-                Task {
-                    guard await viewModel.saveExportDirectoryBookmark(pickedURL) else { return }
-                    if let trackToExport {
-                        await viewModel.enqueueTrackDownload(trackToExport, explicitDirectoryURL: pickedURL)
-                    } else if let paneToExport {
-                        await viewModel.enqueueFolderDownload(from: paneToExport, explicitDirectoryURL: pickedURL)
-                    } else if let resumeId {
-                        await viewModel.resumeTransfer(resumeId, explicitDirectoryURL: pickedURL)
-                    }
-                }
-            }
-            .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
-        }
+        .modifier(IOSExportFolderSheet(viewModel: viewModel, request: $exportRequest))
         .fullScreenCover(isPresented: Binding(
             get: { viewModel.activeVideoURL != nil },
-            set: {
-                if !$0 {
-                    viewModel.activeVideoURL = nil
-                    viewModel.activeVideoTrack = nil
-                }
-            }
+            set: { if !$0 { viewModel.activeVideoURL = nil } }
         )) {
             if let videoURL = viewModel.activeVideoURL {
                 IOSAVPlayerContainer(url: videoURL)
@@ -186,7 +147,7 @@ public struct IOSRootView: View {
         .onChange(of: viewModel.isAuthenticated) { _, authenticated in
             if !authenticated {
                 isShowingShareSheet = false
-                isShowingFolderPicker = false
+                exportRequest = nil
                 presentedAlbumGroup = nil
                 pendingIPadSearchFocus = false
                 isIPadSearchFocused = false
@@ -206,9 +167,6 @@ public struct IOSRootView: View {
                 viewModel: viewModel,
                 album: album,
                 palette: palette,
-                onEnqueueDownload: { track in
-                    enqueueTrackWithPickerIfNeeded(track)
-                },
                 onClose: { presentedAlbumGroup = nil }
             )
             .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
@@ -241,14 +199,276 @@ public struct IOSRootView: View {
                 viewModel.pendingExternalVideoChoice = nil
             }
         } message: {
-            Text("先缓存至本地文件后再通过系统分享面板打开，可避免远程链接被跳转至浏览器。")
+            Text("缓存完成后即可用其他应用打开。")
         }
     }
 
-    // MARK: - Unauthenticated Login Stage
+    // MARK: - iPhone Native TabView + Floating Mini Player
 
     @ViewBuilder
-    private func iosLoginStage(palette: CloudTunePalette) -> some View {
+    private func iphoneAdaptiveLayout(palette: CloudTunePalette) -> some View {
+        if viewModel.isIOSSettingsPresented {
+            NavigationStack {
+                IOSSettingsFormView(viewModel: viewModel, palette: palette)
+                    .navigationTitle("设置")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbarBackground(.visible, for: .navigationBar)
+                    .toolbarBackground(palette.surfacePrimary, for: .navigationBar)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("完成") {
+                                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                Task { @MainActor in
+                                    if await viewModel.commitPendingSettingsDraftsIfNeeded() {
+                                        viewModel.closeIOSSettings(force: true)
+                                    }
+                                }
+                            }
+                        }
+                        if viewModel.hasUnsavedSettingsDrafts {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("还原修改") {
+                                    viewModel.syncDraftsFromCommitted()
+                                }
+                            }
+                        }
+                    }
+            }
+        } else {
+            TabView(selection: validatedModuleBinding) {
+                ForEach(iphoneTabs) { tab in
+                    NavigationStack {
+                        moduleBody(for: tab, palette: palette)
+                            .safeAreaInset(edge: .bottom, spacing: 0) { miniPlayerBar(palette: palette) }
+                            .navigationTitle(tab.title)
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbarBackground(.visible, for: .navigationBar)
+                            .toolbarBackground(palette.surfacePrimary, for: .navigationBar)
+                            .toolbar {
+                                ToolbarItem(placement: .topBarTrailing) {
+                                    Button {
+                                        viewModel.openIOSSettings(usesRegularSplitLayout: false)
+                                    } label: {
+                                        Image(systemName: "gearshape")
+                                    }
+                                    .accessibilityLabel("设置")
+                                }
+                            }
+                    }
+                    .tabItem {
+                        Label(tab.title, systemImage: tab.systemImage)
+                    }
+                    .tag(tab)
+                }
+            }
+        }
+    }
+
+    private func miniPlayerBar(palette: CloudTunePalette) -> some View {
+        VStack(spacing: 0) {
+            Divider().overlay(palette.separator)
+            IOSMiniPlayerBarView(viewModel: viewModel, palette: palette)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+        }
+        .background(palette.canvasBackground)
+    }
+
+    // MARK: - iPadOS Native Sidebar SplitView + Hardware Keyboard Shortcuts
+
+    @ViewBuilder
+    private func ipadSplitLayout(palette: CloudTunePalette) -> some View {
+        let effectiveDetailTab: ModuleTab = viewModel.effectiveRegularDetailModule
+        NavigationSplitView(columnVisibility: $splitVisibility) {
+            List {
+                Section {
+                    ForEach(iphoneTabs) { tab in
+                        let isSelected = effectiveDetailTab == tab && !viewModel.isIOSSettingsPresented
+                        Button {
+                            if leaveSettings() { viewModel.activeModule = tab }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: tab.systemImage)
+                                    .foregroundStyle(isSelected ? palette.accent : palette.inkSecondary)
+                                    .frame(width: 20)
+                                Text(tab.title)
+                                    .font(.system(size: 14.5, weight: isSelected ? .semibold : .regular))
+                                    .foregroundStyle(isSelected ? palette.inkPrimary : palette.inkSecondary)
+                                Spacer()
+                            }
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 8))
+                        .listRowBackground(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(isSelected ? palette.rowActiveSurface : Color.clear)
+                        )
+                    }
+                }
+
+                Section {
+                    let settingsSelected = viewModel.isIOSSettingsPresented
+                    Button {
+                        viewModel.openIOSSettings(usesRegularSplitLayout: true)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: ModuleTab.settings.systemImage)
+                                .foregroundStyle(settingsSelected ? palette.accent : palette.inkSecondary)
+                                .frame(width: 20)
+                            Text(ModuleTab.settings.title)
+                                .font(.system(size: 14.5, weight: settingsSelected ? .semibold : .regular))
+                                .foregroundStyle(settingsSelected ? palette.inkPrimary : palette.inkSecondary)
+                            Spacer()
+                        }
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 8))
+                    .listRowBackground(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(settingsSelected ? palette.rowActiveSurface : Color.clear)
+                    )
+                }
+            }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .background(palette.sidebarBackground)
+            .navigationTitle("CloudTune")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarBackground(palette.sidebarBackground, for: .navigationBar)
+        } detail: {
+            HStack(spacing: 0) {
+                moduleBody(for: effectiveDetailTab, palette: palette)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        if !isIPadInspectorVisible { miniPlayerBar(palette: palette) }
+                    }
+
+                if isIPadInspectorVisible {
+                    Divider().overlay(palette.separator)
+                    IPadNowPlayingInspectorView(
+                        viewModel: viewModel,
+                        palette: palette
+                    )
+                    .frame(width: 320)
+                }
+            }
+            .background(palette.canvasBackground)
+            .background {
+                ipadKeyboardShortcuts
+            }
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarBackground(palette.surfacePrimary, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text(effectiveDetailTab.title)
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(palette.inkPrimary)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        isIPadInspectorVisible.toggle()
+                    } label: {
+                        Image(systemName: "sidebar.trailing")
+                    }
+                    .accessibilityLabel(isIPadInspectorVisible ? "收起正在播放" : "展开正在播放")
+                }
+            }
+        }
+    }
+
+    /// Settings with unsaved edits refuse to close, which keeps the user there.
+    private func leaveSettings() -> Bool {
+        !viewModel.isIOSSettingsPresented || viewModel.closeIOSSettings()
+    }
+
+    private var ipadKeyboardShortcuts: some View {
+        Group {
+            Button("") {
+                Task { await viewModel.togglePlayback() }
+            }
+            .keyboardShortcut(.space, modifiers: [])
+            .disabled(isIPadSearchFocused || viewModel.isIOSSettingsPresented)
+
+            Button("") {
+                Task { await viewModel.playAdjacent(direction: -1) }
+            }
+            .keyboardShortcut(.leftArrow, modifiers: [.command])
+            .disabled(!viewModel.canSkipPrevious)
+
+            Button("") {
+                Task { await viewModel.playAdjacent(direction: 1) }
+            }
+            .keyboardShortcut(.rightArrow, modifiers: [.command])
+            .disabled(!viewModel.canSkipNext)
+
+            Button("") {
+                guard leaveSettings() else { return }
+                if viewModel.activeModule == .music {
+                    isIPadSearchFocused = true
+                } else {
+                    pendingIPadSearchFocus = true
+                    viewModel.activeModule = .music
+                }
+            }
+            .keyboardShortcut("f", modifiers: [.command])
+
+            ForEach(Array(iphoneTabs.enumerated()), id: \.element) { index, tab in
+                Button("") {
+                    if leaveSettings() { viewModel.activeModule = tab }
+                }
+                .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: [.command])
+            }
+            ForEach(["5", ","], id: \.self) { key in
+                Button("") { viewModel.openIOSSettings(usesRegularSplitLayout: usesRegularSplitLayout) }
+                    .keyboardShortcut(KeyEquivalent(Character(key)), modifiers: [.command])
+            }
+        }
+        .opacity(0)
+        .allowsHitTesting(false)
+    }
+
+    // MARK: - Module Screens (Music / Video / Cloud / Transfers / Settings)
+
+    @ViewBuilder
+    private func moduleBody(for tab: ModuleTab, palette: CloudTunePalette) -> some View {
+        switch tab {
+        case .music:
+            IOSMusicScreen(
+                viewModel: viewModel,
+                palette: palette,
+                usesRegularSplitLayout: usesRegularSplitLayout,
+                exportRequest: $exportRequest,
+                presentedAlbum: $presentedAlbumGroup,
+                isSearchFocusPending: $pendingIPadSearchFocus,
+                isSearchFocused: $isIPadSearchFocused
+            )
+        case .video:
+            IOSVideoScreen(
+                viewModel: viewModel,
+                palette: palette,
+                exportRequest: $exportRequest,
+                isShowingShareSheet: $isShowingShareSheet
+            )
+        case .cloud:
+            IOSCloudScreen(viewModel: viewModel, palette: palette, exportRequest: $exportRequest)
+        case .transfers:
+            IOSTransfersScreen(viewModel: viewModel, palette: palette, exportRequest: $exportRequest)
+        case .settings:
+            IOSSettingsFormView(viewModel: viewModel, palette: palette)
+        }
+    }
+}
+
+private struct IOSLoginStage: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+
+    var body: some View {
         ScrollView {
             VStack(spacing: 20) {
                 VStack(spacing: 8) {
@@ -256,7 +476,7 @@ public struct IOSRootView: View {
                     Text("CloudTune")
                         .font(.system(size: 26, weight: .bold))
                         .foregroundStyle(palette.inkPrimary)
-                    Text("天翼云盘无损音乐与现场视频播放器")
+                    Text("播放天翼云盘里的音乐和视频")
                         .font(.system(size: 13.5))
                         .foregroundStyle(palette.inkSecondary)
                         .multilineTextAlignment(.center)
@@ -351,284 +571,66 @@ public struct IOSRootView: View {
         }
     }
 
-    // MARK: - iPhone Native TabView + Floating Mini Player
-
-    @ViewBuilder
-    private func iphoneAdaptiveLayout(palette: CloudTunePalette) -> some View {
-        if viewModel.isIOSSettingsPresented {
-            NavigationStack {
-                IOSSettingsFormView(viewModel: viewModel, palette: palette)
-                    .navigationTitle("设置")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbarBackground(.visible, for: .navigationBar)
-                    .toolbarBackground(palette.surfacePrimary, for: .navigationBar)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("完成") {
-                                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                                Task { @MainActor in
-                                    if await viewModel.commitPendingSettingsDraftsIfNeeded() {
-                                        viewModel.closeIOSSettings(force: true)
-                                    }
-                                }
-                            }
-                        }
-                        if viewModel.hasUnsavedSettingsDrafts {
-                            ToolbarItem(placement: .topBarTrailing) {
-                                Button("还原修改") {
-                                    viewModel.syncDraftsFromCommitted()
-                                }
-                            }
-                        }
-                    }
+    nonisolated private static func saveQRToPhotoLibrary(
+        _ pngData: Data,
+        onStatus: @escaping @MainActor @Sendable (String, StatusKind) -> Void
+    ) {
+        guard !pngData.isEmpty else { return }
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                Task { @MainActor in
+                    onStatus("未获相册写入权限，请在系统设置中开启相册访问。", .error)
+                }
+                return
             }
-        } else {
-            TabView(selection: validatedModuleBinding) {
-                ForEach(iphoneTabs) { tab in
-                    NavigationStack {
-                        moduleBody(for: tab, palette: palette)
-                            .safeAreaInset(edge: .bottom, spacing: 0) {
-                                VStack(spacing: 0) {
-                                    Divider().overlay(palette.separator)
-                                    IOSMiniPlayerBarView(
-                                        viewModel: viewModel,
-                                        palette: palette,
-                                        onHaptic: { hapticCounter += 1 }
-                                    )
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                }
-                                .background(palette.canvasBackground)
-                            }
-                            .navigationTitle(tab.title)
-                            .navigationBarTitleDisplayMode(.inline)
-                            .toolbarBackground(.visible, for: .navigationBar)
-                            .toolbarBackground(palette.surfacePrimary, for: .navigationBar)
-                            .toolbar {
-                                ToolbarItem(placement: .topBarTrailing) {
-                                    Button {
-                                        viewModel.openIOSSettings(usesRegularSplitLayout: false)
-                                    } label: {
-                                        Image(systemName: "gearshape")
-                                    }
-                                    .accessibilityLabel("设置")
-                                }
-                            }
+            PHPhotoLibrary.shared().performChanges({
+                let creationRequest = PHAssetCreationRequest.forAsset()
+                creationRequest.addResource(with: .photo, data: pngData, options: nil)
+            }) { ok, err in
+                let errDesc = err?.localizedDescription ?? ""
+                Task { @MainActor in
+                    if ok {
+                        onStatus("二维码已保存到系统相册，请打开天翼云盘 App 扫一扫选择相册图片。", .info)
+                    } else {
+                        onStatus("保存相册失败：\(errDesc)", .error)
                     }
-                    .tabItem {
-                        Label(tab.title, systemImage: tab.systemImage)
-                    }
-                    .tag(tab)
                 }
             }
         }
     }
+}
 
-    // MARK: - iPadOS Native Sidebar SplitView + Hardware Keyboard Shortcuts
+private struct IOSStatusRow: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
 
-    @ViewBuilder
-    private func ipadSplitLayout(palette: CloudTunePalette) -> some View {
-        let effectiveDetailTab: ModuleTab = viewModel.effectiveRegularDetailModule
-        NavigationSplitView(columnVisibility: $splitVisibility) {
-            List {
-                Section {
-                    ForEach(iphoneTabs) { tab in
-                        let isSelected = effectiveDetailTab == tab && !viewModel.isIOSSettingsPresented
-                        Button {
-                            guard !viewModel.isIOSSettingsPresented || viewModel.closeIOSSettings() else { return }
-                            viewModel.activeModule = tab
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: tab.systemImage)
-                                    .foregroundStyle(isSelected ? palette.accent : palette.inkSecondary)
-                                    .frame(width: 20)
-                                Text(tab.title)
-                                    .font(.system(size: 14.5, weight: isSelected ? .semibold : .regular))
-                                    .foregroundStyle(isSelected ? palette.inkPrimary : palette.inkSecondary)
-                                Spacer()
-                            }
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 8))
-                        .listRowBackground(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(isSelected ? palette.rowActiveSurface : Color.clear)
-                        )
-                    }
-                }
-
-                Section {
-                    let settingsSelected = viewModel.isIOSSettingsPresented
-                    Button {
-                        viewModel.openIOSSettings(usesRegularSplitLayout: true)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: ModuleTab.settings.systemImage)
-                                .foregroundStyle(settingsSelected ? palette.accent : palette.inkSecondary)
-                                .frame(width: 20)
-                            Text(ModuleTab.settings.title)
-                                .font(.system(size: 14.5, weight: settingsSelected ? .semibold : .regular))
-                                .foregroundStyle(settingsSelected ? palette.inkPrimary : palette.inkSecondary)
-                            Spacer()
-                        }
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 8))
-                    .listRowBackground(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(settingsSelected ? palette.rowActiveSurface : Color.clear)
-                    )
-                }
-            }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
-            .background(palette.sidebarBackground)
-            .navigationTitle("CloudTune")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbarBackground(palette.sidebarBackground, for: .navigationBar)
-        } detail: {
-            HStack(spacing: 0) {
-                moduleBody(for: effectiveDetailTab, palette: palette)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                Divider().overlay(palette.separator)
-                IPadNowPlayingInspectorView(
-                    viewModel: viewModel,
-                    palette: palette,
-                    onHaptic: { hapticCounter += 1 }
-                )
-                .frame(width: 320)
-            }
-            .background(palette.canvasBackground)
-            .background {
-                ipadKeyboardShortcuts
-            }
-            .navigationTitle("")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbarBackground(palette.surfacePrimary, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text(effectiveDetailTab.title)
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(palette.inkPrimary)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var ipadKeyboardShortcuts: some View {
-        Group {
-            Button("") {
-                Task { await viewModel.togglePlayback() }
-            }
-            .keyboardShortcut(.space, modifiers: [])
-            .disabled(isIPadSearchFocused || viewModel.isIOSSettingsPresented)
-
-            Button("") {
-                Task { await viewModel.playAdjacent(direction: -1) }
-            }
-            .keyboardShortcut(.leftArrow, modifiers: [.command])
-            .disabled(!viewModel.canSkipPrevious)
-
-            Button("") {
-                Task { await viewModel.playAdjacent(direction: 1) }
-            }
-            .keyboardShortcut(.rightArrow, modifiers: [.command])
-            .disabled(!viewModel.canSkipNext)
-
-            Button("") {
-                guard !viewModel.isIOSSettingsPresented || viewModel.closeIOSSettings() else { return }
-                if viewModel.activeModule == .music {
-                    isIPadSearchFocused = true
-                } else {
-                    pendingIPadSearchFocus = true
-                    viewModel.activeModule = .music
-                }
-            }
-            .keyboardShortcut("f", modifiers: [.command])
-
-            Button("") {
-                guard !viewModel.isIOSSettingsPresented || viewModel.closeIOSSettings() else { return }
-                viewModel.activeModule = .music
-            }
-                .keyboardShortcut("1", modifiers: [.command])
-            Button("") {
-                guard !viewModel.isIOSSettingsPresented || viewModel.closeIOSSettings() else { return }
-                viewModel.activeModule = .video
-            }
-                .keyboardShortcut("2", modifiers: [.command])
-            Button("") {
-                guard !viewModel.isIOSSettingsPresented || viewModel.closeIOSSettings() else { return }
-                viewModel.activeModule = .cloud
-            }
-                .keyboardShortcut("3", modifiers: [.command])
-            Button("") {
-                guard !viewModel.isIOSSettingsPresented || viewModel.closeIOSSettings() else { return }
-                viewModel.activeModule = .transfers
-            }
-                .keyboardShortcut("4", modifiers: [.command])
-            Button("") { viewModel.openIOSSettings(usesRegularSplitLayout: usesRegularSplitLayout) }
-                .keyboardShortcut("5", modifiers: [.command])
-            Button("") { viewModel.openIOSSettings(usesRegularSplitLayout: usesRegularSplitLayout) }
-                .keyboardShortcut(",", modifiers: [.command])
-        }
-        .opacity(0)
-        .allowsHitTesting(false)
-    }
-
-    // MARK: - Module Screens (Music / Video / Cloud / Transfers / Settings)
-
-    @ViewBuilder
-    private func moduleBody(for tab: ModuleTab, palette: CloudTunePalette) -> some View {
-        switch tab {
-        case .music:
-            iosMusicContent(palette: palette)
-        case .video:
-            iosVideoContent(palette: palette)
-        case .cloud:
-            iosCloudContent(palette: palette)
-        case .transfers:
-            iosTransfersContent(palette: palette)
-        case .settings:
-            IOSSettingsFormView(viewModel: viewModel, palette: palette)
-        }
-    }
-
-    @ViewBuilder
-    private func iosStatusRow(palette: CloudTunePalette) -> some View {
-        if let status = viewModel.settingsValidationError ?? viewModel.busyLabel ?? viewModel.statusMessage,
-           !status.isEmpty {
-            let isErr = viewModel.settingsValidationError != nil
-                || (viewModel.busyLabel == nil && viewModel.statusKind == .error)
-            SubtleStatusBanner(
-                message: status,
-                isError: isErr,
-                busyLabel: viewModel.busyLabel,
-                palette: palette,
-                onDismiss: { viewModel.statusMessage = nil }
-            )
+    var body: some View {
+        WorkspaceStatusBanner(viewModel: viewModel, palette: palette)
             .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
             .listRowSeparator(.hidden)
             .listRowBackground(Color.clear)
-        }
     }
+}
 
-    @ViewBuilder
-    private func iosMusicContent(palette: CloudTunePalette) -> some View {
+private struct IOSMusicScreen: View {
+    @Bindable var viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+    let usesRegularSplitLayout: Bool
+    @Binding var exportRequest: IOSExportRequest?
+    @Binding var presentedAlbum: AlbumGroup?
+    @Binding var isSearchFocusPending: Bool
+    @FocusState.Binding var isSearchFocused: Bool
+
+    var body: some View {
         if usesRegularSplitLayout {
             VStack(spacing: 0) {
-                ipadMusicSearchBar(palette: palette)
+                ipadSearchBar
                 Divider().overlay(palette.separator)
-                iosMusicPrimarySurface(palette: palette)
+                library
             }
             .background(palette.canvasBackground)
         } else {
-            iosMusicPrimarySurface(palette: palette)
+            library
                 .searchable(
                     text: $viewModel.searchQuery,
                     placement: .navigationBarDrawer(displayMode: .always),
@@ -638,62 +640,14 @@ public struct IOSRootView: View {
     }
 
     @ViewBuilder
-    private func iosMusicPrimarySurface(palette: CloudTunePalette) -> some View {
+    private var library: some View {
         switch viewModel.libraryViewMode {
-        case .list:
-            iosMusicTrackList(palette: palette)
-        case .albums:
-            iosMusicAlbumGrid(palette: palette)
+        case .list: trackList
+        case .albums: albumGrid
         }
     }
 
-    @ViewBuilder
-    private func iosLibraryModePicker(palette: CloudTunePalette) -> some View {
-        HStack(spacing: 2) {
-            ForEach(LibraryViewMode.allCases) { mode in
-                let isSelected = viewModel.libraryViewMode == mode
-                let iconName = mode == .list ? "list.bullet" : "square.grid.2x2"
-                Button {
-                    guard viewModel.libraryViewMode != mode else { return }
-                    hapticCounter += 1
-                    viewModel.libraryViewMode = mode
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: iconName)
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Text(mode.title)
-                            .font(.system(size: 12.5, weight: .bold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(isSelected ? palette.primaryForeground : palette.inkSecondary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
-                    .background {
-                        if isSelected {
-                            Capsule()
-                                .fill(palette.primaryGradient)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 15))
-            }
-        }
-        .padding(3)
-        .frame(height: 36)
-        .background(
-            Capsule()
-                .fill(palette.surfaceSecondary)
-        )
-        .overlay(
-            Capsule()
-                .strokeBorder(palette.cardBorder, lineWidth: 1)
-        )
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    @ViewBuilder
-    private func ipadMusicSearchBar(palette: CloudTunePalette) -> some View {
+    private var ipadSearchBar: some View {
         HStack(spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
@@ -705,7 +659,7 @@ public struct IOSRootView: View {
                     .autocorrectionDisabled()
                     .font(.system(size: 14))
                     .foregroundStyle(palette.inkPrimary)
-                    .focused($isIPadSearchFocused)
+                    .focused($isSearchFocused)
                     .submitLabel(.search)
 
                 if !viewModel.searchQuery.isEmpty {
@@ -733,133 +687,28 @@ public struct IOSRootView: View {
                     .strokeBorder(palette.cardBorder, lineWidth: 0.8)
             )
 
-            iosLibraryModePicker(palette: palette)
+            IOSLibraryModePicker(viewModel: viewModel, palette: palette)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(palette.surfacePrimary)
         .onAppear {
-            guard pendingIPadSearchFocus else { return }
-            pendingIPadSearchFocus = false
+            guard isSearchFocusPending else { return }
+            isSearchFocusPending = false
             Task { @MainActor in
                 if viewModel.isAuthenticated, viewModel.activeModule == .music {
-                    isIPadSearchFocused = true
+                    isSearchFocused = true
                 }
             }
         }
     }
 
-    @ViewBuilder
-    private func iosMusicControlToolbar(palette: CloudTunePalette, includeModePicker: Bool) -> some View {
-        let loopTitle: String = switch viewModel.loopMode {
-        case .off: "不循环"
-        case .all: "列表循环"
-        case .one: "单曲循环"
-        }
-
-        if includeModePicker {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    iosLibraryModePicker(palette: palette)
-                    ToggleChipButton(
-                        "随机播放",
-                        systemImage: "shuffle",
-                        isActive: viewModel.shuffle,
-                        palette: palette
-                    ) {
-                        hapticCounter += 1
-                        viewModel.toggleShuffle()
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    ToggleChipButton(
-                        loopTitle,
-                        systemImage: viewModel.loopMode == .one ? "repeat.1" : "repeat",
-                        isActive: viewModel.loopMode != .off,
-                        palette: palette
-                    ) {
-                        hapticCounter += 1
-                        viewModel.cycleLoopMode()
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 6)
-                    SecondaryActionButton("扫描", systemImage: "arrow.clockwise", palette: palette) {
-                        Task { await viewModel.scanMusicLibrary() }
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        iosLibraryModePicker(palette: palette)
-                        Spacer(minLength: 6)
-                        SecondaryActionButton("扫描", systemImage: "arrow.clockwise", palette: palette) {
-                            Task { await viewModel.scanMusicLibrary() }
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-                    HStack(spacing: 8) {
-                        ToggleChipButton(
-                            "随机播放",
-                            systemImage: "shuffle",
-                            isActive: viewModel.shuffle,
-                            palette: palette
-                        ) {
-                            hapticCounter += 1
-                            viewModel.toggleShuffle()
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                        ToggleChipButton(
-                            loopTitle,
-                            systemImage: viewModel.loopMode == .one ? "repeat.1" : "repeat",
-                            isActive: viewModel.loopMode != .off,
-                            palette: palette
-                        ) {
-                            hapticCounter += 1
-                            viewModel.cycleLoopMode()
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                        Spacer(minLength: 0)
-                    }
-                }
-            }
-        } else {
-            HStack(spacing: 8) {
-                ToggleChipButton(
-                    "随机播放",
-                    systemImage: "shuffle",
-                    isActive: viewModel.shuffle,
-                    palette: palette
-                ) {
-                    hapticCounter += 1
-                    viewModel.toggleShuffle()
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                ToggleChipButton(
-                    loopTitle,
-                    systemImage: viewModel.loopMode == .one ? "repeat.1" : "repeat",
-                    isActive: viewModel.loopMode != .off,
-                    palette: palette
-                ) {
-                    hapticCounter += 1
-                    viewModel.cycleLoopMode()
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                Spacer()
-                SecondaryActionButton("扫描", systemImage: "arrow.clockwise", palette: palette) {
-                    Task { await viewModel.scanMusicLibrary() }
-                }
-                .fixedSize(horizontal: true, vertical: false)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func iosMusicTrackList(palette: CloudTunePalette) -> some View {
+    private var trackList: some View {
         List {
-            iosStatusRow(palette: palette)
+            IOSStatusRow(viewModel: viewModel, palette: palette)
 
             Section {
-                iosMusicControlToolbar(palette: palette, includeModePicker: !usesRegularSplitLayout)
+                IOSLibraryToolbar(viewModel: viewModel, palette: palette, includeModePicker: !usesRegularSplitLayout)
                     .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
@@ -879,7 +728,9 @@ public struct IOSRootView: View {
                     .listRowBackground(palette.surfacePrimary)
                 } else {
                     ForEach(viewModel.visibleTracks) { track in
-                        iosTrackListRow(track: track, palette: palette)
+                        IOSTrackRow(viewModel: viewModel, track: track, palette: palette, exportRequest: $exportRequest) {
+                            Task { await viewModel.playTrack(track) }
+                        }
                     }
                 }
             } header: {
@@ -897,25 +748,14 @@ public struct IOSRootView: View {
     }
 
     @ViewBuilder
-    private func iosMusicAlbumGrid(palette: CloudTunePalette) -> some View {
+    private var albumGrid: some View {
         let albums = viewModel.visibleAlbumGroups
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if let status = viewModel.settingsValidationError ?? viewModel.busyLabel ?? viewModel.statusMessage,
-                   !status.isEmpty {
-                    let isErr = viewModel.settingsValidationError != nil
-                        || (viewModel.busyLabel == nil && viewModel.statusKind == .error)
-                    SubtleStatusBanner(
-                        message: status,
-                        isError: isErr,
-                        busyLabel: viewModel.busyLabel,
-                        palette: palette,
-                        onDismiss: { viewModel.statusMessage = nil }
-                    )
-                }
+                WorkspaceStatusBanner(viewModel: viewModel, palette: palette)
 
-                iosMusicControlToolbar(palette: palette, includeModePicker: !usesRegularSplitLayout)
+                IOSLibraryToolbar(viewModel: viewModel, palette: palette, includeModePicker: !usesRegularSplitLayout)
 
                 Text("\(viewModel.committedSettings.musicFolder?.name ?? "未设目录") · \(albums.count) 张专辑 · \(viewModel.visibleTracks.count) 首")
                     .font(.system(size: 12, weight: .semibold).monospacedDigit())
@@ -941,7 +781,9 @@ public struct IOSRootView: View {
                         spacing: 16
                     ) {
                         ForEach(albums) { album in
-                            iosAlbumGridCard(album: album, palette: palette)
+                            AlbumGridCard(viewModel: viewModel, album: album, palette: palette) {
+                                presentedAlbum = album
+                            }
                         }
                     }
                 }
@@ -955,152 +797,148 @@ public struct IOSRootView: View {
             await viewModel.scanMusicLibrary(showBusy: false)
         }
     }
+}
 
-    @ViewBuilder
-    private func iosAlbumGridCard(album: AlbumGroup, palette: CloudTunePalette) -> some View {
-        let isCurrentAlbum = viewModel.currentTrackId.map { album.containsTrack(id: $0) } ?? false
+private struct IOSLibraryModePicker: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
 
-        Button {
-            hapticCounter += 1
-            presentedAlbumGroup = album
-        } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                Color.clear
-                    .aspectRatio(1, contentMode: .fit)
-                    .overlay {
-                        GeometryReader { geo in
-                            let side = max(64, min(geo.size.width, geo.size.height))
-                            ZStack(alignment: .bottomTrailing) {
-                                CachedTrackArtworkView(
-                                    explicitArtworkData: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                                    explicitArtworkDigest: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
-                                    cacheKey: "ios-album:\(album.leadTrack.id)|\(album.leadTrack.coverFileId ?? "")",
-                                    seedText: album.title,
-                                    size: side,
-                                    cornerRadius: 14,
-                                    palette: palette,
-                                    loadCachedThumbnail: {
-                                        await viewModel.loadCachedArtworkThumbnail(
-                                            trackId: album.leadTrack.id,
-                                            coverFileId: album.leadTrack.coverFileId
-                                        )
-                                    }
-                                )
-                                Button {
-                                    hapticCounter += 1
-                                    Task {
-                                        if isCurrentAlbum {
-                                            await viewModel.togglePlayback()
-                                        } else {
-                                            await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks)
-                                        }
-                                    }
-                                } label: {
-                                    Image(systemName: isCurrentAlbum && viewModel.isPlaying ? "pause.fill" : "play.fill")
-                                        .font(.system(size: 11.5, weight: .bold))
-                                        .foregroundStyle(palette.primaryForeground)
-                                        .frame(width: 32, height: 32)
-                                        .background(Circle().fill(palette.accent))
-                                        .shadow(color: Color.black.opacity(palette.isDark ? 0.35 : 0.14), radius: 5, x: 0, y: 2)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 16))
-                                .padding(8)
-                                .accessibilityLabel("播放专辑 \(album.title)")
-                            }
-                            .frame(width: geo.size.width, height: geo.size.height)
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(LibraryViewMode.allCases) { mode in
+                let isSelected = viewModel.libraryViewMode == mode
+                let iconName = mode == .list ? "list.bullet" : "square.grid.2x2"
+                Button {
+                    guard viewModel.libraryViewMode != mode else { return }
+                    Haptics.selection()
+                    viewModel.libraryViewMode = mode
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: iconName)
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(mode.title)
+                            .font(.system(size: 12.5, weight: .bold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(isSelected ? palette.primaryForeground : palette.inkSecondary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background {
+                        if isSelected {
+                            Capsule()
+                                .fill(palette.accent)
                         }
                     }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(album.title)
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(isCurrentAlbum ? palette.accent : palette.inkPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    HStack(spacing: 6) {
-                        Text(album.subtitle)
-                            .font(.system(size: 12).monospacedDigit())
-                            .foregroundStyle(palette.inkSecondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        QualitySpecBadge(
-                            qualityBadge: album.leadTrack.qualityBadge,
-                            track: album.leadTrack,
-                            compact: true,
-                            palette: palette
-                        )
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 15))
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(isCurrentAlbum ? palette.rowActiveSurface : palette.surfacePrimary)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(isCurrentAlbum ? palette.rowActiveBorder : palette.cardBorder, lineWidth: 1)
-            )
-            .contentShape(Rectangle())
         }
-        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 16, pressScale: 0.985))
-        .contextMenu {
-            Button {
-                Task {
-                    await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks)
+        .padding(3)
+        .frame(height: 36)
+        .background(
+            Capsule()
+                .fill(palette.surfaceSecondary)
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(palette.cardBorder, lineWidth: 1)
+        )
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+private struct IOSLibraryToolbar: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+    let includeModePicker: Bool
+
+    var body: some View {
+        if includeModePicker {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    IOSLibraryModePicker(viewModel: viewModel, palette: palette)
+                    playbackChips
+                    Spacer(minLength: 6)
+                    scanButton
                 }
-            } label: {
-                Label("按序播放整张专辑", systemImage: "play.fill")
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        IOSLibraryModePicker(viewModel: viewModel, palette: palette)
+                        Spacer(minLength: 6)
+                        scanButton
+                    }
+                    playbackChips
+                }
             }
-            Button {
-                for item in album.tracks {
-                    viewModel.appendToQueue(item)
-                }
-            } label: {
-                Label("全部加入待播队列", systemImage: "text.append")
+        } else {
+            HStack(spacing: 8) {
+                playbackChips
+                Spacer()
+                scanButton
             }
         }
     }
 
-    @ViewBuilder
-    private func iosTrackListRow(
-        track: TrackSummary,
-        palette: CloudTunePalette,
-        onPlay: (() -> Void)? = nil
-    ) -> some View {
+    private var playbackChips: some View {
+        let loopTitle = switch viewModel.loopMode {
+        case .off: "不循环"
+        case .all: "列表循环"
+        case .one: "单曲循环"
+        }
+        return HStack(spacing: 8) {
+            ToggleChipButton("随机播放", systemImage: "shuffle", isActive: viewModel.shuffle, palette: palette) {
+                Haptics.selection()
+                viewModel.toggleShuffle()
+            }
+            ToggleChipButton(
+                loopTitle,
+                systemImage: viewModel.loopMode == .one ? "repeat.1" : "repeat",
+                isActive: viewModel.loopMode != .off,
+                palette: palette
+            ) {
+                Haptics.selection()
+                viewModel.cycleLoopMode()
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var scanButton: some View {
+        SecondaryActionButton("扫描", systemImage: "arrow.clockwise", palette: palette) {
+            Task { await viewModel.scanMusicLibrary() }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+private struct IOSTrackRow: View {
+    let viewModel: CloudTuneViewModel
+    let track: TrackSummary
+    let palette: CloudTunePalette
+    @Binding var exportRequest: IOSExportRequest?
+    let onPlay: () -> Void
+
+    var body: some View {
         let isCurrent = track.id == viewModel.currentTrackId
         let subtitleSegments = [
             track.displayArtist,
             track.folderPath.trimmedNilIfEmpty,
             CloudTuneFormatters.formatBytes(track.sizeBytes)
         ].compactMap { $0 }
-        let triggerPlay: () -> Void = onPlay ?? {
-            Task { await viewModel.playTrack(track) }
-        }
 
         Button {
-            hapticCounter += 1
-            triggerPlay()
+            Haptics.selection()
+            onPlay()
         } label: {
             HStack(spacing: 12) {
                 CachedTrackArtworkView(
-                    explicitArtworkData: isCurrent ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                    explicitArtworkDigest: isCurrent ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
-                    cacheKey: "ios-track:\(track.id)|\(track.coverFileId ?? "")",
-                    seedText: track.displayTitle,
+                    viewModel: viewModel,
+                    track: track,
+                    isCurrent: isCurrent,
                     size: 40,
                     cornerRadius: 8,
-                    palette: palette,
-                    loadCachedThumbnail: {
-                        await viewModel.loadCachedArtworkThumbnail(
-                            trackId: track.id,
-                            coverFileId: track.coverFileId
-                        )
-                    }
+                    palette: palette
                 )
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -1139,7 +977,7 @@ public struct IOSRootView: View {
         .listRowBackground(isCurrent ? palette.rowActiveSurface : palette.surfacePrimary)
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
-                hapticCounter += 1
+                Haptics.selection()
                 viewModel.playNext(track)
             } label: {
                 Label("下一首", systemImage: "text.line.first.and.arrowtriangle.forward")
@@ -1148,14 +986,14 @@ public struct IOSRootView: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button {
-                enqueueTrackWithPickerIfNeeded(track)
+                viewModel.export(.track(track), pending: $exportRequest)
             } label: {
                 Label("导出", systemImage: "arrow.down.circle")
             }
         }
         .contextMenu {
             Button {
-                triggerPlay()
+                onPlay()
             } label: {
                 Label("立即播放", systemImage: "play.fill")
             }
@@ -1171,24 +1009,58 @@ public struct IOSRootView: View {
             }
             Divider()
             Button {
-                enqueueTrackWithPickerIfNeeded(track)
+                viewModel.export(.track(track), pending: $exportRequest)
             } label: {
                 Label("导出到本地文件夹", systemImage: "arrow.down.circle")
             }
         }
     }
+}
 
-    @ViewBuilder
-    private func iosVideoContent(palette: CloudTunePalette) -> some View {
+private struct IOSFolderRow: View {
+    let name: String
+    let palette: CloudTunePalette
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: "folder.fill")
+                    .foregroundStyle(palette.accent)
+                Text(name)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(palette.inkPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.inkTertiary)
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 8))
+        .listRowBackground(palette.surfacePrimary)
+    }
+}
+
+private struct IOSVideoScreen: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+    @Binding var exportRequest: IOSExportRequest?
+    @Binding var isShowingShareSheet: Bool
+
+    var body: some View {
         let pane = viewModel.videoBrowser
         let folders = pane.payload?.folders ?? []
         let videos = pane.payload?.videoFiles ?? []
 
         List {
-            iosStatusRow(palette: palette)
+            IOSStatusRow(viewModel: viewModel, palette: palette)
 
             Section {
-                iosBreadcrumbStrip(scope: .video, pane: pane, showMusicActions: false, palette: palette)
+                IOSBreadcrumbStrip(viewModel: viewModel, scope: .video, pane: pane, palette: palette, exportRequest: $exportRequest)
                     .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
@@ -1197,27 +1069,10 @@ public struct IOSRootView: View {
             if !folders.isEmpty {
                 Section {
                     ForEach(folders) { folder in
-                        Button {
+                        IOSFolderRow(name: folder.name, palette: palette) {
                             let next = pane.breadcrumbs + [BreadcrumbItem(id: folder.id, name: folder.name)]
                             Task { await viewModel.browseTo(scope: .video, folderId: folder.id, nextBreadcrumbs: next) }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "folder.fill")
-                                    .foregroundStyle(palette.accent)
-                                Text(folder.name)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(palette.inkPrimary)
-                                    .lineLimit(1)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(palette.inkTertiary)
-                            }
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 8))
-                        .listRowBackground(palette.surfacePrimary)
                     }
                 } header: {
                     Text("文件夹 (\(folders.count))")
@@ -1243,49 +1098,13 @@ public struct IOSRootView: View {
                                 .layoutPriority(1)
                             ViewThatFits(in: .horizontal) {
                                 HStack(spacing: 8) {
-                                    Text(CloudTuneFormatters.formatBytes(video.sizeBytes))
-                                        .font(.system(size: 12).monospacedDigit())
-                                        .foregroundStyle(palette.inkTertiary)
-                                        .lineLimit(1)
+                                    videoSize(video)
                                     Spacer(minLength: 6)
-                                    HStack(spacing: 8) {
-                                        SecondaryActionButton("应用内播放", systemImage: "play.fill", palette: palette) {
-                                            Task { await viewModel.openVideoInApp(video) }
-                                        }
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        SecondaryActionButton("其他应用", systemImage: "square.and.arrow.up", palette: palette) {
-                                            Task {
-                                                if let cachedURL = await viewModel.requestExternalVideoPlayback(video, prepareLoopbackStream: false) {
-                                                    viewModel.shareFileURL = cachedURL
-                                                    isShowingShareSheet = true
-                                                }
-                                            }
-                                        }
-                                        .fixedSize(horizontal: true, vertical: false)
-                                    }
-                                    .fixedSize(horizontal: true, vertical: false)
+                                    videoActions(video)
                                 }
-
                                 VStack(alignment: .leading, spacing: 8) {
-                                    Text(CloudTuneFormatters.formatBytes(video.sizeBytes))
-                                        .font(.system(size: 12).monospacedDigit())
-                                        .foregroundStyle(palette.inkTertiary)
-                                        .lineLimit(1)
-                                    HStack(spacing: 8) {
-                                        SecondaryActionButton("应用内播放", systemImage: "play.fill", palette: palette) {
-                                            Task { await viewModel.openVideoInApp(video) }
-                                        }
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        SecondaryActionButton("其他应用", systemImage: "square.and.arrow.up", palette: palette) {
-                                            Task {
-                                                if let cachedURL = await viewModel.requestExternalVideoPlayback(video, prepareLoopbackStream: false) {
-                                                    viewModel.shareFileURL = cachedURL
-                                                    isShowingShareSheet = true
-                                                }
-                                            }
-                                        }
-                                        .fixedSize(horizontal: true, vertical: false)
-                                    }
+                                    videoSize(video)
+                                    videoActions(video)
                                 }
                             }
                         }
@@ -1308,18 +1127,47 @@ public struct IOSRootView: View {
         }
     }
 
-    @ViewBuilder
-    private func iosCloudContent(palette: CloudTunePalette) -> some View {
+    private func videoSize(_ video: TrackSummary) -> some View {
+        Text(CloudTuneFormatters.formatBytes(video.sizeBytes))
+            .font(.system(size: 12).monospacedDigit())
+            .foregroundStyle(palette.inkTertiary)
+            .lineLimit(1)
+    }
+
+    private func videoActions(_ video: TrackSummary) -> some View {
+        HStack(spacing: 8) {
+            SecondaryActionButton("应用内播放", systemImage: "play.fill", palette: palette) {
+                Task { await viewModel.openVideoInApp(video) }
+            }
+            SecondaryActionButton("其他应用", systemImage: "square.and.arrow.up", palette: palette) {
+                Task {
+                    if let cachedURL = await viewModel.requestExternalVideoPlayback(video, prepareLoopbackStream: false) {
+                        viewModel.shareFileURL = cachedURL
+                        isShowingShareSheet = true
+                    }
+                }
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+private struct IOSCloudScreen: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+    @Binding var exportRequest: IOSExportRequest?
+
+    var body: some View {
         let pane = viewModel.cloudBrowser
         let folders = pane.payload?.folders ?? []
         let audios = pane.payload?.audioFiles ?? []
         let others = (pane.payload?.videoFiles ?? []) + (pane.payload?.otherFiles ?? [])
 
         List {
-            iosStatusRow(palette: palette)
+            IOSStatusRow(viewModel: viewModel, palette: palette)
 
             Section {
-                iosBreadcrumbStrip(scope: .cloud, pane: pane, showMusicActions: true, palette: palette)
+                IOSBreadcrumbStrip(viewModel: viewModel, scope: .cloud, pane: pane, palette: palette, exportRequest: $exportRequest)
                     .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
@@ -1328,28 +1176,10 @@ public struct IOSRootView: View {
             if !folders.isEmpty {
                 Section {
                     ForEach(folders) { folder in
-                        Button {
+                        IOSFolderRow(name: folder.name, palette: palette) {
                             let next = pane.breadcrumbs + [BreadcrumbItem(id: folder.id, name: folder.name)]
                             Task { await viewModel.browseTo(scope: .cloud, folderId: folder.id, nextBreadcrumbs: next) }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "folder.fill")
-                                    .foregroundStyle(palette.accent)
-                                Text(folder.name)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(palette.inkPrimary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(palette.inkTertiary)
-                            }
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 8))
-                        .listRowBackground(palette.surfacePrimary)
                     }
                 } header: {
                     Text("文件夹 (\(folders.count))")
@@ -1361,7 +1191,7 @@ public struct IOSRootView: View {
             if !audios.isEmpty {
                 Section {
                     ForEach(audios) { track in
-                        iosTrackListRow(track: track, palette: palette) {
+                        IOSTrackRow(viewModel: viewModel, track: track, palette: palette, exportRequest: $exportRequest) {
                             Task {
                                 await viewModel.playTrackFromCloudFolder(track, folderAudioFiles: audios)
                             }
@@ -1378,7 +1208,7 @@ public struct IOSRootView: View {
                 Section {
                     ForEach(others) { item in
                         Button {
-                            enqueueTrackWithPickerIfNeeded(item)
+                            viewModel.export(.track(item), pending: $exportRequest)
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: "doc")
@@ -1419,32 +1249,16 @@ public struct IOSRootView: View {
             await viewModel.browseTo(scope: .cloud, folderId: currentId, nextBreadcrumbs: pane.breadcrumbs, showBusy: false)
         }
     }
+}
 
-    @ViewBuilder
-    private func iosTransfersContent(palette: CloudTunePalette) -> some View {
-        IOSTransfersContentView(
-            progress: viewModel.transferProgress,
-            exportFolderDisplayName: viewModel.committedSettings.exportFolderDisplayName,
-            palette: palette,
-            statusRow: { iosStatusRow(palette: palette) },
-            onPickExportFolder: { isShowingFolderPicker = true },
-            onPause: { id in Task { await viewModel.pauseTransfer(id) } },
-            onResume: { id in Task { await viewModel.resumeTransfer(id) } },
-            onPickDirectoryAndResume: { id in
-                pendingResumeTransferId = id
-                isShowingFolderPicker = true
-            },
-            onDelete: { id in Task { await viewModel.deleteTransfer(id) } }
-        )
-    }
+private struct IOSBreadcrumbStrip: View {
+    let viewModel: CloudTuneViewModel
+    let scope: BrowserScope
+    let pane: BrowserPaneState
+    let palette: CloudTunePalette
+    @Binding var exportRequest: IOSExportRequest?
 
-    @ViewBuilder
-    private func iosBreadcrumbStrip(
-        scope: BrowserScope,
-        pane: BrowserPaneState,
-        showMusicActions: Bool,
-        palette: CloudTunePalette
-    ) -> some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -1471,53 +1285,15 @@ public struct IOSRootView: View {
                 }
             }
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    if pane.breadcrumbs.count > 1 {
-                        SecondaryActionButton("上一级", systemImage: "chevron.left", palette: palette) {
-                            Task { await viewModel.navigateBackInBrowser(scope: scope) }
-                        }
-                    }
-                    SecondaryActionButton("根目录", palette: palette) {
-                        Task { await viewModel.browseTo(scope: scope, folderId: nil, nextBreadcrumbs: [.root]) }
-                    }
-                    if showMusicActions {
-                        SecondaryActionButton("下载目录", systemImage: "arrow.down.doc", palette: palette, isDisabled: pane.payload == nil) {
-                            triggerFolderDownload(from: pane)
-                        }
-                        PrimaryActionButton("设为音乐库", systemImage: "checkmark.circle", palette: palette, isDisabled: pane.payload == nil) {
-                            Task { await viewModel.setFolderAsMusicLibrary(from: pane) }
-                        }
-                    }
-                }
-                .fixedSize(horizontal: true, vertical: false)
-
-                VStack(alignment: .leading, spacing: 8) {
+            if pane.breadcrumbs.count > 1 || scope == .cloud {
+                ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
-                        if pane.breadcrumbs.count > 1 {
-                            SecondaryActionButton("上一级", systemImage: "chevron.left", palette: palette) {
-                                Task { await viewModel.navigateBackInBrowser(scope: scope) }
-                            }
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
-                        SecondaryActionButton("根目录", palette: palette) {
-                            Task { await viewModel.browseTo(scope: scope, folderId: nil, nextBreadcrumbs: [.root]) }
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                        Spacer(minLength: 0)
+                        backButton
+                        folderActions
                     }
-                    if showMusicActions {
-                        HStack(spacing: 8) {
-                            SecondaryActionButton("下载目录", systemImage: "arrow.down.doc", palette: palette, isDisabled: pane.payload == nil) {
-                                triggerFolderDownload(from: pane)
-                            }
-                            .fixedSize(horizontal: true, vertical: false)
-                            PrimaryActionButton("设为音乐库", systemImage: "checkmark.circle", palette: palette, isDisabled: pane.payload == nil) {
-                                Task { await viewModel.setFolderAsMusicLibrary(from: pane) }
-                            }
-                            .fixedSize(horizontal: true, vertical: false)
-                            Spacer(minLength: 0)
-                        }
+                    VStack(alignment: .leading, spacing: 8) {
+                        backButton
+                        folderActions
                     }
                 }
             }
@@ -1527,63 +1303,108 @@ public struct IOSRootView: View {
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
     }
 
-    private func triggerFolderDownload(from pane: BrowserPaneState) {
-        if viewModel.committedSettings.exportFolderDisplayName == nil {
-            pendingExportPane = pane
-            isShowingFolderPicker = true
-        } else {
-            Task { await viewModel.enqueueFolderDownload(from: pane) }
-        }
-    }
-
-    private func enqueueTrackWithPickerIfNeeded(_ track: TrackSummary) {
-        if viewModel.committedSettings.exportFolderDisplayName == nil {
-            pendingExportTrack = track
-            isShowingFolderPicker = true
-        } else {
-            Task { await viewModel.enqueueTrackDownload(track) }
-        }
-    }
-
-    nonisolated private static func saveQRToPhotoLibrary(
-        _ pngData: Data,
-        onStatus: @escaping @MainActor @Sendable (String, StatusKind) -> Void
-    ) {
-        guard !pngData.isEmpty else { return }
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-            guard status == .authorized || status == .limited else {
-                Task { @MainActor in
-                    onStatus("未获相册写入权限，请在系统设置中开启相册访问。", .error)
-                }
-                return
+    @ViewBuilder
+    private var backButton: some View {
+        if pane.breadcrumbs.count > 1 {
+            SecondaryActionButton("上一级", systemImage: "chevron.left", palette: palette) {
+                Task { await viewModel.navigateBackInBrowser(scope: scope) }
             }
-            PHPhotoLibrary.shared().performChanges({
-                let creationRequest = PHAssetCreationRequest.forAsset()
-                creationRequest.addResource(with: .photo, data: pngData, options: nil)
-            }) { ok, err in
-                let errDesc = err?.localizedDescription ?? ""
-                Task { @MainActor in
-                    if ok {
-                        onStatus("二维码已保存到系统相册，请打开天翼云盘 App 扫一扫选择相册图片。", .info)
-                    } else {
-                        onStatus("保存相册失败：\(errDesc)", .error)
+            .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    @ViewBuilder
+    private var folderActions: some View {
+        if scope == .cloud {
+            HStack(spacing: 8) {
+                SecondaryActionButton("下载目录", systemImage: "arrow.down.doc", palette: palette, isDisabled: pane.payload == nil) {
+                    viewModel.export(.folder(pane), pending: $exportRequest)
+                }
+                PrimaryActionButton("设为音乐库", systemImage: "checkmark.circle", palette: palette, isDisabled: pane.payload == nil) {
+                    Task { await viewModel.setFolderAsMusicLibrary(from: pane) }
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+}
+
+private struct IOSTransfersScreen: View {
+    let viewModel: CloudTuneViewModel
+    let palette: CloudTunePalette
+    @Binding var exportRequest: IOSExportRequest?
+
+    var body: some View {
+        let snapshot = viewModel.transferProgress.snapshot
+        List {
+            IOSStatusRow(viewModel: viewModel, palette: palette)
+
+            Section {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("总速率 \(CloudTuneFormatters.formatBytes(snapshot.totalSpeedBytesPerSecond))/s")
+                            .font(.system(size: 14.5, weight: .bold).monospacedDigit())
+                            .foregroundStyle(palette.inkPrimary)
+                        Text("导出文件夹：\(viewModel.committedSettings.exportFolderDisplayName ?? "尚未授权")")
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.inkSecondary)
+                    }
+                    Spacer()
+                    SecondaryActionButton("选导出目录", systemImage: "folder", palette: palette) {
+                        exportRequest = .chooseFolder
                     }
                 }
+                .padding(.vertical, 4)
+                .listRowBackground(palette.surfacePrimary)
+            }
+
+            if snapshot.items.isEmpty {
+                Section {
+                    Text("当前没有传输任务。可在曲库左滑曲目导出，或在云盘下载整个目录。")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.inkTertiary)
+                        .padding(.vertical, 8)
+                        .listRowBackground(palette.surfacePrimary)
+                }
+            } else {
+                Section {
+                    ForEach(snapshot.items) { item in
+                        TransferRowCardView(
+                            item: item,
+                            palette: palette,
+                            onPause: { Task { await viewModel.pauseTransfer(item.id) } },
+                            onResume: { Task { await viewModel.resumeTransfer(item.id) } },
+                            onPickDirectoryAndResume: { exportRequest = .resume(id: item.id) },
+                            onDelete: { Task { await viewModel.deleteTransfer(item.id) } }
+                        )
+                        .listRowInsets(EdgeInsets(top: 5, leading: 14, bottom: 5, trailing: 14))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .swipeActions(edge: .trailing) {
+                            if item.canDelete {
+                                Button(role: .destructive) {
+                                    Task { await viewModel.deleteTransfer(item.id) }
+                                } label: {
+                                    Label("移除", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("队列明细 (\(snapshot.items.count))")
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(palette.inkTertiary)
+                }
             }
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(palette.canvasBackground)
     }
 }
 
 struct IOSAVPlayerContainer: UIViewControllerRepresentable {
     let url: URL
-
-    final class Coordinator {
-        var loadedURL: URL?
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         do {
@@ -1595,32 +1416,72 @@ struct IOSAVPlayerContainer: UIViewControllerRepresentable {
         let vc = AVPlayerViewController()
         vc.allowsPictureInPicturePlayback = true
         vc.canStartPictureInPictureAutomaticallyFromInline = true
-        let player = AVPlayer(url: url)
-        context.coordinator.loadedURL = url
-        vc.player = player
-        player.play()
+        vc.player = AVPlayer(url: url)
+        vc.player?.play()
         return vc
     }
 
-    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
-        guard context.coordinator.loadedURL != url else { return }
-        context.coordinator.loadedURL = url
-        if let player = uiViewController.player {
-            player.pause()
-            player.replaceCurrentItem(with: AVPlayerItem(url: url))
-            player.play()
-        } else {
-            let player = AVPlayer(url: url)
-            uiViewController.player = player
-            player.play()
-        }
-    }
+    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {}
 
-    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: Coordinator) {
+    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: ()) {
         uiViewController.player?.pause()
         uiViewController.player?.replaceCurrentItem(with: nil)
         uiViewController.player = nil
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
+    }
+}
+
+/// Work that needs an export folder and may have to wait for the user to pick one.
+private enum IOSExportRequest: Identifiable {
+    case chooseFolder
+    case track(TrackSummary)
+    case folder(BrowserPaneState)
+    case resume(id: String)
+
+    var id: String {
+        switch self {
+        case .chooseFolder: "choose"
+        case let .track(track): "track:\(track.id)"
+        case let .folder(pane): "folder:\(pane.breadcrumbs.last?.id ?? "")"
+        case let .resume(id): "resume:\(id)"
+        }
+    }
+}
+
+private extension CloudTuneViewModel {
+    /// Starts right away when an export folder is set, otherwise parks the request until one has been picked.
+    func export(_ request: IOSExportRequest, pending: Binding<IOSExportRequest?>) {
+        if committedSettings.exportFolderDisplayName == nil {
+            pending.wrappedValue = request
+        } else {
+            Task { await performExport(request, in: nil) }
+        }
+    }
+
+    func performExport(_ request: IOSExportRequest, in directory: URL?) async {
+        switch request {
+        case .chooseFolder: break
+        case let .track(track): await enqueueTrackDownload(track, explicitDirectoryURL: directory)
+        case let .folder(pane): await enqueueFolderDownload(from: pane, explicitDirectoryURL: directory)
+        case let .resume(id): await resumeTransfer(id, explicitDirectoryURL: directory)
+        }
+    }
+}
+
+private struct IOSExportFolderSheet: ViewModifier {
+    let viewModel: CloudTuneViewModel
+    @Binding var request: IOSExportRequest?
+
+    func body(content: Content) -> some View {
+        content.sheet(item: $request) { request in
+            IOSFolderPicker { pickedURL in
+                Task {
+                    guard await viewModel.saveExportDirectoryBookmark(pickedURL) else { return }
+                    await viewModel.performExport(request, in: pickedURL)
+                }
+            }
+            .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
+        }
     }
 }
 
@@ -1709,19 +1570,24 @@ private struct IOSAlbumDetailSheetView: View {
     @Bindable var viewModel: CloudTuneViewModel
     let album: AlbumGroup
     let palette: CloudTunePalette
-    let onEnqueueDownload: (TrackSummary) -> Void
     let onClose: () -> Void
+    @State private var exportRequest: IOSExportRequest?
 
     var body: some View {
         let isCurrentAlbum = viewModel.currentTrackId.map { album.containsTrack(id: $0) } ?? false
         NavigationStack {
             List {
+                WorkspaceStatusBanner(viewModel: viewModel, palette: palette)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+
                 Section {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 14) {
-                            ArtworkView(
-                                artworkData: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkData : nil,
-                                artworkDigest: isCurrentAlbum ? viewModel.nowPlayingMetadata?.artworkDigest : nil,
+                            CachedTrackArtworkView(
+                                viewModel: viewModel,
+                                track: album.leadTrack,
+                                isCurrent: isCurrentAlbum,
                                 seedText: album.title,
                                 size: 84,
                                 cornerRadius: 14,
@@ -1732,7 +1598,7 @@ private struct IOSAlbumDetailSheetView: View {
                                     .font(.system(size: 17, weight: .bold))
                                     .foregroundStyle(palette.inkPrimary)
                                     .lineLimit(2)
-                                Text("\(album.subtitle) · 共 \(album.tracks.count) 首")
+                                Text(album.artistAndCountText)
                                     .font(.system(size: 13).monospacedDigit())
                                     .foregroundStyle(palette.inkSecondary)
                                     .lineLimit(1)
@@ -1746,34 +1612,8 @@ private struct IOSAlbumDetailSheetView: View {
                         }
 
                         ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 10) {
-                                PrimaryActionButton("按序播放全部", systemImage: "play.fill", palette: palette) {
-                                    Task {
-                                        await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks)
-                                    }
-                                }
-                                .fixedSize(horizontal: true, vertical: false)
-                                SecondaryActionButton("全部加入待播", systemImage: "text.append", palette: palette) {
-                                    for item in album.tracks {
-                                        viewModel.appendToQueue(item)
-                                    }
-                                }
-                                .fixedSize(horizontal: true, vertical: false)
-                            }
-                            VStack(alignment: .leading, spacing: 8) {
-                                PrimaryActionButton("按序播放全部", systemImage: "play.fill", palette: palette) {
-                                    Task {
-                                        await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks)
-                                    }
-                                }
-                                .fixedSize(horizontal: true, vertical: false)
-                                SecondaryActionButton("全部加入待播", systemImage: "text.append", palette: palette) {
-                                    for item in album.tracks {
-                                        viewModel.appendToQueue(item)
-                                    }
-                                }
-                                .fixedSize(horizontal: true, vertical: false)
-                            }
+                            HStack(spacing: 10) { albumActions }
+                            VStack(alignment: .leading, spacing: 8) { albumActions }
                         }
                     }
                     .padding(.vertical, 6)
@@ -1820,7 +1660,7 @@ private struct IOSAlbumDetailSheetView: View {
                         .listRowBackground(isCurrent ? palette.rowActiveSurface : palette.surfacePrimary)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button {
-                                onEnqueueDownload(track)
+                                viewModel.export(.track(track), pending: $exportRequest)
                             } label: {
                                 Label("导出", systemImage: "arrow.down.circle")
                             }
@@ -1847,6 +1687,20 @@ private struct IOSAlbumDetailSheetView: View {
                 }
             }
         }
+        // This sheet covers the root view, so it has to present the folder picker itself.
+        .modifier(IOSExportFolderSheet(viewModel: viewModel, request: $exportRequest))
+    }
+
+    @ViewBuilder
+    private var albumActions: some View {
+        PrimaryActionButton("按序播放全部", systemImage: "play.fill", palette: palette) {
+            Task { await viewModel.playTrackFromCloudFolder(album.leadTrack, folderAudioFiles: album.tracks) }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        SecondaryActionButton("全部加入待播", systemImage: "text.append", palette: palette) {
+            album.tracks.forEach(viewModel.appendToQueue)
+        }
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -1857,7 +1711,7 @@ private struct IOSMiniPlayerSubtitleView: View {
     let palette: CloudTunePalette
 
     var body: some View {
-        let text = artist ?? "\(CloudTuneFormatters.formatClock(timeline.currentTime)) / \(CloudTuneFormatters.formatClock(timeline.duration))"
+        let text = artist ?? "\(CloudTuneFormatters.formatClock(Double(timeline.displaySecond))) / \(CloudTuneFormatters.formatClock(timeline.duration))"
         Text(text)
             .font(.system(size: 11.5).monospacedDigit())
             .foregroundStyle(palette.inkTertiary)
@@ -1865,18 +1719,31 @@ private struct IOSMiniPlayerSubtitleView: View {
     }
 }
 
+private struct IOSMiniPlayerProgressLine: View {
+    let timeline: PlaybackTimeline
+    let palette: CloudTunePalette
+
+    var body: some View {
+        let fraction = timeline.duration > 0 ? Double(timeline.displaySecond) / timeline.duration : 0
+        Rectangle()
+            .fill(palette.accent)
+            .frame(height: 2)
+            .scaleEffect(x: min(1, fraction), anchor: .leading)
+            .accessibilityHidden(true)
+    }
+}
+
 package struct IOSMiniPlayerBarView: View {
     @Bindable package var viewModel: CloudTuneViewModel
     package let palette: CloudTunePalette
-    package let onHaptic: () -> Void
 
     package var body: some View {
         let track = viewModel.currentTrack
-        let title = viewModel.nowPlayingMetadata?.title.trimmedNilIfEmpty ?? track?.displayTitle ?? "点击选择或随机播放"
+        let title = viewModel.nowPlayingTitle ?? "点击选择或随机播放"
 
-        HStack(spacing: 10) {
+        HStack(spacing: 2) {
             Button {
-                onHaptic()
+                Haptics.selection()
                 viewModel.isShowingNowPlaying = true
             } label: {
                 HStack(spacing: 10) {
@@ -1917,38 +1784,20 @@ package struct IOSMiniPlayerBarView: View {
             }
             .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 10, pressScale: 0.992))
 
-            Button {
-                onHaptic()
-                Task { await viewModel.togglePlayback() }
-            } label: {
-                Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(palette.primaryForeground)
-                    .frame(width: 36, height: 36)
-                    .background(Circle().fill(palette.accent))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 18))
-
-            Button {
-                onHaptic()
+            PlayPauseButton(viewModel: viewModel, size: 36, iconSize: 15, style: .touch(palette))
+            PlayerIconButton(systemImage: "forward.fill", label: "下一首", iconSize: 15, style: .touch(palette)) {
                 Task { await viewModel.playAdjacent(direction: 1) }
-            } label: {
-                Image(systemName: "forward.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(palette.inkPrimary)
-                    .frame(width: 36, height: 36)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 18))
             .disabled(!viewModel.canSkipNext)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .fill(palette.surfaceElevated)
-        )
+        .padding(.leading, 12)
+        .padding(.trailing, 6)
+        .padding(.vertical, 5)
+        .background(palette.surfaceElevated)
+        .overlay(alignment: .top) {
+            IOSMiniPlayerProgressLine(timeline: viewModel.timeline, palette: palette)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .strokeBorder(palette.cardBorder, lineWidth: 1)
@@ -1959,7 +1808,7 @@ package struct IOSMiniPlayerBarView: View {
                 .onEnded { gesture in
                     let dx = gesture.translation.width
                     guard abs(dx) > abs(gesture.translation.height), abs(dx) >= 36 else { return }
-                    onHaptic()
+                    Haptics.selection()
                     Task {
                         await viewModel.playAdjacent(direction: dx < 0 ? 1 : -1)
                     }
@@ -1982,16 +1831,7 @@ package struct IOSSettingsFormView: View {
     package var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if let status = viewModel.settingsValidationError ?? viewModel.busyLabel ?? viewModel.statusMessage,
-                   !status.isEmpty {
-                    SubtleStatusBanner(
-                        message: status,
-                        isError: viewModel.settingsValidationError != nil
-                            || (viewModel.busyLabel == nil && viewModel.statusKind == .error),
-                        busyLabel: viewModel.busyLabel,
-                        palette: palette
-                    )
-                }
+                WorkspaceStatusBanner(viewModel: viewModel, palette: palette)
 
                 VStack(alignment: .leading, spacing: 12) {
                     Text("界面外观与播放策略")
@@ -2029,72 +1869,24 @@ package struct IOSSettingsFormView: View {
                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(palette.cardBorder, lineWidth: 1))
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("缓存配额与分片线程")
+                    Text("缓存与下载")
                         .font(.system(size: 14.5, weight: .bold))
                         .foregroundStyle(palette.inkPrimary)
                     Text("已用缓存：\(CloudTuneFormatters.formatBytes(viewModel.cacheUsageBytes)) / \(viewModel.committedSettings.cacheLimitMb) MB")
                         .font(.system(size: 13).monospacedDigit())
                         .foregroundStyle(palette.inkSecondary)
 
-                    HStack(spacing: 8) {
-                        TextField(
-                            "缓存上限 MB",
-                            text: Binding(
-                                get: { viewModel.cacheLimitDraft },
-                                set: { next in
-                                    if viewModel.cacheLimitDraft != next {
-                                        viewModel.cacheLimitDraft = next
-                                        viewModel.noteDraftEdited()
-                                    }
-                                }
-                            )
-                        )
-                        .keyboardType(.numberPad)
-                        .focused($focusedField, equals: .cacheLimit)
-                        .font(.system(size: 13.5, weight: .medium).monospacedDigit())
-                        .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputSurface))
+                    HStack(alignment: .bottom, spacing: 8) {
+                        numericField("缓存上限（MB）", draft: \.cacheLimitDraft, field: .cacheLimit)
                         SecondaryActionButton("应用上限", palette: palette) {
                             focusedField = nil
                             Task { await viewModel.commitCacheLimitDraft() }
                         }
                     }
 
-                    HStack(spacing: 8) {
-                        TextField(
-                            "下载线程",
-                            text: Binding(
-                                get: { viewModel.downloadThreadsDraft },
-                                set: { next in
-                                    if viewModel.downloadThreadsDraft != next {
-                                        viewModel.downloadThreadsDraft = next
-                                        viewModel.noteDraftEdited()
-                                    }
-                                }
-                            )
-                        )
-                        .keyboardType(.numberPad)
-                        .focused($focusedField, equals: .downloadThreads)
-                        .font(.system(size: 13.5, weight: .medium).monospacedDigit())
-                        .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputSurface))
-                        TextField(
-                            "缓存线程",
-                            text: Binding(
-                                get: { viewModel.cacheThreadsDraft },
-                                set: { next in
-                                    if viewModel.cacheThreadsDraft != next {
-                                        viewModel.cacheThreadsDraft = next
-                                        viewModel.noteDraftEdited()
-                                    }
-                                }
-                            )
-                        )
-                        .keyboardType(.numberPad)
-                        .focused($focusedField, equals: .cacheThreads)
-                        .font(.system(size: 13.5, weight: .medium).monospacedDigit())
-                        .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputSurface))
+                    HStack(alignment: .bottom, spacing: 8) {
+                        numericField("下载线程", draft: \.downloadThreadsDraft, field: .downloadThreads)
+                        numericField("缓存线程", draft: \.cacheThreadsDraft, field: .cacheThreads)
                         SecondaryActionButton("应用线程", palette: palette) {
                             focusedField = nil
                             Task { await viewModel.commitTransferThreadsDraft() }
@@ -2152,22 +1944,44 @@ package struct IOSSettingsFormView: View {
             }
         }
     }
+
+    private func numericField(
+        _ title: String,
+        draft: ReferenceWritableKeyPath<CloudTuneViewModel, String>,
+        field: NumericField
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(palette.inkSecondary)
+            TextField(
+                title,
+                text: Binding(
+                    get: { viewModel[keyPath: draft] },
+                    set: { next in
+                        guard viewModel[keyPath: draft] != next else { return }
+                        viewModel[keyPath: draft] = next
+                        viewModel.noteDraftEdited()
+                    }
+                )
+            )
+            .keyboardType(.numberPad)
+            .focused($focusedField, equals: field)
+            .font(.system(size: 13.5, weight: .medium).monospacedDigit())
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputSurface))
+        }
+    }
 }
 
 package struct IPadNowPlayingInspectorView: View {
     @Bindable package var viewModel: CloudTuneViewModel
     package let palette: CloudTunePalette
-    package let onHaptic: () -> Void
 
     package var body: some View {
         let track = viewModel.currentTrack
-        let title = viewModel.nowPlayingMetadata?.title.trimmedNilIfEmpty ?? track?.displayTitle ?? "未选择曲目"
-        let subtitle = [
-            viewModel.nowPlayingMetadata?.artist,
-            viewModel.nowPlayingMetadata?.album ?? track?.displayAlbum
-        ]
-        .compactMap { $0?.trimmedNilIfEmpty }
-        .joined(separator: " · ")
+        let title = viewModel.nowPlayingTitle ?? "未选择曲目"
+        let subtitle = viewModel.nowPlayingSubtitle
 
         VStack(spacing: 12) {
             HStack(spacing: 6) {
@@ -2175,25 +1989,20 @@ package struct IPadNowPlayingInspectorView: View {
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(palette.inkPrimary)
                 Spacer()
-                Button {
-                    onHaptic()
+                PlayerIconButton(
+                    systemImage: "arrow.up.left.and.arrow.down.right",
+                    label: "全屏播放页",
+                    style: .touch(palette)
+                ) {
                     viewModel.isShowingNowPlaying = true
-                } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(palette.inkSecondary)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: palette.rowHoverSurface, cornerRadius: 8))
-                .accessibilityLabel("全屏播放页")
 
                 AirPlayRoutePicker(tint: UIColor(palette.inkSecondary))
                     .frame(width: 28, height: 28)
             }
 
             Button {
-                onHaptic()
+                Haptics.selection()
                 viewModel.isShowingNowPlaying = true
             } label: {
                 VStack(spacing: 12) {
@@ -2239,70 +2048,11 @@ package struct IPadNowPlayingInspectorView: View {
                 await viewModel.seekPlayback(to: sec)
             }
 
-            HStack(spacing: 16) {
-                Button {
-                    onHaptic()
-                    viewModel.toggleShuffle()
-                } label: {
-                    Image(systemName: "shuffle")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(viewModel.shuffle ? palette.accent : palette.inkTertiary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 18))
-
-                Button {
-                    onHaptic()
-                    Task { await viewModel.playAdjacent(direction: -1) }
-                } label: {
-                    Image(systemName: "backward.fill")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(palette.inkPrimary)
-                        .frame(width: 38, height: 38)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 19))
-                .disabled(!viewModel.canSkipPrevious)
-
-                Button {
-                    onHaptic()
-                    Task { await viewModel.togglePlayback() }
-                } label: {
-                    Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(palette.primaryForeground)
-                        .frame(width: 46, height: 46)
-                        .background(Circle().fill(palette.accent))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 23))
-
-                Button {
-                    onHaptic()
-                    Task { await viewModel.playAdjacent(direction: 1) }
-                } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(palette.inkPrimary)
-                        .frame(width: 38, height: 38)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 19))
-                .disabled(!viewModel.canSkipNext)
-
-                Button {
-                    onHaptic()
-                    viewModel.cycleLoopMode()
-                } label: {
-                    Image(systemName: viewModel.loopMode == .one ? "repeat.1" : "repeat")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(viewModel.loopMode != .off ? palette.accent : palette.inkTertiary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 18))
-            }
+            TransportControls(
+                viewModel: viewModel,
+                metrics: .init(skipIcon: 17, play: 46, playIcon: 18, modeIcon: 14, spacing: 8),
+                style: .touch(palette)
+            )
 
             Divider().overlay(palette.separator)
 
@@ -2313,7 +2063,7 @@ package struct IPadNowPlayingInspectorView: View {
                         let icon = tab == .lyrics ? "quote.bubble" : "list.bullet"
                         Button {
                             guard viewModel.inspectorTab != tab else { return }
-                            onHaptic()
+                            Haptics.selection()
                             viewModel.inspectorTab = tab
                         } label: {
                             HStack(spacing: 4) {
@@ -2329,7 +2079,7 @@ package struct IPadNowPlayingInspectorView: View {
                             .background {
                                 if isSelected {
                                     Capsule()
-                                        .fill(palette.primaryGradient)
+                                        .fill(palette.accent)
                                 }
                             }
                             .contentShape(Rectangle())
@@ -2358,7 +2108,7 @@ package struct IPadNowPlayingInspectorView: View {
                         }
                         .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 6))
                     } else {
-                        Text("\(viewModel.upcomingTracks.count) 首")
+                        Text("\(viewModel.upcomingCount) 首")
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(palette.inkTertiary)
                             .lineLimit(1)
@@ -2400,17 +2150,11 @@ package struct IPadNowPlayingInspectorView: View {
 package struct IOSFullPlayerView: View {
     @Bindable package var viewModel: CloudTuneViewModel
     package let palette: CloudTunePalette
-    package let onHaptic: () -> Void
 
     package var body: some View {
         let track = viewModel.currentTrack
-        let title = viewModel.nowPlayingMetadata?.title.trimmedNilIfEmpty ?? track?.displayTitle ?? "未选择曲目"
-        let artistLine = [
-            viewModel.nowPlayingMetadata?.artist,
-            viewModel.nowPlayingMetadata?.album ?? track?.displayAlbum
-        ]
-        .compactMap { $0?.trimmedNilIfEmpty }
-        .joined(separator: " · ")
+        let title = viewModel.nowPlayingTitle ?? "未选择曲目"
+        let artistLine = viewModel.nowPlayingSubtitle
 
         ZStack {
             FluidArtworkBackdropView(
@@ -2440,7 +2184,8 @@ package struct IOSFullPlayerView: View {
         artistLine: String
     ) -> some View {
         let leftColumnWidth = min(420, max(320, size.width * 0.39))
-        let artworkSize = min(276, max(196, min(leftColumnWidth - 44, size.height * 0.34)))
+        // 460pt holds the top bar, titles, scrubber, transport and volume rows below the cover.
+        let artworkSize = max(196, min(leftColumnWidth - 44, size.height - 460))
 
         VStack(spacing: 16) {
             playerTopBar
@@ -2520,7 +2265,7 @@ package struct IOSFullPlayerView: View {
                                 }
                                 .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 8))
                             } else {
-                                Text("\(viewModel.upcomingTracks.count) 首")
+                                Text("\(viewModel.upcomingCount) 首")
                                     .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
                                     .foregroundStyle(palette.inkSecondary)
                                     .lineLimit(1)
@@ -2580,7 +2325,7 @@ package struct IOSFullPlayerView: View {
         artistLine: String
     ) -> some View {
         let isShortHeight = size.height < 560
-        let artworkSize = min(228, max(isShortHeight ? 120 : 172, min(size.width - 124, size.height * 0.28)))
+        let artworkSize = max(120, min(size.width - 64, size.height * 0.42))
 
         VStack(spacing: 0) {
             playerTopBar
@@ -2591,7 +2336,7 @@ package struct IOSFullPlayerView: View {
             if viewModel.inspectorTab == .lyrics {
                 VStack(spacing: isShortHeight ? 6 : 12) {
                     Button {
-                        onHaptic()
+                        Haptics.selection()
                         viewModel.inspectorTab = .queue
                     } label: {
                         HStack(spacing: isShortHeight ? 8 : 12) {
@@ -2724,7 +2469,7 @@ package struct IOSFullPlayerView: View {
 
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Text("待播队列 (\(viewModel.upcomingTracks.count))")
+                                Text("待播队列 (\(viewModel.upcomingCount))")
                                     .font(.system(size: 14, weight: .bold).monospacedDigit())
                                     .foregroundStyle(palette.inkPrimary)
                                 Spacer()
@@ -2829,7 +2574,7 @@ package struct IOSFullPlayerView: View {
                 let icon = tab == .lyrics ? "quote.bubble" : "music.note.list"
                 Button {
                     guard viewModel.inspectorTab != tab else { return }
-                    onHaptic()
+                    Haptics.selection()
                     viewModel.inspectorTab = tab
                 } label: {
                     HStack(spacing: 5) {
@@ -2845,7 +2590,7 @@ package struct IOSFullPlayerView: View {
                     .background {
                         if isSelected {
                             Capsule()
-                                .fill(palette.primaryGradient)
+                                .fill(palette.accent)
                         }
                     }
                     .contentShape(Rectangle())
@@ -2865,78 +2610,24 @@ package struct IOSFullPlayerView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    @ViewBuilder
     private func transportControls(
         playButtonSize: CGFloat,
         skipIconSize: CGFloat,
         playIconSize: CGFloat,
         spacing: CGFloat
     ) -> some View {
-        HStack(spacing: spacing) {
-            Button {
-                onHaptic()
-                viewModel.toggleShuffle()
-            } label: {
-                Image(systemName: "shuffle")
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(viewModel.shuffle ? palette.accent : palette.inkTertiary)
-                    .frame(width: 42, height: 42)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 21))
-
-            Button {
-                onHaptic()
-                Task { await viewModel.playAdjacent(direction: -1) }
-            } label: {
-                Image(systemName: "backward.fill")
-                    .font(.system(size: skipIconSize, weight: .semibold))
-                    .foregroundStyle(palette.inkPrimary)
-                    .frame(width: 46, height: 46)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 23))
-            .disabled(!viewModel.canSkipPrevious)
-
-            Button {
-                onHaptic()
-                Task { await viewModel.togglePlayback() }
-            } label: {
-                Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: playIconSize, weight: .bold))
-                    .foregroundStyle(palette.primaryForeground)
-                    .frame(width: playButtonSize, height: playButtonSize)
-                    .background(Circle().fill(palette.accent))
-                    .shadow(color: palette.accent.opacity(palette.isDark ? 0.36 : 0.22), radius: 8, x: 0, y: 3)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: playButtonSize * 0.5))
-
-            Button {
-                onHaptic()
-                Task { await viewModel.playAdjacent(direction: 1) }
-            } label: {
-                Image(systemName: "forward.fill")
-                    .font(.system(size: skipIconSize, weight: .semibold))
-                    .foregroundStyle(palette.inkPrimary)
-                    .frame(width: 46, height: 46)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 23))
-            .disabled(!viewModel.canSkipNext)
-
-            Button {
-                onHaptic()
-                viewModel.cycleLoopMode()
-            } label: {
-                Image(systemName: viewModel.loopMode == .one ? "repeat.1" : "repeat")
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(viewModel.loopMode != .off ? palette.accent : palette.inkTertiary)
-                    .frame(width: 42, height: 42)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(InteractiveSurfaceButtonStyle(hoverOverlayColor: nil, cornerRadius: 21))
-        }
+        TransportControls(
+            viewModel: viewModel,
+            metrics: .init(
+                skip: 46,
+                skipIcon: skipIconSize,
+                play: playButtonSize,
+                playIcon: playIconSize,
+                modeIcon: 15.5,
+                spacing: spacing
+            ),
+            style: .touch(palette, playShadow: palette.accent.opacity(palette.isDark ? 0.36 : 0.22))
+        )
     }
 
     @ViewBuilder
@@ -2945,14 +2636,7 @@ package struct IOSFullPlayerView: View {
             Image(systemName: "speaker.fill")
                 .font(.system(size: 12))
                 .foregroundStyle(palette.inkTertiary)
-            Slider(
-                value: Binding(
-                    get: { viewModel.volume },
-                    set: { viewModel.setVolume($0) }
-                ),
-                in: 0.0...1.0
-            )
-            .tint(palette.accent)
+            VolumeSlider(viewModel: viewModel, palette: palette)
             Image(systemName: "speaker.wave.3.fill")
                 .font(.system(size: 12))
                 .foregroundStyle(palette.inkTertiary)
@@ -2960,81 +2644,4 @@ package struct IOSFullPlayerView: View {
     }
 }
 
-private struct IOSTransfersContentView<StatusRow: View>: View {
-    let progress: TransferProgressState
-    let exportFolderDisplayName: String?
-    let palette: CloudTunePalette
-    @ViewBuilder let statusRow: () -> StatusRow
-    let onPickExportFolder: () -> Void
-    let onPause: (String) -> Void
-    let onResume: (String) -> Void
-    let onPickDirectoryAndResume: (String) -> Void
-    let onDelete: (String) -> Void
-
-    var body: some View {
-        let snapshot = progress.snapshot
-        List {
-            statusRow()
-
-            Section {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("总速率 \(CloudTuneFormatters.formatBytes(snapshot.totalSpeedBytesPerSecond))/s")
-                            .font(.system(size: 14.5, weight: .bold).monospacedDigit())
-                            .foregroundStyle(palette.inkPrimary)
-                        Text("导出文件夹：\(exportFolderDisplayName ?? "尚未授权")")
-                            .font(.system(size: 12))
-                            .foregroundStyle(palette.inkSecondary)
-                    }
-                    Spacer()
-                    SecondaryActionButton("选导出目录", systemImage: "folder", palette: palette, action: onPickExportFolder)
-                }
-                .padding(.vertical, 4)
-                .listRowBackground(palette.surfacePrimary)
-            }
-
-            if snapshot.items.isEmpty {
-                Section {
-                    Text("当前没有传输任务。可在「曲库」左滑曲目或在「云盘」点击整夹下载。")
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.inkTertiary)
-                        .padding(.vertical, 8)
-                        .listRowBackground(palette.surfacePrimary)
-                }
-            } else {
-                Section {
-                    ForEach(snapshot.items) { item in
-                        TransferRowCardView(
-                            item: item,
-                            palette: palette,
-                            onPause: { onPause(item.id) },
-                            onResume: { onResume(item.id) },
-                            onPickDirectoryAndResume: { onPickDirectoryAndResume(item.id) },
-                            onDelete: { onDelete(item.id) }
-                        )
-                        .listRowInsets(EdgeInsets(top: 5, leading: 14, bottom: 5, trailing: 14))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        .swipeActions(edge: .trailing) {
-                            if item.canDelete {
-                                Button(role: .destructive) {
-                                    onDelete(item.id)
-                                } label: {
-                                    Label("移除", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                } header: {
-                    Text("队列明细 (\(snapshot.items.count))")
-                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(palette.inkTertiary)
-                }
-            }
-        }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(palette.canvasBackground)
-    }
-}
 #endif

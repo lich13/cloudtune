@@ -1562,7 +1562,6 @@ package enum IOSTabBarAppearance {
         let proxy = UITabBar.appearance()
         proxy.standardAppearance = appearance
         proxy.scrollEdgeAppearance = appearance
-        proxy.isTranslucent = false
     }
 }
 

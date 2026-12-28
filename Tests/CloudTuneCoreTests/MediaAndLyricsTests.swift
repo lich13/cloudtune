@@ -681,8 +681,13 @@ struct MediaAndLyricsTests {
         let (receivedBytes, _) = try await URLSession.shared.data(from: streamURL)
         #expect(receivedBytes == flacStreamBytes)
 
+        // The first slice may already have cached this small file whole; the body then comes from disk without waiting for the parser.
+        let deadline = ContinuousClock.now + .seconds(10)
+        while earlyCallbacks.withValue({ $0.count }) < 2 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         let events = earlyCallbacks.withValue { $0 }
-        #expect(events.count == 2)
+        try #require(events.count == 2)
         #expect(events[0].0 == "acc_early")
         #expect(events[0].1 == "track_flac_1")
         #expect(events[0].2.qualityBadge == "24-bit / 96 kHz · FLAC")

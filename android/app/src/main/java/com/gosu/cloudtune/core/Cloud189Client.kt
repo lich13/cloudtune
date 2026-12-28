@@ -1009,7 +1009,7 @@ class Cloud189Client(
             compareBy<TrackSummary> { "${it.folderPath}/${it.name}".lowercase(Locale.ROOT) }
                 .thenBy { "${it.folderPath}/${it.name}" }
                 .thenBy { it.id }
-        )
+        ).distinctBy { it.id }
     }
 
     private suspend fun exchangeRedirectUnlocked(
@@ -1112,7 +1112,8 @@ class Cloud189Client(
             if (folderArr.length() + fileArr.length() < LIST_PAGE_SIZE) break
         }
 
-        val sortedFiles = files.sortedBy { it.name.lowercase(Locale.ROOT) }
+        // Entries can shift across page boundaries while paging; list screens use ids as unique keys.
+        val sortedFiles = files.distinctBy { it.id }.sortedBy { it.name.lowercase(Locale.ROOT) }
         val (audioFiles, nonAudio) = sortedFiles.partition { Cloud189Protocol.isAudioFile(it.name) }
         val (videoFiles, otherFiles) = nonAudio.partition { Cloud189Protocol.isVideoFile(it.name) }
         return FolderBrowsePayload(
@@ -1120,7 +1121,7 @@ class Cloud189Client(
             currentFolderName = folderName,
             parentFolderId = null,
             isRoot = folderId == Cloud189Constants.ROOT_FOLDER_ID,
-            folders = folders.sortedBy { it.name.lowercase(Locale.ROOT) },
+            folders = folders.distinctBy { it.id }.sortedBy { it.name.lowercase(Locale.ROOT) },
             audioFiles = Cloud189Protocol.associateSidecarFiles(audioFiles, otherFiles),
             videoFiles = videoFiles,
             otherFiles = otherFiles

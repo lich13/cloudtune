@@ -419,6 +419,8 @@ class AuthAndRecoveryTest {
                         .put(JSONObject().put("id", "img-solo").put("name", "solo.png").put("size", 800))
                         .put(JSONObject().put("id", "img-folder").put("name", "folder.png").put("size", 900))
                         .put(JSONObject().put("id", "img-cover").put("name", "Cover.JPG").put("size", 950))
+                        // Shifted across the page boundary by a concurrent cloud change
+                        .put(JSONObject().put("id", "aud-3").put("name", "Solo.flac").put("size", 7000))
                     val root = JSONObject()
                         .put("res_code", 0)
                         .put("fileListAO", JSONObject().put("count", 1005).put("folderList", JSONArray()).put("fileList", fileArr))
@@ -430,6 +432,8 @@ class AuthAndRecoveryTest {
         client.exchangeRedirectForSessionWithEpoch("https://m.cloud.189.cn/cb?paras=1")
         val browse = client.listRemoteFolder("album-dir", "Chopin", "我的云盘/Classical/Chopin")
         val byId = browse.audioFiles.associateBy { it.id }
+        assertEquals("Entries repeated across pages must be listed once", listOf("aud-1", "aud-2", "aud-3"), browse.audioFiles.map { it.id }.sorted())
+        assertEquals(3, client.scanMusicLibrary("album-dir", "Chopin").size)
 
         val t1 = byId.getValue("aud-1")
         assertEquals("lrc-1", t1.lyricsFileId)

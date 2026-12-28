@@ -216,6 +216,8 @@ package struct MacWorkspaceView: View {
     @State private var searchFocusCoordinator = MacSearchFieldFocusCoordinator()
     @FocusState private var isSearchFocused: Bool
 
+    private static let albumDetailAnchor = "album-detail"
+
     private var hasBlockingModalOverlay: Bool {
         viewModel.isShowingWebLoginSheet
             || viewModel.activeVideoURL != nil
@@ -393,12 +395,7 @@ package struct MacWorkspaceView: View {
         }
         .sheet(isPresented: Binding(
             get: { viewModel.activeVideoURL != nil },
-            set: {
-                if !$0 {
-                    viewModel.activeVideoURL = nil
-                    viewModel.activeVideoTrack = nil
-                }
-            }
+            set: { if !$0 { viewModel.activeVideoURL = nil } }
         )) {
             if let videoURL = viewModel.activeVideoURL {
                 MacVideoPlayerSheet(
@@ -408,14 +405,10 @@ package struct MacWorkspaceView: View {
                     onOpenExternal: {
                         if let track = viewModel.activeVideoTrack {
                             viewModel.activeVideoURL = nil
-                            viewModel.activeVideoTrack = nil
                             Task { await triggerExternalVideoFlow(track) }
                         }
                     },
-                    onClose: {
-                        viewModel.activeVideoURL = nil
-                        viewModel.activeVideoTrack = nil
-                    }
+                    onClose: { viewModel.activeVideoURL = nil }
                 )
                 .id(videoURL)
                 .preferredColorScheme(viewModel.appearancePreference.preferredColorScheme)
@@ -960,9 +953,8 @@ package struct MacWorkspaceView: View {
     @ViewBuilder
     private func albumStagePane(palette: CloudTunePalette) -> some View {
         let track = viewModel.currentTrack
-        let title = cloudTuneResolvedDisplayTitle(for: viewModel)
-        let artist = viewModel.nowPlayingMetadata?.artist?.trimmedNilIfEmpty ?? track?.displayArtist
-        let album = viewModel.nowPlayingMetadata?.album?.trimmedNilIfEmpty ?? track?.displayAlbum
+        let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
+        let subtitle = viewModel.nowPlayingSubtitle
 
         GeometryReader { geo in
             let artworkSize = min(300, max(196, geo.size.height - 200))
@@ -1008,7 +1000,6 @@ package struct MacWorkspaceView: View {
                                 .multilineTextAlignment(.center)
                                 .frame(maxWidth: 560)
 
-                            let subtitle = [artist, album].compactMap { $0?.trimmedNilIfEmpty }.joined(separator: " · ")
                             if !subtitle.isEmpty {
                                 Text(subtitle)
                                     .font(.system(size: 14.5, weight: .medium))
@@ -1168,7 +1159,7 @@ package struct MacWorkspaceView: View {
                                 },
                                 .separator,
                                 .item(title: "导出下载到本地", systemImage: "arrow.down.circle") {
-                                    Task { await enqueueDownloadEnsuringDirectory(track) }
+                                    Task { await enqueueDownloadEnsuringDirectory([track]) }
                                 }
                             ]
                         }
@@ -1179,7 +1170,7 @@ package struct MacWorkspaceView: View {
             .contextMenu(forSelectionType: TrackSummary.ID.self) { selection in
                 let targets = rows.filter { selection.contains($0.id) }
                 if let first = targets.first {
-                    Button("播放《\(first.name)》") {
+                    Button("播放《\(first.displayTitle)》") {
                         Task { await viewModel.playTrack(first) }
                     }
                     Button("下一首播放") {
@@ -1194,11 +1185,7 @@ package struct MacWorkspaceView: View {
                     }
                     Divider()
                     Button(targets.count > 1 ? "导出下载选中曲目 (\(targets.count))" : "导出下载") {
-                        Task {
-                            for item in targets {
-                                await enqueueDownloadEnsuringDirectory(item)
-                            }
-                        }
+                        Task { await enqueueDownloadEnsuringDirectory(targets) }
                     }
                 }
             } primaryAction: { selection in
@@ -1244,11 +1231,13 @@ package struct MacWorkspaceView: View {
     @ViewBuilder
     private func albumsGridPane(palette: CloudTunePalette) -> some View {
         let albums = viewModel.visibleAlbumGroups
+        ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let expandedID = expandedAlbumID,
                    let selectedAlbum = albums.first(where: { $0.id == expandedID }) {
                     expandedAlbumTrackSheet(album: selectedAlbum, palette: palette)
+                        .id(Self.albumDetailAnchor)
                 }
 
                 LazyVGrid(
@@ -1292,6 +1281,14 @@ package struct MacWorkspaceView: View {
                 }
             }
             .padding(20)
+        }
+        .onChange(of: expandedAlbumID) { _, albumID in
+            guard albumID != nil else { return }
+            // The detail card sits above the grid, so an album tapped further down would open off-screen.
+            withAnimation(.easeInOut(duration: 0.25)) {
+                proxy.scrollTo(Self.albumDetailAnchor, anchor: .top)
+            }
+        }
         }
     }
 
@@ -1485,7 +1482,7 @@ package struct MacWorkspaceView: View {
                                         Task { await triggerExternalVideoFlow(video) }
                                     }
                                     SecondaryActionButton("导出", systemImage: "arrow.down.circle", palette: palette) {
-                                        Task { await enqueueDownloadEnsuringDirectory(video) }
+                                        Task { await enqueueDownloadEnsuringDirectory([video]) }
                                     }
                                 }
                                 .fixedSize(horizontal: true, vertical: false)
@@ -1571,7 +1568,7 @@ package struct MacWorkspaceView: View {
                                         },
                                         .separator,
                                         .item(title: "导出下载", systemImage: "arrow.down.circle") {
-                                            Task { await enqueueDownloadEnsuringDirectory(track) }
+                                            Task { await enqueueDownloadEnsuringDirectory([track]) }
                                         }
                                     ]
                                 }
@@ -1588,7 +1585,7 @@ package struct MacWorkspaceView: View {
                     VStack(spacing: 6) {
                         ForEach(others) { item in
                             TrackRowButton(track: item, actionLabel: "导出下载", palette: palette) {
-                                Task { await enqueueDownloadEnsuringDirectory(item) }
+                                Task { await enqueueDownloadEnsuringDirectory([item]) }
                             }
                         }
                     }
@@ -1693,8 +1690,8 @@ package struct MacWorkspaceView: View {
     @ViewBuilder
     private func nowPlayingInspectorPane(palette: CloudTunePalette) -> some View {
         let track = viewModel.currentTrack
-        let title = cloudTuneResolvedDisplayTitle(for: viewModel)
-        let subtitle = cloudTuneResolvedSubtitle(for: viewModel)
+        let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
+        let subtitle = viewModel.nowPlayingSubtitle
 
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
@@ -1858,14 +1855,15 @@ package struct MacWorkspaceView: View {
         }
     }
 
-    private func enqueueDownloadEnsuringDirectory(_ track: TrackSummary) async {
+    private func enqueueDownloadEnsuringDirectory(_ tracks: [TrackSummary]) async {
+        var pickedDirectory: URL?
         if viewModel.committedSettings.exportFolderDisplayName == nil {
-            if let dir = await pickDirectoryViaOpenPanel(),
-               await viewModel.saveExportDirectoryBookmark(dir) {
-                await viewModel.enqueueTrackDownload(track, explicitDirectoryURL: dir)
-            }
-        } else {
-            await viewModel.enqueueTrackDownload(track)
+            guard let dir = await pickDirectoryViaOpenPanel(),
+                  await viewModel.saveExportDirectoryBookmark(dir) else { return }
+            pickedDirectory = dir
+        }
+        for track in tracks {
+            await viewModel.enqueueTrackDownload(track, explicitDirectoryURL: pickedDirectory)
         }
     }
 
@@ -1905,8 +1903,8 @@ package struct MacNowPlayingBarView: View {
 
     package var body: some View {
         let track = viewModel.currentTrack
-        let title = cloudTuneResolvedDisplayTitle(for: viewModel)
-        let subtitle = cloudTuneResolvedSubtitle(for: viewModel)
+        let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
+        let subtitle = viewModel.nowPlayingSubtitle
 
         HStack(spacing: 14) {
             HStack(spacing: 10) {
@@ -2403,22 +2401,20 @@ package struct MacPreferencesView: View {
     }
 }
 
+/// Owns its player so parent re-renders can never spin up extra `AVPlayer`s against the loopback proxy.
 struct MacAVPlayerRepresentable: NSViewRepresentable {
-    let player: AVPlayer
+    let url: URL
 
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.controlsStyle = .floating
         view.allowsPictureInPicturePlayback = true
-        view.player = player
+        view.player = AVPlayer(url: url)
+        view.player?.play()
         return view
     }
 
-    func updateNSView(_ nsView: AVPlayerView, context: Context) {
-        if nsView.player !== player {
-            nsView.player = player
-        }
-    }
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {}
 
     static func dismantleNSView(_ nsView: AVPlayerView, coordinator: ()) {
         nsView.player?.pause()
@@ -2433,22 +2429,6 @@ struct MacVideoPlayerSheet: View {
     let palette: CloudTunePalette
     let onOpenExternal: () -> Void
     let onClose: () -> Void
-    @State private var videoPlayer: AVPlayer
-
-    init(
-        title: String,
-        url: URL,
-        palette: CloudTunePalette,
-        onOpenExternal: @escaping () -> Void,
-        onClose: @escaping () -> Void
-    ) {
-        self.title = title
-        self.url = url
-        self.palette = palette
-        self.onOpenExternal = onOpenExternal
-        self.onClose = onClose
-        _videoPlayer = State(initialValue: AVPlayer(url: url))
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2460,29 +2440,16 @@ struct MacVideoPlayerSheet: View {
                 Spacer()
                 SecondaryActionButton("外部播放器打开", systemImage: "arrow.up.right.square", palette: palette, action: onOpenExternal)
                     .fixedSize(horizontal: true, vertical: false)
-                SecondaryActionButton("关闭", systemImage: "xmark", palette: palette) {
-                    videoPlayer.pause()
-                    onClose()
-                }
-                .fixedSize(horizontal: true, vertical: false)
+                SecondaryActionButton("关闭", systemImage: "xmark", palette: palette, action: onClose)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .padding(12)
             .background(palette.surfacePrimary)
 
             Divider().overlay(palette.separator)
 
-            MacAVPlayerRepresentable(player: videoPlayer)
+            MacAVPlayerRepresentable(url: url)
                 .frame(minWidth: 880, minHeight: 520)
-                .onAppear { videoPlayer.play() }
-                .onChange(of: url) { _, nextURL in
-                    videoPlayer.pause()
-                    videoPlayer.replaceCurrentItem(with: AVPlayerItem(url: nextURL))
-                    videoPlayer.play()
-                }
-                .onDisappear {
-                    videoPlayer.pause()
-                    videoPlayer.replaceCurrentItem(with: nil)
-                }
         }
     }
 }

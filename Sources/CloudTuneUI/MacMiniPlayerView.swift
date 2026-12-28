@@ -9,35 +9,6 @@ package enum MacMiniPlayerStyle: String, CaseIterable, Sendable {
     case compactStrip
 }
 
-@MainActor
-package func cloudTuneResolvedDisplayTitle(for viewModel: CloudTuneViewModel) -> String {
-    if let rawMetaTitle = viewModel.nowPlayingMetadata?.title.trimmedNilIfEmpty {
-        if rawMetaTitle == viewModel.currentTrack?.name,
-           let explicitTrackTitle = viewModel.currentTrack?.title?.trimmedNilIfEmpty {
-            return explicitTrackTitle
-        }
-        let cleaned = Cloud189Protocol.cleanedDisplayTitle(fromFileName: rawMetaTitle)
-        if !cleaned.isEmpty {
-            return cleaned
-        }
-        return rawMetaTitle
-    }
-    if let track = viewModel.currentTrack {
-        return track.displayTitle
-    }
-    return "尚未选择曲目"
-}
-
-@MainActor
-package func cloudTuneResolvedSubtitle(for viewModel: CloudTuneViewModel) -> String {
-    let track = viewModel.currentTrack
-    let artist = viewModel.nowPlayingMetadata?.artist?.trimmedNilIfEmpty ?? track?.displayArtist
-    let album = viewModel.nowPlayingMetadata?.album?.trimmedNilIfEmpty ?? track?.displayAlbum
-    return [artist, album]
-        .compactMap { $0?.trimmedNilIfEmpty }
-        .joined(separator: " · ")
-}
-
 private struct MiniTimelineClockLabel: View {
     let timeline: PlaybackTimeline
     let palette: CloudTunePalette
@@ -126,8 +97,8 @@ package struct MacMiniPlayerView: View {
     @ViewBuilder
     private func artworkSquareStage(palette: CloudTunePalette) -> some View {
         let track = viewModel.currentTrack
-        let title = cloudTuneResolvedDisplayTitle(for: viewModel)
-        let subtitle = cloudTuneResolvedSubtitle(for: viewModel)
+        let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
+        let subtitle = viewModel.nowPlayingSubtitle
         let showControls = alwaysShowOverlayControls || isHoveringSquare || !viewModel.isPlaying
         let outerShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
 
@@ -289,8 +260,8 @@ package struct MacMiniPlayerView: View {
     @ViewBuilder
     private func compactStripStage(palette: CloudTunePalette) -> some View {
         let track = viewModel.currentTrack
-        let title = cloudTuneResolvedDisplayTitle(for: viewModel)
-        let subtitle = cloudTuneResolvedSubtitle(for: viewModel)
+        let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
+        let subtitle = viewModel.nowPlayingSubtitle
         let outerShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
 
         VStack(spacing: 0) {
@@ -603,8 +574,8 @@ package struct MacMenuBarPopoverView: View {
     package var body: some View {
         let palette = CloudTunePalette(isDark: isDark)
         let track = viewModel.currentTrack
-        let title = cloudTuneResolvedDisplayTitle(for: viewModel)
-        let subtitle = cloudTuneResolvedSubtitle(for: viewModel)
+        let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
+        let subtitle = viewModel.nowPlayingSubtitle
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {

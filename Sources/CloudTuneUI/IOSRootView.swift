@@ -163,12 +163,7 @@ public struct IOSRootView: View {
         }
         .fullScreenCover(isPresented: Binding(
             get: { viewModel.activeVideoURL != nil },
-            set: {
-                if !$0 {
-                    viewModel.activeVideoURL = nil
-                    viewModel.activeVideoTrack = nil
-                }
-            }
+            set: { if !$0 { viewModel.activeVideoURL = nil } }
         )) {
             if let videoURL = viewModel.activeVideoURL {
                 IOSAVPlayerContainer(url: videoURL)
@@ -1577,14 +1572,6 @@ public struct IOSRootView: View {
 struct IOSAVPlayerContainer: UIViewControllerRepresentable {
     let url: URL
 
-    final class Coordinator {
-        var loadedURL: URL?
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
@@ -1595,28 +1582,14 @@ struct IOSAVPlayerContainer: UIViewControllerRepresentable {
         let vc = AVPlayerViewController()
         vc.allowsPictureInPicturePlayback = true
         vc.canStartPictureInPictureAutomaticallyFromInline = true
-        let player = AVPlayer(url: url)
-        context.coordinator.loadedURL = url
-        vc.player = player
-        player.play()
+        vc.player = AVPlayer(url: url)
+        vc.player?.play()
         return vc
     }
 
-    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
-        guard context.coordinator.loadedURL != url else { return }
-        context.coordinator.loadedURL = url
-        if let player = uiViewController.player {
-            player.pause()
-            player.replaceCurrentItem(with: AVPlayerItem(url: url))
-            player.play()
-        } else {
-            let player = AVPlayer(url: url)
-            uiViewController.player = player
-            player.play()
-        }
-    }
+    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {}
 
-    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: Coordinator) {
+    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: ()) {
         uiViewController.player?.pause()
         uiViewController.player?.replaceCurrentItem(with: nil)
         uiViewController.player = nil
@@ -1872,7 +1845,7 @@ package struct IOSMiniPlayerBarView: View {
 
     package var body: some View {
         let track = viewModel.currentTrack
-        let title = viewModel.nowPlayingMetadata?.title.trimmedNilIfEmpty ?? track?.displayTitle ?? "点击选择或随机播放"
+        let title = viewModel.nowPlayingTitle ?? "点击选择或随机播放"
 
         HStack(spacing: 10) {
             Button {
@@ -2161,13 +2134,8 @@ package struct IPadNowPlayingInspectorView: View {
 
     package var body: some View {
         let track = viewModel.currentTrack
-        let title = viewModel.nowPlayingMetadata?.title.trimmedNilIfEmpty ?? track?.displayTitle ?? "未选择曲目"
-        let subtitle = [
-            viewModel.nowPlayingMetadata?.artist,
-            viewModel.nowPlayingMetadata?.album ?? track?.displayAlbum
-        ]
-        .compactMap { $0?.trimmedNilIfEmpty }
-        .joined(separator: " · ")
+        let title = viewModel.nowPlayingTitle ?? "未选择曲目"
+        let subtitle = viewModel.nowPlayingSubtitle
 
         VStack(spacing: 12) {
             HStack(spacing: 6) {
@@ -2404,13 +2372,8 @@ package struct IOSFullPlayerView: View {
 
     package var body: some View {
         let track = viewModel.currentTrack
-        let title = viewModel.nowPlayingMetadata?.title.trimmedNilIfEmpty ?? track?.displayTitle ?? "未选择曲目"
-        let artistLine = [
-            viewModel.nowPlayingMetadata?.artist,
-            viewModel.nowPlayingMetadata?.album ?? track?.displayAlbum
-        ]
-        .compactMap { $0?.trimmedNilIfEmpty }
-        .joined(separator: " · ")
+        let title = viewModel.nowPlayingTitle ?? "未选择曲目"
+        let artistLine = viewModel.nowPlayingSubtitle
 
         ZStack {
             FluidArtworkBackdropView(

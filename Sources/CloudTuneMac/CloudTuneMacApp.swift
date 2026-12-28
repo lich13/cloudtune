@@ -196,7 +196,7 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         menu.autoenablesItems = false
 
         let trackTitle = viewModel.isAuthenticated
-            ? cloudTuneResolvedDisplayTitle(for: viewModel)
+            ? (viewModel.nowPlayingTitle ?? "尚未选择曲目")
             : "未在播放"
         let header = NSMenuItem(title: trackTitle, action: nil, keyEquivalent: "")
         header.isEnabled = false
@@ -383,13 +383,10 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         appMenu.addItem(prefsItem)
         appMenu.addItem(.separator())
 
-        let showItem = NSMenuItem(title: "显示主窗口", action: #selector(handleMenuShowWindow), keyEquivalent: "0")
-        showItem.target = self
-        appMenu.addItem(showItem)
-
-        let closeItem = NSMenuItem(title: "关闭 / 隐藏窗口", action: #selector(handleMenuSmartCloseWindow), keyEquivalent: "w")
-        closeItem.target = self
-        appMenu.addItem(closeItem)
+        appMenu.addItem(withTitle: "隐藏 CloudTune", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+            .keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "退出 CloudTune", action: #selector(handleMenuQuit), keyEquivalent: "q")
@@ -466,7 +463,7 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         controlMenu.addItem(locateItem)
         controlMenuItem.submenu = controlMenu
 
-        // 4. View & Window Menu
+        // 4. View Menu
         let viewMenuItem = NSMenuItem()
         mainMenu.addItem(viewMenuItem)
         let viewMenu = NSMenu(title: "视图")
@@ -504,7 +501,23 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         viewMenu.addItem(fullScreenItem)
         viewMenuItem.submenu = viewMenu
 
+        // 5. Window Menu
+        let windowMenuItem = NSMenuItem()
+        mainMenu.addItem(windowMenuItem)
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        let closeItem = NSMenuItem(title: "关闭窗口", action: #selector(handleMenuSmartCloseWindow), keyEquivalent: "w")
+        closeItem.target = self
+        windowMenu.addItem(closeItem)
+        windowMenu.addItem(.separator())
+        let showItem = NSMenuItem(title: "显示主窗口", action: #selector(handleMenuShowWindow), keyEquivalent: "0")
+        showItem.target = self
+        windowMenu.addItem(showItem)
+        windowMenuItem.submenu = windowMenu
+
         NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -584,7 +597,6 @@ final class CloudTuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         if viewModel.activeVideoURL != nil {
             viewModel.activeVideoURL = nil
-            viewModel.activeVideoTrack = nil
             return
         }
         if viewModel.pendingExternalVideoChoice != nil {
@@ -870,7 +882,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         menu.autoenablesItems = false
 
         let trackTitle = viewModel.isAuthenticated
-            ? cloudTuneResolvedDisplayTitle(for: viewModel)
+            ? (viewModel.nowPlayingTitle ?? "尚未选择曲目")
             : "未登录"
         let header = NSMenuItem(title: "CloudTune · \(trackTitle)", action: nil, keyEquivalent: "")
         header.isEnabled = false

@@ -74,9 +74,8 @@ package struct MacFullScreenPlayerView: View {
     package var body: some View {
         let palette = theaterPalette
         let track = viewModel.currentTrack
-        let title = cloudTuneResolvedDisplayTitle(for: viewModel)
-        let artist = viewModel.nowPlayingMetadata?.artist?.trimmedNilIfEmpty ?? track?.displayArtist
-        let album = viewModel.nowPlayingMetadata?.album?.trimmedNilIfEmpty ?? track?.displayAlbum
+        let title = viewModel.nowPlayingTitle ?? "尚未选择曲目"
+        let subtitle = viewModel.nowPlayingSubtitle
 
         GeometryReader { geo in
             let stageWidth = max(640, geo.size.width)
@@ -105,8 +104,7 @@ package struct MacFullScreenPlayerView: View {
                         case .splitLyrics:
                             splitTheaterStage(
                                 title: title,
-                                artist: artist,
-                                album: album,
+                                subtitle: subtitle,
                                 stageWidth: stageWidth,
                                 stageHeight: stageHeight,
                                 palette: palette
@@ -114,8 +112,7 @@ package struct MacFullScreenPlayerView: View {
                         case .centeredArtwork:
                             centeredArtworkStage(
                                 title: title,
-                                artist: artist,
-                                album: album,
+                                subtitle: subtitle,
                                 stageWidth: stageWidth,
                                 stageHeight: stageHeight,
                                 palette: palette
@@ -354,8 +351,7 @@ package struct MacFullScreenPlayerView: View {
     @ViewBuilder
     private func splitTheaterStage(
         title: String,
-        artist: String?,
-        album: String?,
+        subtitle: String,
         stageWidth: CGFloat,
         stageHeight: CGFloat,
         palette: CloudTunePalette
@@ -383,8 +379,7 @@ package struct MacFullScreenPlayerView: View {
                         .lineLimit(2)
                         .multilineTextAlignment(.center)
 
-                    let metaLine = [artist, album].compactMap { $0?.trimmedNilIfEmpty }.joined(separator: " — ")
-                    Text(metaLine.isEmpty ? "CloudTune 无损串流剧场" : metaLine)
+                    Text(subtitle)
                         .font(.system(size: 14.5, weight: .medium))
                         .foregroundStyle(palette.inkSecondary)
                         .lineLimit(1)
@@ -429,8 +424,7 @@ package struct MacFullScreenPlayerView: View {
     @ViewBuilder
     private func centeredArtworkStage(
         title: String,
-        artist: String?,
-        album: String?,
+        subtitle: String,
         stageWidth: CGFloat,
         stageHeight: CGFloat,
         palette: CloudTunePalette
@@ -460,8 +454,7 @@ package struct MacFullScreenPlayerView: View {
                         .lineLimit(2)
                         .multilineTextAlignment(.center)
 
-                    let metaLine = [artist, album].compactMap { $0?.trimmedNilIfEmpty }.joined(separator: " — ")
-                    Text(metaLine.isEmpty ? "CloudTune 无损串流剧场" : metaLine)
+                    Text(subtitle)
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(palette.inkSecondary)
                         .lineLimit(1)

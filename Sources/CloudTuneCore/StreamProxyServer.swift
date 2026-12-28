@@ -1429,6 +1429,9 @@ package actor StreamProxyServer {
         if let contentLength {
             head += "Accept-Ranges: bytes\r\nContent-Length: \(contentLength)\r\n"
         }
+        // Without this AVPlayer copies the whole asset into a temporary file of its own at full speed: every byte is
+        // written twice, and a film ends up on disk in full however small the window kept here is.
+        head += "Cache-Control: no-store\r\n"
         head += keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15\r\n\r\n" : "Connection: close\r\n\r\n"
         return Data(head.utf8)
     }

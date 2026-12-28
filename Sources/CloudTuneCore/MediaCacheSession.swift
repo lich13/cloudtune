@@ -524,8 +524,9 @@ package final class MediaCacheSession: @unchecked Sendable {
         pendingWindowSlices.removeAll()
         lastWindowPlan = nil
         var detached: [Task<Void, Never>] = []
-        // Window workers stop by themselves after their current slice. AVPlayer drops its connection and opens the
-        // next one moments later; cancelling in that gap would throw away half-transferred slices and fetch them again.
+        // Window workers stop by themselves after their current slice. AVPlayer drops its connection and opens the next
+        // one moments later, many times over while it seeks in a film; cancelling in those gaps would throw away
+        // half-transferred slices and fetch them again.
         if !keepingInFlightSlices {
             detached.append(contentsOf: activeWindowWorkers.values)
             activeWindowWorkers.removeAll()
@@ -694,7 +695,7 @@ package final class MediaCacheSession: @unchecked Sendable {
         var ledgerBytes: UInt64?
         let idle: IdleTransition? = lock.withLock {
             activeReaderCount = max(0, activeReaderCount - 1)
-            let idle = goIdleLocked(keepingInFlightSlices: supportsRange != false && !isOversizedBlockPool)
+            let idle = goIdleLocked(keepingInFlightSlices: supportsRange != false)
             // Marking a block pool inactive would delete it. It stays until the source is revoked, so a video that was
             // paused long enough to lose its connection continues from the blocks it already has.
             ledgerBytes = isOversizedBlockPool ? nil : idle?.allocatedBytes
@@ -956,7 +957,7 @@ package final class MediaCacheSession: @unchecked Sendable {
 
         try withStorageReadLock {
             let precheck: (aborted: Bool, useBlockPool: Bool, fd: Int32, alreadyMemOnly: Bool, forceFull: Bool) = try lock.withLock {
-                if isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount == 0 && !isPrefetching) {
+                if isRevoked || isPromoted || isPromoting {
                     return (true, false, -1, false, false)
                 }
                 if let expectedEpoch, storageEpoch != expectedEpoch {
@@ -993,7 +994,7 @@ package final class MediaCacheSession: @unchecked Sendable {
 
                 let now = ContinuousClock.now
                 try lock.withLock {
-                    if isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount == 0 && !isPrefetching) { return }
+                    if isRevoked || isPromoted || isPromoting { return }
                     if let expectedEpoch, storageEpoch != expectedEpoch {
                         throw StaleStorageEpochError()
                     }
@@ -1106,7 +1107,7 @@ package final class MediaCacheSession: @unchecked Sendable {
                     if let expectedEpoch, storageEpoch != expectedEpoch {
                         throw StaleStorageEpochError()
                     }
-                    if isRevoked || isPromoted || isPromoting || (isOversizedBlockPool && activeReaderCount == 0 && !isPrefetching) {
+                    if isRevoked || isPromoted || isPromoting {
                         abortedInactive = true
                         cleanupUntrackedWrite = (residentBlockAccessSeq[blockIdx] == nil)
                         return
@@ -1118,17 +1119,15 @@ package final class MediaCacheSession: @unchecked Sendable {
                     if residentBlockAccessSeq.count > Self.oversizedMaxResidentBlocks {
                         let tailBlock = totalSize.map { $0 > 0 ? (($0 - 1) / Self.oversizedBlockBytes) : 0 } ?? 0
                         let currentBlock = playheadOffset / Self.oversizedBlockBytes
-                        let windowUpperExclusive = currentBlock + Self.oversizedVideoWindowBlocks
+                        let window = currentBlock..<(currentBlock + Self.oversizedVideoWindowBlocks)
                         let candidates = residentBlockAccessSeq
                             .filter { idx, _ in idx != 0 && idx != tailBlock && idx != blockIdx && idx != currentBlock && idx != (currentBlock + 1) }
                             .sorted { a, b in
-                                let aBehind = a.key < currentBlock
-                                let bBehind = b.key < currentBlock
-                                if aBehind != bBehind { return aBehind }
-                                let aOutsideWindow = a.key >= windowUpperExclusive
-                                let bOutsideWindow = b.key >= windowUpperExclusive
-                                if aOutsideWindow != bOutsideWindow { return aOutsideWindow }
-                                return a.value < b.value
+                                // AVPlayer reads a film over two connections a few blocks apart, so the blocks just behind
+                                // the latest read may still be in use while those of an earlier position are not.
+                                let aInWindow = window.contains(a.key)
+                                let bInWindow = window.contains(b.key)
+                                return aInWindow == bInWindow ? a.value < b.value : bInWindow
                             }
                         for (victimIdx, _) in candidates {
                             if residentBlockAccessSeq.count <= Self.oversizedMaxResidentBlocks { break }
@@ -2179,8 +2178,13 @@ package final class MediaCacheSession: @unchecked Sendable {
         let windowBytes: UInt64
         if memoryPassthroughMode {
             windowBytes = 2 * Self.windowSliceBytes
+        } else if Cloud189Protocol.isVideoFile(fileName) {
+            windowBytes = Self.videoWindowBytes
+        } else if activeReaderCount > 0 {
+            // The track being played is fetched to its end, so a connection lost later no longer interrupts it.
+            return total
         } else {
-            windowBytes = Cloud189Protocol.isVideoFile(fileName) ? Self.videoWindowBytes : Self.audioWindowBytes
+            windowBytes = Self.audioWindowBytes
         }
         // An unaligned end would open a new sliver-sized gap (= one upstream request) on every 64 KiB read.
         let alignedEnd = (cursor + windowBytes) / Self.windowSliceBytes * Self.windowSliceBytes

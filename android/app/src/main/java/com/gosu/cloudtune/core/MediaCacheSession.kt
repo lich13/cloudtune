@@ -782,7 +782,7 @@ class MediaCacheSession(
             // would have to be fetched again, so both survive for a moment.
             val keepSequential = sequentialFallbackJob != null && sequentialIdleGraceMs > 0L
             if (!keepSequential && (!isOversizedBlockPool || oversizedIdleGraceMs <= 0L)) return@synchronized
-            if (keepSequential) stopRangeWorkLocked(jobsToCancel) else stopWorkLocked(jobsToCancel)
+            if (keepSequential) stopRangeWorkLocked(jobsToCancel) else stopWorkLocked(jobsToCancel, keepSlices = supportsRange != false)
             val graceMs = if (keepSequential) sequentialIdleGraceMs else oversizedIdleGraceMs
             val job = scope.launch(start = CoroutineStart.LAZY) {
                 delay(graceMs)
@@ -1126,9 +1126,7 @@ class MediaCacheSession(
             val aborted: Boolean
             val useMemoryOnly: Boolean
             synchronized(lock) {
-                if (isRevoked || promotion != null ||
-                    (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching && sequentialIdleGraceJob == null)
-                ) {
+                if (isRevoked || promotion != null) {
                     aborted = true
                     useBlockPool = false
                     ch = null
@@ -1183,9 +1181,7 @@ class MediaCacheSession(
                     writeToMemory()
                 } else {
                     synchronized(lock) {
-                        if (isRevoked || promotion != null ||
-                            (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching && sequentialIdleGraceJob == null)
-                        ) return
+                        if (isRevoked || promotion != null) return
                         if (expectedEpoch != null && storageEpoch != expectedEpoch) {
                             throw StaleStorageEpochException()
                         }
@@ -1287,9 +1283,7 @@ class MediaCacheSession(
                     if (expectedEpoch != null && storageEpoch != expectedEpoch) {
                         throw StaleStorageEpochException()
                     }
-                    if (isRevoked || promotion != null ||
-                        (isOversizedBlockPool && activeReaderCount <= 0 && !isPrefetching && sequentialIdleGraceJob == null)
-                    ) {
+                    if (isRevoked || promotion != null) {
                         abortedInactive = true
                         cleanupUntrackedWrite = !residentBlockAccessSeq.containsKey(blockIdx)
                         return@synchronized
@@ -1301,24 +1295,12 @@ class MediaCacheSession(
                     if (residentBlockAccessSeq.size > OVERSIZED_MAX_RESIDENT_BLOCKS) {
                         val tailBlock = totalSize?.let { if (it > 0L) (it - 1L) / OVERSIZED_BLOCK_BYTES else 0L } ?: 0L
                         val currentBlock = playheadOffset / OVERSIZED_BLOCK_BYTES
-                        val windowUpperExclusive = currentBlock + OVERSIZED_VIDEO_WINDOW_BLOCKS
+                        val window = currentBlock until currentBlock + OVERSIZED_VIDEO_WINDOW_BLOCKS
                         val candidates = residentBlockAccessSeq.entries
                             .filter { (idx, _) -> idx != 0L && idx != tailBlock && idx != blockIdx && idx != currentBlock && idx != currentBlock + 1L }
-                            .sortedWith { a, b ->
-                                val aBehind = a.key < currentBlock
-                                val bBehind = b.key < currentBlock
-                                if (aBehind != bBehind) {
-                                    if (aBehind) -1 else 1
-                                } else {
-                                    val aOutsideWindow = a.key >= windowUpperExclusive
-                                    val bOutsideWindow = b.key >= windowUpperExclusive
-                                    if (aOutsideWindow != bOutsideWindow) {
-                                        if (aOutsideWindow) -1 else 1
-                                    } else {
-                                        a.value.compareTo(b.value)
-                                    }
-                                }
-                            }
+                            // A film may be read at two places a few blocks apart, so the blocks just behind the latest
+                            // read may still be in use while those of an earlier position are not.
+                            .sortedWith(compareBy({ (idx, _) -> idx in window }, { (_, lastAccess) -> lastAccess }))
                         for ((victimIdx, _) in candidates) {
                             if (residentBlockAccessSeq.size <= OVERSIZED_MAX_RESIDENT_BLOCKS) break
                             residentBlockAccessSeq.remove(victimIdx)

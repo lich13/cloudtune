@@ -3940,21 +3940,28 @@ class MediaCacheSessionConcurrencyTest {
 
     @Test
     fun verifyReopeningTheSourceKeepsWindowSlicesInFlight() {
+        verifyReopenKeepsSlices("gap.flac", size = 6 * 1_048_576, limitBytes = 64L * 1_048_576L)
+        // Larger than the cache limit: kept in the evicting block pool.
+        verifyReopenKeepsSlices("gap.mp4", size = 24 * 1_048_576, limitBytes = 16L * 1_048_576L)
+    }
+
+    private fun verifyReopenKeepsSlices(fileName: String, size: Int, limitBytes: Long) {
         val tempDir = Files.createTempDirectory("cloudtune-reopen-gap").toFile()
         try {
             val cm = CacheManager(tempDir)
-            val asset = makePeriodicBytes(6 * 1_048_576, mul = 61L, add = 7L)
+            val asset = makePeriodicBytes(size, mul = 61L, add = 7L)
+            val readEnd = 6 * 1_048_576
             val requested = Collections.synchronizedList(mutableListOf<String?>())
             val lookaheadIsOpen = java.util.concurrent.CountDownLatch(1)
             MediaCacheSession(
                 registration = StreamSourceRegistration(
                     accountHash = "acct-reopen",
                     trackId = "gap",
-                    remoteUrl = "https://cdn.example.invalid/gap.flac",
-                    cacheDestination = cm.cacheFile("gap", "gap.flac"),
+                    remoteUrl = "https://cdn.example.invalid/$fileName",
+                    cacheDestination = cm.cacheFile("gap", fileName),
                     expectedSize = asset.size.toLong(),
-                    fileName = "gap.flac",
-                    cacheLimitBytes = 64L * 1024L * 1024L,
+                    fileName = fileName,
+                    cacheLimitBytes = limitBytes,
                     cacheThreads = 4
                 ),
                 cacheManager = cm,
@@ -3975,7 +3982,7 @@ class MediaCacheSessionConcurrencyTest {
                     )
                 }
             ).use { sess ->
-                val out = ByteArray(asset.size)
+                val out = ByteArray(readEnd)
                 fun readUntil(end: Int, start: Int) {
                     var read = start
                     while (read < end) {
@@ -3994,9 +4001,72 @@ class MediaCacheSessionConcurrencyTest {
                 Thread.sleep(20L)
                 sess.attachReader(65_536L)
                 lookaheadIsOpen.countDown()
-                readUntil(asset.size, 65_536)
+                readUntil(readEnd, 65_536)
                 sess.detachReader()
-                org.junit.Assert.assertArrayEquals(asset, out)
+                org.junit.Assert.assertArrayEquals(asset.copyOf(readEnd), out)
+                val ranges = synchronized(requested) { requested.toList() }
+                assertEquals("fetched twice: $ranges", ranges.size, ranges.toSet().size)
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifySeekingBackKeepsTheBlocksBothReadPositionsUse() {
+        val tempDir = Files.createTempDirectory("cloudtune-pool-seek").toFile()
+        try {
+            val cm = CacheManager(tempDir)
+            val mib = 1_048_576L
+            val total = 80L * mib
+            val requested = Collections.synchronizedList(mutableListOf<String?>())
+            MediaCacheSession(
+                registration = StreamSourceRegistration(
+                    accountHash = "acct-pool",
+                    trackId = "film",
+                    remoteUrl = "https://cdn.example.invalid/film.mp4",
+                    cacheDestination = cm.cacheFile("film", "film.mp4"),
+                    expectedSize = total,
+                    fileName = "film.mp4",
+                    cacheLimitBytes = 96L * mib,
+                    cacheThreads = 6
+                ),
+                cacheManager = cm,
+                limiter = GlobalTransferLimiter(maxPermits = 8),
+                opener = UpstreamStreamOpener { _, range ->
+                    requested.add(range)
+                    val (from, to) = requireNotNull(RangeHeaderValidator.parseRequestRange(range)?.resolve(total))
+                    val length = (to - from + 1L).toInt()
+                    OpenedUpstreamStream(
+                        206,
+                        mapOf("content-length" to "$length", "etag" to "\"v1\"", "content-range" to "bytes $from-$to/$total"),
+                        ByteArrayInputStream(makePeriodicBytes(length, startOffset = from, mul = 67L)),
+                        totalSize = total
+                    )
+                }
+            ).use { sess ->
+                val step = ByteArray(131_072)
+                fun readStep(offset: Long) {
+                    var read = 0
+                    while (read < step.size) {
+                        val n = sess.readThroughSessionBlocking(
+                            offset + read, step, read, step.size - read, expectedDeliveredEpoch = sess.currentStorageEpoch
+                        )
+                        assertTrue(n > 0)
+                        read += n
+                    }
+                    assertEquals(periodicByte(offset, 67L), step[0])
+                    val deadline = System.nanoTime() + 5_000_000_000L
+                    while (sess.hasInFlightTransferWork && System.nanoTime() < deadline) Thread.sleep(1L)
+                }
+                sess.attachReader(48L * mib)
+                for (i in 0L until 8L) readStep(48L * mib + i * step.size)
+                requested.clear()
+                for (i in 0L until 8L) {
+                    readStep(6L * mib + i * step.size)
+                    readStep(12L * mib + i * step.size)
+                }
+                sess.detachReader()
                 val ranges = synchronized(requested) { requested.toList() }
                 assertEquals("fetched twice: $ranges", ranges.size, ranges.toSet().size)
             }

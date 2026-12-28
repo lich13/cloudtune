@@ -165,15 +165,19 @@ struct MediaCacheWindowAndPromotionTests {
         #expect(requests <= mib * 3 / 2, "60 MiB took \(requests) upstream requests")
     }
 
-    @Test("A player that drops its connection and opens the next one does not make the window download twice")
-    func reconnectingReaderKeepsWindowSlicesInFlight() async throws {
+    @Test("A player that drops its connection and opens the next one does not make the window download twice", arguments: [
+        ("gap1.flac", 6 * 1_048_576, 512 * 1_048_576),
+        ("gap1.mp4", 24 * 1_048_576, 16 * 1_048_576), // larger than the cache limit: kept in the evicting block pool
+    ])
+    func reconnectingReaderKeepsWindowSlicesInFlight(fileName: String, size: Int, limitBytes: Int) async throws {
         let harness = try Harness()
         defer { harness.cleanUp() }
-        let asset = makePeriodicData(count: 6 * 1_048_576, mul: 61, add: 7)
+        let asset = makePeriodicData(count: size, mul: 61, add: 7)
+        let readEnd = 6 * 1_048_576
         let origin = RecordingOrigin(asset: asset)
         let lookaheadIsOpen = LockedBox(false)
         let session = try await harness.makeSession(
-            trackId: "gap1", fileName: "gap1.flac", size: asset.count, threads: 4,
+            trackId: "gap1", fileName: fileName, size: size, threads: 4, limitBytes: UInt64(limitBytes),
             fetcher: MockUpstreamFetcher { url, rangeHeader in
                 let start = rangeHeader.flatMap { RangeHeaderValidator.parseRequestRange($0) }?.start ?? 0
                 let response = try await origin.fetcher.handler(url, rangeHeader)
@@ -193,12 +197,37 @@ struct MediaCacheWindowAndPromotionTests {
         try await Task.sleep(for: .milliseconds(20))
         session.attachReader(initialOffset: 65_536)
         lookaheadIsOpen.withValue { $0 = true }
-        #expect(try await readThrough(session, from: 0, to: UInt64(asset.count)) == asset)
+        #expect(try await readThrough(session, from: 0, to: UInt64(readEnd)) == asset.prefix(readEnd))
         session.detachReader()
         await session.revokeAndCancelAll().value
 
         let ranges = origin.ranges.withValue { $0 }
         #expect(Set(ranges).count == ranges.count, "fetched twice: \(ranges)")
+    }
+
+    @Test("Seeking back in a large film gives up the blocks of the old position, not those its second connection still reads")
+    func interleavedReadersAfterSeekDoNotEvictEachOther() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        let mib: UInt64 = 1_048_576
+        let origin = RecordingOrigin(asset: makePeriodicData(count: 80 * Int(mib), mul: 67, add: 9))
+        let session = try await harness.makeSession(
+            trackId: "pool1", fileName: "pool1.mp4", size: origin.asset.count, limitBytes: 96 * mib, fetcher: origin.fetcher
+        )
+        session.attachReader(initialOffset: 48 * mib)
+        _ = try await readThrough(session, from: 48 * mib, to: 49 * mib, settlingDownloadsBetweenReads: true)
+        origin.ranges.withValue { $0.removeAll() }
+        for step in UInt64(0)..<8 {
+            for start in [6 * mib, 12 * mib] {
+                let from = start + step * 131_072
+                let chunk = try await readThrough(session, from: from, to: from + 131_072, settlingDownloadsBetweenReads: true)
+                #expect(chunk == origin.asset.subdata(in: Int(from)..<Int(from + 131_072)))
+            }
+        }
+        let refetched = Dictionary(grouping: origin.ranges.withValue { $0 }, by: { $0 }).filter { $0.value.count > 1 }.keys
+        #expect(refetched.isEmpty, "fetched twice: \(refetched.sorted())")
+        session.detachReader()
+        await session.revokeAndCancelAll().value
     }
 
     @Test("Single-connection M4A prefetch still loads the head after the seek-table tail")
@@ -438,11 +467,11 @@ struct MediaCacheWindowAndPromotionTests {
     func statusSettlesWhenDownloadsDrain() async throws {
         let harness = try Harness()
         defer { harness.cleanUp() }
-        let origin = RecordingOrigin(asset: makePeriodicData(count: 28 * 1_048_576, mul: 53, add: 3))
+        let origin = RecordingOrigin(asset: makePeriodicData(count: 48 * 1_048_576, mul: 53, add: 3))
         let total = UInt64(origin.asset.count)
         let statuses = LockedBox<[TransferStatus?]>([])
         let session = try await harness.makeSession(
-            trackId: "stat1", fileName: "stat1.flac", size: origin.asset.count, fetcher: origin.fetcher,
+            trackId: "stat1", fileName: "stat1.mp4", size: origin.asset.count, fetcher: origin.fetcher,
             onStatusUpdate: { _, _, status in statuses.withValue { $0.append(status) } }
         )
         func waitForLastStatus(_ matches: (TransferStatus?) -> Bool) async throws -> Bool {

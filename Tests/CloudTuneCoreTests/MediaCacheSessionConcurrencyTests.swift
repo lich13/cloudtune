@@ -573,7 +573,8 @@ struct MediaCacheSessionConcurrencyTests {
             try await Task.sleep(for: .milliseconds(5))
         }
         abaRead1.cancel()
-        abaSession.detachReader() // Purges oversized pool & clears inFlightSlices while Task1 is still suspended at abaCancelGate
+        abaSession.detachReader()
+        await abaSession.deactivateIfIdle() // Purges oversized pool & clears inFlightSlices while Task1 is still suspended at abaCancelGate
         // Immediately re-attach Reader 2 at offset 0 (same [0, 524_288) ByteInterval key!)
         abaSession.attachReader(initialOffset: 0)
         let abaRead2 = Task<Data, Error> {

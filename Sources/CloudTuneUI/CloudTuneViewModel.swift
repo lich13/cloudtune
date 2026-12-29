@@ -3147,7 +3147,14 @@ public final class CloudTuneViewModel {
         }
         timeline.currentTime = clamped
         if _player?.currentItem != nil {
-            await player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600))
+            let target = CMTime(seconds: clamped, preferredTimescale: 600)
+            await player.seek(to: target)
+            // On macOS 15 a seek issued right after another one can report success and leave the player where it was.
+            if abs(player.currentTime().seconds - clamped) > 1 {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard activeSeekToken == mySeekToken else { return }
+                await player.seek(to: target)
+            }
         }
         guard expectedGen == playbackGeneration else { return }
         publishNowPlaying()

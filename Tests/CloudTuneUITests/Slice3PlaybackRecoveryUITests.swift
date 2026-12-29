@@ -339,6 +339,13 @@ struct Slice3PlaybackRecoveryUITests {
         #expect(vm.player.currentItem === loadedItem)
         #expect(vm.timeline.displaySecond == 0)
         #expect(vm.isPlaying)
+
+        // macOS 15 drops about half of the seeks issued right after another one
+        for _ in 0..<5 {
+            await vm.seekPlayback(to: 6)
+            await vm.seekPlayback(to: 0)
+            #expect(vm.player.currentTime().seconds < 1)
+        }
     }
 
     @MainActor

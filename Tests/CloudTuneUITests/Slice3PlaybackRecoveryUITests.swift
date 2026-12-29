@@ -343,6 +343,7 @@ struct Slice3PlaybackRecoveryUITests {
         // macOS 15 drops about half of the seeks issued right after another one
         for _ in 0..<5 {
             await vm.seekPlayback(to: 6)
+            #expect(abs(vm.player.currentTime().seconds - 6) < 1)
             await vm.seekPlayback(to: 0)
             #expect(vm.player.currentTime().seconds < 1)
         }

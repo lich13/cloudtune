@@ -2075,9 +2075,12 @@ class MediaCacheSessionConcurrencyTest {
             val limiter = GlobalTransferLimiter(urgentPermits = 1, sharedPermits = 2)
             val payload = makePeriodicBytes(2 * 1024 * 1024, mul = 13)
             val largeTotal = 32L * 1024L * 1024L
+            // A fully fetched track moves into the cache, and its session.json is no longer updated.
+            val keepIncomplete = java.util.concurrent.atomic.AtomicBoolean(true)
             val rangeOpener = UpstreamStreamOpener { _, rangeHdr ->
                 val parsed = RangeHeaderValidator.parseRequestRange(rangeHdr)
                 val resolved = parsed?.resolve(largeTotal) ?: (0L to (largeTotal - 1L))
+                if (keepIncomplete.get() && resolved.first in 16_777_216L until 20_971_520L) throw java.io.IOException("held back")
                 val len = (resolved.second - resolved.first + 1L).toInt()
                 val slice = makePeriodicBytes(len, startOffset = resolved.first, mul = 13)
                 OpenedUpstreamStream(
@@ -2144,6 +2147,7 @@ class MediaCacheSessionConcurrencyTest {
                 s1.detachReader()
                 val savedJson = sidecar.readText(Charsets.UTF_8)
                 assertTrue("Expected s2's 20971520 interval in session.json, got: $savedJson", savedJson.contains("20971520"))
+                keepIncomplete.set(false)
 
                 // 2) Item 3 & Item 4: Concurrent obtainOrCreateSession / lease binds coalesce to a single MediaCacheSession instance
                 val coalesceReg = StreamSourceRegistration(
@@ -3935,6 +3939,47 @@ class MediaCacheSessionConcurrencyTest {
             }
         } finally {
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyReaderIsNotStrandedWhenItsFirstRequestEndsBeforeItParks(): Unit = runBlocking {
+        val tempRoot = java.nio.file.Files.createTempDirectory("cloudtune-stranded-reader").toFile()
+        try {
+            val asset = ByteArray(4_096) { (it * 7).toByte() }
+            val cache = CacheManager(File(tempRoot, "cache"))
+            val limiter = GlobalTransferLimiter(12)
+            val opener: UpstreamStreamOpener = { _, _ ->
+                OpenedUpstreamStream(200, emptyMap(), ByteArrayInputStream(asset), totalSize = null, supportsRange = false)
+            }
+            kotlinx.coroutines.withTimeout(30_000L) {
+                (0 until 8).map { lane ->
+                    async(Dispatchers.Default) {
+                        repeat(40) { round ->
+                            val id = "stranded-$lane-$round"
+                            val registration = StreamSourceRegistration(
+                                accountHash = "acctStranded",
+                                trackId = id,
+                                remoteUrl = "https://cdn.example.invalid/$id.mp3",
+                                cacheDestination = cache.cacheFile(id, "$id.mp3"),
+                                expectedSize = 0L,
+                                fileName = "$id.mp3",
+                                cacheLimitBytes = 64L * 1024 * 1024,
+                                cacheThreads = 2
+                            )
+                            MediaCacheSession(registration, cache, limiter, opener).use { session ->
+                                session.attachReader(0L)
+                                val buf = ByteArray(asset.size)
+                                assertEquals(asset.size, session.readThroughSession(0L, buf, 0, buf.size))
+                                assertArrayEquals(asset, buf)
+                                session.detachReader()
+                            }
+                        }
+                    }
+                }.forEach { it.await() }
+            }
+        } finally {
+            tempRoot.deleteRecursively()
         }
     }
 

@@ -1797,6 +1797,7 @@ class TransferAndRuntimeLifecycleTest {
                 val online = AtomicBoolean(true)
                 val backOnline = CompletableDeferred<Unit>()
                 val releaseSlots = CompletableDeferred<Unit>()
+                val resolving = AtomicInteger(0)
                 val engine = TransferEngine(
                     limiter = GlobalTransferLimiter(8),
                     opener = { _, _ -> OpenedUpstreamStream(200, mapOf("content-length" to "4"), ByteArrayInputStream(ByteArray(4))) },
@@ -1804,6 +1805,7 @@ class TransferAndRuntimeLifecycleTest {
                     awaitOnline = { backOnline.await() },
                     urlResolver = {
                         if (!releaseSlots.isCompleted) {
+                            resolving.incrementAndGet()
                             releaseSlots.await()
                             throw IOException("connection lost")
                         }
@@ -1821,7 +1823,7 @@ class TransferAndRuntimeLifecycleTest {
                     manifestsFile = paths.transfersFile
                 ) { _, _, _, _ -> "ok" }
                 fun stateOf(id: String) = engine.snapshot().items.firstOrNull { it.id == id }?.state
-                awaitUntil { ids.dropLast(1).all { stateOf(it) == "running" } && stateOf(ids.last()) == "queued" }
+                awaitUntil { resolving.get() == TransferEngine.MAX_CONCURRENT_EXPORT_JOBS && stateOf(ids.last()) == "queued" }
 
                 // The write fails only after the slots ahead were given up and the queued task had its turn.
                 val fullDisk = object : File(paths.transfersFile.path) {
@@ -1834,12 +1836,62 @@ class TransferAndRuntimeLifecycleTest {
                     }
                 }
                 assertThrows(IOException::class.java) { engine.action(ids.last(), paths, fullDisk) }
+                // Back online too early, the runs ahead would report their lost connection as a real failure.
+                awaitUntil { ids.all { stateOf(it) == "waiting_network" } }
                 online.set(true)
                 backOnline.complete(Unit)
                 awaitUntil { ids.all { stateOf(it) == "completed" } }
             } finally {
                 tempRoot.deleteRecursively()
             }
+        }
+    }
+
+    @Test
+    fun verifyResumingAnExportThatFinishesMeanwhileKeepsItCompleted(): Unit = runBlocking {
+        val tempRoot = Files.createTempDirectory("cloudtune-export-resume").toFile()
+        val releaseExport = java.util.concurrent.CountDownLatch(1)
+        try {
+            val exporting = CompletableDeferred<Unit>()
+            val engine = TransferEngine(
+                limiter = GlobalTransferLimiter(8),
+                opener = { _, _ -> OpenedUpstreamStream(200, mapOf("content-length" to "4"), ByteArrayInputStream(ByteArray(4))) },
+                urlResolver = { "https://media.example.invalid/$it.flac" }
+            )
+            val paths = AccountStore(tempRoot).paths("resume@example.invalid")
+            val exporter = StagedFileExporter { _, _, _, _ ->
+                exporting.complete(Unit)
+                releaseExport.await(10L, java.util.concurrent.TimeUnit.SECONDS)
+                "ok"
+            }
+            val id = engine.enqueueExportDownloads(
+                accountId = "resume@example.invalid",
+                items = listOf(ExportDownloadItem(TrackSummary("t", "t.flac", "Q", 4L), "Q/t.flac")),
+                parallelThreads = 1,
+                stagingRootDir = paths.stagingDir,
+                manifestsFile = paths.transfersFile,
+                exporter = exporter
+            ).single()
+            fun state() = engine.snapshot().items.firstOrNull { it.id == id }?.state
+            awaitUntil { exporting.isCompleted }
+            engine.pauseTransfer(id, paths.transfersFile)
+
+            // The paused run finishes while resuming is still writing the manifest.
+            val slowDisk = object : File(paths.transfersFile.path) {
+                override fun isDirectory(): Boolean {
+                    releaseExport.countDown()
+                    val deadline = System.nanoTime() + 2_000_000_000L
+                    while (state() != "completed" && System.nanoTime() < deadline) Thread.sleep(5L)
+                    return false
+                }
+            }
+            engine.resumeTransfer(id, paths.stagingDir, slowDisk, exporter = exporter)
+            assertEquals("completed", state())
+            // Nothing is left to come back after a restart.
+            awaitUntil { paths.transfersFile.readText() == "[]" }
+        } finally {
+            releaseExport.countDown()
+            tempRoot.deleteRecursively()
         }
     }
 

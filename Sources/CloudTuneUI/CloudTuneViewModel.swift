@@ -3152,7 +3152,7 @@ public final class CloudTuneViewModel {
             // On macOS 15 a seek issued right after another one can report success and leave the player where it was.
             if abs(player.currentTime().seconds - clamped) > 1 {
                 try? await Task.sleep(for: .milliseconds(50))
-                guard activeSeekToken == mySeekToken else { return }
+                guard !Task.isCancelled, activeSeekToken == mySeekToken, expectedGen == playbackGeneration else { return }
                 await player.seek(to: target)
             }
         }

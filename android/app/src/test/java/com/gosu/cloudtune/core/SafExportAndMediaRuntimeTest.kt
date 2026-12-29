@@ -1906,6 +1906,21 @@ class SafExportAndMediaRuntimeTest {
         }
     }
 
+    /** A `withContext` block that ends before its caller suspended resumes in place, without the dispatch the test hooks into. */
+    private fun awaitIdle(main: java.util.concurrent.ExecutorService) {
+        runCatching { main.submit(Runnable {}).get(5L, java.util.concurrent.TimeUnit.SECONDS) }
+    }
+
+    private fun ioDispatcherAfter(main: java.util.concurrent.ExecutorService, io: java.util.concurrent.ExecutorService) =
+        object : kotlinx.coroutines.CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                io.execute {
+                    awaitIdle(main)
+                    block.run()
+                }
+            }
+        }
+
     @Test
     fun verifyOpenVideoExternallyRegistersSourceOnIoDispatcherAndGuardsNullErrorMessages(): Unit = kotlinx.coroutines.runBlocking {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
@@ -2036,7 +2051,7 @@ class SafExportAndMediaRuntimeTest {
                     limiter = com.gosu.cloudtune.core.GlobalTransferLimiter(4),
                     enableLiveLoops = true,
                     dispatcher = cancelMainDispatcher,
-                    ioDispatcher = ioDispatcher
+                    ioDispatcher = ioDispatcherAfter(cancelMainExec, ioExec)
                 )
                 cancelRuntimeRef.set(cancelRuntime)
                 try {
@@ -2162,6 +2177,7 @@ class SafExportAndMediaRuntimeTest {
                 val overlapIoDispatcher = object : kotlinx.coroutines.CoroutineDispatcher() {
                     override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
                         overlapExecIo.execute {
+                            awaitIdle(overlapExecMain)
                             if (holdCall2.compareAndSet(true, false)) {
                                 call2IoStarted.complete(Unit)
                                 kotlinx.coroutines.runBlocking {

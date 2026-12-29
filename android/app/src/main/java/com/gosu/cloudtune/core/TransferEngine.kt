@@ -1079,7 +1079,10 @@ class TransferEngine(
         commitManifest(id, manifestsFile) {
             it.copy(state = "running", exportTreeUri = updatedExportTreeUri?.takeIf(String::isNotBlank) ?: it.exportTreeUri)
         }
-        statuses.computeIfPresent(id) { _, prev -> prev.copy(state = "queued", canPause = true, canResume = false) }
+        statuses.computeIfPresent(id) { _, prev ->
+            // The paused run may have finished or failed meanwhile and settled the manifest; nothing would run again.
+            if (manifests[id]?.state == "running") prev.copy(state = "queued", canPause = true, canResume = false) else prev
+        }
         notifyActivityChanged(force = true)
         launchExport(id, manifestAccountKeys[id] ?: current.accountHash, stagingRootDir, manifestsFile, exporter)
     }

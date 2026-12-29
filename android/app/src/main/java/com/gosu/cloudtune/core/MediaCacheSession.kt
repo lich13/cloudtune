@@ -2203,6 +2203,14 @@ class MediaCacheSession(
                         cont.resumeWithException(IOException(err.message ?: "流缓存分片异常", err))
                         return@suspendCancellableCoroutine
                     }
+                    // The transfer just started may be over already, e.g. because the server ignores ranges. Nobody would
+                    // wake a reader parked now, so go round again and start the next one.
+                    if (sequentialFallbackJob == null &&
+                        inFlightSlices.keys.none { it.start <= offset && it.endExclusive > offset }
+                    ) {
+                        cont.resume(Unit)
+                        return@suspendCancellableCoroutine
+                    }
                     coroutineWaiters[wid] = CoroutineWaiter(wid, offset, cont)
                 }
                 cont.invokeOnCancellation {

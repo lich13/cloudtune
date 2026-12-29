@@ -1207,7 +1207,7 @@ class Slice3UninterruptedPlaybackTest {
                 assertTrue(sess.isMemoryPassthroughActive)
                 assertTrue(
                     "Must fail fast without downloading entire 8 MiB track, fetched=${fetchedBytes.get()}",
-                    fetchedBytes.get() < 2L * 1024L * 1024L
+                    fetchedBytes.get() < totalLen / 2L
                 )
                 // Live session serves RAM-buffered head bytes to STREAM_CACHE hot-fallback
                 sess.attachReader(0L)

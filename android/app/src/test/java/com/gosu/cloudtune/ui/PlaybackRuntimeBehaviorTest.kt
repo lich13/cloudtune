@@ -38,6 +38,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -198,7 +199,7 @@ class PlaybackRuntimeBehaviorTest {
     private lateinit var rt: CloudTuneAppRuntime
     private val holdUrl = CompletableDeferred<Unit>()
     private var upstream: HeldUpstream? = null
-    private var qrPollReply: () -> CloudHttpResponse = { json("""{"status":-11002}""") }
+    private var qrPollReply: suspend () -> CloudHttpResponse = { json("""{"status":-11002}""") }
 
     private val trackA = TrackSummary("trk-a", "Alpha.flac", "Music", 4_000_000L)
     private val trackB = TrackSummary("trk-b", "Beta.flac", "Music", 4_000_000L)
@@ -664,18 +665,19 @@ class PlaybackRuntimeBehaviorTest {
     fun qrPollingSurvivesANetworkHiccup() = runBlocking {
         rt.logout()
         rt.cookieCleanupDeferred?.await()
-        var polls = 0
+        val polls = AtomicInteger(0)
+        val expire = CompletableDeferred<Unit>()
         qrPollReply = {
-            polls += 1
-            if (polls == 1) throw IOException("timeout")
+            if (polls.incrementAndGet() == 1) throw IOException("timeout")
+            expire.await()
             json("""{"status":-11001}""")
         }
         rt.beginQrLogin()
-        awaitUntil { polls == 1 }
-        assertEquals(StatusKind.ERROR, rt.statusKind)
+        awaitUntil { polls.get() > 0 && rt.statusKind == StatusKind.ERROR }
         assertTrue(rt.qrBitmap != null)
+        expire.complete(Unit)
         awaitUntil { rt.qrBitmap == null }
-        assertEquals(2, polls)
+        assertEquals(2, polls.get())
     }
 
     private companion object {
